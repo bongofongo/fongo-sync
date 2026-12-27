@@ -7,6 +7,7 @@ import {
   LIMITS,
   PATIENCE,
   answerTo,
+  discard,
   hexField,
   json,
   longestBody,
@@ -47,6 +48,7 @@ export default {
     try {
       return await serve(request, env);
     } catch (error) {
+      await discard(request);
       return answerTo(error);
     }
   },

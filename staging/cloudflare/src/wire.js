@@ -33,6 +33,11 @@ export const PATIENCE = {
   envelope: { ms: 120_000, bytes: 16 << 20 },
   chunk: { ms: 120_000, bytes: 32 << 20 },
 };
+/**
+ * What is read and dropped of a refused request's body, see `discard`: so many bytes, for so long,
+ * and no longer than `quietMs` while nothing comes.
+ */
+export const LEFTOVER = { bytes: 8 << 20, ms: 2_000, quietMs: 250 };
 /** The longest JSON body read. The protocol states no limit for one that lists no blob ids. */
 const MAX_JSON = 64 << 10;
 /** Room for `max_query_ids` ids, as the protocol bounds a body that lists them. */
@@ -254,6 +259,34 @@ export async function readBody(request, max, { ms }, onTaken = () => {}) {
   } finally {
     isOver = true;
     clearTimeout(timer);
+  }
+}
+
+/**
+ * Reads and drops the body of a request refused before any of it was read, within `LEFTOVER`. While
+ * the Worker still passes a body on, an early answer of the object breaks that off with an error
+ * nothing can catch, and behind Wrangler's development proxy the sender may get no answer at all.
+ */
+export async function discard(request) {
+  if (!request.body || request.body.locked) return;
+  const reader = request.body.getReader();
+  const stop = () => void reader.cancel().catch(() => {});
+  const late = setTimeout(stop, LEFTOVER.ms);
+  let quiet;
+  try {
+    for (let seen = 0; seen <= LEFTOVER.bytes; ) {
+      quiet = setTimeout(stop, LEFTOVER.quietMs);
+      const { done, value } = await reader.read();
+      clearTimeout(quiet);
+      if (done) return;
+      seen += value.length;
+    }
+    stop();
+  } catch {
+    // The sender is gone.
+  } finally {
+    clearTimeout(quiet);
+    clearTimeout(late);
   }
 }
 

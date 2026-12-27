@@ -8,6 +8,15 @@ import { deviceId, sha256 } from "../src/auth.js";
 export const ORIGIN = "http://staging.test";
 export const CREATE_KEY = "07".repeat(32);
 
+/** Lets `limits[name]` be `value` for one test. */
+export function limit(t, limits, name, value) {
+  const before = limits[name];
+  limits[name] = value;
+  t.after(() => (limits[name] = before));
+}
+
+export const soon = () => new Promise((resolve) => setTimeout(resolve, 30));
+
 const text = new TextEncoder();
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 const hexBytes = (hex) => Uint8Array.from(Buffer.from(hex, "hex"));

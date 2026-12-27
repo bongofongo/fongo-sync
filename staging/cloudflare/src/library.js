@@ -33,6 +33,7 @@ import {
   decodeClaiming,
   decodeEnvelope,
   digestField,
+  discard,
   distinctIds,
   encodePage,
   fromHex,
@@ -99,6 +100,7 @@ export class Library extends DurableObject {
     try {
       return await this.#serve(request);
     } catch (error) {
+      await discard(request);
       return answerTo(error);
     }
   }

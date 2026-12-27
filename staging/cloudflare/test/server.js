@@ -7,7 +7,7 @@ import { mock, test as nodeTest } from "node:test";
 import { localServer } from "../local/platform.js";
 import { ALLOWANCE, LIMITS, PATIENCE, SEALED_CHUNK_LEN, concat, readBody, toHex } from "../src/wire.js";
 import { sha256 } from "../src/auth.js";
-import { CREATE_KEY, Device, Member, ORIGIN, refusedWith, token } from "./client.js";
+import { CREATE_KEY, Device, Member, ORIGIN, limit, refusedWith, soon, token } from "./client.js";
 
 const START = 1_800_000_000;
 const blobId = (n) => toHex(new Uint8Array(32).fill(n));
@@ -17,13 +17,6 @@ function clock(t) {
   mock.timers.enable({ apis: ["Date"], now: START * 1000 });
   t.after(() => mock.timers.reset());
   return { set: (secs) => mock.timers.setTime(secs * 1000) };
-}
-
-/** Lets `limits[name]` be `value` for one test. */
-function limit(t, limits, name, value) {
-  const before = limits[name];
-  limits[name] = value;
-  t.after(() => (limits[name] = before));
 }
 
 /** Holds the next `operation` on the bucket: `reached` resolves when it is held. */
@@ -80,8 +73,6 @@ function slowly(request, bytes) {
   const { url, headers } = request;
   return { request: new Request(url, { method: "POST", headers, body, duplex: "half" }), finish };
 }
-
-const soon = () => new Promise((resolve) => setTimeout(resolve, 30));
 
 const seqOf = async (answer) => (await answer.json()).seq;
 
@@ -268,14 +259,18 @@ export function testServer(store) {
     assert.equal(devices.at(-1).removed, true);
   });
 
-  /** A request whose signature is false and whose body stops short of its end after `length` bytes. */
-  function forged(member, route, length, part = length) {
-    let sent = 0;
+  /**
+   * A request whose signature is false and whose body stops short of its end after `length` bytes:
+   * `answer`, `isAnswered`, and `end`, which ends the body.
+   */
+  function forged(member, route, length) {
+    const parts = Array(Math.ceil(length / (1 << 20))).fill(Math.min(length, 1 << 20));
+    const ended = Promise.withResolvers();
     const body = new ReadableStream({
-      pull(controller) {
-        if (sent >= length) return new Promise(() => {});
-        sent += part;
-        controller.enqueue(new Uint8Array(part));
+      async pull(controller) {
+        if (parts.length > 0) return controller.enqueue(new Uint8Array(parts.pop()));
+        await ended.promise;
+        controller.close();
       },
     });
     const headers = {
@@ -284,41 +279,56 @@ export function testServer(store) {
       "x-fongo-nonce": "00".repeat(16),
       "x-fongo-signature": "00".repeat(64),
     };
-    const url = `${ORIGIN}/v1/libraries/${member.library}/${route}`;
-    return member.server.fetch(new Request(url, { method: "POST", headers, body, duplex: "half" }));
+    const url = route === undefined ? `${ORIGIN}/v1/libraries` : `${ORIGIN}/v1/libraries/${member.library}/${route}`;
+    const sent = { isAnswered: false, end: ended.resolve };
+    const request = new Request(url, { method: "POST", headers, body, duplex: "half" });
+    sent.answer = member.server.fetch(request).finally(() => (sent.isAnswered = true));
+    return sent;
   }
 
-  test("bodies nobody has yet been shown to have signed take little memory, and not for ever", async (t) => {
+  const CHUNK = `blobs/${blobId(1)}/chunks/0`;
+  /** So many of them, sent one after another. */
+  const manyForged = (n, ...request) => Array.from({ length: n }, () => forged(...request));
+
+  /** Resolves when `n` of `sent` are answered; a test that waits for more than ever are runs out. */
+  async function answered(sent, n) {
+    while (sent.filter(({ isAnswered }) => isAnswered).length < n) await soon();
+  }
+
+  /** Ends the bodies of all of `sent` and answers how each was refused. */
+  async function endAll(sent) {
+    for (const { end } of sent) end();
+    return Promise.all(sent.map(async ({ answer }) => (await (await answer).json()).code));
+  }
+
+  test("bodies nobody has yet been shown to have signed take little memory", async (t) => {
     const member = await Member.create(await serverWith());
-    limit(t, PATIENCE.chunk, "ms", 300);
-    const began = Date.now();
-    let refusedAtOnce = 0;
-    const answers = await Promise.all(
-      Array.from({ length: 20 }, async () => {
-        const answer = await forged(member, `blobs/${blobId(1)}/chunks/0`, 4 << 20, 1 << 20);
-        if (Date.now() - began < 250) refusedAtOnce++;
-        return answer;
-      }),
-    );
-    assert.ok(refusedAtOnce >= 12, `${refusedAtOnce}`);
-    for (const answer of answers) await refusedWith(answer, "rate_limited");
-    // What they held is given back.
-    assert.equal((await member.post(`blobs/${blobId(1)}/whole`, new Uint8Array(4 << 20 | 40))).status, 200);
+    const sent = manyForged(20, member, CHUNK, 4 << 20);
+    // Those past what there is memory for are refused, long before their time is up.
+    await answered(sent, 12);
+    const codes = await endAll(sent);
+    const refused = codes.filter((code) => code === "rate_limited");
+    assert.ok(refused.length >= 12, `${codes}`);
+    // What they held is given back: as many fit again as before.
+    const again = manyForged(8, member, CHUNK, 4 << 20);
+    await soon();
+    assert.ok(again.every(({ isAnswered }) => !isAnswered));
+    assert.ok((await endAll(again)).every((code) => code === "bad_signature"));
   });
 
   test("forged chunks and envelopes held open do not keep a device from being removed", async (t) => {
     const member = await Member.create(await serverWith());
     const second = await member.join();
     for (const kind of ["chunk", "envelope"]) limit(t, PATIENCE[kind], "ms", 500);
-    const chunks = Array.from({ length: 12 }, () => forged(member, `blobs/${blobId(1)}/chunks/0`, 4 << 20));
+    const chunks = manyForged(12, member, CHUNK, 4 << 20);
     await soon();
     assert.equal((await member.append()).status, 200);
-    const envelopes = Array.from({ length: 24 }, () => forged(member, "batches", 1 << 20));
+    const envelopes = manyForged(24, member, "batches", 1 << 20);
     await soon();
     assert.equal((await member.post("settled", { seq: 1 })).status, 204);
     assert.equal((await member.post("devices/remove", { device: second.device.id })).status, 200);
     await refusedWith(await member.append(), "rate_limited");
-    await Promise.all([...chunks, ...envelopes]);
+    await Promise.all([...chunks, ...envelopes].map(({ answer }) => answer));
     assert.equal((await member.append()).status, 200);
   });
 
@@ -336,6 +346,30 @@ export function testServer(store) {
     const read = await readBody(request, 64 << 10, PATIENCE.small, (taken) => (held += taken));
     assert.deepEqual(read, bytes);
     assert.ok(held >= bytes.length && held <= 64 << 10, `${held}`);
+  });
+
+  test("a request refused before its body was read is answered once that has come", async () => {
+    const server = await serverWith();
+    const member = await Member.create(server);
+    const nowhere = new Member(server, "00".repeat(16), member.device, member.recovery);
+    const under = (route) => `${ORIGIN}/v1/libraries/${member.library}/${route}`;
+    const stated = { "content-length": String(3 << 20) };
+    for (const [code, url, headers] of [
+      ["not_found", `${ORIGIN}/v1/nothing`],
+      ["method_not_allowed", `${ORIGIN}/v1/capabilities`],
+      ["too_large", `${ORIGIN}/v1/libraries`, stated],
+      ["unauthenticated", under(CHUNK)],
+      ["method_not_allowed", under("status")],
+      ["too_large", under("batches"), { ...Object.fromEntries((await member.request("GET", "status")).headers), ...stated }],
+      ["library_not_found", `${ORIGIN}/v1/libraries/${nowhere.library}/batches`, (await nowhere.request("GET", "status")).headers],
+    ]) {
+      let left = 3;
+      const body = new ReadableStream({
+        pull: (controller) => (left-- > 0 ? controller.enqueue(new Uint8Array(1 << 20)) : controller.close()),
+      }, { highWaterMark: 0 });
+      await refusedWith(await server.fetch(new Request(url, { method: "POST", headers, body, duplex: "half" })), code);
+      assert.equal(left, -1, `${code} ${url}`);
+    }
   });
 
   test("a nonce written in capitals is the same nonce", async () => {
