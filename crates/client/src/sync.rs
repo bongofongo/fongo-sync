@@ -976,6 +976,7 @@ async fn run<T: Transport, A: Apply>(
         apply,
         committed: false,
         turned: false,
+        named_files: false,
         failed: false,
         held,
         conflicts: Vec::new(),
@@ -1194,6 +1195,7 @@ async fn run<T: Transport, A: Apply>(
             &mut steps,
             credentials,
             &caps,
+            cursor,
             now(),
             &mut report.files,
         )
@@ -1425,6 +1427,8 @@ pub(crate) struct Steps<'a, A> {
     committed: bool,
     /// A turn was given, in which the application may have written, since this was last cleared.
     pub(crate) turned: bool,
+    /// An envelope this sync read names a file, which the state may have given up since.
+    pub(crate) named_files: bool,
     /// Something in this sync failed: no turn is given after that.
     failed: bool,
     /// How long this sync held the write lock since it last paused.
@@ -1920,6 +1924,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                     if let Some(ahead) = Ahead::of(device, &changes, (rpc.now)()) {
                         report.ahead = Some(report.ahead.map_or(ahead, |a| a.furthest(ahead)));
                     }
+                    steps.named_files |= files::names_a_file(&changes);
                     pull.held.extend(changes)
                 }
                 Opened::Refused(refused) => {

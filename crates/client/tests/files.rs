@@ -35,7 +35,8 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
 use fongo_sync_client::{
     Apply, Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport,
     Transport, TransportError, add_device, create_library_with, download, fetch, file_status,
-    join_library_with, may_drop, note_files, remove_device, sync, sync_with, upload,
+    join_library_with, may_drop, move_to_library, note_files, remove_device, sync, sync_with,
+    upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
@@ -2516,6 +2517,212 @@ async fn a_failure_after_the_rows_went_through_is_reported_and_tried_again() {
     assert_eq!((report.files.failed, report.files.settled), (None, Some(1)));
 }
 
+/// The requests the server answered since the first `from`, by the last part of their path.
+fn asked(server: &Server, from: usize) -> Vec<String> {
+    server.with(|s| {
+        s.requests[from..]
+            .iter()
+            .map(|(_, target)| {
+                let path = target.split('?').next().unwrap();
+                path.rsplit('/').next().unwrap().to_owned()
+            })
+            .collect()
+    })
+}
+
+/// A settled report lets the server delete files, so a device that knows of none in the library
+/// does not send one with each sync that moved rows.
+#[tokio::test]
+async fn a_library_without_files_is_synced_without_settled_reports() {
+    let mut w = library(None, 1030).await;
+    let server = w.server.clone();
+    let [a, b, ..] = &mut w.devices[..] else {
+        unreachable!()
+    };
+    let sent = |from| asked(&server, from);
+    let mark = || server.with(|s| s.requests.len());
+
+    a.run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    let from = mark();
+    a.sync(&server).await.unwrap();
+    assert_eq!(sent(from), ["capabilities", "batches", "batches"]);
+
+    b.run("INSERT INTO books (title) VALUES ('Persuasion')", None)
+        .await;
+    let from = mark();
+    let report = b.sync(&server).await.unwrap();
+    assert!(report.received > 0 && report.sent > 0, "{report:?}");
+    assert_eq!(
+        sent(from),
+        ["capabilities", "batches", "devices", "batches"]
+    );
+
+    let from = mark();
+    assert!(a.sync(&server).await.unwrap().received > 0);
+    assert_eq!(sent(from), ["capabilities", "batches", "devices"]);
+
+    let from = mark();
+    a.sync(&server).await.unwrap();
+    assert_eq!(sent(from), ["capabilities", "batches"]);
+}
+
+/// Once a file is named, the devices that sent and received it report, and go on reporting until
+/// it is replaced, retired and deleted, however long the library had none before.
+#[tokio::test]
+async fn a_librarys_first_file_is_reported_past_by_every_device_until_it_is_deleted() {
+    let mut w = library(None, 1031).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    for title in ["Emma", "Persuasion"] {
+        let sql = format!("INSERT INTO books (title) VALUES ('{title}')");
+        w.devices[0].run(&sql, None).await;
+        for d in &mut w.devices {
+            assert_eq!(d.sync(&server).await.unwrap().files.settled, None);
+        }
+    }
+    let head = |server: &Server| server.log(id).len() as u64;
+
+    w.devices[0]
+        .run("UPDATE books SET cover = ? WHERE id = 1", Some(content(1)))
+        .await;
+    server.complete_directly(id, blob);
+    for d in &mut w.devices {
+        let report = d.sync(&server).await.unwrap();
+        assert_eq!(report.files.settled, Some(head(&server)));
+    }
+    // A change that names no file still moves the position the others wait for.
+    w.devices[1]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch')", None)
+        .await;
+    w.devices[1].sync(&server).await.unwrap();
+    for d in &mut w.devices {
+        d.sync(&server).await.unwrap();
+        let me = d.credentials.device_id();
+        assert_eq!(server.files(id).settled.get(&me), Some(&head(&server)));
+    }
+
+    w.devices[0]
+        .run("UPDATE books SET cover = NULL WHERE id = 1", None)
+        .await;
+    for _ in 0..2 {
+        for d in &mut w.devices {
+            d.sync(&server).await.unwrap();
+        }
+    }
+    let files = server.files(id);
+    assert!(files.retired.iter().any(|(retired, _)| *retired == blob));
+    server.advance(DAY + 1);
+    assert_eq!(server.sweep(id).len(), 1);
+}
+
+/// A file named and given up while a device was away leaves nothing in the state it reaches in
+/// one apply, and still waits for that device: having read an envelope that names it, the device
+/// reports.
+#[tokio::test]
+async fn a_file_come_and_gone_while_a_device_was_away_is_reported_past_when_it_returns() {
+    let mut w = library(None, 1032).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    w.devices[0]
+        .run(
+            "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+            Some(content(1)),
+        )
+        .await;
+    server.complete_directly(id, blob);
+    w.devices[0].sync(&server).await.unwrap();
+    w.devices[0]
+        .run("UPDATE books SET cover = NULL", None)
+        .await;
+    for _ in 0..2 {
+        w.devices[0].sync(&server).await.unwrap();
+    }
+    assert_eq!(server.files(id).retired.len(), 1);
+    server.advance(DAY + 1);
+    assert!(server.sweep(id).is_empty(), "two devices have not reported");
+    for d in &mut w.devices[1..] {
+        let report = d.sync(&server).await.unwrap();
+        assert!(d.shown().await.is_empty());
+        assert_eq!(report.files.settled, Some(2));
+    }
+    assert_eq!(server.sweep(id).len(), 1);
+}
+
+/// A file only a field this version does not declare names is kept as unknown data, which counts:
+/// the device reports past the envelope that names it, and past those that follow.
+#[tokio::test]
+async fn a_file_named_by_a_field_unknown_here_is_reported_past() {
+    let mut w = library(None, 1033).await;
+    let server = w.server.clone();
+    let versions: Vec<u8> = w.devices.iter().map(|d| d.version).collect();
+    let newer = versions.iter().position(|v| *v >= 2).expect("a newer one");
+    let older = versions.iter().position(|v| *v == 1).expect("an older one");
+    w.devices[newer]
+        .run(
+            "INSERT INTO books (title, back) VALUES ('Emma', ?)",
+            Some(content(1)),
+        )
+        .await;
+    w.devices[newer].sync(&server).await.unwrap();
+    let report = w.devices[older].sync(&server).await.unwrap();
+    assert_eq!(report.files.settled, Some(1));
+    w.devices[newer]
+        .run("INSERT INTO books (title) VALUES ('Persuasion')", None)
+        .await;
+    w.devices[newer].sync(&server).await.unwrap();
+    let report = w.devices[older].sync(&server).await.unwrap();
+    assert_eq!(report.files.settled, Some(2));
+}
+
+/// A device cannot know of every file the server may hold back for it, such as one uploaded and
+/// given up before any envelope named it, so one that knows of none still reports now and then.
+#[tokio::test]
+async fn a_device_that_knows_of_no_file_reports_once_the_log_has_grown_by_a_hundred() {
+    let mut w = library(None, 1034).await;
+    let server = w.server.clone();
+    let [a, b, ..] = &mut w.devices[..] else {
+        unreachable!()
+    };
+    let mut reported = Vec::new();
+    for n in 0..205 {
+        a.run(
+            &format!("INSERT INTO books (title) VALUES ('Volume {n}')"),
+            None,
+        )
+        .await;
+        reported.extend(a.sync(&server).await.unwrap().files.settled);
+    }
+    assert_eq!(reported, [100, 200]);
+    assert_eq!(b.sync(&server).await.unwrap().files.settled, Some(205));
+}
+
+/// A device that moved from another library holds a state its log cannot account for, so it
+/// cannot tell what files the library had, and reports.
+#[tokio::test]
+async fn a_device_that_moved_here_reports_though_it_knows_of_no_file() {
+    let mut w = library(None, 1035).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    assert_eq!(a.sync(&server).await.unwrap().files.settled, None);
+    let to = Credentials::for_new_library().unwrap();
+    create_library_with(&*server, &to, || server.time())
+        .await
+        .unwrap();
+    let from = a.library();
+    move_to_library(&mut a.conn, &a.replica, from, to.library_id())
+        .await
+        .unwrap();
+    a.credentials = to;
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.sent > 0);
+    assert_eq!(report.files.settled, Some(1));
+}
+
 /// A server that does not offer files is sent nothing about them.
 #[tokio::test]
 async fn a_server_without_files_is_sent_nothing_about_them() {
@@ -2928,8 +3135,8 @@ async fn a_device_settles_again_after_resending_into_a_shorter_log() {
     let id = w.keys.id;
     let a = &mut w.devices[0];
     for title in ["Middlemarch", "Emma", "Persuasion"] {
-        let sql = format!("INSERT INTO books (title) VALUES ('{title}')");
-        a.run(&sql, None).await;
+        let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+        a.run(&sql, Some(content(1))).await;
         a.sync(&server).await.unwrap();
     }
     let me = a.credentials.device_id();

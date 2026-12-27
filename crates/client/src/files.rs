@@ -22,6 +22,9 @@
 //!   ([`Replica::refers`]). The retirements go before anything else is written. No claim is made
 //!   while an envelope is recorded as being sent, since its plain append may not have landed. A
 //!   stored or resolved fault in the log stops every request of this phase.
+//! - A settled report only ever lets the server delete a file, so a device that knows of none in
+//!   the library leaves it out ([`owes_a_report`]), and reports only once the log has grown by
+//!   [`UNREPORTED`] since it last did.
 //! - Other connections may write, collect, apply or resume while a sync runs. Just before the
 //!   settled report, the client checks that no other connection has committed since that read,
 //!   and leaves the report to a later sync if one has. The application may write on the sync's own
@@ -60,6 +63,14 @@ pub(crate) const RESEND_SECS: u64 = 86_400;
 const MAX_IDS: usize = 1_000;
 /// Lists of candidates one sync looks at.
 const DUE_LISTS: usize = 4;
+/// How far the log grows before a device that knows of no file in the library reports all the
+/// same. The server may wait for it over a file it cannot know of, such as one uploaded and given
+/// up before any envelope named it, or one it read of in a sync whose report was lost and that
+/// the next sync gave up: waiting keeps such a file longer, and never deletes one too early.
+const UNREPORTED: u64 = 100;
+/// Values and rows held back that one look for a file in the state reads at a time, and how many
+/// times it reads on past values that only look like references before it takes one for a file.
+const FILES_LOOK: (usize, usize) = (16, 4);
 
 /// What one sync did about files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,7 +85,8 @@ pub struct FilesReport {
     pub plain: usize,
     /// Why the server refused a claiming append, which was then appended plainly.
     pub claims_refused: Option<ErrorCode>,
-    /// The position this sync reported the device settled at.
+    /// The position this sync reported the device settled at. A device that knows of no file in
+    /// the library has nothing to report, and does so only now and then.
     pub settled: Option<u64>,
     /// Ids this sync asked the server to retire.
     pub retired: usize,
@@ -105,6 +117,13 @@ pub(crate) fn ids_of(credentials: &Credentials, files: &[FileRef]) -> Vec<BlobId
         .map(|f| key.blob_id(&f.hash))
         .filter(|id| seen.insert(*id))
         .collect()
+}
+
+/// Whether one of `changes` sets a value that is a reference to a file, in any field.
+pub(crate) fn names_a_file(changes: &[Change]) -> bool {
+    changes
+        .iter()
+        .any(|c| matches!(&c.value, Value::Blob(b) if FileRef::decode(b).is_ok()))
 }
 
 /// How many of `changes`, from the front, set references to at most `max` distinct ids, where
@@ -425,6 +444,9 @@ struct Snapshot {
     pending: bool,
     claim: Vec<FileRef>,
     due: Vec<Due>,
+    /// The client keeps a record of some file of this library: a candidate, a content the state
+    /// refers to, or one to upload or download.
+    recorded: bool,
     /// A fault in the log is stored, or one was resolved since the sync began.
     fault: bool,
     /// SQLite's count of commits other connections made, to tell whether any came since.
@@ -478,7 +500,11 @@ async fn snapshot(
                              WHERE a.library = s.library
                                AND a.seq > min(s.cursor, coalesce(s.anchor_seq, s.cursor))),
                     EXISTS (SELECT 1 FROM main.fongo_client_unclaimed u WHERE u.library = s.library),
-                    s.fault_kind IS NOT NULL OR s.resets != ?
+                    s.fault_kind IS NOT NULL OR s.resets != ?,
+                    EXISTS (SELECT 1 FROM main.fongo_client_named n WHERE n.library = s.library)
+                    OR EXISTS (SELECT 1 FROM main.fongo_client_retiring r WHERE r.library = s.library)
+                    OR EXISTS (SELECT 1 FROM main.fongo_client_uploads u WHERE u.library = s.library)
+                    OR EXISTS (SELECT 1 FROM main.fongo_client_downloads d WHERE d.library = s.library)
                FROM main.fongo_client_state s WHERE s.library = ?",
         )
         .bind(resets)
@@ -538,6 +564,7 @@ async fn snapshot(
             past: row.try_get(4)?,
             unclaimed: row.try_get(5)?,
             fault: row.try_get(6)?,
+            recorded: row.try_get(7)?,
             version,
             pending: settling.pending,
             claim: settling.claim,
@@ -547,6 +574,47 @@ async fn snapshot(
     .await;
     tx.rollback().await?;
     read
+}
+
+/// Whether the server may need to hear that the device settled at the snapshot's cursor. The
+/// report's one use is to let the server delete a retired file, so none is owed while this device
+/// knows of no file in the library: none in its state, its queues or its candidates, and none
+/// named by an envelope this sync read. One that skipped an envelope cannot tell, and owes it.
+/// `read_from` is the cursor the sync began at: the state is looked through only when the sync
+/// moved past it, so that an idle sync costs no more.
+async fn owes_a_report<A: Apply>(
+    conn: &mut SqliteConnection,
+    steps: &Steps<'_, A>,
+    snap: &Snapshot,
+    read_from: u64,
+) -> Result<bool, Error> {
+    if snap.cursor <= snap.settled_sent {
+        return Ok(false);
+    }
+    if snap.recorded
+        || snap.skipped
+        || steps.named_files
+        || !snap.claim.is_empty()
+        || snap.cursor - snap.settled_sent >= UNREPORTED
+    {
+        return Ok(true);
+    }
+    if snap.cursor <= read_from {
+        return Ok(false);
+    }
+    let (at_most, looks) = FILES_LOOK;
+    let mut from = None;
+    for _ in 0..looks {
+        let page = steps.replica.files(conn, from.as_ref(), at_most).await?;
+        if !page.files.is_empty() {
+            return Ok(true);
+        }
+        from = page.next;
+        if from.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Runs `write` in a write transaction of the sync's.
@@ -581,8 +649,9 @@ fn refused<V>(result: Result<V, Error>, report: &mut FilesReport) -> Result<Opti
 }
 
 /// After the outbox is sent: notes whether the server offers files, and where it does, claims
-/// the ids appended without their claims, reports the position the device settled at and retires
-/// the candidates its state does not refer to.
+/// the ids appended without their claims, reports the position the device settled at, where
+/// [`owes_a_report`] says so, and retires the candidates its state does not refer to. `read_from`
+/// is the cursor the sync began at.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     rpc: &Rpc<'_, T, N>,
@@ -590,6 +659,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     steps: &mut Steps<'_, A>,
     credentials: &Credentials,
     caps: &Capabilities,
+    read_from: u64,
     now: u64,
     report: &mut FilesReport,
 ) -> Result<(), Error> {
@@ -643,7 +713,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     if quiet && !snap.skipped && !snap.past && snap.cursor > 0 && !snap.due.is_empty() {
         retire(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
-    if claimed && quiet && !snap.unclaimed && snap.cursor > snap.settled_sent {
+    if claimed && quiet && !snap.unclaimed && owes_a_report(conn, steps, &snap, read_from).await? {
         settle(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
     Ok(())
