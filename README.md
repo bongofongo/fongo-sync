@@ -1016,14 +1016,24 @@ trigger before making any writes. A trigger that calls `RAISE(FAIL, ...)` can
 leave part of the failed statement in the database. If a trigger fails a write
 after SQLite counted changes, the replica rolls back its operation and returns
 the SQLite error. This includes changes made by the trigger itself, even when
-SQLite may already have undone them. The caller can retry a failed operation
-after correcting the trigger. A write that a table's own constraint refuses is
+SQLite may already have undone them. The error's message names the table and the
+row's sync ID, which `Replica::key_for_gid` finds the row by. The caller can retry
+a failed operation after correcting the trigger. A write that a table's own constraint refuses is
 always undone, and its row waits for a later apply. That includes a delete that
 `ON DELETE RESTRICT`, or `ON DELETE SET NULL` on a `NOT NULL` column, refuses
 after another table's cascade ran, and one that would leave a deferred foreign
 key violated for COMMIT to fail on, unless the caller's transaction had already
 violated one. An operation that meets such a refusal is undone and run a second
 time, with a savepoint around each application write.
+
+An FTS5 index kept over a synced table by the triggers SQLite's documentation gives
+follows what sync writes, merges and deletes. Its triggers fail for a row the index lacks:
+an external-content index made over a table that already has rows, or whose table a
+migration rebuilt or wrote to without the triggers, can answer a delete with
+`SQLITE_CORRUPT_VTAB`, and each sync then ends with that error until the index is made whole.
+End every migration that creates such an index or changes its table with
+`INSERT INTO titles(titles) VALUES('rebuild')`, `titles` being the index. The same statement
+repairs one already stale, and the next sync goes on from where the last stopped.
 
 `RAISE(ROLLBACK, ...)` or a constraint with `ON CONFLICT ROLLBACK` can end
 the entire transaction, including any work the caller did before invoking

@@ -39,6 +39,22 @@ impl Slot {
         }
     }
 
+    /// Makes the row's write to `table`. An error that ends the operation says which row it was
+    /// at: the failure may be of something a trigger of the application's keeps, and its own
+    /// message then names neither.
+    fn write(&self, db: &Db, table: &str, sql: &str, params: &[Value]) -> Result<ApplicationWrite> {
+        db.write_application(sql, params).map_err(|e| match e {
+            Error::Sqlite { code, message } => Error::Sqlite {
+                code,
+                message: format!(
+                    "{message}, writing the row of `{table}` with sync ID {}",
+                    self.owner.unwrap_or(self.report).to_hex()
+                ),
+            },
+            e => e,
+        })
+    }
+
     fn written(&self, cx: &mut Ctx, result: ApplicationWrite) -> bool {
         let reason = match result {
             ApplicationWrite::Changed(0) => HeldReason::NoRowsChanged,
@@ -744,7 +760,8 @@ impl Replica {
                 marks.join(", ")
             )
         };
-        if !rows.slots[i].written(cx, db.write_application(&sql, &params)?) {
+        let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
+        if !rows.slots[i].written(cx, result) {
             return Ok(false);
         }
         let report = rows.slots[i].report;
@@ -856,8 +873,11 @@ impl Replica {
             sets.join(", "),
             where_key(c)
         );
-        if !sets.is_empty() && !rows.slots[i].written(cx, db.write_application(&sql, &params)?) {
-            return Ok(false);
+        if !sets.is_empty() {
+            let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
+            if !rows.slots[i].written(cx, result) {
+                return Ok(false);
+            }
         }
         let (now, image) = self.stored_row(db, idx, now, image, &values)?;
         if now != key {
@@ -956,7 +976,8 @@ impl Replica {
         );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
-            let result = db.write_application(&sql, &tables::key_params(db, c, &key)?)?;
+            let params = tables::key_params(db, c, &key)?;
+            let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
             // A trigger can skip the delete. Release the mapping if the row
             // was already gone, for example through a cascade.
             let gone = matches!(result, ApplicationWrite::Changed(0))

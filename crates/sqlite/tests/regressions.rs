@@ -3893,6 +3893,109 @@ async fn a_value_a_table_or_its_triggers_refuse_is_held_and_everything_else_appl
     assert_eq!(sent.len(), 1, "{sent:#?}");
 }
 
+// A full-text index an application keeps by triggers.
+
+const ITEMS: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)";
+
+/// An FTS5 index over `items` that reads its text from the table, and the triggers that keep it.
+const TITLES: [&str; 4] = [
+    "CREATE VIRTUAL TABLE titles USING fts5(title, content='items', content_rowid='id')",
+    "CREATE TRIGGER titles_ai AFTER INSERT ON items
+     BEGIN INSERT INTO titles (rowid, title) VALUES (NEW.id, NEW.title); END",
+    "CREATE TRIGGER titles_ad AFTER DELETE ON items
+     BEGIN INSERT INTO titles (titles, rowid, title) VALUES ('delete', OLD.id, OLD.title); END",
+    "CREATE TRIGGER titles_au AFTER UPDATE ON items
+     BEGIN INSERT INTO titles (titles, rowid, title) VALUES ('delete', OLD.id, OLD.title);
+           INSERT INTO titles (rowid, title) VALUES (NEW.id, NEW.title); END",
+];
+
+fn coded_items() -> Registry {
+    Registry::new(vec![
+        Collection::minted("items", "items", "id")
+            .field("code")
+            .field("title")
+            .identity(&["code"]),
+    ])
+    .unwrap()
+}
+
+/// Fails unless the index holds what the table does.
+async fn check_titles(peer: &mut Peer) {
+    peer.run("INSERT INTO titles (titles, rank) VALUES ('integrity-check', 1)")
+        .await;
+}
+
+#[tokio::test]
+async fn a_full_text_index_kept_by_triggers_follows_applies_merges_and_deletes() {
+    let schema: Vec<&str> = [ITEMS].into_iter().chain(TITLES).collect();
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, coded_items).await;
+    // Both make the item coded 'b', so one of the two rows is given up by the merge.
+    peers[0]
+        .run("INSERT INTO items (code, title) VALUES ('a', 'red kite'), ('b', 'red deer')")
+        .await;
+    peers[1]
+        .run("INSERT INTO items (code, title) VALUES ('c', 'grey seal'), ('b', 'roe deer')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    for peer in &mut peers {
+        check_titles(peer).await;
+    }
+    later();
+    peers[0]
+        .run("UPDATE items SET title = 'black kite' WHERE code = 'a'")
+        .await;
+    peers[1].run("DELETE FROM items WHERE code = 'c'").await;
+    settle(&mut peers, &mut hub).await;
+    let rows = "SELECT code || ' ' || title FROM items ORDER BY code";
+    let shown = same_everywhere(&mut peers, rows).await;
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    for peer in &mut peers {
+        check_titles(peer).await;
+        let found = "SELECT i.code FROM titles t JOIN items i ON i.id = t.rowid
+                      WHERE titles MATCH ";
+        assert_eq!(peer.lines(&format!("{found} 'black'")).await, ["a"]);
+        assert_eq!(peer.lines(&format!("{found} 'deer'")).await, ["b"]);
+    }
+}
+
+/// An index made over rows already there and never rebuilt lacks them, so the trigger that takes
+/// a deleted row out of it fails after SQLite counted the delete. The apply ends with that error,
+/// which has to say where to look, since every later sync ends the same way.
+#[tokio::test]
+async fn an_apply_a_stale_full_text_index_fails_names_the_row_and_goes_on_once_it_is_rebuilt() {
+    let mut hub = Vec::new();
+    let mut peers = make(2, &[ITEMS], coded_items).await;
+    peers[0]
+        .run("INSERT INTO items (code, title) VALUES ('a', 'red kite'), ('b', 'red deer')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let gid = peers[0].gid("items", 1).await;
+    for sql in TITLES {
+        peers[1].run(sql).await;
+    }
+    later();
+    peers[0].run("DELETE FROM items WHERE code = 'a'").await;
+    let changes = peers[0].push(&mut hub).await;
+    let receiver = &mut peers[1];
+    let result = receiver.replica.apply(&mut receiver.conn, &changes).await;
+    let Err(fongo_sync_sqlite::Error::Sqlite { code, message }) = &result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(*code, libsqlite3_sys::SQLITE_CORRUPT_VTAB, "{message}");
+    assert!(message.contains("`items`"), "{message}");
+    assert!(message.contains(&gid.to_hex()), "{message}");
+    assert_eq!(receiver.int("SELECT count(*) FROM items").await, 2);
+
+    receiver
+        .run("INSERT INTO titles (titles) VALUES ('rebuild')")
+        .await;
+    assert!(peers[1].pull(&hub).await.held.is_empty());
+    check_titles(&mut peers[1]).await;
+    let rows = "SELECT code || ' ' || title FROM items ORDER BY code";
+    assert_eq!(same_everywhere(&mut peers, rows).await, ["b red deer"]);
+}
+
 // What a column's affinity converts.
 
 #[tokio::test]
