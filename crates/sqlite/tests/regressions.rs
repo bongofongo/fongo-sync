@@ -4090,3 +4090,100 @@ async fn a_row_still_named_by_a_row_whose_write_was_refused_is_not_removed() {
         ["first on Middlemarch"]
     );
 }
+
+// What a deletion clears by itself.
+
+fn boxed_things() -> Registry {
+    Registry::new(vec![
+        Collection::minted("boxes", "boxes", "id").field("name"),
+        Collection::minted("things", "things", "id")
+            .field("name")
+            .reference("box_id", "boxes"),
+    ])
+    .unwrap()
+}
+
+const BOXED_THINGS: [&str; 2] = [
+    "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE things (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)",
+];
+
+const PLACES: &str = "SELECT t.name || ' in ' || COALESCE(b.name, 'none')
+                        FROM things t LEFT JOIN boxes b ON b.id = t.box_id ORDER BY t.name";
+
+/// Two peers with a cup and a jug in the box 'old', of which the second has since moved the cup
+/// to the box 'new' and sent nothing yet.
+async fn cup_moved_elsewhere() -> (Vec<Peer>, Vec<Change>) {
+    let mut hub = Vec::new();
+    let mut peers = make(2, &BOXED_THINGS, boxed_things).await;
+    peers[0]
+        .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'new')")
+        .await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[1]
+        .run(
+            "UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')
+              WHERE name = 'cup'",
+        )
+        .await;
+    later();
+    (peers, hub)
+}
+
+#[tokio::test]
+#[ignore = "SQLite's own SET NULL marks a row as the application's write does, so it is sent and \
+            beats the move; telling them apart needs the capture triggers to record it"]
+async fn deleting_a_box_does_not_undo_an_earlier_move_out_of_it() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in new", "jug in none"]
+    );
+}
+
+/// The row, its image and the deletion collected with it are the same as where SQLite cleared
+/// the reference, so none of them may be taken to say that it did.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_just_before_the_box_is_deleted_stays_out() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    peers[0]
+        .run("UPDATE things SET box_id = NULL WHERE name = 'cup'")
+        .await;
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in none", "jug in none"]
+    );
+}
+
+/// A box replaced at its own key is the same box, edited, yet SQLite clears what named it while
+/// no row is there: that a reference's target was missing as it was cleared does not say that
+/// the target is deleted.
+#[tokio::test]
+async fn things_a_replaced_box_let_go_of_are_let_go_everywhere() {
+    let mut hub = Vec::new();
+    let mut peers = make(2, &BOXED_THINGS, boxed_things).await;
+    peers[0].run("INSERT INTO boxes VALUES (1, 'old')").await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[0]
+        .run("REPLACE INTO boxes VALUES (1, 'renamed')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in none"]);
+    let names = "SELECT name FROM boxes";
+    assert_eq!(same_everywhere(&mut peers, names).await, ["renamed"]);
+}
