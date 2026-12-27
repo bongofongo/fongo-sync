@@ -162,6 +162,23 @@ pub(super) async fn run<T: Transport>(suite: &Suite<'_, T>, report: &mut Report)
         .await;
 }
 
+/// The log as the device of `by` reads it, for a check that needs `least` envelopes of those
+/// appended before it.
+async fn log_with<T: Transport>(
+    suite: &Suite<'_, T>,
+    by: &Credentials,
+    least: usize,
+) -> Checked<Vec<StoredBatch>> {
+    let log = suite.log(by).await?;
+    ensure(log.len() >= least, || {
+        format!(
+            "the log holds {} envelopes after the appends before, and this check needs {least}",
+            log.len()
+        )
+    })?;
+    Ok(log)
+}
+
 /// Appends as both devices in turn; the log after it.
 async fn numbered<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked<Vec<StoredBatch>> {
     let mut sent = Vec::new();
@@ -420,7 +437,7 @@ fn judge(page: &BatchPage, after: u64, limit: Option<u32>, head: u64) -> Checked
 }
 
 async fn pages<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
-    let log = suite.log(&lib.first).await?;
+    let log = log_with(suite, &lib.first, 1).await?;
     let head = log.len() as u64;
     for after in [0, 1, head / 2, head - 1] {
         for limit in [Some(1), Some(2), Some(u32::MAX), None] {
@@ -533,7 +550,7 @@ pub(super) fn hash(envelope: &[u8]) -> [u8; 32] {
 
 async fn matched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
     offers_read_have(suite)?;
-    let log = suite.log(&lib.first).await?;
+    let log = log_with(suite, &lib.first, 2).await?;
     let head = log.len() as u64;
     for (by, after) in [
         (&lib.first, 1),
@@ -559,7 +576,7 @@ async fn matched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
 
 async fn unmatched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
     offers_read_have(suite)?;
-    let log = suite.log(&lib.first).await?;
+    let log = log_with(suite, &lib.first, 2).await?;
     let head = log.len() as u64;
     let last = &log[head as usize - 1].envelope;
     let mut cut = last.clone();

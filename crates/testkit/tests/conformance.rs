@@ -1434,6 +1434,40 @@ async fn every_check_has_a_broken_server_that_fails_it() {
     assert!(missing.is_empty(), "no broken server fails {missing:#?}");
 }
 
+/// Whatever a server does with appends, the checks that need envelopes in the log say so.
+#[tokio::test]
+async fn a_server_whose_log_stays_short_fails_the_checks_that_read_it() {
+    const PAGES: &str =
+        "a page starts after the number asked for, keeps to the limit and says if more follow";
+    let refusing = full();
+    refusing.refuse_appends(Some(ErrorCode::LibraryFull));
+    let shows = |envelopes| {
+        let server = full();
+        server.lag_reads(Some(envelopes));
+        server
+    };
+    for (what, server, failing) in [
+        (
+            "refuses every append",
+            refusing,
+            &[PAGES, MATCHED, UNMATCHED][..],
+        ),
+        ("shows an empty log", shows(0), &[PAGES, MATCHED, UNMATCHED]),
+        ("shows one envelope", shows(1), &[MATCHED, UNMATCHED]),
+    ] {
+        let report = run(&server, &server, false).await;
+        assert!(!report.passed(), "{what}: {report}");
+        for name in failing {
+            let found = report.checks.iter().find(|c| c.name == *name);
+            let outcome = &found.unwrap().outcome;
+            assert!(
+                matches!(outcome, Outcome::Failed(why) if why.contains("this check needs")),
+                "{what}: {name:?}: {outcome:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_server_that_does_not_answer_fails_the_suite() {
     struct Away;
