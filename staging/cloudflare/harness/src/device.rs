@@ -94,6 +94,8 @@ pub struct Place {
 
 pub struct Device {
     pub name: &'static str,
+    /// Where its database, identity and schedule are.
+    pub dir: PathBuf,
     pub library: Library<Tables>,
     pub identity: IdentityFile,
     pub files: DirectoryStore,
@@ -120,6 +122,7 @@ impl Device {
         }
         Ok(Device {
             name,
+            dir: dir.clone(),
             library: opened.library,
             identity: IdentityFile::new(&dir),
             files: DirectoryStore::new(&files).await?,
@@ -352,6 +355,62 @@ pub async fn idle(device: &Device) -> Result<String, Failure> {
         device.name
     );
     Ok("only reads".to_owned())
+}
+
+/// Edits a device makes one after another, chosen by numbers of its own.
+pub struct Writer {
+    pub numbers: Numbers,
+    pub edits: u64,
+}
+
+impl Writer {
+    pub fn new(seed: u64) -> Writer {
+        let numbers = Numbers(seed);
+        Writer { numbers, edits: 0 }
+    }
+
+    /// One of `ids`, unless there are none.
+    fn pick(&mut self, ids: &[i64]) -> Option<i64> {
+        let n = self.numbers.next() as usize;
+        ids.get(n % ids.len().max(1)).copied()
+    }
+
+    /// Adds, changes, moves or deletes one of the rows `device` holds now, whoever added it.
+    pub async fn edit(&mut self, device: &Device) -> Result<(), Failure> {
+        self.edits += 1;
+        // No two devices add notes or folders of one name.
+        let name = format!("{} {:04}", device.name, self.edits);
+        let text = self.numbers.text(20);
+        let mut db = device.library.connect().await?;
+        let folders: Vec<i64> = sqlx::query_scalar("SELECT id FROM folders ORDER BY name")
+            .fetch_all(&mut db)
+            .await?;
+        let notes: Vec<i64> = sqlx::query_scalar("SELECT id FROM notes ORDER BY title")
+            .fetch_all(&mut db)
+            .await?;
+        let (folder, note) = (self.pick(&folders), self.pick(&notes));
+        let query = match self.numbers.next() % 20 {
+            0..=7 => sqlx::query("INSERT INTO notes (title, body, folder) VALUES (?, ?, ?)")
+                .bind(name)
+                .bind(text)
+                .bind(folder),
+            8..=13 => sqlx::query("UPDATE notes SET body = ? WHERE id = ?")
+                .bind(text)
+                .bind(note),
+            14..=15 => sqlx::query("UPDATE notes SET folder = ? WHERE id = ?")
+                .bind(folder)
+                .bind(note),
+            16 => sqlx::query("DELETE FROM notes WHERE id = ?").bind(note),
+            17 => sqlx::query("UPDATE folders SET name = ? WHERE id = ?")
+                .bind(name)
+                .bind(folder),
+            18 => sqlx::query("INSERT INTO folders (name) VALUES (?)").bind(name),
+            _ => sqlx::query("DELETE FROM folders WHERE id = ?").bind(folder),
+        };
+        query.execute(&mut db).await?;
+        db.close().await?;
+        Ok(())
+    }
 }
 
 /// Pseudorandom numbers from a fixed seed (SplitMix64), so that two runs send the same content.

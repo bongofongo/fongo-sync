@@ -18,7 +18,9 @@ mod device;
 mod pages;
 mod phases;
 mod relay;
+mod scheduled;
 mod sync;
+mod writers;
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -198,6 +200,8 @@ async fn run() -> Result<bool, Failure> {
             };
             phases::run(server.origin(), &key, clock, cut).await
         }
+        ["scheduled"] => scenario(scheduled::scenario).await,
+        ["writers"] => scenario(writers::scenario).await,
         ["pages"] => scenario(pages::scenario).await,
         ["token", library] => {
             let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;

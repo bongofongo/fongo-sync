@@ -13,6 +13,7 @@ const KEPT: usize = 12;
 const BODY_KEPT: usize = 500;
 
 pub const READ_LOG: &str = "GET /v1/libraries/{library}/batches";
+pub const APPEND: &str = "POST /v1/libraries/{library}/batches";
 pub const SEND_CHUNK: &str = "POST /v1/libraries/{library}/blobs/{blob}/chunks/{n}";
 pub const READ_CHUNK: &str = "GET /v1/libraries/{library}/blobs/{blob}/chunks/{n}";
 
@@ -67,6 +68,13 @@ impl Log {
     /// What was asked of `route` since the last [`Log::take`].
     pub fn of(&self, route: &str) -> Tally {
         self.routes.get(route).cloned().unwrap_or_default()
+    }
+
+    /// What was asked of all routes since the last [`Log::take`].
+    pub fn total(&self) -> Tally {
+        let mut total = Tally::default();
+        self.routes.values().for_each(|tally| total.add(tally));
+        total
     }
 
     pub fn last(&self) -> impl Iterator<Item = &str> {
