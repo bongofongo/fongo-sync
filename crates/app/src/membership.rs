@@ -548,6 +548,7 @@ impl<H: Hooks> Library<H> {
             }
         }
         result?;
+        self.forget_synced_as();
         drop_next(store).await?;
         let _notices = self.notice_turn.lock().await;
         notices::forget(&mut conn)

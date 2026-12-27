@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fongo_sync_client::Credentials;
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{
     COLLECT_ROWS, Collected, Error as KernelError, FileChanges, Registry, Replica, Resume,
@@ -400,6 +401,8 @@ pub struct Library<H: Hooks = ()> {
     pub(crate) transfers: Arc<tokio::sync::RwLock<()>>,
     /// The turn shared by this opening and its clones.
     pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
+    /// The credentials the last stored sync went as, which remember the library's devices.
+    synced_as: Arc<std::sync::Mutex<Option<Credentials>>>,
     /// The link to a hosted site under way, and what a status shows of it.
     pub(crate) link: Arc<tokio::sync::Mutex<Option<PendingLink>>>,
     pub(crate) shown: Arc<std::sync::Mutex<Option<Shown>>>,
@@ -437,6 +440,7 @@ impl<H: Hooks> Clone for Library<H> {
             notice_turn: self.notice_turn.clone(),
             transfers: self.transfers.clone(),
             turn: self.turn.clone(),
+            synced_as: self.synced_as.clone(),
             link: self.link.clone(),
             shown: self.shown.clone(),
             abandoning: self.abandoning.clone(),
@@ -706,6 +710,7 @@ impl<H: Hooks> Library<H> {
             notice_turn: Arc::default(),
             transfers: Arc::default(),
             turn: Arc::default(),
+            synced_as: Arc::default(),
             link: Arc::default(),
             shown: Arc::default(),
             abandoning: Arc::default(),
@@ -1513,6 +1518,29 @@ impl<H: Hooks> Library<H> {
             .busy_timeout(self.rounds.busy_timeout.min(limit))
             .connect()
             .await
+    }
+
+    /// `stored`, just read from the store, or the credentials the last stored sync went as where
+    /// they are the same, byte for byte. Those remember the devices the server listed, which
+    /// credentials read back do not, so that a sync need not ask for the list again. The store
+    /// decides which they are, as another process may have replaced what it holds.
+    pub(crate) fn remembered(&self, stored: Credentials) -> Credentials {
+        let mut last = self.last_synced_as();
+        match &*last {
+            Some(last) if *last.to_bytes() == *stored.to_bytes() => last.clone(),
+            _ => last.insert(stored).clone(),
+        }
+    }
+
+    /// Drops the credentials the last stored sync went as, and their secrets with them.
+    pub(crate) fn forget_synced_as(&self) {
+        *self.last_synced_as() = None;
+    }
+
+    fn last_synced_as(&self) -> std::sync::MutexGuard<'_, Option<Credentials>> {
+        self.synced_as
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn rounds_policy(&self) -> Rounds {
