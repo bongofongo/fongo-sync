@@ -540,12 +540,25 @@ fn names_what_is_held(server: &TestServer, request: &Request) -> bool {
     })
 }
 
+/// A server that answers a read naming the envelope it holds before it makes the check that
+/// refuses the request with `refused`.
+fn compares_before(refused: ErrorCode) -> Rewrite {
+    Box::new(move |server, request, response| {
+        if code(&response) == Some(refused) && names_what_is_held(server, request) {
+            return answer(200, [1, 2, 0]);
+        }
+        response
+    })
+}
+
 const MATCHED: &str =
     "a read that has the envelope at its number is matched and gets what follows it";
 const UNMATCHED: &str =
     "a read that has another envelope gets the page from one number before, byte for byte";
 const UNOFFERED: &str =
     "a read with have is malformed_request where the capabilities do not offer read_have";
+const HAVE_REFUSED: &str =
+    "a read with have is refused as any request is before the envelope is compared";
 const EVERY_DEVICE: &str =
     "envelopes are numbered 1, 2, 3 and read back at their numbers by every device";
 
@@ -785,6 +798,31 @@ fn broken_log_checks() -> Vec<Case> {
             "takes a hash in upper case",
             serves(MalformedRequest, |r| r.target.contains("have=0A")),
         ),
+        case(
+            HAVE_REFUSED,
+            "tells anyone who names an envelope whether it holds it",
+            compares_before(Unauthenticated),
+        ),
+        case(
+            HAVE_REFUSED,
+            "compares an envelope for a device of another library",
+            compares_before(UnknownDevice),
+        ),
+        case(
+            HAVE_REFUSED,
+            "compares an envelope before it checks the signature",
+            compares_before(BadSignature),
+        ),
+        case(
+            HAVE_REFUSED,
+            "compares an envelope for the recovery key",
+            compares_before(Forbidden),
+        ),
+        case(
+            HAVE_REFUSED,
+            "answers a replayed read that has the envelope",
+            compares_before(ReplayedRequest),
+        ),
         without_read_have(case(
             UNOFFERED,
             "passes over a have it does not offer to compare",
@@ -952,6 +990,12 @@ fn broken_device_checks() -> Vec<Case> {
                 }
                 response
             }),
+        ),
+        case(
+            "a removed device is device_removed on a read with have, before the envelope is \
+             compared",
+            "compares an envelope for a removed device",
+            compares_before(DeviceRemoved),
         ),
         case(
             "only a request the removed key signed learns that it was removed",

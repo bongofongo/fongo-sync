@@ -5,12 +5,12 @@ use fongo_sync_client::protocol::api::{
     Appended, BatchPage, ErrorCode, ReadBatches, StoredBatch, batches_path,
 };
 use fongo_sync_client::protocol::{ContentHash, Envelope, SigningKey, random_nonce, seal};
-use fongo_sync_client::{Credentials, Transport};
+use fongo_sync_client::{Credentials, Request, Transport};
 
 use super::Report;
 use super::probe::{
-    Checked, Library, Suite, ensure, envelope, envelope_of, failed, get, new_credentials, post,
-    skipped,
+    Checked, Library, Suite, ensure, envelope, envelope_of, failed, forged, get, new_credentials,
+    post, skipped,
 };
 
 const NUMBERING: &str = "Numbering";
@@ -151,6 +151,13 @@ pub(super) async fn run<T: Transport>(suite: &Suite<'_, T>, report: &mut Report)
             READING,
             "a read whose have is in any but the documented form is malformed_request",
             malformed_have(suite, lib),
+        )
+        .await;
+    report
+        .run(
+            READING,
+            "a read with have is refused as any request is before the envelope is compared",
+            refused_have(suite, lib),
         )
         .await;
     report
@@ -648,6 +655,74 @@ async fn malformed_have<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Ch
             .refused(&[ErrorCode::MalformedRequest])?;
     }
     Ok(())
+}
+
+/// Every request here names the envelope the log holds, so that a server that compares first and
+/// answers a match, perhaps from the hash alone, is found out.
+async fn refused_have<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
+    offers_read_have(suite)?;
+    let log = log_with(suite, &lib.first, 1).await?;
+    let held = hash(&log[log.len() - 1].envelope);
+    let naming = |have| {
+        let read = ReadBatches {
+            after: log.len() as u64,
+            limit: Some(1),
+            have: Some(have),
+        };
+        get(read.target(lib.id))
+    };
+    let first = lib.first.device();
+    let recovery = lib.first.library().recovery_signing_key();
+    let stranger = new_credentials();
+    suite.create(&stranger).await?;
+    let by_stranger = suite.sign(stranger.device(), naming(held));
+    let other_have = Request {
+        target: naming(held).target,
+        ..suite.sign(first, naming([0; 32]))
+    };
+    for (what, request, code) in [
+        (
+            "a read with have, unsigned",
+            naming(held),
+            ErrorCode::Unauthenticated,
+        ),
+        (
+            "a read with have by a device of another library, its signature altered",
+            forged(by_stranger.clone()),
+            ErrorCode::UnknownDevice,
+        ),
+        (
+            "a read with have by a device of another library",
+            by_stranger,
+            ErrorCode::UnknownDevice,
+        ),
+        (
+            "a read with have, its signature altered",
+            forged(suite.sign(first, naming(held))),
+            ErrorCode::BadSignature,
+        ),
+        (
+            "a read with another have than was signed",
+            other_have,
+            ErrorCode::BadSignature,
+        ),
+        (
+            "a read with have signed by the recovery key",
+            suite.sign(&recovery, naming(held)),
+            ErrorCode::Forbidden,
+        ),
+    ] {
+        suite.send(what, request).await?.refused(&[code])?;
+    }
+    let request = suite.sign(first, naming(held));
+    suite
+        .send("a read with have", request.clone())
+        .await?
+        .body()?;
+    suite
+        .send("the same read with have again", request)
+        .await?
+        .refused(&[ErrorCode::ReplayedRequest])
 }
 
 /// A server that passed over `have` would answer the page after the envelope it names, which a

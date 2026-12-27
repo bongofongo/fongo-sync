@@ -2,14 +2,15 @@
 //! their own that sync through the server.
 
 use fongo_sync_client::protocol::api::{
-    AddDevice, DeviceRecord, Devices, ErrorCode, RemoveDevice, Route, SignedWrapKey, batches_path,
-    devices_path,
+    AddDevice, DeviceRecord, Devices, ErrorCode, ReadBatches, RemoveDevice, Route, SignedWrapKey,
+    batches_path, devices_path,
 };
 use fongo_sync_client::protocol::{DeviceId, MemberCheck};
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Error, Removal, Transport, sync};
 
 use super::Report;
+use super::log::{hash, offers_read_have};
 use super::probe::{
     Checked, Library, Suite, adding, another_device, ensure, envelope, failed, forged, get,
     new_credentials, post, post_json, random_16, skipped,
@@ -111,6 +112,14 @@ async fn removal<T: Transport>(
             DEVICES,
             "a removed device is device_removed on every route",
             removed_is_refused(suite, lib, third),
+        )
+        .await;
+    report
+        .run(
+            DEVICES,
+            "a removed device is device_removed on a read with have, before the envelope is \
+             compared",
+            removed_has_nothing(suite, lib, third),
         )
         .await;
     report
@@ -375,6 +384,32 @@ async fn removed_is_refused<T: Transport>(
     ensure(suite.log(&lib.first).await? == log, || {
         "a removed device's append changed the log".to_owned()
     })
+}
+
+async fn removed_has_nothing<T: Transport>(
+    suite: &Suite<'_, T>,
+    lib: &Library,
+    third: &Credentials,
+) -> Checked {
+    offers_read_have(suite)?;
+    is_removed(suite, lib, third).await?;
+    let log = suite.log(&lib.first).await?;
+    let Some(last) = log.last() else {
+        return failed("the log lost the envelope of a device that was removed");
+    };
+    let read = ReadBatches {
+        after: last.seq,
+        limit: Some(1),
+        have: Some(hash(&last.envelope)),
+    };
+    suite
+        .ask(
+            "a removed device's read with have",
+            third.device(),
+            get(read.target(lib.id)),
+        )
+        .await?
+        .refused(&[ErrorCode::DeviceRemoved])
 }
 
 async fn removed_and_forged<T: Transport>(
