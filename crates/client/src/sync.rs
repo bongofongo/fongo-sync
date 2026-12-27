@@ -970,6 +970,7 @@ async fn run<T: Transport, A: Apply>(
         pace,
         apply,
         committed: false,
+        turned: false,
         failed: false,
         held,
         conflicts: Vec::new(),
@@ -1417,6 +1418,8 @@ pub(crate) struct Steps<'a, A> {
     pace: Pace,
     /// A transaction of this sync committed since the last turn was given.
     committed: bool,
+    /// A turn was given, in which the application may have written, since this was last cleared.
+    pub(crate) turned: bool,
     /// Something in this sync failed: no turn is given after that.
     failed: bool,
     /// How long this sync held the write lock since it last paused.
@@ -1458,6 +1461,7 @@ impl<A: Apply> Steps<'_, A> {
             pause(self.pace.pause).await;
             self.held = Duration::ZERO;
         }
+        self.turned = true;
         let between = async {
             self.apply.between(conn).await?;
             check_connection(conn).await

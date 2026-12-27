@@ -19,14 +19,17 @@
 //!   whether an envelope is being sent or one of this device's lies in the log past the cursor,
 //!   whether anything is pending and which files rows held back name
 //!   ([`Replica::settling`]), and which candidates the state refers to
-//!   ([`Replica::refers`]). Nothing is written between that read and the requests it decides.
-//!   No claim is made while an envelope is recorded as being sent, since its plain append may not
-//!   have landed. A stored or resolved fault in the log stops every request of this phase.
+//!   ([`Replica::refers`]). The retirements go before anything else is written. No claim is made
+//!   while an envelope is recorded as being sent, since its plain append may not have landed. A
+//!   stored or resolved fault in the log stops every request of this phase.
 //! - Other connections may write, collect, apply or resume while a sync runs. Just before the
 //!   settled report, the client checks that no other connection has committed since that read,
-//!   and leaves the report to a later sync if one has. What remains is the protocol's first
-//!   limit: a write made between that check and the server's recording of the report counts as
-//!   made after the report, so a file it names can be deleted if it is sent without its claim.
+//!   and leaves the report to a later sync if one has. The application may write on the sync's own
+//!   connection in its turn before a write of this phase ([`Apply::between`]), so after such a
+//!   turn the state is read again, and the report waits for a later sync unless it still holds.
+//!   What remains is the protocol's first limit: a write made between that check and the server's
+//!   recording of the report counts as made after the report, so a file it names can be deleted if
+//!   it is sent without its claim.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -428,6 +431,16 @@ struct Snapshot {
     version: i64,
 }
 
+impl Snapshot {
+    /// Whether a report judged from `before`, whose files were claimed since, holds of this too.
+    fn still_settles(&self, before: &Snapshot) -> bool {
+        !(self.sending || self.pending || self.unclaimed || self.fault)
+            && self.version == before.version
+            && self.cursor == before.cursor
+            && self.claim == before.claim
+    }
+}
+
 /// A candidate due, as the snapshot read it.
 struct Due {
     hash: ContentHash,
@@ -623,6 +636,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     let max = id_limit(caps);
     let claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
     let resets = steps.resets;
+    steps.turned = false;
     let snap = snapshot(conn, steps.replica, resets, library, max * DUE_LISTS, now).await?;
     report.skipped = snap.skipped;
     let quiet = !snap.sending && !snap.pending && !snap.fault;
@@ -819,6 +833,13 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     // connection since the snapshot leaves it to the next sync.
     if !unchanged(conn, library, steps.resets, snap, true).await? {
         return Ok(());
+    }
+    // So does what the application did on this one, in a turn given since.
+    if steps.turned {
+        let again = snapshot(conn, steps.replica, steps.resets, library, 0, now).await?;
+        if !again.still_settles(snap) {
+            return Ok(());
+        }
     }
     let seq = snap.cursor;
     let sent = post(rpc, credentials, Route::Settled(library), &Settled { seq }).await;
