@@ -15,6 +15,7 @@
 mod count;
 mod cut;
 mod device;
+mod lost;
 mod pages;
 mod phases;
 mod relay;
@@ -202,6 +203,12 @@ async fn run() -> Result<bool, Failure> {
         }
         ["scheduled"] => scenario(scheduled::scenario).await,
         ["writers"] => scenario(writers::scenario).await,
+        ["lost", program] => {
+            let lost = async |phases: &mut Phases, place: &Place| {
+                lost::scenario(phases, place, program).await
+            };
+            scenario(lost).await
+        }
         ["pages"] => scenario(pages::scenario).await,
         ["token", library] => {
             let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;
