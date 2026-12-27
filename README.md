@@ -344,7 +344,9 @@ NULL that `ON DELETE SET NULL`, or a trigger that does the same, leaves in the r
 target is not sent. So a row that another device moved to a new target around the same time keeps
 the move, whichever was made first. Clearing a reference while its target is still there is an edit
 and is sent, also just before you delete the target. If you also wrote the row in any other way
-since the last collect, the NULL is sent with that and competes with a move by clock. A bounded
+since the last collect, the NULL is sent with that and competes with a move by clock. So is one
+left by a `REPLACE` that removed the target for a conflict with recursive triggers off, as SQLite
+then runs no delete trigger. A bounded
 step takes every row a deletion cleared together with the deletion.
 
 If another row in a registered table still points to a row sync needs to

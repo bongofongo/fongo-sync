@@ -52,8 +52,41 @@ pub async fn lock(conn: &mut SqliteConnection) -> LockedSqliteHandle<'_> {
 }
 
 /// Takes the kernel's tables back to how layout 7 laid them down: marks that do not say whether
-/// a row's writes only cleared references, and update triggers that do not.
+/// a row's writes only cleared references, and triggers that do not, with none that runs as a row
+/// others refer to is removed.
 pub async fn uncleared_marks(conn: &mut SqliteConnection) {
+    for t in rows(
+        conn,
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'fongo_*_ad'
+            AND sql LIKE '%cleared%'",
+        &[],
+    )
+    .await
+    {
+        let (Value::Text(name), Value::Text(sql)) = (&t[0], &t[1]) else {
+            panic!("a trigger without a name or text");
+        };
+        assert!(an_earlier_build_drops(name, sql), "{name}");
+        sqlx::query(AssertSqlSafe(format!("DROP TRIGGER \"{name}\"")))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        if name.ends_with("$leaving_ad") {
+            continue;
+        }
+        let closing = sql.find("UPDATE fongo_dirty").unwrap();
+        let marking = closing + sql[closing..].find("INSERT INTO").unwrap();
+        let written = "(SELECT value FROM fongo_meta WHERE key = 'written')";
+        let old = format!("{}{}", &sql[..closing], &sql[marking..])
+            .replace(", cleared)", ")")
+            .replace(&format!("{written}, {written})"), &format!("{written})"))
+            .replace(", cleared = excluded.cleared", "");
+        assert!(!old.contains("cleared"), "{old}");
+        sqlx::query(AssertSqlSafe(old.as_str()))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
     for t in rows(
         conn,
         "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%, cleared)%'",

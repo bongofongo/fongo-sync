@@ -932,6 +932,7 @@ fn capture_names_free(db: &Db, registry: &Registry) -> Result<(bool, Vec<(String
                 "_au",
                 "_ad",
                 "$moved_au",
+                "$leaving_ad",
                 "$replace_ai",
                 "$replace_au",
             ]

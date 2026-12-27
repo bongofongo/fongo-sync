@@ -4274,6 +4274,34 @@ async fn things_a_replaced_box_let_go_of_are_let_go_everywhere() {
     assert_eq!(same_everywhere(&mut peers, names).await, ["renamed"]);
 }
 
+/// SQLite removes a row for a conflict without running its delete triggers, unless recursive
+/// triggers are on, so nothing says why what named it was cleared, and the NULL is sent.
+#[tokio::test]
+async fn a_thing_whose_box_another_box_replaced_is_sent_as_in_none() {
+    let schema = [
+        "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+        BOXED_THINGS[1],
+    ];
+    for (recursive, nulls) in [("OFF", 1), ("ON", 0)] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, boxed_things).await;
+        peers[0]
+            .run(&format!("PRAGMA recursive_triggers = {recursive}"))
+            .await;
+        peers[0].run("INSERT INTO boxes VALUES (1, 'old')").await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'cup', 1)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[0].run("REPLACE INTO boxes VALUES (2, 'old')").await;
+        let sent = peers[0].push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), nulls, "{recursive}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in none"]);
+    }
+}
+
 /// Whether anything in `sent` sets a thing's box.
 fn boxes_set(sent: &[Change]) -> usize {
     sent.iter().filter(|c| c.field == "box_id").count()
@@ -4422,6 +4450,134 @@ async fn a_reference_cleared_by_hand_is_sent_beside_one_its_target_took_along() 
             same_everywhere(&mut peers, rows).await,
             ["cup 11"],
             "{writes:?}"
+        );
+    }
+}
+
+const SPARE_BOXES: [&str; 2] = [
+    BOXED_THINGS[0],
+    "CREATE TABLE things (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL,
+        spare_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)",
+];
+
+fn spare_boxes() -> Registry {
+    Registry::new(vec![
+        Collection::minted("boxes", "boxes", "id").field("name"),
+        Collection::minted("things", "things", "id")
+            .field("name")
+            .reference("box_id", "boxes")
+            .reference("spare_id", "boxes"),
+    ])
+    .unwrap()
+}
+
+/// A row that names two boxes, or one twice, is written once for each reference SQLite clears, in
+/// one deletion or in several: all of them only followed the deletions.
+#[tokio::test]
+async fn a_thing_that_loses_both_its_boxes_sends_nothing_of_it() {
+    for (spare, deletions) in [
+        (2, vec!["DELETE FROM boxes"]),
+        (1, vec!["DELETE FROM boxes WHERE id = 1"]),
+        (
+            2,
+            vec![
+                "DELETE FROM boxes WHERE id = 1",
+                "DELETE FROM boxes WHERE id = 2",
+            ],
+        ),
+    ] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &SPARE_BOXES, spare_boxes).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'spare')")
+            .await;
+        peers[0]
+            .run(&format!("INSERT INTO things VALUES (1, 'cup', 1, {spare})"))
+            .await;
+        settle(&mut peers, &mut hub).await;
+        for sql in &deletions {
+            peers[0].run(sql).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        assert!(sent.iter().all(|c| c.field == DELETED), "{sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT name || ' ' || (box_id IS NULL) || (spare_id IS NULL) FROM things";
+        assert_eq!(same_everywhere(&mut peers, rows).await, ["cup 11"]);
+    }
+}
+
+/// A trigger of the application's that skips a deletion runs after the kernel has marked that one
+/// began. What the application clears by hand from then on is its edit all the same, whether the
+/// box is deleted for good next, or with another the thing was in, or after a collect in steps
+/// that took the mark of the skipped deletion alone.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_whose_deletion_was_skipped_stays_out() {
+    for (stepped, deletions) in [
+        (false, vec!["DELETE FROM boxes WHERE name = 'old'"]),
+        (true, vec!["DELETE FROM boxes WHERE name = 'old'"]),
+        (
+            false,
+            vec![
+                "DELETE FROM boxes WHERE name = 'spare'",
+                "DELETE FROM boxes WHERE name = 'old'",
+            ],
+        ),
+        (
+            true,
+            vec![
+                "DELETE FROM boxes WHERE name = 'old'",
+                "DELETE FROM boxes WHERE name = 'spare'",
+            ],
+        ),
+    ] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &SPARE_BOXES, spare_boxes).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'spare'), (3, 'new')")
+            .await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'cup', 1, 2)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1]
+            .run("UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')")
+            .await;
+        later();
+        // SQLite runs the trigger made last first: the kernel's is laid again after this one.
+        peers[0]
+            .run(
+                "CREATE TRIGGER kept BEFORE DELETE ON boxes
+                 WHEN EXISTS (SELECT 1 FROM things WHERE box_id = OLD.id)
+                 BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .await;
+        peers[0]
+            .run("DROP TRIGGER \"fongo_boxes$leaving_ad\"")
+            .await;
+        let a = &mut peers[0];
+        a.replica.install(&mut a.conn).await.unwrap();
+        a.run("DELETE FROM boxes WHERE name = 'old'").await;
+        assert_eq!(a.int("SELECT count(*) FROM boxes").await, 3);
+        let begun = "SELECT count(*) FROM fongo_dirty WHERE cleared < 0";
+        assert_eq!(a.int(begun).await, 1);
+        a.run("UPDATE things SET box_id = NULL").await;
+        if stepped {
+            let step = a.replica.collect_step(&mut a.conn, 1).await.unwrap();
+            assert_eq!((step.rows, step.more), (1, true), "{step:?}");
+        }
+        for sql in &deletions {
+            a.run(sql).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT name || ' ' || (box_id IS NULL) FROM things";
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            ["cup 1"],
+            "stepped {stepped}, {deletions:?}"
         );
     }
 }
