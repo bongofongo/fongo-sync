@@ -7,8 +7,9 @@ after its creation.
 It serves protocol version 1 as [docs/self-hosting.md](../../docs/self-hosting.md) describes it at
 commit `acc8853`: everything but notifications. It is plain JavaScript with no dependencies.
 
-**An earlier commit of it has been deployed and passed the conformance suite; this one has not been
-deployed.** [What has been checked](#what-has-been-checked) says what that leaves open.
+**The server as of `f61a6dc` is deployed with each store. Both deployments passed the conformance
+suite, and devices synced through both.** [What has been checked](#what-has-been-checked) says what
+that leaves open.
 
 | Path | What it is |
 |---|---|
@@ -244,7 +245,9 @@ deploying; everything here is from Cloudflare's documentation as read on 24 Dece
 
 One run of the suite, counted on the local stand-ins, makes about 500 requests, 71 R2 writes and 532
 R2 reads, changes about 660 rows (Cloudflare counts index entries on top) and leaves 16 MB for seven
-days. Without R2 it changes about 740 rows and the 16 MB are in the Durable Objects. That is far inside every free allowance. The risk is not the tests but strangers, mistakes and
+days. Without R2 it changes about 740 rows and the 16 MB are in the Durable Objects. One run of `sync`
+makes 86 requests, 7 R2 writes and 29 R2 reads, changes about 100 rows and leaves 6.4 MB. That is far
+inside every free allowance. The risk is not the tests but strangers, mistakes and
 a leaked key.
 
 What bounds what:
@@ -346,17 +349,51 @@ On a computer with Node 26, on 24 to 27 December 2026:
   changed since, are all caught.
 - The conformance suite of `acc8853`, through the real client and `HttpTransport` over plain HTTP on
   loopback: 73 passed, 0 failed, 15 skipped, with each store.
-- **On Cloudflare itself**, on 26 December: commit `6f707fc`, deployed to `workers.dev` with Wrangler
-  4.177.0, once for each store. Both passed: 73 passed, 0 failed, 15 skipped. The R2 deployment was
-  bound to a bucket named differently from the one in `wrangler.r2.jsonc`. Cloudflare took the
-  `exports` and `secrets.required` settings, and `workers.dev` let the client's `fongo-sync/0.1.0`
-  user agent through. **The commits after `6f707fc` have not been deployed**, so what they changed is
-  untested on Cloudflare until that is done again: the reading of refused bodies, the bounds on
-  memory and time, the limit of 1 KiB, and the changes to nonces, alarms and the end of a library.
+- **On Cloudflare itself**, deployed to `workers.dev` with Wrangler 4.177.0, once for each store:
+  commit `6f707fc` on 26 December and `f61a6dc` on the 27th. Each time both passed: 73 passed, 0
+  failed, 15 skipped. The R2 deployment of the 26th was bound to a bucket named differently from the
+  one in `wrangler.r2.jsonc`. Cloudflare took the `exports` and `secrets.required` settings, and
+  `workers.dev` let the client's `fongo-sync/0.1.0` user agent through. What the suite does not reach of
+  the changes after `6f707fc`, such as the bounds on memory and on the time a body may take, is
+  tested on the stand-ins only.
+- **Devices that sync with each other**, with the harness's `sync` on 27 December, against `f61a6dc` on
+  Cloudflare with each store and against the stand-ins with each: every phase passed in all four.
+  The counts are below.
 - On workerd on this computer, under `wrangler dev --local` 4.177.0, on 26 December. `6f707fc`: 72
   passed, 1 failed, 15 skipped with each store. A chunk longer than any can be got a reset connection
   instead of `too_large`, which was the development proxy's doing, since the deployment passed. This
   version, on the 27th: 73 passed, 0 failed, 15 skipped with each store.
+
+What the devices asked of the server on 27 December 2026. Requests and bytes were the same, to the
+byte, with both stores, on Cloudflare and on the stand-ins. The last two columns are the seconds spent
+waiting for the answers of the two deployments, one run each:
+
+| Phase | Requests | Bytes up | Bytes down | `durable-object` | `r2` |
+|---|---:|---:|---:|---:|---:|
+| a. A creates the library | 3 | 743 | 1,101 | 0.5 | 0.3 |
+| a. A sends 200 rows | 4 | 85,806 | 294 | 0.2 | 0.5 |
+| b. B joins and receives them | 7 | 394 | 88,606 | 0.4 | 0.4 |
+| b. B idle, the 200 rows last in the log | 2 | 0 | 86,093 | 0.1 | 0.2 |
+| c. concurrent edits on A and B, 6 syncs | 19 | 718 | 177,458 | 0.7 | 1.8 |
+| d. A sends a file's reference | 4 | 281 | 654 | 0.2 | 0.6 |
+| d. A uploads its 6 MiB | 6 | 6,291,716 | 352 | 1.0 | 1.9 |
+| d. B syncs and downloads it | 8 | 9 | 6,293,725 | 0.7 | 1.1 |
+| e. B deletes 20 notes and a folder, 4 syncs | 12 | 2,580 | 10,349 | 0.4 | 1.0 |
+| f. A idle | 2 | 0 | 2,857 | 0.1 | 0.1 |
+| f. B idle | 2 | 0 | 2,857 | 0.1 | 0.1 |
+| g. C joins and receives all rows | 7 | 394 | 92,990 | 0.3 | 0.6 |
+| g. C downloads the file | 4 | 0 | 6,291,845 | 0.7 | 0.9 |
+| h. A removes C | 2 | 45 | 1,709 | 0.1 | 0.1 |
+| h. C syncs and is refused | 2 | 0 | 368 | 0.1 | 0.1 |
+| all | 84 | 6,382,686 | 13,051,258 | 5.4 | 9.5 |
+
+**A sync with nothing to do makes two requests**: the capabilities, which the Worker answers alone, and
+a read of the log, which starts the Durable Object and with R2 is one read there. It sends no body.
+What it receives is 282 bytes and then the newest envelope, whole, since the client reads the one at
+its cursor again to see that the log is still the same. So it depends on the last change made: 2,857
+bytes after the deletions, 86,093 while the 200 rows were last, and up to about 1 MiB here for the largest
+envelope, in every idle sync of every device until something newer is sent. *Derived*: the 100,000
+requests a day of Workers Free are 50,000 idle syncs.
 
 A reviewer that had not written the server, another instance of the same kind of AI model, read it
 against the contract and Cloudflare's documentation and tried to break it. It found a way to replay
@@ -369,9 +406,9 @@ All of these are fixed, each with a test that failed before. **The fixes of the 
 had no review themselves.** None of this is a substitute for a review by a person.
 
 `local/platform.js` stands in for the platform. It follows the documentation, and so shares any
-misreading of it. Unproven on Cloudflare, besides the commits not deployed, are alarms and with them
-the end of a library; memory, CPU and daily limits; what happens, and what is left behind, when an
-upload is aborted; how many libraries share an isolate; and all that the suite skips.
+misreading of it. Unproven on Cloudflare are alarms and with them the end of a library; memory, CPU
+and daily limits; what happens, and what is left behind, when an upload is aborted; how many
+libraries share an isolate; and all that the suite skips.
 
 ## Limits
 
