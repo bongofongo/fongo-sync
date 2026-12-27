@@ -19,7 +19,8 @@ use fongo_sync_client::{
     Standing, SyncReport, Transport, TransportError, add_device, clock_offset, create_library,
     join_library, max_envelope, sync, sync_with, worth_syncing,
 };
-use sqlx::SqliteConnection;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, SqliteConnection};
 use support::{
     NOW, Peer, Server, assert_converged, assert_no_change_sent_twice, is_append, now, registry,
     scratch, settle,
@@ -1539,6 +1540,11 @@ async fn a_concurrent_edit_to_a_field_that_reports_conflicts_reaches_the_report(
 /// `b` holds an unsent edit to a note that `a` edited too, and `a`'s edit lands first.
 async fn conflicting(server: &Server) -> [Peer; 2] {
     let [mut a, mut b] = pair(server).await;
+    conflict(server, &mut a, &mut b).await;
+    [a, b]
+}
+
+async fn conflict(server: &Server, a: &mut Peer, b: &mut Peer) {
     a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
         .await;
     a.run("INSERT INTO notes (book_id, body) VALUES (1, 'base')")
@@ -1549,7 +1555,6 @@ async fn conflicting(server: &Server) -> [Peer; 2] {
     later();
     b.run("UPDATE notes SET body = 'two'").await;
     a.sync(server).await.unwrap();
-    [a, b]
 }
 
 #[tokio::test]
@@ -1657,6 +1662,92 @@ async fn damaged_saved_conflicts_survive_until_the_batch_can_be_read() {
     );
     assert!(b.sync(&server).await.unwrap().applied.conflicts.is_empty());
     assert_no_change_sent_twice(&server, b.credentials.library());
+}
+
+/// Keeps its conflicts, and once caught up begins to read on a second connection at its next turn.
+struct ReadsOnceCaughtUp {
+    reader: SqliteConnection,
+    caught_up: bool,
+}
+
+impl Apply for ReadsOnceCaughtUp {
+    async fn caught_up(
+        &mut self,
+        _: &mut SqliteConnection,
+        _: &Replica,
+    ) -> Result<Option<Applied>, Error> {
+        self.caught_up = true;
+        Ok(None)
+    }
+
+    async fn between(&mut self, _: &mut SqliteConnection) -> Result<(), Error> {
+        if std::mem::take(&mut self.caught_up) {
+            for sql in ["BEGIN", "SELECT count(*) FROM books"] {
+                sqlx::query(sql).execute(&mut self.reader).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn keeps_conflicts(&self) -> bool {
+        true
+    }
+}
+
+/// A sync whose rows went through reports, though the last thing it does, forgetting the conflicts
+/// it reports, cannot commit: they stay kept, and the next sync reports them again.
+#[tokio::test]
+async fn a_sync_whose_last_forgetting_cannot_commit_still_reports() {
+    let dir = scratch("forgetting-cannot-commit");
+    let path = dir.join("b.db");
+    let server = Server::new();
+    let [mut a, b] = pair(&server).await;
+    let mut b = Peer::new_at(&path, b.credentials).await;
+    conflict(&server, &mut a, &mut b).await;
+    b.run("PRAGMA busy_timeout = 50").await;
+    assert_eq!(b.lines("PRAGMA journal_mode").await, ["delete"]);
+    // Leaves the next sync with nothing to write once caught up but the forgetting.
+    b.run(
+        "CREATE TEMP TRIGGER keeps BEFORE DELETE ON main.fongo_client_conflicts
+         BEGIN SELECT RAISE(ABORT, 'kept'); END",
+    )
+    .await;
+    let report = b.sync(&server).await.unwrap();
+    assert_eq!((report.sent, report.applied.conflicts.len()), (1, 1));
+    b.run("DROP TRIGGER temp.keeps").await;
+
+    // In a rollback journal, a commit waits for every reader to end.
+    let reader = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let mut reads = ReadsOnceCaughtUp {
+        reader,
+        caught_up: false,
+    };
+    let report = sync_with(
+        &mut b.conn,
+        &b.replica,
+        &server,
+        &b.credentials,
+        now,
+        &mut reads,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.applied.conflicts.len(), 1, "{report:#?}");
+    // The read began, or this fails, and so the forgetting did not commit.
+    sqlx::query("ROLLBACK")
+        .execute(&mut reads.reader)
+        .await
+        .unwrap();
+
+    let report = b.sync(&server).await.unwrap();
+    assert_eq!(report.applied.conflicts.len(), 1, "{report:#?}");
+    let report = b.sync(&server).await.unwrap();
+    assert!(report.applied.conflicts.is_empty(), "{report:#?}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Keeps every conflict its applies report.
