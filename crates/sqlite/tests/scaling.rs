@@ -267,10 +267,10 @@ async fn opened(shelves: usize) -> (Tally, u64) {
 }
 
 /// Opening a library whose capture is as this build lays it passes over its whole schema, which has
-/// no index, three times however many collections it has. Where the open lays the capture triggers
+/// no index, twice however many collections it has. Where the open lays the capture triggers
 /// again, SQLite drops each by a pass, about three for each collection. The schema grows with the
 /// collections, so a further question of it for every collection or trigger costs in their square.
-/// The speed ratchet holds the three passes; the bound here has room for laying them.
+/// The speed ratchet holds the two passes; the bound here has room for laying them.
 #[tokio::test]
 #[ignore = "part of the speed suite: make speed"]
 async fn opening_passes_over_the_schema_a_few_times_a_collection() {

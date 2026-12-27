@@ -9,7 +9,7 @@
     },
     "an identity declared, in steps": {
       "pages": 51434,
-      "scanned": 123,
+      "scanned": 82,
       "statements": 12008,
       "steps": 391795
     },
@@ -44,10 +44,10 @@
       "steps": 478408
     },
     "open 50 libraries at once": {
-      "pages": 10450,
-      "scanned": 10050,
-      "statements": 8250,
-      "steps": 195900
+      "pages": 10000,
+      "scanned": 6700,
+      "statements": 8200,
+      "steps": 180400
     },
     "send to the server": {
       "pages": 80120,

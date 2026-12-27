@@ -895,9 +895,9 @@ fn files_set(
 }
 
 /// Refuses where a trigger of the application's has the name of a capture trigger `registry`
-/// needs, which creating the kernel's would fail on. Returns whether
-/// every main trigger belongs to the kernel.
-fn capture_names_free(db: &Db, registry: &Registry) -> Result<bool> {
+/// needs, which creating the kernel's would fail on. Returns whether every main trigger belongs
+/// to the kernel, and those [`named_fongo`] lists, read in the same pass over the schema.
+fn capture_names_free(db: &Db, registry: &Registry) -> Result<(bool, Vec<(String, String)>)> {
     let needed: BTreeSet<String> = registry
         .collections()
         .iter()
@@ -914,20 +914,29 @@ fn capture_names_free(db: &Db, registry: &Registry) -> Result<bool> {
         })
         .collect();
     let mut only_capture = true;
+    let mut named = Vec::new();
     for row in db.query(
-        "SELECT name, CASE WHEN name LIKE 'fongo%' THEN COALESCE(sql, '') ELSE '' END
+        "SELECT name, CASE WHEN name LIKE 'fongo%' THEN COALESCE(sql, '') END
            FROM main.sqlite_master WHERE type = 'trigger'",
         &[],
     )? {
         let name = as_text(&row[0])?;
-        if !made_here("trigger", name, as_text(&row[1])?, false) {
+        let sql = match &row[1] {
+            Value::Null => "",
+            sql => {
+                let sql = as_text(sql)?;
+                named.push((name.to_string(), sql.to_string()));
+                sql
+            }
+        };
+        if !made_here("trigger", name, sql, false) {
             if needed.contains(&name.to_lowercase()) {
                 return Err(Error::Reserved { name: name.into() });
             }
             only_capture = false;
         }
     }
-    Ok(only_capture)
+    Ok((only_capture, named))
 }
 
 /// Drops every object of a type the kernel made, its capture triggers or its tables and the
@@ -2393,7 +2402,9 @@ impl Replica {
                 None
             }
         };
-        let only_capture = capture_names_free(db, &self.registry)?;
+        // Nothing before the triggers are laid adds or drops one of the kernel's, so they are
+        // read once, for all it takes to lay them: each read is a pass over the whole schema.
+        let (only_capture, triggers) = capture_names_free(db, &self.registry)?;
         let plan = tables::check(db, &self.registry, &kernel.definitions)?;
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
@@ -2412,9 +2423,6 @@ impl Replica {
         self.fill_pins(db, true)?;
         // Only the triggers this build lays refuse a blob in a natural key: under others, an
         // earlier build's, one may have been written. A resume looks at the tables it compares.
-        // The triggers are read once, for this and to drop them: each read is a pass over the
-        // whole schema.
-        let triggers = named_fongo(db, "trigger")?;
         let texts: BTreeSet<_> = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
         let mut desired = Vec::new();
         let mut unchanged = only_capture;
