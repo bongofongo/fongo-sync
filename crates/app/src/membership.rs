@@ -222,7 +222,8 @@ pub enum MembershipError {
     /// server.
     #[error("the device's credentials were not stored as given")]
     NotStored,
-    /// The server creates a library only with an entitlement, and none was given.
+    /// The server creates a library only with an entitlement, and none was given
+    /// ([`Library::prepare_create`]).
     #[error("this server needs a subscription to create a library")]
     EntitlementNeeded,
     /// The server could not confirm the entitlement given: call again with the same one or
@@ -354,6 +355,37 @@ pub(crate) enum Ask<'a> {
 }
 
 impl<H: Hooks> Library<H> {
+    /// The id of the library that [`Library::create`] for `server` makes, chosen now where none
+    /// was, for a server whose entitlements are each issued for one library: get the token for
+    /// this id, then call `create` with it.
+    ///
+    /// The credentials of the library to create are stored first, as `create` stores them, and
+    /// `create` uses them, so calling again answers the same id: after a restart, however long
+    /// the token took, and after a create refused for want of an entitlement or whose answer was
+    /// lost. Another id is chosen once those credentials are gone: after a
+    /// [`Library::leave`], which also gives up a create prepared, a create or join for another
+    /// server or library, or a refusal for good ([`MembershipError::Refused`],
+    /// [`MembershipError::RemovedBeforeRegistering`]).
+    ///
+    /// Asks the server nothing. Fails where `create` would before it asks, and takes the turn and
+    /// the sync lock as it does, not while the application gets the token.
+    pub async fn prepare_create<S: CredentialStore>(
+        &self,
+        server: &str,
+        store: &S,
+    ) -> Result<LibraryId, MembershipError> {
+        if self.link_under_way() {
+            return Err(MembershipError::LinkUnderWay);
+        }
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        let identity = self
+            .attempt(&mut conn, server, store, Purpose::Create, None, false)
+            .await?;
+        Ok(identity.credentials.library_id())
+    }
+
     /// Creates a library on the server `transport` reaches, called `server` in the store, with
     /// this one's rows, and stores this device's [`Identity`] in `store`; show the user its
     /// [`Credentials::recovery_code`], the only way back in if every device is lost.
@@ -367,7 +399,8 @@ impl<H: Hooks> Library<H> {
     /// leave, a call that would repeat it (a create for the same server, or a join of the same
     /// library there) registers in its library again, as after a failed install, rather than
     /// refuse it. Where the server creates libraries only with an entitlement, `entitlement` is
-    /// the token its operator issued, sent with this request alone and never stored.
+    /// the token its operator issued, sent with this request alone and never stored; where the
+    /// token is for one library, [`Library::prepare_create`] says which.
     ///
     /// Once the server has registered the device, change capture is installed with the smallest
     /// first step, which records the rows here; later steps adopt them, each a transaction of its
@@ -595,18 +628,16 @@ impl<H: Hooks> Library<H> {
             .await
     }
 
-    /// [`Library::register`] under the turn and the sync lock the caller holds; `linking` for a
-    /// link's own create, which a grant stored does not refuse.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn register_held<T: Transport, S: CredentialStore>(
+    /// Stores the credentials of a create or join, which are those of the attempt already stored
+    /// where it is the same one, before the server is asked anything. Under the turn and the sync
+    /// lock the caller holds; `linking` as [`Library::register_held`].
+    async fn attempt<S: CredentialStore>(
         &self,
         conn: &mut SqliteConnection,
-        transport: &T,
         server: &str,
         store: &S,
-        ask: Ask<'_>,
+        purpose: Purpose,
         fresh: Option<Credentials>,
-        now: &(impl Fn() -> u64 + Sync),
         linking: bool,
     ) -> Result<Identity, MembershipError> {
         if self.installed(conn).await? {
@@ -614,10 +645,6 @@ impl<H: Hooks> Library<H> {
         }
         self.check_registration_schema(conn).await?;
         drop_next(store).await?;
-        let purpose = match ask {
-            Ask::Create { .. } => Purpose::Create,
-            Ask::Join => Purpose::Join,
-        };
         let stored = store.load().await.map_err(MembershipError::Store)?;
         if stored
             .as_ref()
@@ -640,7 +667,7 @@ impl<H: Hooks> Library<H> {
                     .as_ref()
                     .is_none_or(|fresh| stored.credentials.recovery_code() == fresh.recovery_code())
         });
-        let mut identity = match (stored, fresh) {
+        let identity = match (stored, fresh) {
             (Some(stored), _) => stored,
             (None, Some(fresh)) => Identity::new(fresh, server, purpose),
             (None, None) => Identity::new(
@@ -650,6 +677,30 @@ impl<H: Hooks> Library<H> {
             ),
         };
         keep(store, &identity).await?;
+        Ok(identity)
+    }
+
+    /// [`Library::register`] under the turn and the sync lock the caller holds; `linking` for a
+    /// link's own create, which a grant stored does not refuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_held<T: Transport, S: CredentialStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        transport: &T,
+        server: &str,
+        store: &S,
+        ask: Ask<'_>,
+        fresh: Option<Credentials>,
+        now: &(impl Fn() -> u64 + Sync),
+        linking: bool,
+    ) -> Result<Identity, MembershipError> {
+        let purpose = match ask {
+            Ask::Create { .. } => Purpose::Create,
+            Ask::Join => Purpose::Join,
+        };
+        let mut identity = self
+            .attempt(conn, server, store, purpose, fresh, linking)
+            .await?;
         let max = fongo_sync_client::max_envelope(transport)
             .await
             .map_err(MembershipError::Client)?;

@@ -1522,6 +1522,8 @@ async fn a_newer_app_schema_blocks_create_and_join_before_storage_or_registratio
     for result in [d.create(&server).await, d.join(&server, &code).await] {
         assert!(matches!(result, Err(MembershipError::Schema(_))));
     }
+    let prepared = d.library.prepare_create(SERVER, &d.store).await;
+    assert!(matches!(prepared, Err(MembershipError::Schema(_))));
     assert_eq!(server.requests(), requests);
     assert_eq!(d.store.writes.load(Ordering::SeqCst), 0);
     assert!(d.store.kept().is_none());
@@ -1630,6 +1632,112 @@ async fn a_create_on_a_server_that_needs_an_entitlement() {
     let created = create(Some("renewed-2026")).await.unwrap();
     assert_eq!(library_of(&created), first);
     assert_eq!(server.libraries(), [first]);
+}
+
+/// A server whose tokens are each for one library: the application learns the id its create will
+/// use before the server is asked anything, and gets a token for it.
+#[tokio::test]
+async fn a_prepared_create_uses_the_id_its_entitlement_was_issued_for() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared", &["Middlemarch"]).await;
+    let prepared = shelf
+        .library
+        .prepare_create(SERVER, &shelf.store)
+        .await
+        .unwrap();
+    assert_eq!(server.requests(), 0);
+    let stored = shelf.store.kept().unwrap();
+    assert_eq!(library_of(&stored), prepared);
+    assert_eq!(
+        (stored.purpose, stored.registration),
+        (Purpose::Create, Registration::Pending)
+    );
+    assert_eq!(shelf.installed().await, Installed::Absent);
+
+    let token = format!("for {prepared:?}");
+    server.require_entitlement(&token);
+    let created = shelf
+        .library
+        .create(&server, SERVER, &shelf.store, Some(&token), || {
+            server.time()
+        })
+        .await
+        .unwrap();
+    assert_eq!(library_of(&created), prepared);
+    assert_eq!(server.libraries(), [prepared]);
+    shelf.sync(&server).await.unwrap();
+}
+
+/// Getting a token can take the user days, and the application may stop meanwhile, or lose the
+/// server's answer: preparing again gives the id the first call chose, before the create and after.
+#[tokio::test]
+async fn preparing_a_create_again_after_a_stop_or_a_lost_answer_gives_the_same_id() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared-again", &["Middlemarch"]).await;
+    let store = IdentityFile::new(&shelf.dir);
+    let prepared = shelf.library.prepare_create(SERVER, &store).await.unwrap();
+    let Shelf { dir, library, .. } = shelf;
+    drop((library, store));
+
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.clone());
+    let library = Library::open(config, (), &()).await.unwrap().library;
+    let store = IdentityFile::new(&dir);
+    let again = async || library.prepare_create(SERVER, &store).await.unwrap();
+    let create = async |token| {
+        library
+            .create(&server, SERVER, &store, token, || server.time())
+            .await
+    };
+    assert_eq!(again().await, prepared);
+
+    let token = format!("for {prepared:?}");
+    server.require_entitlement(&token);
+    let refused = create(None).await;
+    assert!(
+        matches!(refused, Err(MembershipError::EntitlementNeeded)),
+        "{refused:?}"
+    );
+    assert_eq!(again().await, prepared);
+    server.reset_after(Endpoint::Create, 1);
+    let lost = create(Some(&token)).await;
+    assert!(matches!(lost, Err(MembershipError::Client(_))), "{lost:?}");
+    assert_eq!(server.libraries(), [prepared]);
+    assert_eq!(again().await, prepared);
+    assert_eq!(library_of(&create(Some(&token)).await.unwrap()), prepared);
+    assert_eq!((server.libraries().len(), server.devices()), (1, 1));
+}
+
+/// Preparing is refused where the create would be, and changes nothing stored.
+#[tokio::test]
+async fn a_create_is_not_prepared_where_it_would_be_refused() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared-refused", &["Middlemarch"]).await;
+    let prepare = || shelf.library.prepare_create(SERVER, &shelf.store);
+    {
+        let _lock = SyncLock::take(&shelf.dir).unwrap();
+        let busy = prepare().await;
+        assert!(matches!(busy, Err(MembershipError::Busy)), "{busy:?}");
+        assert!(shelf.store.kept().is_none());
+    }
+    let created = shelf.create(&server).await.unwrap();
+    let writes = shelf.store.writes.load(Ordering::SeqCst);
+    let syncs = prepare().await;
+    assert!(
+        matches!(syncs, Err(MembershipError::AlreadySyncs)),
+        "{syncs:?}"
+    );
+
+    // As a leave whose store kept what it was told to remove.
+    let mut conn = shelf.conn().await;
+    shelf.library.replica().uninstall(&mut conn).await.unwrap();
+    let left = prepare().await;
+    assert!(matches!(left, Err(MembershipError::LeftOver)), "{left:?}");
+    assert_eq!(shelf.store.writes.load(Ordering::SeqCst), writes);
+    assert_eq!(
+        library_of(&shelf.store.kept().unwrap()),
+        library_of(&created)
+    );
 }
 
 /// Leaving removes the identity, then the kernel's tables, and keeps every row; leaving a
