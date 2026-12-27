@@ -845,6 +845,113 @@ export function testServer(store) {
     }
   });
 
+  test("a read that has an envelope is refused as the plain one is, before it is compared", async (t) => {
+    clock(t);
+    const { member, hashes } = await withLog();
+    const stranger = member.as(await Device.generate());
+    const removed = await member.join();
+    assert.equal((await member.post("devices/remove", { device: removed.device.id })).status, 200);
+    const signed = (by, options) => (query) => by.request("GET", `batches?${query}`, undefined, options);
+    const old = { at: START - 3600 };
+    const unsigned = async (query) => new Request((await signed(member)(query)).url);
+    const altered = (by, options) => async (query) => {
+      const request = await signed(by, options)(query);
+      const signature = request.headers.get("x-fongo-signature");
+      request.headers.set("x-fongo-signature", (signature[0] === "0" ? "1" : "0") + signature.slice(1));
+      return request;
+    };
+    const senders = [
+      ["unauthenticated", unsigned],
+      ["unknown_device", signed(stranger)],
+      ["unknown_device", altered(stranger)],
+      ["bad_signature", altered(member)],
+      ["bad_signature", altered(removed)],
+      // Signed for the plain read, whatever is asked.
+      ["bad_signature", async (query) => new Request(await unsigned(query), await signed(member)("after=1"))],
+      ["stale_request", signed(member, old)],
+      ["stale_request", altered(member, old)],
+      ["replayed_request", async (query) => {
+        const request = await signed(member)(query);
+        await member.server.fetch(request.clone());
+        return request;
+      }],
+      ["forbidden", signed(member.as(member.recovery))],
+      ["device_removed", signed(removed)],
+    ];
+
+    const { sql } = member.storage;
+    const plain = sql.exec;
+    let looks = 0;
+    sql.exec = (query, ...values) => {
+      if (/ FROM (log|bodies)\b/.test(query)) looks++;
+      return plain(query, ...values);
+    };
+    for (const [code, make] of senders) {
+      const answers = [];
+      // The plain read, then ones that have the right envelope, another of the log, none, and no hash.
+      for (const have of [undefined, hashes[3], hashes[0], "00".repeat(32), "0"]) {
+        const request = await make(`after=4&limit=1${have === undefined ? "" : `&have=${have}`}`);
+        looks = 0;
+        const answer = await member.server.fetch(request);
+        assert.equal(looks, 0, `${code}: the log was looked at`);
+        answers.push([answer.status, [...answer.headers], await answer.text()]);
+      }
+      assert.equal(JSON.parse(answers[0][2]).code, code);
+      for (const answer of answers) assert.deepEqual(answer, answers[0], code);
+    }
+    // What was counted is counted where a read is served.
+    looks = 0;
+    assert.equal((await member.get(`batches?after=4&limit=1&have=${hashes[3]}`)).status, 200);
+    assert.ok(looks > 0);
+  });
+
+  test("a claiming append's envelope is matched by its own hash, not by that of the request", async () => {
+    const { member, read, page, hashes } = await withLog();
+    const other = await member.join();
+    let seq = 4;
+    for (const by of [member, other]) {
+      for (const n of [0, 1, 64]) {
+        const envelope = await by.device.envelope(member.library);
+        const ids = Array.from({ length: n }, (_, i) => new Uint8Array(32).fill(i));
+        const body = concat([Uint8Array.of(n), ...ids, envelope]);
+        assert.equal(await seqOf(await by.post("batches/claiming", body)), ++seq);
+        const query = `after=${seq}&limit=1&have=`;
+        assert.equal(await read(query + toHex(await sha256(envelope))), "010200");
+        assert.equal(await read(query + toHex(await sha256(body))), await read(`after=${seq - 1}&limit=1`));
+      }
+    }
+    // One that a claiming append sends again keeps its number and its hash.
+    const [first] = await member.log();
+    const again = concat([Uint8Array.of(1), new Uint8Array(32).fill(9), Buffer.from(first.envelope, "hex")]);
+    assert.equal(await seqOf(await member.post("batches/claiming", again)), 1);
+    assert.equal(await read(`after=1&limit=1&have=${hashes[0]}`), page(3, 2, 2));
+  });
+
+  test("a page after an envelope that matched keeps to the same limits as any other", async (t) => {
+    const { member, read, page, hashes } = await withLog();
+    const [{ size }] = member.rows("SELECT size FROM log WHERE seq = 1");
+    const matched = (after, most) => read(`after=${after}&limit=${most}&have=${hashes[after - 1]}`);
+    assert.equal(await matched(1, 1), page(3, 2, 2));
+    assert.equal(await matched(1, 2), page(3, 2, 3));
+    assert.equal(await matched(1, 3), page(2, 2, 4));
+    assert.equal(await matched(1, 2 ** 32 - 1), page(2, 2, 4));
+    limit(t, LIMITS, "max_page_batches", 2);
+    assert.equal(await matched(1, 1000), page(3, 2, 3));
+    assert.equal(await matched(2, 1000), page(2, 3, 4));
+    assert.equal(await matched(1, 1), page(3, 2, 2));
+    LIMITS.max_page_batches = 32;
+    limit(t, LIMITS, "max_page_bytes", 2 * size);
+    assert.equal(await matched(1, 1000), page(3, 2, 3));
+    assert.equal(await matched(2, 1000), page(2, 3, 4));
+    assert.equal(await matched(1, 1), page(3, 2, 2));
+    // The envelope that matched is not in the page and does not count, and one always fits.
+    for (const bytes of [2 * size - 1, size - 1]) {
+      LIMITS.max_page_bytes = bytes;
+      assert.equal(await matched(1, 1000), page(3, 2, 2));
+      assert.equal(await matched(3, 1000), page(2, 4, 4));
+    }
+  });
+
   test("the log and the allowance may each be filled exactly", async (t) => {
     const member = await Member.create(await serverWith());
     const envelope = await member.device.envelope(member.library);
