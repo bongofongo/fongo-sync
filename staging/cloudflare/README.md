@@ -21,7 +21,7 @@ has not changed since. [What has been checked](#what-has-been-checked) says what
 | `src/memory.js` | how much memory unverified bodies may hold, and which gives way |
 | `src/auth.js`, `src/wire.js` | signatures and tokens; paths, limits, JSON and byte layouts |
 | `wrangler.r2.jsonc`, `wrangler.do.jsonc` | two deployments, one for each place |
-| `local/` | stand-ins for the platform, and the server on a loopback port |
+| `local/` | stand-ins for the platform, and the server on a loopback port; what reaches into a bucket, and what sets a process's clock ahead |
 | `test/` | tests that need Node alone |
 | `harness/` | the testkit's conformance suite, and devices that sync with each other, run against a real address |
 
@@ -128,6 +128,26 @@ was a refusal, and exits with 1. The content is the same in every run, so the co
 be compared; the databases are in a temporary directory that is removed. Each run leaves one library
 of some 6.4 MB on the server until it expires.
 
+### Pages, broken transfers, many writers, the scheduler
+
+These are run as `sync` is, with the word in its place, here and against a deployment, and report and
+fail as it does:
+
+| Command | What it does | Requests | Takes |
+|---|---|---:|---:|
+| `pages` | A sends 99 envelopes while B is away; B comes back and C joins, 32 envelopes to a page; then six envelopes of 0.9 MB, of which 4 MiB make a page | 486 | 1 min |
+| `cut` | a file of four chunks, whose upload is broken off five times and its download four, each time at another point | 49 | 1 min |
+| `writers` | five devices edit the same rows and sync, all at once, for three minutes | 2,300 to 3,300 | 3 min |
+| `scheduled` | the scheduler of `fongo-sync-app` decides when three devices sync, while edits arrive for two minutes, until they agree, and for a minute after | 260 | 4½ min |
+| `lost <program>` | R2 loses an envelope and a file's chunk; needs `r2` and a way to delete objects, [below](#an-object-that-r2-lost) | 57 | 10 s |
+| `expiry` | creates with tokens that have run out, run out meanwhile, or are good for too long | 30 | 20 s |
+| `ended <library id>` | asks whether a library's time is up; exits with 0 if it is and 1 if not | 3 | |
+
+`cut` sends everything through a relay it opens on this computer, which counts the bytes on the wire
+and breaks the connection after as many as it is told to. For `https://` the relay is a proxy, so
+TLS stays between client and server. The tables count a request that was cut with its whole body;
+the line of each phase says what really passed.
+
 ## Testing on Cloudflare's runtime locally
 
 `wrangler dev --local` runs the server on workerd, the runtime Cloudflare uses, with its own stand-ins
@@ -146,6 +166,37 @@ For the other store, name `wrangler.r2.jsonc` and another port, such as 8788. Th
 above, against that port. What it stored stays in `.wrangler/`, which git ignores too.
 
 Make a new key before deploying: step 2 below replaces this one.
+
+### An object that R2 lost
+
+The server offers no way to lose a body, so `local/bucket.js` deletes it behind the server's back. It
+reaches the bucket of `wrangler dev --local` when that was started with `--persist-to`, and only
+objects under one library's id, which the harness gives it. From `harness/`:
+
+```bash
+FONGO_BUCKET=fongo-sync-staging-test-bodies FONGO_LOCAL_STATE=<the directory> FONGO_STAGING_URL=http://127.0.0.1:8788 FONGO_STAGING_CREATE_KEY=0707070707070707070707070707070707070707070707070707070707070707 cargo run --locked -- lost ../local/bucket.js
+```
+
+Against a deployment give it `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` instead of
+`FONGO_LOCAL_STATE`, and the name of the deployment's bucket. The token has to be one that may edit
+R2. `local/bucket.js list <library id>/` shows what the bucket holds of a library.
+
+### The end of a library
+
+A library lives a day at least, so its end is seen by moving the clock. Start `wrangler dev --local`
+with `--persist-to`, make libraries with any of the commands above, and stop it. Then start it again
+eight days ahead:
+
+```bash
+cc -shared -fPIC -o /tmp/ahead.so local/ahead.c
+```
+
+```bash
+LD_PRELOAD=/tmp/ahead.so AHEAD_SECS=691200 WRANGLER_SEND_METRICS=false npx --yes wrangler@4.177.0 dev -c wrangler.r2.jsonc --port 8788 --ip 127.0.0.1 --local --persist-to <the directory>
+```
+
+Before anything is asked of it, `local/bucket.js list <library id>/` has to show nothing; that is the
+alarm's doing alone. Then `ended <library id>` has to say `library_deleted`.
 
 ## Deploying
 
@@ -425,6 +476,60 @@ requests a day of Workers Free are 50,000 idle syncs, as before.
 Since a read that matches does not look at the envelope's body, one that R2 has lost goes unnoticed
 until a device that does not have it asks for it.
 
+### What the other scenarios showed
+
+On 27 December 2026, each with both stores, on the stand-ins and then on Cloudflare against `982f74e`
+with the harness and client of this branch. All passed at the first run on Cloudflare. `pages`, `cut`,
+`lost` and `expiry` asked for the same requests and bytes everywhere. No request was refused that was
+not meant to be, and none failed that was not cut. Seconds are of one run. Each run makes two requests more as it begins, for the capabilities.
+
+| Scenario | Store on Cloudflare | Requests | Bytes up | Bytes down | Seconds | of them waiting |
+|---|---|---:|---:|---:|---:|---:|
+| `pages` | `durable-object` | 486 | 5,456,242 | 10,959,606 | 57 | 24 |
+| | `r2` | 486 | 5,456,242 | 10,959,606 | 86 | 52 |
+| `cut` | `durable-object` | 49 | 27,264,990 | 14,687,762 | 54 | 9 |
+| | `r2` | 49 | 27,264,990 | 14,687,762 | 56 | 11 |
+| `writers` | `durable-object` | 2,814 | 336,272 | 2,889,170 | 186 | 140 |
+| | `r2` | 2,356 | 279,713 | 2,513,165 | 187 | 258 |
+| `scheduled` | `durable-object` | 261 | 17,389 | 106,661 | 269 | 13 |
+| | `r2` | 250 | 17,079 | 104,165 | 270 | 24 |
+| `lost` | `r2` | 57 | 306,660 | 12,449 | 10 | 6 |
+| `expiry` | `durable-object` | 30 | 3,894 | 7,574 | 19 | 2 |
+| | `r2` | 30 | 3,894 | 7,574 | 19 | 2 |
+
+- **Pages.** B read 99 envelopes and C 101, each in four pages; six of 0.9 MB took two. That was 8
+  requests for B's whole sync and 10 for C's, its join included.
+- **Broken transfers.** The file of 14 MiB arrived byte for byte. The upload was cut 1, 2 and 4.15 MB
+  into a chunk, and lost the answers to the last chunk and to the completion: 21.86 MB went up on the
+  wire, the file and what had passed of the three chunks that were cut. A chunk that was stored was
+  never sent again, its answer lost or not. The download, cut the same way and with its last chunk
+  lost once it had come, took 23.99 MB. What is resumed is a chunk, never part of one. On Cloudflare
+  R2 held exactly the four chunks and two envelopes afterwards: an upload cut part way leaves nothing.
+- **Many writers.** With `durable-object` 1,095 edits went in 550 appends, with `r2` 921 in 458. No
+  append was refused or sent again, no sync failed, and the log held each append once. The protocol
+  has no append that loses a race: the server numbers them as they come. All five held the same rows
+  after two more syncs each. A sync that sends and receives takes five requests: the capabilities,
+  the log, the device list, the append, and `settled`, which it reports without any file in the library.
+- **The scheduler.** With a sync 2 s after the last edit and every 15 s otherwise, 65 edits took 50
+  syncs and 212 requests with `durable-object`, 47 and 201 with `r2`, and the devices agreed 13 s
+  after the two minutes were over. A minute with nothing to do then cost the three 20 requests and 3,020 bytes. By
+  the default policy, which syncs every 15 minutes, it cost 6 requests, one sync each as they opened.
+  *Derived*: past that, 8 requests an hour for each device that stays open.
+- **A lost object.** The server answers `internal`, with status 500, for a page or a chunk whose body
+  is gone. After a lost envelope the device that had sent it noticed nothing and went on. One that
+  joined got no row, not even of the envelope beside it in the page; each of its four syncs failed,
+  and none sent its own edit. After a lost chunk the rows arrived and the file did not:
+  two downloads failed and the third set it aside to try later. The device that still had the file
+  did not send it again, as the server goes on counting it complete. **Nothing in the server or the
+  client repairs either** (*derived*, from reading them).
+- **Tokens.** One that has run out, or is good for more than a day, is refused with `not_entitled`,
+  and the application is told that the subscription could not be confirmed. The library lives on
+  after its token: this server never lapses one, so a library whose subscription ends is untested.
+- **The end of a library.** On workerd, with the clock moved eight days on, the alarms ran by
+  themselves as the server started. They left of each library only the note that it was deleted, and
+  no object in R2; every library then answered `library_deleted`. In a Durable Object the file that
+  SQLite keeps did not shrink, its pages were only free.
+
 A reviewer that had not written the server, another instance of the same kind of AI model, read it
 against the contract and Cloudflare's documentation and tried to break it. It found a way to replay
 an old request, a library that could outlive its time, and unbounded memory for unverified bodies,
@@ -438,8 +543,13 @@ by a person.
 
 `local/platform.js` stands in for the platform. It follows the documentation, and so shares any
 misreading of it. Unproven on Cloudflare are alarms and with them the end of a library; memory, CPU
-and daily limits; what happens, and what is left behind, when an upload is aborted; how many
-libraries share an isolate; and all that the suite skips.
+and daily limits; how many libraries share an isolate; and all that the suite skips.
+
+The alarms can be seen from 3 January 2027, 20:00 UTC, when the libraries of the scenarios above are
+over. With `r2`, `local/bucket.js list c2873cf3bb48e3c9a3c23e32341871d5/` has to show nothing. Look
+before anything asks the server about that library, since a request sets a lost alarm again. With
+`durable-object`, `ended d23da46c566d1b5ae098e127a3661369` has to say `library_deleted`; it would do so
+without the alarm too, and only the namespace's stored size in the dashboard tells the two apart.
 
 ## Limits
 
