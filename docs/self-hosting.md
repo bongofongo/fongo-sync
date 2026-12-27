@@ -338,9 +338,9 @@ bytes ([api][api], `BatchPage`).
   bytes too, and state `max_page_bytes` (*derived*). Where a page takes longer to arrive than the
   transport allows, the client asks again for half as many envelopes ([sync.rs][sync],
   `read_fitting`), having received much of the larger page for nothing.
-- A sync begins by reading the last envelope the device already has again ([sync.rs][sync], "What
-  the server is relied on for"). An idle sync is therefore at least one
-  unsigned and one signed request.
+- A sync begins by reading the last envelope the device already has again, or by asking a server
+  that states `read_have` to [compare it](#conditional-reads) ([sync.rs][sync], "What the server is
+  relied on for"). An idle sync is therefore at least one unsigned and one signed request.
 
 ### Conditional reads
 

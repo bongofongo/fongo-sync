@@ -95,23 +95,30 @@
 //!
 //! # A log that is not the one read before
 //!
-//! The server's log only grows, and the bytes at a position never change, so a device keeps what
-//! it read of it: each sync first reads again the envelope at its cursor and compares it with the
-//! digest it kept, checks that each envelope it appended is where the server placed it, and reads
-//! back the envelope at a position the server answers an append with when that position is one it
-//! has already read. A server restored from a backup, or one that rewrote envelopes at the cursor
-//! or dropped ones it acknowledged, fails one of these, and the sync stops with
-//! [`Error::LogFault`] before applying, sealing or settling anything more, as does every sync after
-//! it until the application resolves the fault, with [`resend_all`] or by rebuilding the device.
+//! The server's log only grows, and the bytes at a position never change, so a device keeps what it
+//! read of it: each sync first reads again the envelope at its cursor and compares it with the
+//! digest it kept, or has a server that offers it make the comparison, checks that each envelope it
+//! appended is where the server placed it, and reads back the envelope at a position the server
+//! answers an append with when that position is one it has already read. A server restored from a
+//! backup, or one that rewrote envelopes at the cursor or dropped ones it acknowledged, fails one
+//! of these, and the sync stops with [`Error::LogFault`] before applying, sealing or settling
+//! anything more, as does every sync after it until the application resolves the fault, with
+//! [`resend_all`] or by rebuilding the device.
 //!
 //! Reading the envelope at the cursor costs that envelope's bytes in every sync, up to the largest
-//! envelope the server accepts, as no route serves a digest in place of the bytes. It takes the
-//! first place in the first page, so a sync whose new envelopes fill whole pages reads one page
-//! more: with pages of `p` envelopes and `n` new ones, `n` at least 1, it reads `(n + 1) / p`
-//! pages rounded up in place of `n / p`; a pull stopped at a later version's envelope reads two
-//! envelopes where it read one, which is a page more only where the server's pages hold one. An
-//! append answered at a position the device has read costs one
-//! read of that envelope.
+//! envelope the server accepts, unless the server states
+//! [`Capabilities::read_have`](protocol::api::Capabilities::read_have). It takes the first place in
+//! the first page, so a sync whose new envelopes fill whole pages reads one page more: with pages
+//! of `p` envelopes and `n` new ones, `n` at least 1, it reads `(n + 1) / p` pages rounded up in
+//! place of `n / p`; a pull stopped at a later version's envelope reads two envelopes where it read
+//! one, which is a page more only where the server's pages hold one. An append answered at a
+//! position the device has read costs one read of that envelope.
+//!
+//! A server that states `read_have` is sent the digest in place of being asked for the envelope. It
+//! answers with what follows where the envelope it holds there has that digest, so that a sync
+//! with nothing new reads a page of three bytes, and otherwise sends the envelope as any server
+//! does, which the device then compares itself. The device takes the server's word for a match: see
+//! [`LogFault`] for what that leaves unfound.
 //!
 //! After tables of layout 2 are upgraded, the next syncs read the log from its start to the cursor,
 //! every page a sync reads, 1,000, to make a fingerprint: a cursor at `c` with pages of `p`

@@ -52,8 +52,9 @@
 //! looks like nothing new; a fork, where devices are shown different envelopes at one number; a
 //! number in [`api::Appended`] that the envelope is not read back at; or an envelope withheld from
 //! it. By keeping digests of what it read and wrote, `fongo-sync-client` detects some of these
-//! anyway: a log that ends before a device's cursor or holds other bytes there, an envelope a device
-//! appended that is not where [`api::Appended`] placed it, and a number in [`api::Appended`] whose
+//! anyway: a log that ends before a device's cursor or holds other bytes there (on the server's own
+//! word where it states [`api::Capabilities::read_have`]), an envelope a device appended that is
+//! not where [`api::Appended`] placed it, and a number in [`api::Appended`] whose
 //! position holds another envelope; not a rollback past everything a device read, a rewrite behind
 //! its cursor, a fork no envelope crosses, or a withheld envelope. It does not rely on a server
 //! storing an identical envelope only once, since a copy is applied idempotently, nor on

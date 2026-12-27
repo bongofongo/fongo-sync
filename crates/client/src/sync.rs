@@ -531,14 +531,17 @@ pub struct SyncReport {
 /// - Numbering each library's envelopes 1, 2, 3 and so on without gaps, as the protocol states. A
 ///   page that skips, repeats or reorders a number is refused as malformed.
 /// - Keeping what it stored, byte for byte, which is checked as far as this device can: each sync
-///   reads first the envelope at the cursor again, and compares it with the digest kept of it; an
+///   reads first the envelope at the cursor again, and compares it with the digest kept of it, or
+///   sends the digest to a server that compares it itself
+///   ([`Capabilities::read_have`](fongo_sync_protocol::api::Capabilities::read_have)); an
 ///   envelope this device appended must be at the place the server named; and an append answered
 ///   at a position this device has read must be read back there. A sync that finds otherwise fails
 ///   with [`Error::LogFault`] and stores the fault; see [`crate::LogFault`]. Reading the envelope
 ///   at the cursor costs its bytes in every sync, and a page read more where the new envelopes
 ///   fill whole pages; a pull stopped at a later version's envelope reads two envelopes where it
-///   read one, a page more only where the server's pages hold one; a suspect answer to an append
-///   costs one read of one envelope.
+///   read one, a page more only where the server's pages hold one. A server that compares it itself
+///   spares all of that, and is taken at its word that the envelope is there. A suspect answer to
+///   an append costs one read of one envelope.
 /// - After the client's tables are upgraded from layout 2, which kept no fingerprint, the next
 ///   syncs read the log from its start to the cursor, every page one sync reads each, storing how
 ///   far they got after each page, to make one: a cursor at `c` with pages of `p` envelopes takes
@@ -945,6 +948,7 @@ async fn run<T: Transport, A: Apply>(
     let mut pull = Pull {
         read: cursor,
         anchor: saved.anchor,
+        read_have: caps.read_have,
         chain: (chain_seq == cursor).then_some(chain),
         rehash: (chain_seq < cursor).then_some(saved.chain),
         recorded: saved.appended.iter().copied().collect(),
@@ -1639,6 +1643,8 @@ struct Pull {
     read: u64,
     /// The digest of the envelope at `read`, when known.
     anchor: Option<Digest32>,
+    /// Whether the server compares the envelope at `read` with `anchor` itself.
+    read_have: bool,
     /// The log's fingerprint through `read`, when known.
     chain: Option<Digest32>,
     /// A fingerprint stored short of `read`, and its position: the log is hashed on from there
@@ -1819,7 +1825,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if done {
             probe = false;
         } else {
-            let page = read_page(rpc, keys.credentials, pull.read - 1, 1).await?;
+            let page = read_page(rpc, keys.credentials, pull.read - 1, None, 1).await?;
             let Some(at_cursor) = page.batches.first() else {
                 return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
             };
@@ -1838,18 +1844,21 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         // Where the last sync stopped at a later version's envelope, one is enough to see whether
         // it still does.
         let stopped_next = std::mem::take(&mut first) && pull.stopped_at == Some(pull.read + 1);
-        // The first page begins with the envelope at the cursor, to see that it is still there.
+        // The first page begins with the envelope at the cursor, to see that it is still there. A
+        // server that compares it with its digest sends it only where it is another.
         let probing = std::mem::take(&mut probe);
-        let mut least = if probing { 2 } else { 1 };
+        let have = pull.anchor.filter(|_| probing && pull.read_have);
+        let sent_again = probing && have.is_none();
+        let mut least = if sent_again { 2 } else { 1 };
         let limit = if stopped_next {
             &mut least
         } else {
             &mut *limit
         };
-        let after = if probing { pull.read - 1 } else { pull.read };
-        let page = read_fitting(rpc, keys.credentials, after, limit).await?;
+        let after = if sent_again { pull.read - 1 } else { pull.read };
+        let page = read_fitting(rpc, keys.credentials, after, have, limit).await?;
         let mut batches = &page.batches[..];
-        if probing {
+        if probing && !page.matched {
             let Some((at_cursor, rest)) = batches.split_first() else {
                 return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
             };
@@ -2010,7 +2019,7 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let mut last = None;
     while at < pull.read && *pages < MAX_PAGES {
         *pages += 1;
-        let page = read_fitting(rpc, credentials, at, limit).await?;
+        let page = read_fitting(rpc, credentials, at, None, limit).await?;
         let before = at;
         for batch in page.batches.iter().take_while(|b| b.seq <= pull.read) {
             let digest = state::digest(&batch.envelope);
@@ -2043,16 +2052,19 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 }
 
 /// The page of at most `limit` envelopes after `after`, checked to continue the log from there.
+/// With `have`, which a server has to offer, it is that page and says `matched` where the envelope
+/// at `after` has that digest, and otherwise the page after the number before, checked from there.
 async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
     after: u64,
+    have: Option<Digest32>,
     limit: u32,
 ) -> Result<BatchPage, Error> {
     let query = ReadBatches {
         after,
         limit: Some(limit),
-        have: None,
+        have,
     };
     let body = rpc
         .call(
@@ -2064,7 +2076,17 @@ async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
         .await?;
     let page = BatchPage::decode(&body)
         .map_err(|_| Error::MalformedResponse("a batch page does not decode"))?;
-    check_page(&page, after, limit)?;
+    if page.matched && have.is_none() {
+        return Err(Error::MalformedResponse(
+            "a page says that an envelope matched where none was named",
+        ));
+    }
+    let from = if have.is_some() && !page.matched {
+        after - 1
+    } else {
+        after
+    };
+    check_page(&page, from, limit)?;
     Ok(page)
 }
 
@@ -2075,10 +2097,11 @@ async fn read_fitting<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
     after: u64,
+    have: Option<Digest32>,
     limit: &mut u32,
 ) -> Result<BatchPage, Error> {
     loop {
-        match read_page(rpc, credentials, after, *limit).await {
+        match read_page(rpc, credentials, after, have, *limit).await {
             Err(Error::Transport(e)) if e.is_too_slow() && *limit > 1 => *limit /= 2,
             page => return page,
         }
@@ -2094,7 +2117,7 @@ async fn find<T: Transport, N: Fn() -> u64 + Sync>(
     after: u64,
     envelope: &[u8],
 ) -> Result<Option<u64>, Error> {
-    let page = read_page(rpc, credentials, after, limit.min(LOOK_FOR)).await?;
+    let page = read_page(rpc, credentials, after, None, limit.min(LOOK_FOR)).await?;
     Ok(page
         .batches
         .iter()
@@ -2465,7 +2488,7 @@ async fn confirm<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let Some(suspect) = acknowledge(conn, steps, library, sending, seq, false).await? else {
         return Ok(());
     };
-    let page = read_page(rpc, credentials, seq - 1, 1).await?;
+    let page = read_page(rpc, credentials, seq - 1, None, 1).await?;
     match page.batches.first() {
         Some(there) if there.seq == seq && there.envelope == sending.envelope => {
             acknowledge(conn, steps, library, sending, seq, true).await?;

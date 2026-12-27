@@ -1103,12 +1103,14 @@ library's secret, never from the device list's flag, which only the server vouch
 will read, on the user's say. A sync refuses, before reading or writing anything, a database whose
 capture is suspended or whose kernel tables are missing or of another layout. Each sync also
 checks that the server still holds the log it read and wrote: it reads the envelope at its cursor
-again and compares it with a digest it kept, looks for each envelope it appended at the place the
-server named, and takes an append answered at a position it has read for reuse once the envelope
-read back there is another. Reading the envelope at the cursor costs its bytes in every sync, up to
-the server's largest envelope, and one page read more where the new envelopes fill whole pages; a
-pull stopped at a later version's envelope reads two envelopes where it read one, which is a page
-more only where the server's pages hold one; a suspect answer to an append costs one read. A log
+again and compares it with a digest it kept, or sends the digest to a server that states it compares
+it itself (`read_have`), looks for each envelope it appended at the place the server named, and
+takes an append answered at a position it has read for reuse once the envelope read back there is
+another. Reading the envelope at the cursor costs its bytes in every sync, up to the server's
+largest envelope, and one page read more where the new envelopes fill whole pages; a pull stopped at
+a later version's envelope reads two envelopes where it read one, which is a page more only where
+the server's pages hold one. A server that states `read_have` spares all of that: a sync with
+nothing new then reads a page of three bytes. A suspect answer to an append costs one read. A log
 rolled back, restored from a backup, rewritten at the cursor or missing an acknowledged envelope
 fails one of these; the sync stores a `LogFault` naming the cause and stops, and every sync after
 it, on any connection, fails with it before reaching the server, applying, sealing and settling

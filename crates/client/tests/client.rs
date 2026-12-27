@@ -19,6 +19,7 @@ use fongo_sync_client::{
     Standing, SyncReport, Transport, TransportError, add_device, clock_offset, create_library,
     join_library, max_envelope, sync, sync_with, worth_syncing,
 };
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, SqliteConnection};
 use support::{
@@ -731,6 +732,156 @@ async fn a_page_longer_than_asked_for_is_an_error() {
         Err(Error::MalformedResponse(_))
     ));
     assert_eq!(a.cursor().await, 1);
+}
+
+/// The targets of the reads of the log among the requests from number `from` on.
+fn reads(server: &Server, from: usize) -> Vec<String> {
+    server.with(|s| {
+        s.requests[from..]
+            .iter()
+            .filter(|(m, t)| *m == Method::Get && t.contains("/batches"))
+            .map(|(_, t)| t.clone())
+            .collect()
+    })
+}
+
+/// A device names the envelope at its cursor only to a server that states that it compares it, for
+/// as long as it does, and only once it has read one. Any other server gets the requests it always
+/// did.
+#[tokio::test]
+async fn the_envelope_held_is_named_only_to_a_server_that_compares_it() {
+    let server = Server::new();
+    let [mut a, _b] = behind(&server).await;
+    let id = a.credentials.library_id();
+    let plain = |after: u64| format!("{}?after={after}&limit=4", batches_path(id));
+    let from = server.with(|s| s.requests.len());
+    a.sync(&server).await.unwrap();
+    assert_eq!(reads(&server, from), [plain(0)]);
+
+    let head = server.log(id).len() as u64;
+    assert_eq!(a.cursor().await, head);
+    let hash: String = Sha256::digest(server.log(id).last().unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let conditional = format!("{}&have={hash}", plain(head));
+    for (offered, expected) in [(true, conditional), (false, plain(head - 1))] {
+        server.with(|s| s.caps.read_have = offered);
+        let from = server.with(|s| s.requests.len());
+        a.sync(&server).await.unwrap();
+        assert_eq!(reads(&server, from), [expected]);
+    }
+
+    server.with(|s| s.caps.read_have = true);
+    let recovery = a.credentials.library().recovery_code();
+    let joined = join_library(&server, &recovery, now).await.unwrap();
+    let mut new = Peer::new(joined).await;
+    let from = server.with(|s| s.requests.len());
+    new.sync(&server).await.unwrap();
+    assert_eq!(reads(&server, from), [plain(0)]);
+}
+
+/// A page that says that the envelope at the cursor matched, where the request named none, is
+/// malformed, from a server that offers the comparison as from one that does not.
+#[tokio::test]
+async fn a_page_that_matched_what_was_not_asked_is_an_error() {
+    for offered in [false, true] {
+        let server = Server::new();
+        server.with(|s| s.caps.read_have = offered);
+        let [mut a, _b] = pair(&server).await;
+        a.run("INSERT INTO settings VALUES ('a', 'x')").await;
+        if !offered {
+            // Past the first envelope, where a server that offers it would be asked.
+            a.sync(&server).await.unwrap();
+        }
+        let cursor = a.cursor().await;
+        server.tamper(|mut page| {
+            page.matched = true;
+            page.encode()
+        });
+        let result = a.sync(&server).await;
+        assert!(
+            matches!(result, Err(Error::MalformedResponse(_))),
+            "offered={offered}: {result:?}"
+        );
+        assert_eq!(a.cursor().await, cursor);
+        server.behave();
+        a.sync(&server).await.unwrap();
+    }
+}
+
+/// An answer that leaves the envelope at the cursor out without saying that it matched, or says so
+/// and sends it all the same, or skips the one after it, is refused as malformed. One with nothing
+/// in it that does not say that the envelope matched is a log that ends before the cursor.
+#[tokio::test]
+async fn a_conditional_read_answered_in_another_form_applies_nothing() {
+    let cases: [(&str, PageTamper); 3] = [
+        ("left out unsaid", |mut page| {
+            page.matched = false;
+            page.encode()
+        }),
+        ("sent although it matched", |mut page| {
+            let seq = page.batches[0].seq - 1;
+            let envelope = page.batches[0].envelope.clone();
+            page.batches.insert(0, StoredBatch { seq, envelope });
+            page.batches.truncate(3);
+            page.encode()
+        }),
+        ("gapped", |mut page| {
+            page.batches.remove(0);
+            page.encode()
+        }),
+    ];
+    for (what, tamper) in cases {
+        let server = Server::new();
+        server.with(|s| s.caps.read_have = true);
+        let [mut a, _b] = behind(&server).await;
+        server.tamper(tamper);
+        let result = a.sync(&server).await;
+        assert!(
+            matches!(result, Err(Error::MalformedResponse(_))),
+            "{what}: {result:?}"
+        );
+        assert_eq!(a.cursor().await, 1, "{what}");
+        assert_eq!(a.settings().await, ["s0=x"], "{what}");
+        server.behave();
+        a.sync(&server).await.unwrap();
+    }
+
+    let server = Server::new();
+    server.with(|s| s.caps.read_have = true);
+    let [mut a, _b] = behind(&server).await;
+    a.sync(&server).await.unwrap();
+    let cursor = a.cursor().await;
+    server.tamper(|mut page| {
+        page.matched = false;
+        page.encode()
+    });
+    let found = a.sync(&server).await;
+    assert!(
+        matches!(found, Err(Error::LogFault(LogFault::Behind { cursor: c })) if c == cursor),
+        "{found:?}"
+    );
+}
+
+/// The limit of the comparison: a server that says that the envelope matched when it did not is
+/// taken at its word, as one that sends the bytes the device read before is.
+#[tokio::test]
+async fn a_server_that_lies_about_a_match_is_believed() {
+    let server = Server::new();
+    server.with(|s| s.caps.read_have = true);
+    let [mut a, _b] = behind(&server).await;
+    let id = a.credentials.library_id();
+    let other = server.log(id)[1].clone();
+    server.replace(id, 1, other);
+    server.tamper(|mut page| {
+        page.batches.remove(0);
+        page.matched = true;
+        page.encode()
+    });
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.received > 0);
+    assert_eq!(a.cursor().await, server.log(id).len() as u64);
 }
 
 /// A link that carries no page of more than `at_most` envelopes in the time a request has, noting
