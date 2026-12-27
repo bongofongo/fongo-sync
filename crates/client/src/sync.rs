@@ -125,7 +125,7 @@ impl Default for Pace {
 
 /// Waits `duration`. A thread of its own sleeps and wakes the task, so a sync needs no particular
 /// runtime's timer; if the thread cannot be made, it does not wait.
-async fn pause(duration: Duration) {
+pub(crate) async fn pause(duration: Duration) {
     let state: Arc<Mutex<(bool, Option<Waker>)>> = Arc::default();
     let mut started = false;
     std::future::poll_fn(|cx| {
@@ -976,6 +976,7 @@ async fn run<T: Transport, A: Apply>(
         apply,
         committed: false,
         turned: false,
+        named_files: false,
         failed: false,
         held,
         conflicts: Vec::new(),
@@ -1194,6 +1195,7 @@ async fn run<T: Transport, A: Apply>(
             &mut steps,
             credentials,
             &caps,
+            cursor,
             now(),
             &mut report.files,
         )
@@ -1425,6 +1427,8 @@ pub(crate) struct Steps<'a, A> {
     committed: bool,
     /// A turn was given, in which the application may have written, since this was last cleared.
     pub(crate) turned: bool,
+    /// An envelope this sync read names a file, which the state may have given up since.
+    pub(crate) named_files: bool,
     /// Something in this sync failed: no turn is given after that.
     failed: bool,
     /// How long this sync held the write lock since it last paused.
@@ -1920,6 +1924,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                     if let Some(ahead) = Ahead::of(device, &changes, (rpc.now)()) {
                         report.ahead = Some(report.ahead.map_or(ahead, |a| a.furthest(ahead)));
                     }
+                    steps.named_files |= files::names_a_file(&changes);
                     pull.held.extend(changes)
                 }
                 Opened::Refused(refused) => {
@@ -2166,15 +2171,19 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// The keys envelopes may be signed with: this device's own, and the library's device list,
-/// fetched when first needed and again on meeting each other device it lacks. The recovery key is
-/// known from the library's secret, never from the list's flag, which only the server vouches for: a
-/// server that marked a device as recovery in some lists and not in others would otherwise have
-/// devices disagree about its envelopes for good.
+/// The keys envelopes may be signed with: this device's own, and those of the library's device
+/// list, which the credentials keep from sync to sync and which is fetched again on meeting each
+/// device it lacks. The recovery key is known from the library's secret, never from the list's flag,
+/// which only the server vouches for: a server that marked a device as recovery in some lists and
+/// not in others would otherwise have devices disagree about its envelopes for good.
+///
+/// A list fetched before answers as well as a fresh one for a device on it: the id is the hash of
+/// the key, and a server lists a device for good, marking it when it is removed. The mark decides
+/// nothing here. The server keeps a removed device's appends out of the log, and what it does place
+/// there is applied, by every device alike, whenever each read the list.
 struct Keys<'a> {
     credentials: &'a Credentials,
     recovery: DeviceId,
-    devices: Option<HashMap<DeviceId, VerifyingKey>>,
     looked_for: HashSet<DeviceId>,
 }
 
@@ -2199,7 +2208,6 @@ impl<'a> Keys<'a> {
         Keys {
             credentials,
             recovery: DeviceId::of(&recovery),
-            devices: None,
             looked_for: HashSet::new(),
         }
     }
@@ -2262,27 +2270,23 @@ impl<'a> Keys<'a> {
         if device == self.credentials.device_id() {
             return Ok(Signer::Key(self.credentials.device().verifying_key()));
         }
-        let listed = |devices: &Option<HashMap<_, _>>| {
-            devices.as_ref().is_some_and(|d| d.contains_key(&device))
-        };
-        if self.devices.is_none() {
+        if let Some(key) = self.credentials.listed(device) {
+            return Ok(Signer::Key(key));
+        }
+        if self.looked_for.insert(device) {
             // Fetched after this device's envelope was read, so it is as fresh as a second would be.
-            self.devices = Some(self.fetch(rpc).await?);
-            self.looked_for.insert(device);
+            self.fetch(rpc).await?;
         }
-        if !listed(&self.devices) && self.looked_for.insert(device) {
-            self.devices = Some(self.fetch(rpc).await?);
-        }
-        Ok(match self.devices.as_ref().and_then(|d| d.get(&device)) {
-            None => Signer::Unlisted,
-            Some(key) => Signer::Key(*key),
-        })
+        Ok(self
+            .credentials
+            .listed(device)
+            .map_or(Signer::Unlisted, Signer::Key))
     }
 
     async fn fetch<T: Transport, N: Fn() -> u64 + Sync>(
         &self,
         rpc: &Rpc<'_, T, N>,
-    ) -> Result<HashMap<DeviceId, VerifyingKey>, Error> {
+    ) -> Result<(), Error> {
         let body = rpc
             .call(
                 Method::Get,
@@ -2292,11 +2296,9 @@ impl<'a> Keys<'a> {
             )
             .await?;
         let devices: Devices = json(&body, "the device list is not the documented JSON")?;
-        Ok(devices
-            .devices
-            .into_iter()
-            .map(|d| (DeviceId::of(&d.public_key), d.public_key))
-            .collect())
+        self.credentials
+            .keep_listed(devices.devices.into_iter().map(|d| d.public_key));
+        Ok(())
     }
 }
 

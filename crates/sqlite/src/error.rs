@@ -20,7 +20,7 @@ pub enum Error {
     Registry(String),
     /// A trigger of the application's has the name of a capture trigger the kernel makes for a
     /// collection of the registry, `fongo_<collection>_ai`, `_au` or `_ad`, or
-    /// `fongo_<collection>$moved_au`, in any case. An install or
+    /// `fongo_<collection>$moved_au` or `$leaving_ad`, in any case. An install or
     /// resume refused it before changing anything; renaming the trigger lets it run.
     #[error("the trigger `{name}` has a name reserved to the sync kernel's capture triggers")]
     Reserved { name: String },

@@ -10,7 +10,7 @@ use fongo_sync_core::plan::Columns;
 use crate::db::{Db, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::key_text;
-use crate::registry::{Collection, Key, Kind, LocalDefault, Registry};
+use crate::registry::{Collection, Field, Key, Kind, LocalDefault, Registry};
 use crate::store::TABLE_LIST;
 
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
@@ -409,45 +409,74 @@ pub(crate) fn natural_key(db: &Db, c: &Collection, values: &[Value]) -> Result<O
     Ok((key.len() <= db.length_limit()).then_some(key))
 }
 
-/// Whether an update did nothing but clear references whose targets are gone, in SQL, for the
-/// trigger of an update that keeps its row's key; `None` for a collection with no reference to
-/// clear. SQLite runs `ON DELETE SET NULL` once the target has left its table, while an
-/// application that clears a reference and then deletes its target clears it first. A target may
-/// be gone only for a moment, as where `REPLACE` writes a row at its own key, so this alone does
-/// not say that it was deleted. The test an ordinary update fails comes first.
+/// Whether a mark says that its row is being removed: the trigger that runs before a removal
+/// gives `cleared` a number past the mark's own, negated. Any write to the row takes a later
+/// number, and ends it where a trigger of the application's skipped the removal.
+const LEAVING: &str = "cleared + seq < 0";
+
+/// The collection a field of `c` refers to, where the reference is one that goes NULL with its
+/// target.
+fn let_go_by<'a>(registry: &'a Registry, c: &Collection, f: &Field) -> Option<&'a Collection> {
+    let Kind::Ref {
+        collection,
+        owned: false,
+    } = &f.kind
+    else {
+        return None;
+    };
+    if c.key_columns().contains(&f.name.as_str()) {
+        return None;
+    }
+    let target = &registry.collections()[registry.index(collection)?];
+    matches!(target.key, Key::Minted { .. }).then_some(target)
+}
+
+/// What `cleared` becomes for an update that keeps its row's key, in SQL; `None` for a collection
+/// with no reference to clear. The number of the write if it did nothing but clear references
+/// whose targets the marks say are gone, that number negated if some target is only being removed,
+/// and NULL for any other update. SQLite runs `ON DELETE SET NULL` once the target has left its
+/// table and before the triggers that run after its removal, while an application that clears a
+/// reference and then deletes its target clears it first. The target's marks say which of the two
+/// it was, and not its table: SQLite resolves every trigger as it renames a table, so one naming
+/// another table than its own would have that table be rebuilt only under a suspend. The test an
+/// ordinary update fails comes first.
 fn only_cleared(registry: &Registry, c: &Collection) -> Option<String> {
     let mut any = Vec::new();
     let mut all = Vec::new();
+    let mut leaving = Vec::new();
     for f in &c.fields {
         let column = quoted(&f.name);
         if c.key_columns().contains(&f.name.as_str()) {
             continue;
         }
-        let target = match &f.kind {
-            Kind::Ref {
-                collection,
-                owned: false,
-            } => registry
-                .index(collection)
-                .map(|t| &registry.collections()[t]),
-            _ => None,
+        let Some(target) = let_go_by(registry, c, f) else {
+            all.push(format!("NEW.{column} IS OLD.{column}"));
+            continue;
         };
-        match target.map(|t| (&t.table, &t.key)) {
-            Some((table, Key::Minted { column: id })) => {
-                any.push(format!(
-                    "(NEW.{column} IS NULL AND OLD.{column} IS NOT NULL)"
-                ));
-                all.push(format!(
-                    "(NEW.{column} IS OLD.{column} OR (NEW.{column} IS NULL
-                      AND NOT EXISTS (SELECT 1 FROM {} WHERE {} = OLD.{column})))",
-                    quoted(table),
-                    quoted(id)
-                ));
-            }
-            _ => all.push(format!("NEW.{column} IS OLD.{column}")),
-        }
+        let cleared = format!("(NEW.{column} IS NULL AND OLD.{column} IS NOT NULL)");
+        let marked = |says: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM fongo_dirty WHERE collection = '{}'
+                      AND key = '[' || OLD.{column} || ']' AND ({says}))",
+                target.name
+            )
+        };
+        all.push(format!(
+            "(NEW.{column} IS OLD.{column} OR (NEW.{column} IS NULL
+                      AND {}))",
+            marked(&format!("{LEAVING} OR gone = {REMOVED} AND cleared = seq"))
+        ));
+        leaving.push(format!("({cleared} AND {})", marked(LEAVING)));
+        any.push(cleared);
     }
-    (!any.is_empty()).then(|| format!("({}) AND {}", any.join(" OR "), all.join(" AND ")))
+    (!any.is_empty()).then(|| {
+        format!(
+            "CASE WHEN ({}) AND {} THEN iif({}, -{THIS_WRITE}, {THIS_WRITE}) END",
+            any.join(" OR "),
+            all.join(" AND "),
+            leaving.join(" OR ")
+        )
+    })
 }
 
 pub(crate) fn triggers(
@@ -509,14 +538,17 @@ pub(crate) fn triggers(
          ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
     );
     // A row marked by any other write since the last collect stays one, whatever clears its
-    // references after.
+    // references after. One whose target is still being removed keeps the number of the first
+    // such write, negated, until the removal is done.
     let kept = match only_cleared(registry, c) {
         None => stamp.clone(),
-        Some(only) => format!(
+        Some(cleared) => format!(
             "INSERT INTO fongo_dirty (collection, key, at, seq, cleared)
-             VALUES ('{name}', {new}, {NOW}, {THIS_WRITE}, CASE WHEN {only} THEN {THIS_WRITE} END)
+             VALUES ('{name}', {new}, {NOW}, {THIS_WRITE}, {cleared})
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
-                cleared = CASE WHEN cleared = seq THEN excluded.cleared END;"
+                cleared = CASE WHEN cleared = seq THEN excluded.cleared
+                               WHEN cleared < 0 AND cleared + seq >= 0
+                                    AND excluded.cleared IS NOT NULL THEN cleared END;"
         ),
     };
     // A minted row at another id is another entity however it came there, and the mark of the id
@@ -573,14 +605,48 @@ pub(crate) fn triggers(
             quoted(&format!("fongo_{name}$moved_au")),
             moving.join(", ")
         ),
-        format!(
+    ];
+    let referred = registry.collections().iter().any(|r| {
+        r.fields
+            .iter()
+            .any(|f| let_go_by(registry, r, f).is_some_and(|t| t.name == *name))
+    });
+    if referred {
+        // A removal is marked as it begins, with a number past every write made before it, so that
+        // `only_cleared` can tell the references it clears. A trigger of the application's may
+        // still skip it, so nothing here says that the row goes, and an earlier mark keeps the rest
+        // of what it says. Once the row is gone, the clearings numbered after that are taken to be
+        // the removal's: one the application made after a removal that was skipped is numbered
+        // before the next begins, and stays its edit. Until a row is written there again, the mark
+        // says by `cleared` that there is none.
+        let began = format!(
+            "(SELECT -cleared FROM fongo_dirty WHERE collection = '{name}' AND key = {old} AND {LEAVING})"
+        );
+        capture.push(format!(
+            "CREATE TRIGGER {} BEFORE DELETE ON {table} {QUIET} BEGIN {COUNT_UPDATE};
+             INSERT INTO fongo_dirty (collection, key, at, seq, cleared)
+             VALUES ('{name}', {old}, {NOW}, {THIS_WRITE} - 1, -{THIS_WRITE})
+             ON CONFLICT (collection, key) DO UPDATE SET cleared = excluded.cleared; END",
+            quoted(&format!("fongo_{name}$leaving_ad"))
+        ));
+        capture.push(format!(
+            "CREATE TRIGGER fongo_{name}_ad AFTER DELETE ON {table} {QUIET} BEGIN {COUNT_WRITE};
+             UPDATE fongo_dirty SET cleared = seq
+              WHERE seq > {began} AND cleared + seq >= 0 AND cleared < -{began};
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq, cleared)
+             VALUES ('{name}', {old}, {NOW}, {REMOVED}, {THIS_WRITE}, {THIS_WRITE})
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = {REMOVED}, cleared = excluded.cleared; END"
+        ));
+    } else {
+        capture.push(format!(
             "CREATE TRIGGER fongo_{name}_ad AFTER DELETE ON {table} {QUIET} BEGIN {COUNT_WRITE};
              INSERT INTO fongo_dirty (collection, key, at, gone, seq)
              VALUES ('{name}', {old}, {NOW}, 2, {THIS_WRITE})
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 gone = 2; END"
-        ),
-    ];
+        ));
+    }
     if let Some(conflicts) = conflicts {
         // REPLACE can remove several rows without firing any delete triggers.
         // Mark candidates while the indexes still point to them. Do not say

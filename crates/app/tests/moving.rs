@@ -992,6 +992,55 @@ async fn a_move_that_stopped_after_it_committed_is_finished() {
     }
 }
 
+/// The identity stored is still the old library's, which the server may go on serving: the devices
+/// asked about there are not those of the library the database is on, so neither call asks the
+/// server, and both name the library to finish the move to, as a sync does.
+#[tokio::test]
+async fn devices_are_neither_listed_nor_removed_in_a_library_the_database_moved_from() {
+    let server = Server::default();
+    server.offer_removal(true);
+    let (a, b) = pair(&server, "devices-moved").await;
+    let device = b.identity().await.credentials.device_id();
+    *a.store.stop.lock().unwrap() = Some(Stop::Moved);
+    let forced = Remake {
+        force: true,
+        ..asked(a.on().await)
+    };
+    let stopped = a.remake_as(&server, forced).await;
+    *a.store.stop.lock().unwrap() = None;
+    assert!(
+        matches!(stopped, Err(MembershipError::Store(_))),
+        "{stopped:?}"
+    );
+    let to = a.next().await.credentials.library_id();
+    assert_eq!(a.moved_away(&server).await, to);
+
+    let requests = server.requests();
+    let listed = a
+        .library
+        .list_devices(&server, &a.store, || server.time())
+        .await;
+    let removed = a
+        .library
+        .remove_device(&server, &a.store, device, || server.time())
+        .await;
+    let named = |got: &MembershipError| matches!(got, MembershipError::Client(ClientError::MovedAway { to: now }) if *now == to);
+    assert!(
+        listed.as_ref().is_err_and(named) && removed.as_ref().is_err_and(named),
+        "{listed:?}\n{removed:?}"
+    );
+    assert_eq!(server.requests(), requests);
+    b.sync(&server).await.unwrap();
+
+    a.finish(to).await.unwrap();
+    let listed = a
+        .library
+        .list_devices(&server, &a.store, || server.time())
+        .await
+        .unwrap();
+    assert_eq!(listed.devices.len(), 1, "{listed:?}");
+}
+
 #[tokio::test]
 async fn following_the_library_a_device_syncs_with_moves_nothing() {
     let server = Server::default();

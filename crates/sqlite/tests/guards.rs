@@ -1176,6 +1176,160 @@ async fn a_table_rebuilt_without_a_suspend_is_resumed() {
     assert!(sends(&sent(&replica, &mut c).await, "MIDDLEMARCH"));
 }
 
+/// Boxes, and things that name one until it goes.
+const BOXED: &[&str] = &[
+    "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE things (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)",
+];
+
+fn boxed() -> Replica {
+    Replica::new(
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id").field("name"),
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .reference("box_id", "boxes"),
+        ])
+        .unwrap(),
+    )
+}
+
+/// Every statement of SQLite's own way of rebuilding `boxes`, with a write to a table that refers
+/// to it while there is none.
+const BOXES_REBUILT: &[&str] = &[
+    "PRAGMA foreign_keys = OFF",
+    "CREATE TABLE boxes_new (id INTEGER PRIMARY KEY, name TEXT, colour TEXT)",
+    "INSERT INTO boxes_new (id, name) SELECT id, upper(name) FROM boxes",
+    "DROP TABLE boxes",
+    "UPDATE things SET name = 'mug', box_id = NULL WHERE id = 1",
+    "ALTER TABLE boxes_new RENAME TO boxes",
+    "PRAGMA foreign_keys = ON",
+];
+
+/// The capture triggers of a table that refers to the one rebuilt stay where they are, and name
+/// no table but their own and the kernel's: SQLite resolves every trigger as it renames a table,
+/// and those of a table written while another it refers to is gone.
+#[tokio::test]
+async fn a_table_others_refer_to_is_rebuilt_without_a_suspend_and_resumed() {
+    let world = World::new(12);
+    let mut c = world.connect(0).await;
+    for sql in BOXED {
+        run(&mut c, sql).await;
+    }
+    let replica = boxed();
+    replica.install(&mut c).await.unwrap();
+    run(&mut c, "INSERT INTO boxes VALUES (1, 'old')").await;
+    run(
+        &mut c,
+        "INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 1)",
+    )
+    .await;
+    replica.collect(&mut c).await.unwrap();
+    sent(&replica, &mut c).await;
+    let refused = {
+        let mut refused = Vec::new();
+        for sql in BOXES_REBUILT {
+            if let Err(e) = sqlx::query(*sql).execute(&mut c).await {
+                refused.push(format!("{sql}: {e}"));
+            }
+        }
+        refused
+    };
+    assert!(refused.is_empty(), "{refused:#?}");
+    let installed = replica.install(&mut c).await;
+    assert!(matches!(installed, Err(Error::Suspended)), "{installed:?}");
+    replica.resume(&mut c, Resume::Send).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    let mut out: Vec<String> = sent(&replica, &mut c)
+        .await
+        .iter()
+        .map(|c| format!("{} {} {:?}", c.collection, c.field, c.value))
+        .collect();
+    out.sort();
+    assert_eq!(
+        out,
+        [
+            "boxes name Text(\"OLD\")",
+            "things box_id Null",
+            "things name Text(\"mug\")"
+        ]
+    );
+}
+
+/// Tables of this layout may hold the triggers of a build whose update trigger looked in the
+/// table a reference names. The next install lays this build's, after which that table can be
+/// rebuilt, and what the earlier ones marked is collected as they meant it.
+#[tokio::test]
+async fn triggers_that_name_the_table_referred_to_are_laid_again_by_an_install() {
+    let world = World::new(12);
+    let mut c = world.connect(0).await;
+    for sql in BOXED {
+        run(&mut c, sql).await;
+    }
+    let replica = boxed();
+    replica.install(&mut c).await.unwrap();
+    let laid = "SELECT group_concat(sql, x'0a') FROM (SELECT sql FROM sqlite_master
+                 WHERE type = 'trigger' ORDER BY name)";
+    let ours: String = sqlx::query_scalar(laid).fetch_one(&mut c).await.unwrap();
+    run(&mut c, "INSERT INTO boxes VALUES (1, 'old'), (2, 'new')").await;
+    run(
+        &mut c,
+        "INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 2)",
+    )
+    .await;
+    replica.collect(&mut c).await.unwrap();
+    sent(&replica, &mut c).await;
+    let count = |n: i64| {
+        format!(
+            "INSERT INTO fongo_meta (key, value) VALUES ('written', {n})
+             ON CONFLICT (key) DO UPDATE SET value = value + {n}"
+        )
+    };
+    let quiet = "COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
+    let written = "(SELECT value FROM fongo_meta WHERE key = 'written')";
+    for sql in [
+        "DROP TRIGGER \"fongo_boxes$leaving_ad\"".to_string(),
+        "DROP TRIGGER fongo_boxes_ad".into(),
+        "DROP TRIGGER fongo_things_au".into(),
+        format!(
+            "CREATE TRIGGER fongo_boxes_ad AFTER DELETE ON boxes WHEN {quiet} BEGIN {};
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq)
+             VALUES ('boxes', json_array(OLD.id), 5, 2, {written})
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = 2; END",
+            count(1)
+        ),
+        format!(
+            "CREATE TRIGGER fongo_things_au AFTER UPDATE OF id, name, box_id, rowid, oid, _rowid_
+             ON things WHEN {quiet} AND OLD.id = NEW.id BEGIN {};
+             INSERT INTO fongo_dirty (collection, key, at, seq, cleared)
+             VALUES ('things', json_array(NEW.id), 5, {written},
+                CASE WHEN NEW.box_id IS NULL AND OLD.box_id IS NOT NULL AND NEW.name IS OLD.name
+                      AND NOT EXISTS (SELECT 1 FROM boxes WHERE id = OLD.box_id)
+                     THEN {written} END)
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                cleared = CASE WHEN cleared = seq THEN excluded.cleared END; END",
+            count(2)
+        ),
+    ] {
+        run(&mut c, &sql).await;
+    }
+    run(&mut c, "DELETE FROM boxes WHERE id = 1").await;
+    replica.install(&mut c).await.unwrap();
+    let now: String = sqlx::query_scalar(laid).fetch_one(&mut c).await.unwrap();
+    assert_eq!(now, ours);
+    replica.collect(&mut c).await.unwrap();
+    let out = sent(&replica, &mut c).await;
+    assert_eq!(out.len(), 1, "{out:#?}");
+    for sql in BOXES_REBUILT {
+        run(&mut c, sql).await;
+    }
+    replica.resume(&mut c, Resume::Send).await.unwrap();
+}
+
 /// Capture is intact where it was never laid: a first install in steps part of the way through,
 /// and a collection the registry gains or loses.
 #[tokio::test]

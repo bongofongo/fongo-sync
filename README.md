@@ -339,12 +339,16 @@ so a reassignment on another replica still takes effect.
 Older builds could leave the id in the row and its stored image. If the id has already been
 reused, the kernel cannot tell whether the application meant to name the new row.
 
-A `reference` whose target is deleted reads as NULL on every device: the deletion says so, and the
+A `reference` whose target is deleted reads as NULL on every device, unless another device made a
+row of the same identity that is not deleted: the two are one, so the reference then names that row,
+on the device that deleted the target too. The deletion alone says so, and the
 NULL that `ON DELETE SET NULL`, or a trigger that does the same, leaves in the rows that named the
 target is not sent. So a row that another device moved to a new target around the same time keeps
 the move, whichever was made first. Clearing a reference while its target is still there is an edit
 and is sent, also just before you delete the target. If you also wrote the row in any other way
-since the last collect, the NULL is sent with that and competes with a move by clock. A bounded
+since the last collect, the NULL is sent with that and competes with a move by clock. So is one
+left by a `REPLACE` that removed the target for a conflict with recursive triggers off, as SQLite
+then runs no delete trigger. A bounded
 step takes every row a deletion cleared together with the deletion.
 
 If another row in a registered table still points to a row sync needs to
@@ -1308,6 +1312,7 @@ free long enough for a writer waiting in SQLite's busy handler to take it. `Appl
 each step of collecting in the client's transaction, as `Apply::apply` runs each apply, and is told
 what the step wrote; `Apply::between`, called in each gap between transactions, lets an
 application send its own writers through, and `Apply::pace` sets the bounds.
+An upload or a download leaves the lock free in the same way, at the default pace, between files.
 Syncs may also run at once on several connections to one database: each seals and records what
 it sends in one transaction, so no two seal the same changes, and none erases what another
 recorded as being sent or where another's pull stopped. One that comes to send while another's

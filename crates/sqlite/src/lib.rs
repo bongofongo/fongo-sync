@@ -73,7 +73,7 @@
 //! `fongo-sync-app`, for tables, indexes and triggers; a registry naming such a table is refused. What the kernel does to
 //! objects so named: `install`, `install_step`, `resume`, `suspend` and `uninstall` drop the
 //! capture triggers, those named `fongo_<collection>_ai`, `_au` or `_ad`, or
-//! `fongo_<collection>$moved_au`, whose body marks rows in
+//! `fongo_<collection>$moved_au` or `$leaving_ad`, whose body marks rows in
 //! `fongo_dirty`; `uninstall` drops the tables any layout of the kernel made (from
 //! `fongo_alias` to `fongo_shadow`, a fixed list) and those whose names begin exactly
 //! `fongo_client_`; a first install drops the latter. Every call reads the kernel's objects

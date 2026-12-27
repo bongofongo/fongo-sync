@@ -148,7 +148,10 @@ pub(crate) const TABLES: &[&str] = &[
     // and `seq`, the number of that write (see [`WRITTEN`]); 0 for a row found at a first install.
     // `cleared` is `seq` while every write since the last collect only cleared references whose
     // targets were gone, as `ON DELETE SET NULL` does (see `tables::triggers`): any other write
-    // gives the row another number, so nothing needs to reset it.
+    // gives the row another number, so nothing needs to reset it. It is the number of the first
+    // such write, negated, while the removal of a target is not known to be done. In the mark of
+    // a row others refer to, it is `seq` once the row is removed, until one is written there
+    // again, and a number past `seq`, negated, from when a removal begins.
     "CREATE TABLE IF NOT EXISTS main.fongo_dirty (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,
