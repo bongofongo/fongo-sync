@@ -232,10 +232,28 @@ export function testServer(store) {
     }
     time.set(START + 2 * skew + 1);
     await refusedWith(await again(), "stale_request");
-    time.set(START + 4 * skew);
+    time.set(START + 4 * skew + 3600);
     member.server.env.LIBRARIES.evict(member.library);
     await member.get("devices");
     assert.equal(member.rows("SELECT count(*) AS n FROM nonces")[0].n, 1);
+  });
+
+  test("a clock set back lets nothing be sent again", async (t) => {
+    const time = clock(t);
+    const member = await Member.create(await serverWith());
+    const second = await Device.generate();
+    const skew = LIMITS.skew_secs;
+    const add = await member.request("POST", "devices", { device_key: second.publicKey }, { at: START + skew });
+    assert.equal((await member.server.fetch(add.clone())).status, 201);
+    assert.equal((await member.post("devices/remove", { device: second.id })).status, 200);
+    time.set(START + 2 * skew + 3600);
+    member.server.env.LIBRARIES.evict(member.library);
+    // The first request of the new instance clears out old nonces.
+    assert.equal((await member.get("devices")).status, 200);
+    time.set(START + 2 * skew);
+    await refusedWith(await member.server.fetch(add.clone()), "replayed_request");
+    const { devices } = await (await member.get("devices")).json();
+    assert.equal(devices.at(-1).removed, true);
   });
 
   test("a request sent again cannot outlive its nonce by sending its body slowly", async (t) => {

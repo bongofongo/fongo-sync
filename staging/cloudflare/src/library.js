@@ -56,6 +56,11 @@ import {
 
 const DAY = 86_400_000;
 const PURGE_NONCES_MS = 300_000;
+/**
+ * How much longer than needed a nonce is kept. The clock may be set back after a purge, and a
+ * request too old before it would then be young enough again, with nothing left to refuse it.
+ */
+const SPARE_SECS = 3600;
 /** How many nonces of refused creates are remembered, see `#admitCreate`. */
 const MAX_REFUSED_CREATES = 1000;
 
@@ -286,8 +291,9 @@ export class Library extends DurableObject {
 
   /**
    * Uses up the nonce of a request whose signature verified, and gives its sender. A nonce is kept
-   * until its request is too old to be accepted, up to twice the skew after it arrived. Returns
-   * the refusal out of the transaction rather than throw it there, which would forget the nonce.
+   * until its request is too old to be accepted, up to twice the skew after it arrived, and
+   * `SPARE_SECS` more. Returns the refusal out of the transaction rather than throw it there, which
+   * would forget the nonce.
    */
   #admit(id, { nonce, timestamp }) {
     const now = nowSecs();
@@ -297,7 +303,7 @@ export class Library extends DurableObject {
     const outcome = this.ctx.storage.transactionSync(() => {
       this.#living();
       if (Date.now() >= this.#purgeNoncesAt) {
-        this.#rows("DELETE FROM nonces WHERE expires < ?", now);
+        this.#rows("DELETE FROM nonces WHERE expires < ?", now - SPARE_SECS);
         this.#purgeNoncesAt = Date.now() + PURGE_NONCES_MS;
       }
       if (!this.#useNonce(id, nonce, timestamp)) return "replayed_request";
