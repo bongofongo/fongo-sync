@@ -15,7 +15,8 @@ use crate::store::TABLE_LIST;
 
 /// `fongo_dirty.gone` for a key whose row moved to another key, and for one whose row was
 /// removed or another row arrived at; a removal outranks a move. A negative value is not one of
-/// these: it is what a row that moved here carries (see [`triggers`]), and reads as none.
+/// these: it is what a row that moved here carries, or how many removals were not done when that
+/// of this row began (see [`triggers`]), and reads as none.
 pub(crate) const MOVED: i64 = 1;
 pub(crate) const REMOVED: i64 = 2;
 
@@ -67,6 +68,12 @@ const COUNT_UPDATE: &str = count!(2);
 
 /// The number of the write last counted.
 const THIS_WRITE: &str = "(SELECT value FROM fongo_meta WHERE key = 'written')";
+
+/// Counts one more removal begun and not done, in the `fongo_meta` key `removing`, which only the
+/// capture triggers read. One that a trigger of the application's skips is never done, so the
+/// count says something only beside an earlier one.
+const COUNT_REMOVING: &str = "INSERT INTO fongo_meta (key, value) VALUES ('removing', 1)
+             ON CONFLICT (key) DO UPDATE SET value = COALESCE(value, 0) + 1";
 
 /// [`COUNT_WRITE`] outside a trigger, where a temporary table may hide the kernel's: a trigger
 /// of the main database reads only its own tables, and SQLite refuses a schema name in one.
@@ -433,13 +440,13 @@ fn let_go_by<'a>(registry: &'a Registry, c: &Collection, f: &Field) -> Option<&'
 
 /// What `cleared` becomes for an update that keeps its row's key, in SQL; `None` for a collection
 /// with no reference to clear. The number of the write if it did nothing but clear references
-/// whose targets the marks say are gone, that number negated if some target is only being removed,
-/// and NULL for any other update. SQLite runs `ON DELETE SET NULL` once the target has left its
-/// table and before the triggers that run after its removal, while an application that clears a
-/// reference and then deletes its target clears it first. The target's marks say which of the two
-/// it was, and not its table: SQLite resolves every trigger as it renames a table, so one naming
-/// another table than its own would have that table be rebuilt only under a suspend. The test an
-/// ordinary update fails comes first.
+/// whose targets the marks say are gone; where some are only being removed, the number of the
+/// first of those removals to begin, negated; and NULL for any other update. SQLite runs
+/// `ON DELETE SET NULL` once the target has left its table and before the triggers that run after
+/// its removal, while an application that clears a reference and then deletes its target clears it
+/// first. The target's marks say which of the two it was, and not its table: SQLite resolves every
+/// trigger as it renames a table, so one naming another table than its own would have that table
+/// be rebuilt only under a suspend. The test an ordinary update fails comes first.
 fn only_cleared(registry: &Registry, c: &Collection) -> Option<String> {
     let mut any = Vec::new();
     let mut all = Vec::new();
@@ -453,28 +460,29 @@ fn only_cleared(registry: &Registry, c: &Collection) -> Option<String> {
             all.push(format!("NEW.{column} IS OLD.{column}"));
             continue;
         };
-        let cleared = format!("(NEW.{column} IS NULL AND OLD.{column} IS NOT NULL)");
-        let marked = |says: &str| {
-            format!(
-                "EXISTS (SELECT 1 FROM fongo_dirty WHERE collection = '{}'
-                      AND key = '[' || OLD.{column} || ']' AND ({says}))",
-                target.name
-            )
-        };
+        let marked = format!(
+            "FROM fongo_dirty WHERE collection = '{}'
+                      AND key = '[' || OLD.{column} || ']'",
+            target.name
+        );
         all.push(format!(
             "(NEW.{column} IS OLD.{column} OR (NEW.{column} IS NULL
-                      AND {}))",
-            marked(&format!("{LEAVING} OR gone = {REMOVED} AND cleared = seq"))
+                      AND EXISTS (SELECT 1 {marked} AND ({LEAVING} OR gone = {REMOVED} AND cleared = seq))))"
         ));
-        leaving.push(format!("({cleared} AND {})", marked(LEAVING)));
-        any.push(cleared);
+        leaving.push(format!(
+            "SELECT cleared {marked} AND NEW.{column} IS NULL AND {LEAVING}"
+        ));
+        any.push(format!(
+            "(NEW.{column} IS NULL AND OLD.{column} IS NOT NULL)"
+        ));
     }
     (!any.is_empty()).then(|| {
         format!(
-            "CASE WHEN ({}) AND {} THEN iif({}, -{THIS_WRITE}, {THIS_WRITE}) END",
+            "CASE WHEN ({}) AND {} THEN
+                COALESCE((SELECT max(cleared) FROM ({})), {THIS_WRITE}) END",
             any.join(" OR "),
             all.join(" AND "),
-            leaving.join(" OR ")
+            leaving.join(" UNION ALL ")
         )
     })
 }
@@ -538,8 +546,9 @@ pub(crate) fn triggers(
          ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq;"
     );
     // A row marked by any other write since the last collect stays one, whatever clears its
-    // references after. One whose target is still being removed keeps the number of the first
-    // such write, negated, until the removal is done.
+    // references after. One whose target is still being removed keeps the number of that removal,
+    // negated, until it is done: of several, that of the first to begin, which is done last, as
+    // where `ON DELETE CASCADE` takes along another row this one refers to.
     let kept = match only_cleared(registry, c) {
         None => stamp.clone(),
         Some(cleared) => format!(
@@ -548,7 +557,8 @@ pub(crate) fn triggers(
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
                 cleared = CASE WHEN cleared = seq THEN excluded.cleared
                                WHEN cleared < 0 AND cleared + seq >= 0
-                                    AND excluded.cleared IS NOT NULL THEN cleared END;"
+                               THEN iif(excluded.cleared > 0, cleared,
+                                        max(cleared, excluded.cleared)) END;"
         ),
     };
     // A minted row at another id is another entity however it came there, and the mark of the id
@@ -612,29 +622,41 @@ pub(crate) fn triggers(
             .any(|f| let_go_by(registry, r, f).is_some_and(|t| t.name == *name))
     });
     if referred {
-        // A removal is marked as it begins, with a number past every write made before it, so that
-        // `only_cleared` can tell the references it clears. A trigger of the application's may
-        // still skip it, so nothing here says that the row goes, and an earlier mark keeps the rest
-        // of what it says. Once the row is gone, the clearings numbered after that are taken to be
-        // the removal's: one the application made after a removal that was skipped is numbered
-        // before the next begins, and stays its edit. Until a row is written there again, the mark
-        // says by `cleared` that there is none. A trigger of the application's that runs before the
-        // last of these may have written one there already, which its mark says by a later number
-        // than the removal's.
+        // A removal is marked as it begins, with a number no write has, which `only_cleared` gives
+        // the rows whose references to it are cleared. A trigger of the application's may still
+        // skip it, so nothing here says that the row goes, and an earlier mark keeps the rest of
+        // what it says. Once the row is gone, the clearings that hold its number are the removal's.
+        // One the application made after a removal that was skipped holds the number of that one,
+        // which is never done, and stays its edit, whatever else is removed.
+        //
+        // A row that lost references to this removal and to others begun within it holds only this
+        // one's number, so it followed them all only if none of those was skipped: if as many
+        // removals are not done now as when this one began, which its mark tells by `gone`. A mark
+        // that has something else to say there counts as if some were: with foreign keys on, what
+        // refers to such a row was written since the last collect, and is sent in any case.
+        //
+        // Until a row is written there again, the mark says by `cleared` that there is none. A
+        // trigger of the application's that runs before the last of these may have written one
+        // there already, which its mark says by a later number than the removal's.
+        let removing = "(SELECT value FROM fongo_meta WHERE key = 'removing')";
         let began = format!(
-            "(SELECT -cleared FROM fongo_dirty WHERE collection = '{name}' AND key = {old} AND {LEAVING})"
+            "(SELECT -cleared FROM fongo_dirty WHERE collection = '{name}' AND key = {old}
+                      AND {LEAVING} AND gone = -{removing})"
         );
         capture.push(format!(
             "CREATE TRIGGER {} BEFORE DELETE ON {table} {QUIET} BEGIN {COUNT_UPDATE};
-             INSERT INTO fongo_dirty (collection, key, at, seq, cleared)
-             VALUES ('{name}', {old}, {NOW}, {THIS_WRITE} - 1, -{THIS_WRITE})
-             ON CONFLICT (collection, key) DO UPDATE SET cleared = excluded.cleared; END",
+             {COUNT_REMOVING};
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq, cleared)
+             VALUES ('{name}', {old}, {NOW}, -{removing}, {THIS_WRITE} - 1, -{THIS_WRITE})
+             ON CONFLICT (collection, key) DO UPDATE SET cleared = excluded.cleared,
+                gone = iif(gone > 0, gone, excluded.gone); END",
             quoted(&format!("fongo_{name}$leaving_ad"))
         ));
         capture.push(format!(
             "CREATE TRIGGER fongo_{name}_ad AFTER DELETE ON {table} {QUIET} BEGIN {COUNT_WRITE};
              UPDATE fongo_dirty SET cleared = seq
-              WHERE seq > {began} AND cleared + seq >= 0 AND cleared < -{began};
+              WHERE seq > {began} AND cleared + seq >= 0 AND cleared = -{began};
+             UPDATE fongo_meta SET value = value - 1 WHERE key = 'removing';
              INSERT INTO fongo_dirty (collection, key, at, gone, seq, cleared)
              VALUES ('{name}', {old}, {NOW}, {REMOVED}, {THIS_WRITE}, {THIS_WRITE})
              ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,

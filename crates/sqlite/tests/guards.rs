@@ -1259,29 +1259,12 @@ async fn a_table_others_refer_to_is_rebuilt_without_a_suspend_and_resumed() {
     );
 }
 
-/// Tables of this layout may hold the triggers of a build whose update trigger looked in the
-/// table a reference names. The next install lays this build's, after which that table can be
-/// rebuilt, and what the earlier ones marked is collected as they meant it.
-#[tokio::test]
-async fn triggers_that_name_the_table_referred_to_are_laid_again_by_an_install() {
-    let world = World::new(12);
-    let mut c = world.connect(0).await;
-    for sql in BOXED {
-        run(&mut c, sql).await;
-    }
-    let replica = boxed();
-    replica.install(&mut c).await.unwrap();
-    let laid = "SELECT group_concat(sql, x'0a') FROM (SELECT sql FROM sqlite_master
-                 WHERE type = 'trigger' ORDER BY name)";
-    let ours: String = sqlx::query_scalar(laid).fetch_one(&mut c).await.unwrap();
-    run(&mut c, "INSERT INTO boxes VALUES (1, 'old'), (2, 'new')").await;
-    run(
-        &mut c,
-        "INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 2)",
-    )
-    .await;
-    replica.collect(&mut c).await.unwrap();
-    sent(&replica, &mut c).await;
+const LAID: &str = "SELECT group_concat(sql, x'0a') FROM (SELECT sql FROM sqlite_master
+                     WHERE type = 'trigger' ORDER BY name)";
+
+/// Lays the triggers of the first build of this layout over those of this one: its update trigger
+/// looked in the table a reference names, and none ran before a removal.
+async fn lay_triggers_naming_boxes(c: &mut SqliteConnection) {
     let count = |n: i64| {
         format!(
             "INSERT INTO fongo_meta (key, value) VALUES ('written', {n})
@@ -1315,11 +1298,76 @@ async fn triggers_that_name_the_table_referred_to_are_laid_again_by_an_install()
             count(2)
         ),
     ] {
-        run(&mut c, &sql).await;
+        run(c, &sql).await;
     }
+}
+
+/// Lays the triggers of the second build of this layout over those of this one: they took every
+/// reference cleared since a removal began for one the removal cleared.
+async fn lay_triggers_taking_every_clearing(c: &mut SqliteConnection) {
+    let quiet = "COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
+    let written = "(SELECT value FROM fongo_meta WHERE key = 'written')";
+    let count = "INSERT INTO fongo_meta (key, value) VALUES ('written', 2)
+                 ON CONFLICT (key) DO UPDATE SET value = value + 2";
+    let began = "(SELECT -cleared FROM fongo_dirty WHERE collection = 'boxes'
+                     AND key = json_array(OLD.id) AND cleared + seq < 0)";
+    let marked = "EXISTS (SELECT 1 FROM fongo_dirty WHERE collection = 'boxes'
+                     AND key = '[' || OLD.box_id || ']' AND";
+    for sql in [
+        "DROP TRIGGER fongo_boxes_ad".to_string(),
+        "DROP TRIGGER fongo_things_au".into(),
+        format!(
+            "CREATE TRIGGER fongo_boxes_ad AFTER DELETE ON boxes WHEN {quiet} BEGIN {count};
+             UPDATE fongo_dirty SET cleared = seq
+              WHERE seq > {began} AND cleared + seq >= 0 AND cleared < -{began};
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq, cleared)
+             VALUES ('boxes', json_array(OLD.id), 5, 2, {written}, {written})
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = 2, cleared = excluded.cleared; END"
+        ),
+        format!(
+            "CREATE TRIGGER fongo_things_au AFTER UPDATE OF id, name, box_id, rowid, oid, _rowid_
+             ON things WHEN {quiet} AND OLD.id = NEW.id BEGIN {count};
+             INSERT INTO fongo_dirty (collection, key, at, seq, cleared)
+             VALUES ('things', json_array(NEW.id), 5, {written},
+                CASE WHEN NEW.box_id IS NULL AND OLD.box_id IS NOT NULL AND NEW.name IS OLD.name
+                      AND {marked} (cleared + seq < 0 OR gone = 2 AND cleared = seq))
+                     THEN iif({marked} cleared + seq < 0), -{written}, {written}) END)
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                cleared = CASE WHEN cleared = seq THEN excluded.cleared
+                               WHEN cleared < 0 AND cleared + seq >= 0
+                                    AND excluded.cleared IS NOT NULL THEN cleared END; END"
+        ),
+    ] {
+        run(c, &sql).await;
+    }
+}
+
+/// Tables of this layout may hold the triggers of a build whose update trigger looked in the
+/// table a reference names. The next install lays this build's, after which that table can be
+/// rebuilt, and what the earlier ones marked is collected as they meant it.
+#[tokio::test]
+async fn triggers_that_name_the_table_referred_to_are_laid_again_by_an_install() {
+    let world = World::new(12);
+    let mut c = world.connect(0).await;
+    for sql in BOXED {
+        run(&mut c, sql).await;
+    }
+    let replica = boxed();
+    replica.install(&mut c).await.unwrap();
+    let ours: String = sqlx::query_scalar(LAID).fetch_one(&mut c).await.unwrap();
+    run(&mut c, "INSERT INTO boxes VALUES (1, 'old'), (2, 'new')").await;
+    run(
+        &mut c,
+        "INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 2)",
+    )
+    .await;
+    replica.collect(&mut c).await.unwrap();
+    sent(&replica, &mut c).await;
+    lay_triggers_naming_boxes(&mut c).await;
     run(&mut c, "DELETE FROM boxes WHERE id = 1").await;
     replica.install(&mut c).await.unwrap();
-    let now: String = sqlx::query_scalar(laid).fetch_one(&mut c).await.unwrap();
+    let now: String = sqlx::query_scalar(LAID).fetch_one(&mut c).await.unwrap();
     assert_eq!(now, ours);
     replica.collect(&mut c).await.unwrap();
     let out = sent(&replica, &mut c).await;
@@ -1328,6 +1376,82 @@ async fn triggers_that_name_the_table_referred_to_are_laid_again_by_an_install()
         run(&mut c, sql).await;
     }
     replica.resume(&mut c, Resume::Send).await.unwrap();
+}
+
+/// An earlier build of this layout may have marked rows before this one opens the database, or open
+/// it after this one marked them. Either way the next install lays its own triggers, and a cup
+/// taken out of a box whose deletion was skipped is sent, though the box is deleted by the other
+/// build's triggers than those the cup was marked by; a jug that went with its box is not.
+#[tokio::test]
+async fn marks_of_one_build_of_the_layout_lose_nothing_under_the_triggers_of_another() {
+    for (first_build, older_marks) in [(true, true), (true, false), (false, true), (false, false)] {
+        let world = World::new(12);
+        let mut c = world.connect(0).await;
+        for sql in BOXED {
+            run(&mut c, sql).await;
+        }
+        run(&mut c, "CREATE TABLE spared (id INTEGER)").await;
+        // SQLite runs the trigger made last first, so the kernel's before this one.
+        run(
+            &mut c,
+            "CREATE TRIGGER spare BEFORE DELETE ON boxes
+             WHEN OLD.id IN (SELECT id FROM spared) BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .await;
+        let replica = boxed();
+        replica.install(&mut c).await.unwrap();
+        let ours: String = sqlx::query_scalar(LAID).fetch_one(&mut c).await.unwrap();
+        run(&mut c, "INSERT INTO boxes VALUES (1, 'old'), (2, 'new')").await;
+        run(
+            &mut c,
+            "INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 2)",
+        )
+        .await;
+        replica.collect(&mut c).await.unwrap();
+        sent(&replica, &mut c).await;
+        for older in [older_marks, !older_marks] {
+            if !older {
+                replica.install(&mut c).await.unwrap();
+                let now: String = sqlx::query_scalar(LAID).fetch_one(&mut c).await.unwrap();
+                assert_eq!(now, ours);
+            } else if first_build {
+                lay_triggers_naming_boxes(&mut c).await;
+            } else {
+                lay_triggers_taking_every_clearing(&mut c).await;
+            }
+            if older == older_marks {
+                run(&mut c, "INSERT INTO spared VALUES (1)").await;
+                run(&mut c, "DELETE FROM boxes WHERE id = 1").await;
+                run(&mut c, "UPDATE things SET box_id = NULL WHERE id = 1").await;
+                run(&mut c, "DELETE FROM spared").await;
+                if !older || !first_build {
+                    let pending: i64 =
+                        sqlx::query_scalar("SELECT count(*) FROM fongo_dirty WHERE cleared < 0")
+                            .fetch_one(&mut c)
+                            .await
+                            .unwrap();
+                    assert_eq!(pending, 2);
+                }
+            }
+        }
+        run(&mut c, "DELETE FROM boxes").await;
+        replica.collect(&mut c).await.unwrap();
+        let mut out: Vec<String> = sent(&replica, &mut c)
+            .await
+            .iter()
+            .map(|c| format!("{} {} {:?}", c.collection, c.field, c.value))
+            .collect();
+        out.sort();
+        assert_eq!(
+            out,
+            [
+                "boxes $deleted Int(1)",
+                "boxes $deleted Int(1)",
+                "things box_id Null"
+            ],
+            "first build {first_build}, older marks {older_marks}"
+        );
+    }
 }
 
 /// Capture is intact where it was never laid: a first install in steps part of the way through,
