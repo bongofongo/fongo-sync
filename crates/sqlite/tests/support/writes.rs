@@ -19,7 +19,9 @@
 //! the last kernel step has been deleted since, and had left its table when the reference was last
 //! changed. That is what `ON DELETE SET NULL` does. A reference cleared while its target is still
 //! there must be sent, also where the target is deleted next, and so must one whose target is
-//! there again without having been deleted, as after a `REPLACE` at its key.
+//! there again without having been deleted, as after a `REPLACE` at its key. With foreign keys
+//! off, a reference left standing while its target is deleted and another row made at that id
+//! names the new row, and is taken for a write of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -381,15 +383,28 @@ impl Writes {
             if new_row {
                 self.made.insert(at.clone());
             }
+            let mut renames = BTreeSet::new();
             for f in &c.fields {
                 let value = values.get(&f.name).cloned().unwrap_or(Value::Null);
                 let held = |row: &BTreeMap<String, Value>| {
                     row.get(&f.name).cloned().unwrap_or(Value::Null)
                 };
+                // Whether the row it goes on naming is another, made at the id of one deleted: with
+                // foreign keys off nothing cleared the reference, and it names the new row.
+                let renamed = match (&f.kind, &value) {
+                    (Kind::Ref { collection: t, .. }, Value::Int(local)) => {
+                        let target = (t.clone(), format!("[{local}]"));
+                        self.after.contains_key(&target) && remade.contains(&target)
+                    }
+                    _ => false,
+                };
                 let changed = match old {
-                    Some(old) if !new_row => held(old) != value,
+                    Some(old) if !new_row => held(old) != value || renamed,
                     _ => value != Value::Null,
                 };
+                if renamed {
+                    renames.insert(f.name.clone());
+                }
                 if changed {
                     let cell = (at.0.clone(), at.1.clone(), f.name.clone());
                     // Nobody wrote the NULL of a reference that only went with its target.
@@ -443,7 +458,7 @@ impl Writes {
                     self.owed.insert(cell, value);
                 }
             }
-            let mut touched = BTreeSet::new();
+            let mut touched = renames;
             for f in &c.fields {
                 // A field the registry has just declared holds what it held before: no write.
                 if old.is_none_or(|old| {

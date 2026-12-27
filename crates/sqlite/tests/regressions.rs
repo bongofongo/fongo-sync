@@ -4499,9 +4499,7 @@ async fn things_a_deleted_box_let_go_of_stay_out_of_one_made_again_under_its_nam
 }
 
 /// With foreign keys off, a box deleted and another made at its id leave the things naming the
-/// new one, though nobody wrote them: that is sent, and holds everywhere. The collect goes round
-/// `Peer::push`, whose check knows only rows the application wrote and calls it "a write the
-/// application did not make".
+/// new one, though nobody wrote them: that is sent, and holds everywhere.
 #[tokio::test]
 async fn things_naming_a_box_made_at_the_id_of_a_deleted_one_are_sent_as_in_the_new_one() {
     let mut hub = Vec::new();
@@ -4515,13 +4513,8 @@ async fn things_naming_a_box_made_at_the_id_of_a_deleted_one_are_sent_as_in_the_
     peers[0].run("PRAGMA foreign_keys = OFF").await;
     peers[0].run("DELETE FROM boxes").await;
     peers[0].run("INSERT INTO boxes VALUES (1, 'next')").await;
-    let a = &mut peers[0];
-    a.replica.collect(&mut a.conn).await.unwrap();
-    let sent = a.replica.outbox(&mut a.conn, u32::MAX).await.unwrap();
-    assert_eq!(boxes_set(&sent.changes), 1, "{:#?}", sent.changes);
-    let b = &mut peers[1];
-    b.replica.apply(&mut b.conn, &sent.changes).await.unwrap();
-    for peer in &mut peers {
-        assert_eq!(peer.lines(PLACES).await, ["cup in next"]);
-    }
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(boxes_set(&sent), 1, "{sent:#?}");
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in next"]);
 }
