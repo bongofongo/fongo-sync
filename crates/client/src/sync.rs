@@ -2130,8 +2130,8 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
 }
 
 /// The keys envelopes may be signed with: this device's own, and the library's device list,
-/// fetched when first needed and again on meeting each device it lacks. The recovery key is known
-/// from the library's secret, never from the list's flag, which only the server vouches for: a
+/// fetched when first needed and again on meeting each other device it lacks. The recovery key is
+/// known from the library's secret, never from the list's flag, which only the server vouches for: a
 /// server that marked a device as recovery in some lists and not in others would otherwise have
 /// devices disagree about its envelopes for good.
 struct Keys<'a> {
@@ -2229,7 +2229,9 @@ impl<'a> Keys<'a> {
             devices.as_ref().is_some_and(|d| d.contains_key(&device))
         };
         if self.devices.is_none() {
+            // Fetched after this device's envelope was read, so it is as fresh as a second would be.
             self.devices = Some(self.fetch(rpc).await?);
+            self.looked_for.insert(device);
         }
         if !listed(&self.devices) && self.looked_for.insert(device) {
             self.devices = Some(self.fetch(rpc).await?);
