@@ -28,8 +28,8 @@ use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
-    EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock,
-    read, state,
+    EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, Remembered, SUSPENDED, State, TABLES, WRITTEN,
+    as_clock, read, state,
 };
 use crate::tables::{self, NOW, every_row, read_row};
 
@@ -1875,18 +1875,20 @@ impl Replica {
         local: bool,
     ) -> Result<BTreeSet<(String, Gid)>> {
         Ok(self
-            .merge_unless(cx, changes, local, None)?
+            .merge_unless(cx, changes, local, None, Remembered::new(cx.db))?
             .unwrap_or_default())
     }
 
     /// [`Replica::merge`], unless an entity the changes affect has a row marked past `place`:
-    /// then nothing is merged, and the latest such row's place is returned.
+    /// then nothing is merged, and the latest such row's place is returned. `before` is the facts
+    /// as they stand, with what the caller has read of them.
     pub(crate) fn merge_unless(
         &self,
         cx: &mut Ctx,
         changes: &[Change],
         local: bool,
         place: Option<&Place>,
+        before: Remembered<'_>,
     ) -> Result<std::result::Result<BTreeSet<(String, Gid)>, Place>> {
         let limit = cx.db.length_limit();
         let fits = |c: &&Change| storable(c, limit);
@@ -1901,8 +1903,11 @@ impl Replica {
             return Ok(Ok(BTreeSet::new()));
         }
         let ev = self.evaluator();
+        // What the changes affect depends on the claims of every gid they name: each is read once,
+        // and keeping the changes asks for none of them again.
+        let affected = ev.affected(&before, changes);
+        let mut known = before.known();
         let facts = Facts { db: cx.db };
-        let affected = ev.affected(&facts, changes);
         cx.db.check()?;
         if let Some(place) = place {
             let named = Watch {
@@ -1928,7 +1933,7 @@ impl Replica {
                     .collection(&change.collection)
                     .is_some_and(|c| !c.fields.iter().any(|f| f.name == change.field))
                 && self.keep_undeclared(cx, change)?;
-            let kept = facts.keep(&fact)?;
+            let kept = facts.keep_knowing(&fact, &mut known)?;
             if let Some(replaced) = &kept.replaced {
                 self.saw_replaced(cx, change, replaced);
             }
@@ -2008,8 +2013,12 @@ impl Replica {
             }
         }
         let late = self.may_lend_late(cx.db, incoming)?;
-        let (moved, _) = self.rehomed(&Facts { db: cx.db }, incoming, late);
-        set.extend(self.merge(cx, incoming, false)?);
+        let before = Remembered::new(cx.db);
+        let (moved, _) = self.rehomed(&before, incoming, late);
+        set.extend(
+            self.merge_unless(cx, incoming, false, None, before)?
+                .unwrap_or_default(),
+        );
         set.extend(self.merge(cx, &moved, true)?);
         self.settle(cx, set)?;
         Ok(false)
@@ -4210,6 +4219,8 @@ impl Replica {
         let facts = Facts { db };
         let mut session = ev.session(&facts);
         let mut latest: BTreeMap<(String, Gid, String), &Change> = BTreeMap::new();
+        // Whether any edit is remembered, asked before the first change that may meet one.
+        let mut remembered = None;
         for change in changes {
             if change.clock.node == cx.node {
                 continue;
@@ -4227,6 +4238,16 @@ impl Replica {
                 .any(|f| f.name == change.field && f.reports_conflicts)
             {
                 continue;
+            }
+            let remembered = match remembered {
+                Some(any) => any,
+                None => *remembered.insert(
+                    !db.query("SELECT 1 FROM main.fongo_bases LIMIT 1", &[])?
+                        .is_empty(),
+                ),
+            };
+            if !remembered {
+                break;
             }
             let members = match session.target(&c.name, change.gid) {
                 Ok(t) if !t.members.is_empty() => t.members,

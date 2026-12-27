@@ -550,6 +550,7 @@ fn clock_text(clock: &Hlc) -> Value {
 }
 
 /// What keeping one fact did.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Kept {
     /// Whether anything kept changed.
     pub changed: bool,
@@ -561,6 +562,18 @@ pub(crate) struct Kept {
     pub tied: bool,
     /// The value of a field's entry the fact replaced, if one went.
     pub replaced: Option<Value>,
+}
+
+/// What is known of the facts about some gids while a batch is kept, so that keeping it asks and
+/// writes nothing the answer to which is known: that a row new to the facts holds no entry of any
+/// field, and that a claim already made is no later than a change. It must hold every claim of
+/// each gid it names, and nothing else may write the facts while it is used.
+#[derive(Default)]
+pub(crate) struct Known {
+    claims: HashMap<Gid, Vec<Claim>>,
+    /// The entities first claimed in a collection since, each with the fields written since:
+    /// they hold no entry of any other, as every fact kept of a field is kept with a claim.
+    fresh: HashMap<(String, Gid), BTreeSet<String>>,
 }
 
 /// The facts, answering the evaluator.
@@ -584,19 +597,55 @@ impl Facts<'_> {
             .collect()
     }
 
-    /// Keeps a fact as [`fongo_sync_core::source::Store::keep`] does.
-    pub(crate) fn keep(&self, fact: &Fact) -> Result<Kept> {
-        let collection = Value::Text(fact.collection.clone());
+    /// Claims the fact's entity for its collection at the fact's clock, unless an earlier or
+    /// equal claim stands. Returns whether anything changed.
+    fn claim(&self, fact: &Fact, known: &mut Known) -> Result<bool> {
+        let claims = known.claims.get_mut(&fact.gid);
+        let standing = claims
+            .as_ref()
+            .and_then(|claims| claims.iter().position(|c| c.collection == fact.collection));
+        if let (Some(claims), Some(i)) = (&claims, standing)
+            && claims[i].first <= fact.clock
+        {
+            return Ok(false);
+        }
         let claimed = self.db.exec(
             "INSERT INTO main.fongo_claims (gid, collection, first) VALUES (?1, ?2, ?3)
              ON CONFLICT (gid, collection) DO UPDATE SET first = excluded.first
               WHERE excluded.first < fongo_claims.first",
             &[
                 Value::Ref(fact.gid),
-                collection.clone(),
+                Value::Text(fact.collection.clone()),
                 clock_text(&fact.clock),
             ],
         )? > 0;
+        match (claims, standing) {
+            (Some(claims), Some(i)) => claims[i].first = fact.clock,
+            (Some(claims), None) => {
+                claims.push(Claim {
+                    collection: fact.collection.clone(),
+                    first: fact.clock,
+                });
+                known
+                    .fresh
+                    .insert((fact.collection.clone(), fact.gid), BTreeSet::new());
+            }
+            (None, _) => {}
+        }
+        Ok(claimed)
+    }
+
+    /// Keeps a fact, asking the tables everything.
+    #[cfg(test)]
+    fn keep(&self, fact: &Fact) -> Result<Kept> {
+        self.keep_knowing(fact, &mut Known::default())
+    }
+
+    /// Keeps a fact as [`fongo_sync_core::source::Store::keep`] does, asking and writing only
+    /// what `known` leaves open.
+    pub(crate) fn keep_knowing(&self, fact: &Fact, known: &mut Known) -> Result<Kept> {
+        let collection = Value::Text(fact.collection.clone());
+        let claimed = self.claim(fact, known)?;
         let mut kept = Kept {
             changed: claimed,
             new: claimed,
@@ -613,8 +662,17 @@ impl Facts<'_> {
                 kept.new |= added;
             }
             Body::Field { field, value, slot } => {
-                let mut entries = self.entries_of(&fact.collection, fact.gid, field)?;
-                kept.new |= entries.is_empty();
+                let first = known
+                    .fresh
+                    .get_mut(&(fact.collection.clone(), fact.gid))
+                    .is_some_and(|written| written.insert(field.clone()));
+                let mut entries = if first {
+                    Vec::new()
+                } else {
+                    self.entries_of(&fact.collection, fact.gid, field)?
+                };
+                let held = !entries.is_empty();
+                kept.new |= !held;
                 kept.tied = entries
                     .iter()
                     .any(|(v, k)| *k == fact.clock && v.total_cmp(value) != Ordering::Equal);
@@ -627,10 +685,12 @@ impl Facts<'_> {
                         Value::Ref(fact.gid),
                         Value::Text(field.clone()),
                     ];
-                    self.db.exec(
-                        "DELETE FROM main.fongo_shadow WHERE collection = ?1 AND gid = ?2 AND field = ?3",
-                        &at,
-                    )?;
+                    if held {
+                        self.db.exec(
+                            "DELETE FROM main.fongo_shadow WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                            &at,
+                        )?;
+                    }
                     for (value, clock) in entries {
                         let (value, kind) = stored(&value);
                         self.db.exec(
@@ -987,6 +1047,26 @@ impl<'a> Remembered<'a> {
         }
     }
 
+    /// Every claim of `gid`, as [`Facts::claims_of`] reads them.
+    pub(crate) fn claims_of(&self, gid: Gid) -> Result<Vec<Claim>> {
+        self.unchanged();
+        if let Some(claims) = self.claims.borrow().get(&gid) {
+            return Ok(claims.clone());
+        }
+        let claims = self.facts.claims_of(gid)?;
+        self.claims.borrow_mut().insert(gid, claims.clone());
+        Ok(claims)
+    }
+
+    /// Forgets what was read but the claims, for keeping a batch: what is known of every gid
+    /// whose claims were asked about.
+    pub(crate) fn known(self) -> Known {
+        Known {
+            claims: self.claims.take(),
+            fresh: HashMap::new(),
+        }
+    }
+
     fn unchanged(&self) {
         debug_assert_eq!(
             self.facts.db.facts_written(),
@@ -1019,7 +1099,15 @@ impl Source for Remembered<'_> {
         let mut memory = self.entries.borrow_mut();
         memory
             .entry((collection.to_string(), gid))
-            .or_insert_with(|| self.facts.entries(collection, gid))
+            .or_insert_with(|| {
+                // Every entry is kept with a claim, so a gid with none in the collection holds none
+                // there. The evaluator asks for the claims of any gid whose entries it asks for.
+                if self.claims(gid).iter().any(|c| c.collection == collection) {
+                    self.facts.entries(collection, gid)
+                } else {
+                    Vec::new()
+                }
+            })
             .clone()
     }
 
@@ -1477,6 +1565,58 @@ mod tests {
             prop_assert_eq!(started.load(AtomicOrdering::Relaxed) - before, 2, "only gids() is read again");
             drop(remembered);
             db.check().unwrap();
+        }
+
+        /// Batches kept with what is known of the gids they name leave the tables as they are when
+        /// every fact asks the tables everything, and say the same of each fact, whether a gid is
+        /// new, claimed in another collection or claimed later than a fact of the batch, and
+        /// whether its claims were read before the batch or not (`unread`).
+        #[test]
+        fn facts_kept_with_what_is_known_of_them_are_kept_as_when_nothing_is(
+            batches in proptest::collection::vec(
+                (proptest::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 0..24), any::<u8>()),
+                1..6,
+            ),
+        ) {
+            let schema = schema();
+            let (knowing, asking) = (open(), open());
+            let tables = |db: &Db| -> Vec<Vec<Vec<Value>>> {
+                [
+                    "SELECT collection, gid, first FROM main.fongo_claims ORDER BY 1, 2",
+                    "SELECT collection, gid, field, clock, is_ref, quote(value)
+                       FROM main.fongo_shadow ORDER BY 1, 2, 3, 4, 5, 6",
+                    "SELECT collection, a, b FROM main.fongo_alias ORDER BY 1, 2, 3",
+                ]
+                .iter()
+                .map(|sql| db.query(sql, &[]).unwrap())
+                .collect()
+            };
+            for (raw, unread) in batches {
+                let facts: Vec<Fact> = raw
+                    .into_iter()
+                    .filter_map(|c| admit(&schema, &change(c)))
+                    .collect();
+                let before = Remembered::new(&knowing);
+                for fact in &facts {
+                    if unread >> (fact.gid.0[0] - 10) & 1 == 0 {
+                        before.claims(fact.gid);
+                    }
+                }
+                let mut known = before.known();
+                for fact in &facts {
+                    // As text, for a NaN replaced is not equal to itself.
+                    let kept = Facts { db: &knowing }.keep_knowing(fact, &mut known).unwrap();
+                    let expected = Facts { db: &asking }.keep(fact).unwrap();
+                    prop_assert_eq!(
+                        format!("{kept:?}"),
+                        format!("{expected:?}"),
+                        "{:?}",
+                        fact
+                    );
+                }
+                prop_assert_eq!(tables(&knowing), tables(&asking));
+            }
+            knowing.check().unwrap();
         }
 
         /// The adapter's `holders` names every gid the in-memory store names for the field the

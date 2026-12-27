@@ -1198,6 +1198,13 @@ fn writable_column<'a>(info: &'a [ColumnInfo], name: &str) -> Option<&'a ColumnI
     info.iter().find(|col| !col.generated && col.name == name)
 }
 
+/// Whether any field of any row is pinned.
+pub(crate) fn any_pinned(db: &Db) -> Result<bool> {
+    Ok(!db
+        .query("SELECT 1 FROM main.fongo_pins LIMIT 1", &[])?
+        .is_empty())
+}
+
 fn hidden(db: &Db, table: &str) -> Result<bool> {
     let found = db.query(
         "SELECT 1 FROM temp.sqlite_master

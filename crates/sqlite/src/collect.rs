@@ -694,11 +694,7 @@ impl Replica {
                 let new = match item.new {
                     Some(gid) => Some(NewEntity {
                         gid,
-                        known: facts
-                            .facts
-                            .claims_of(gid)?
-                            .iter()
-                            .any(|k| k.collection == name),
+                        known: facts.claims_of(gid)?.iter().any(|k| k.collection == name),
                     }),
                     None => None,
                 };
@@ -799,7 +795,6 @@ impl Replica {
             earlier,
         );
         let (moved, read) = self.rehomed(&facts, &changes, false);
-        drop(facts);
         if through.is_some() && !moved.is_empty() {
             decided.extend(read);
         }
@@ -811,6 +806,14 @@ impl Replica {
         }
         self.wait_behind(cx, &items, &index);
 
+        // Whether any row is pinned, asked before the first row whose pins would go.
+        let mut pinned = None;
+        let mut any_pinned = || -> Result<bool> {
+            match pinned {
+                Some(any) => Ok(any),
+                None => Ok(*pinned.insert(tables::any_pinned(db)?)),
+            }
+        };
         for i in done {
             let item = &items[i];
             let c = self.collection(item.idx);
@@ -820,14 +823,16 @@ impl Replica {
                     if let (Some(_), Some(m)) = (item.keeps, item.mapped.as_ref()) {
                         for f in &c.fields {
                             let held = m.image.get(&f.name).unwrap_or(&Value::Null);
-                            if !same(held, row.get(&f.name).unwrap_or(&Value::Null)) {
+                            if !same(held, row.get(&f.name).unwrap_or(&Value::Null))
+                                && any_pinned()?
+                            {
                                 db.exec(
                                     "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
                                     &[at[0].clone(), at[1].clone(), Value::Text(f.name.clone())],
                                 )?;
                             }
                         }
-                    } else {
+                    } else if any_pinned()? {
                         db.exec(
                             "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                             &at,
@@ -858,10 +863,12 @@ impl Replica {
                         "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
                         &at,
                     )?;
-                    db.exec(
-                        "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-                        &at,
-                    )?;
+                    if any_pinned()? {
+                        db.exec(
+                            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+                            &at,
+                        )?;
+                    }
                 }
             }
             if item.recorded.is_some() {
@@ -908,7 +915,7 @@ impl Replica {
             .iter()
             .filter(|i| !i.waits && !i.found && i.recorded.is_none())
             .count();
-        let mut set = match self.merge_unless(cx, &changes, true, through)? {
+        let mut set = match self.merge_unless(cx, &changes, true, through, facts)? {
             Ok(set) => set,
             Err(past) => return Ok(Edits::Beyond(past)),
         };

@@ -71,6 +71,8 @@ struct Rows {
     slots: Vec<Slot>,
     existing: HashMap<(usize, String), usize>,
     fresh: HashMap<(usize, Gid), usize>,
+    /// Whether any row is pinned: nothing pins one while rows are brought to their targets.
+    pinning: bool,
 }
 
 const MARK: [u8; 8] = [0xA5; 8];
@@ -246,6 +248,9 @@ impl Replica {
                 for (key, _) in mine {
                     entry.1.insert(key, *g);
                 }
+                if t.canonical == *g {
+                    continue;
+                }
                 for (key, was_doomed) in rows_of(db, c, t.canonical)? {
                     cx.looked_at(c, &key);
                     if was_doomed {
@@ -254,7 +259,8 @@ impl Replica {
                     entry.1.insert(key, t.canonical);
                 }
             }
-            let mut keeps: BTreeMap<(usize, Gid), Option<String>> = BTreeMap::new();
+            // The row each entity keeps, and whether it is recorded as the entity's already.
+            let mut keeps: BTreeMap<(usize, Gid), Option<(String, bool)>> = BTreeMap::new();
             for ((idx, canon), (row, keys)) in &wanted {
                 if row.is_none() {
                     for (key, was) in keys {
@@ -271,9 +277,9 @@ impl Replica {
                     .or_else(|| keys.iter().find(|(k, _)| kept_before(k)))
                     .or_else(|| keys.iter().find(|(_, was)| *was == canon))
                     .or_else(|| keys.iter().next())
-                    .map(|(k, _)| k.clone());
+                    .map(|(k, was)| (k.clone(), was == canon && kept_before(k)));
                 for (key, was) in keys {
-                    if Some(key) != keep.as_ref() {
+                    if Some(key) != keep.as_ref().map(|(k, _)| k) {
                         doomed.insert((*idx, key.clone()), (*was, *canon));
                     }
                 }
@@ -311,15 +317,17 @@ impl Replica {
         let mut row_for: BTreeMap<(usize, Gid), usize> = BTreeMap::new();
         for ((idx, canon), keep) in &keeps {
             let i = match keep {
-                Some(key) => {
-                    db.exec(
-                        "UPDATE main.fongo_ids SET gid = ?3, doomed = 0 WHERE collection = ?1 AND key = ?2",
-                        &[
-                            Value::Text(self.collection(*idx).name.clone()),
-                            Value::Text(key.clone()),
-                            Value::Ref(*canon),
-                        ],
-                    )?;
+                Some((key, recorded)) => {
+                    if !recorded {
+                        db.exec(
+                            "UPDATE main.fongo_ids SET gid = ?3, doomed = 0 WHERE collection = ?1 AND key = ?2",
+                            &[
+                                Value::Text(self.collection(*idx).name.clone()),
+                                Value::Text(key.clone()),
+                                Value::Ref(*canon),
+                            ],
+                        )?;
+                    }
                     let i = rows.existing(*idx, key);
                     rows.slots[i].owner = Some(*canon);
                     i
@@ -338,9 +346,7 @@ impl Replica {
         }
 
         let mut columns = tables::columns(db, &self.registry)?;
-        let pinning = !db
-            .query("SELECT 1 FROM main.fongo_pins LIMIT 1", &[])?
-            .is_empty();
+        rows.pinning = tables::any_pinned(db)?;
         let mut planned = Vec::new();
         // The target of each planned slot; a row to be removed has none.
         let mut targets: HashMap<usize, Row> = HashMap::new();
@@ -362,7 +368,9 @@ impl Replica {
                 };
                 target.insert(f.clone(), value);
             }
-            if pinning && let Some(key) = rows.slots[i].key.clone() {
+            if rows.pinning
+                && let Some(key) = rows.slots[i].key.clone()
+            {
                 for r in db.query(
                     "SELECT field, against, is_ref FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                     &[Value::Text(c.name.clone()), Value::Text(key.clone())],
@@ -824,10 +832,12 @@ impl Replica {
                 Value::Blob(image::encode(&values)),
             ],
         )?;
-        db.exec(
-            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-            &[Value::Text(c.name.clone()), Value::Text(key.clone())],
-        )?;
+        if rows.pinning {
+            db.exec(
+                "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+                &[Value::Text(c.name.clone()), Value::Text(key.clone())],
+            )?;
+        }
         let s = &mut rows.slots[i];
         s.key = Some(key.clone());
         s.image = Some(values);
@@ -1037,10 +1047,12 @@ impl Replica {
             "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
             &at,
         )?;
-        db.exec(
-            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-            &at,
-        )?;
+        if rows.pinning {
+            db.exec(
+                "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+                &at,
+            )?;
+        }
         let s = &mut rows.slots[i];
         s.key = None;
         let report = s.report;
