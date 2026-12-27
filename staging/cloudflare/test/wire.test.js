@@ -165,6 +165,28 @@ test("keys and signatures that the devices' strict check refuses are refused", a
   assert.ok(points > 60 && points < 140, `${points}`);
 });
 
+test("a signature is not left to the platform to refuse where R is of small order", async (t) => {
+  const { subtle } = globalThis.crypto;
+  const plain = subtle.verify;
+  t.after(() => (subtle.verify = plain));
+  subtle.verify = async () => true;
+  const { publicKey } = await Device.of(new Uint8Array(32).fill(3));
+  const smallOrder = wire.concat([fromHex(`01${"00".repeat(31)}`), new Uint8Array(32)]);
+  assert.equal(await auth.verify(publicKey, new Uint8Array(64).fill(2), text.encode("anything")), true);
+  assert.equal(await auth.verify(publicKey, smallOrder, text.encode("anything")), false);
+});
+
+test("a refusal has the status of its code, and library_deleted its fallback", async () => {
+  for (const [code, status, fallback] of [
+    ["library_deleted", 410, "library_not_found"],
+    ["too_large", 413, undefined],
+    ["rate_limited", 429, undefined],
+  ]) {
+    const answer = wire.answerTo(new wire.Refusal(code));
+    assert.deepEqual([answer.status, (await answer.json()).fallback], [status, fallback]);
+  }
+});
+
 test("a token opens one library, for a while", async () => {
   // The same vector is in `harness/src/main.rs`, so the two ends cannot drift apart unnoticed.
   const at = 1_700_000_000;
