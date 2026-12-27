@@ -676,6 +676,7 @@ fn empty_but_more(_: BatchPage) -> Vec<u8> {
     BatchPage {
         batches: Vec::new(),
         more: true,
+        matched: false,
     }
     .encode()
 }
@@ -810,6 +811,7 @@ impl Transport for EndlessJunk<'_> {
                     envelope: vec![0; 64],
                 }],
                 more: true,
+                matched: false,
             };
             return Ok(Response {
                 status: 200,

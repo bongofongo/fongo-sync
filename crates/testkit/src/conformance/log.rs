@@ -1,13 +1,16 @@
 //! The checks of `docs/self-hosting.md`, "The log": which envelopes a server takes, the numbers it
 //! gives them, and that every device reads them back as they were.
 
-use fongo_sync_client::protocol::api::{Appended, BatchPage, ErrorCode, StoredBatch, batches_path};
-use fongo_sync_client::protocol::{Envelope, SigningKey, random_nonce, seal};
+use fongo_sync_client::protocol::api::{
+    Appended, BatchPage, ErrorCode, ReadBatches, StoredBatch, batches_path,
+};
+use fongo_sync_client::protocol::{ContentHash, Envelope, SigningKey, random_nonce, seal};
 use fongo_sync_client::{Credentials, Transport};
 
 use super::Report;
 use super::probe::{
-    Checked, Library, Suite, ensure, envelope, envelope_of, failed, new_credentials, post, skipped,
+    Checked, Library, Suite, ensure, envelope, envelope_of, failed, get, new_credentials, post,
+    skipped,
 };
 
 const NUMBERING: &str = "Numbering";
@@ -127,6 +130,27 @@ pub(super) async fn run<T: Transport>(suite: &Suite<'_, T>, report: &mut Report)
             READING,
             "a page holds no more bytes than max_page_bytes, unless it is a single envelope",
             most_bytes(suite, lib),
+        )
+        .await;
+    report
+        .run(
+            READING,
+            "a read that has the envelope at its number is matched and gets what follows it",
+            matched(suite, lib),
+        )
+        .await;
+    report
+        .run(
+            READING,
+            "a read that has another envelope gets the page from one number before, byte for byte",
+            unmatched(suite, lib),
+        )
+        .await;
+    report
+        .run(
+            READING,
+            "a read whose have is in any but the documented form is malformed_request",
+            malformed_have(suite, lib),
         )
         .await;
     report
@@ -489,6 +513,115 @@ async fn most_bytes<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checke
             format!("max_page_bytes is {max}, and a page held {count} envelopes of {bytes} bytes")
         })?;
         after += count as u64;
+    }
+    Ok(())
+}
+
+/// Skips a check of conditional reads where the server does not offer them.
+fn offers_read_have<T>(suite: &Suite<'_, T>) -> Checked {
+    if suite.caps.read_have {
+        Ok(())
+    } else {
+        skipped("the capabilities do not offer read_have")
+    }
+}
+
+/// SHA-256 of `envelope`: the hash the protocol crate gives for a file's bytes.
+fn hash(envelope: &[u8]) -> [u8; 32] {
+    ContentHash::of(envelope).0
+}
+
+async fn matched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
+    offers_read_have(suite)?;
+    let log = suite.log(&lib.first).await?;
+    let head = log.len() as u64;
+    for (by, after) in [
+        (&lib.first, 1),
+        (&lib.second, head / 2),
+        (&lib.first, head - 1),
+        (&lib.second, head),
+    ] {
+        let have = Some(hash(&log[after as usize - 1].envelope));
+        for limit in [1, 2, u32::MAX] {
+            let limit = Some(limit);
+            let (page, _) = suite.read(by, ReadBatches { after, limit, have }).await?;
+            ensure(page.matched, || {
+                format!("a read that has envelope {after} of {head} is not matched")
+            })?;
+            judge(&page, after, limit, head)?;
+            ensure(log[after as usize..].starts_with(&page.batches), || {
+                format!("a matched page after {after} holds other envelopes than the log")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn unmatched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
+    offers_read_have(suite)?;
+    let log = suite.log(&lib.first).await?;
+    let head = log.len() as u64;
+    let last = &log[head as usize - 1].envelope;
+    let mut cut = last.clone();
+    cut.pop();
+    for (what, after, have) in [
+        ("the hash of no envelope", 1, [0; 32]),
+        ("the hash of the envelope before", 2, hash(&log[0].envelope)),
+        ("the hash of the envelope after", 1, hash(&log[1].envelope)),
+        ("the hash of an envelope cut short", head, hash(&cut)),
+        ("the last envelope's hash", head + 1, hash(last)),
+        ("the last envelope's hash", head + 1000, hash(last)),
+        ("the last envelope's hash", i64::MAX as u64, hash(last)),
+    ] {
+        // Asked twice, so that a server that keeps the hash it was sent is found out.
+        for limit in [1, 1, u32::MAX] {
+            let limit = Some(limit);
+            let conditional = ReadBatches {
+                after,
+                limit,
+                have: Some(have),
+            };
+            let plain = ReadBatches {
+                after: after - 1,
+                limit,
+                have: None,
+            };
+            let (page, found) = suite.read(&lib.first, conditional).await?;
+            ensure(!page.matched, || {
+                format!("a read after {after} of {head} that has {what} is matched")
+            })?;
+            let (_, due) = suite.read(&lib.first, plain).await?;
+            ensure(found == due, || {
+                format!(
+                    "a read after {after} of {head} that has {what} got {} bytes, and not the {} \
+                     of the page after {}",
+                    found.len(),
+                    due.len(),
+                    after - 1
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn malformed_have<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
+    offers_read_have(suite)?;
+    let path = batches_path(lib.id);
+    let hash = "0a".repeat(32);
+    for query in [
+        format!("after=0&limit=1&have={hash}"),
+        format!("after=1&have={hash}"),
+        format!("after=1&have={hash}&limit=1"),
+        format!("after=1&limit=1&have={}", hash.to_uppercase()),
+        format!("after=1&limit=1&have={}", &hash[2..]),
+        format!("after=1&limit=1&have={hash}&have={hash}"),
+        "after=1&limit=1&have=".to_owned(),
+    ] {
+        suite
+            .ask("a read", lib.first.device(), get(format!("{path}?{query}")))
+            .await?
+            .refused(&[ErrorCode::MalformedRequest])?;
     }
     Ok(())
 }

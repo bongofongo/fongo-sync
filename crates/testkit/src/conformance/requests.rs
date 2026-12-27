@@ -414,6 +414,7 @@ async fn unknown_device<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Ch
     let read = get(ReadBatches {
         after: 0,
         limit: None,
+        have: None,
     }
     .target(lib.id));
     for request in [
@@ -441,7 +442,14 @@ async fn altered<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
     let before = suite.log(&lib.first).await?;
     let first = lib.first.device();
     let signed = |request| suite.sign(first, request);
-    let page = |after| get(ReadBatches { after, limit: None }.target(lib.id));
+    let page = |after| {
+        get(ReadBatches {
+            after,
+            limit: None,
+            have: None,
+        }
+        .target(lib.id))
+    };
     let append = || post(batches_path(lib.id), envelope(&lib.first));
 
     let other_key = |key: &SigningKey, request| {
@@ -602,6 +610,7 @@ async fn replayed<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked 
     let read = get(ReadBatches {
         after: 0,
         limit: None,
+        have: None,
     }
     .target(lib.id));
     let append = post(batches_path(lib.id), envelope(&lib.first));

@@ -79,6 +79,7 @@ fn the_wire_formats_do_not_drift() {
         ReadBatches {
             after: 7,
             limit: Some(100),
+            have: None,
         }
         .target(keys().id),
     ];
@@ -133,6 +134,7 @@ fn the_existing_json_messages_do_not_drift() {
         blob_wait_days: None,
         blob_incomplete_days: None,
         device_removal: false,
+        read_have: false,
     };
     let caps_least = Capabilities {
         notifications: false,
@@ -167,11 +169,13 @@ fn the_existing_json_messages_do_not_drift() {
         serde_json::to_string(&ReadBatches {
             after: 7,
             limit: Some(100),
+            have: None,
         })
         .unwrap(),
         serde_json::to_string(&ReadBatches {
             after: 7,
             limit: None,
+            have: None,
         })
         .unwrap(),
         serde_json::to_string(&ErrorBody::new(ErrorCode::NotFound)).unwrap(),
@@ -264,6 +268,7 @@ fn a_batch_page_is_laid_out_as_documented() {
             },
         ],
         more: true,
+        matched: false,
     };
     let expected = [
         "01",

@@ -2052,6 +2052,7 @@ async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
     let query = ReadBatches {
         after,
         limit: Some(limit),
+        have: None,
     };
     let body = rpc
         .call(
@@ -2918,6 +2919,7 @@ mod tests {
                 })
                 .collect(),
             more,
+            matched: false,
         };
         assert!(check_page(&page(&[4, 5, 6], true), 3, 3).is_ok());
         assert!(check_page(&page(&[], false), 3, 3).is_ok());
