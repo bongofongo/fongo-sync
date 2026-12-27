@@ -493,9 +493,11 @@ async fn most_envelopes<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Ch
             "max_page_batches is {max}, and a log longer than that is more than this suite appends"
         ));
     }
-    let mut head = suite.log(&lib.first).await?.len() as u64;
-    while head <= u64::from(max) {
-        head = suite.append(&lib.first, &envelope(&lib.first)).await?;
+    // One more than a page and the envelope before it, so that the pages after an envelope that
+    // matched, which `matched` reads, are held to it too.
+    let head = suite.log(&lib.first).await?.len() as u64;
+    for _ in head..u64::from(max) + 2 {
+        suite.append(&lib.first, &envelope(&lib.first)).await?;
     }
     for limit in [None, Some(max.saturating_add(1)), Some(u32::MAX)] {
         let count = suite.page(&lib.first, 0, limit).await?.batches.len();
@@ -562,6 +564,49 @@ pub(super) fn hash(envelope: &[u8]) -> [u8; 32] {
     ContentHash::of(envelope).0
 }
 
+/// Fails where `page` holds more than the capabilities say that a page does.
+fn within_caps<T>(suite: &Suite<'_, T>, page: &BatchPage) -> Checked {
+    let count = page.batches.len();
+    if let Some(max) = suite.caps.max_page_batches {
+        ensure(count as u64 <= u64::from(max), || {
+            format!("max_page_batches is {max}, and a matched page held {count}")
+        })?;
+    }
+    if let Some(max) = suite.caps.max_page_bytes {
+        let bytes: usize = page.batches.iter().map(|b| b.envelope.len()).sum();
+        ensure(count <= 1 || bytes as u64 <= max, || {
+            format!(
+                "max_page_bytes is {max}, and a matched page held {count} envelopes of {bytes} \
+                 bytes"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The page after `after` that a read with the envelope there in `log` gets, judged.
+async fn matched_page<T: Transport>(
+    suite: &Suite<'_, T>,
+    by: &Credentials,
+    log: &[StoredBatch],
+    after: u64,
+    limit: u32,
+) -> Checked<BatchPage> {
+    let head = log.len() as u64;
+    let have = Some(hash(&log[after as usize - 1].envelope));
+    let limit = Some(limit);
+    let (page, _) = suite.read(by, ReadBatches { after, limit, have }).await?;
+    ensure(page.matched, || {
+        format!("a read that has envelope {after} of {head} is not matched")
+    })?;
+    judge(&page, after, limit, head)?;
+    within_caps(suite, &page)?;
+    ensure(log[after as usize..].starts_with(&page.batches), || {
+        format!("a matched page after {after} holds other envelopes than the log")
+    })?;
+    Ok(page)
+}
+
 async fn matched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
     offers_read_have(suite)?;
     let log = log_with(suite, &lib.first, 2).await?;
@@ -572,18 +617,15 @@ async fn matched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
         (&lib.first, head - 1),
         (&lib.second, head),
     ] {
-        let have = Some(hash(&log[after as usize - 1].envelope));
         for limit in [1, 2, u32::MAX] {
-            let limit = Some(limit);
-            let (page, _) = suite.read(by, ReadBatches { after, limit, have }).await?;
-            ensure(page.matched, || {
-                format!("a read that has envelope {after} of {head} is not matched")
-            })?;
-            judge(&page, after, limit, head)?;
-            ensure(log[after as usize..].starts_with(&page.batches), || {
-                format!("a matched page after {after} holds other envelopes than the log")
-            })?;
+            matched_page(suite, by, &log, after, limit).await?;
         }
+    }
+    // The whole log, so that the envelopes appended to fill pages are read in matched ones.
+    let mut after = 1;
+    while after < head {
+        let page = matched_page(suite, &lib.first, &log, after, u32::MAX).await?;
+        after += page.batches.len() as u64;
     }
     Ok(())
 }

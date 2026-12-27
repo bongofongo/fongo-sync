@@ -523,6 +523,39 @@ fn cut(page: &mut BatchPage, max: usize) {
     page.more |= fit < held;
 }
 
+/// Adds to `page` the envelopes that follow it in the log, at most `most`.
+fn follow_on(server: &TestServer, request: &Request, page: &mut BatchPage, most: usize) {
+    let log = log_of(server, request);
+    let Some(mut seq) = page.batches.last().map(|b| b.seq) else {
+        return;
+    };
+    for envelope in log.iter().skip(seq as usize).take(most) {
+        seq += 1;
+        let envelope = envelope.clone();
+        page.batches.push(StoredBatch { seq, envelope });
+    }
+    page.more = (seq as usize) < log.len();
+}
+
+/// A server that states pages of at most 2000 bytes and cuts to that the pages `at` holds for.
+fn bounded_in_bytes(check: &'static str, fault: &'static str, at: fn(&BatchPage) -> bool) -> Case {
+    let state = states(|caps| caps.max_page_bytes = Some(2000));
+    let bound = pages(move |_, _, page| {
+        if at(page) {
+            cut(page, 2000);
+        }
+    });
+    let case = case(
+        check,
+        fault,
+        Box::new(move |server, request, response| {
+            bound(server, request, state(server, request, response))
+        }),
+    );
+    case.server.page_batches(100);
+    case
+}
+
 /// The read a request makes, where it names the envelope the reader holds.
 fn conditional(request: &Request) -> Option<ReadBatches> {
     let (_, query) = request.target.split_once('?')?;
@@ -759,6 +792,32 @@ fn broken_log_checks() -> Vec<Case> {
             MATCHED,
             "never says that more follow a page that matched",
             pages(|_, _, page| page.more &= !page.matched),
+        ),
+        case(
+            MATCHED,
+            "sends more than the limit after an envelope that matched",
+            pages(|server, request, page| {
+                let limit = conditional(request).and_then(|read| read.limit);
+                if page.matched && page.batches.len() as u32 == limit.unwrap_or(0) {
+                    follow_on(server, request, page, 1);
+                }
+            }),
+        ),
+        case(
+            MATCHED,
+            "keeps to max_page_batches only where no envelope matched",
+            pages(|server, request, page| {
+                let limit = conditional(request).and_then(|read| read.limit);
+                if page.matched {
+                    let room = limit.unwrap_or(0) as usize - page.batches.len();
+                    follow_on(server, request, page, room);
+                }
+            }),
+        ),
+        bounded_in_bytes(
+            MATCHED,
+            "keeps to max_page_bytes only where no envelope matched",
+            |page| !page.matched,
         ),
         case(
             UNMATCHED,
@@ -1345,21 +1404,20 @@ async fn a_server_that_keeps_to_its_largest_blob_passes() {
 
 #[tokio::test]
 async fn a_server_that_bounds_its_pages_in_bytes_passes() {
-    let server = TestServer::new();
-    server.page_batches(100);
-    let state = states(|caps| caps.max_page_bytes = Some(2000));
-    let bound = pages(|_, _, page| cut(page, 2000));
+    let Case {
+        server, rewrite, ..
+    } = bounded_in_bytes("", "", |_| true);
     let bounded = Broken {
         server,
-        fault: Box::new(move |server, request, response| {
-            bound(server, request, state(server, request, response))
-        }),
+        fault: rewrite,
     };
     let report = run(&bounded, &bounded.server, false).await;
     assert!(report.passed(), "{report}");
     let name = "a page holds no more bytes than max_page_bytes, unless it is a single envelope";
-    let found = report.checks.iter().find(|c| c.name == name).unwrap();
-    assert_eq!(found.outcome, Outcome::Passed);
+    for name in [name, MATCHED] {
+        let found = report.checks.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(found.outcome, Outcome::Passed);
+    }
 }
 
 /// A server that sends `date` with its capabilities.
