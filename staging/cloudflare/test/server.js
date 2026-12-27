@@ -790,6 +790,22 @@ export function testServer(store) {
     assert.equal(member.storage.alarmAt, null);
   });
 
+  test("a create of its id sets a lost alarm again too, and one that is not lost stays", async (t) => {
+    const time = clock(t);
+    const member = await Member.create(await serverWith({ LIBRARY_TTL_DAYS: "1" }));
+    const due = member.storage.alarmAt;
+    time.set(START + 86_400 + 5);
+    const stranger = new Member(member.server, member.library, await Device.generate(), member.recovery);
+    for (const send of [() => stranger.sendCreate(), () => member.get("status")]) {
+      member.storage.alarmAt = due;
+      assert.equal((await send()).status >= 400, true);
+      assert.equal(member.storage.alarmAt, due);
+      member.storage.alarmAt = null;
+      assert.equal((await send()).status >= 400, true);
+      assert.equal(member.storage.alarmAt, Date.now());
+    }
+  });
+
   test("a library made before a table was added to the schema ends as any other", async (t) => {
     const time = clock(t);
     const member = await Member.create(await serverWith({ LIBRARY_TTL_DAYS: "1" }));

@@ -137,12 +137,12 @@ export class Library extends DurableObject {
   }
 
   /**
-   * Refuses everything once the library's time is up, whether or not its alarm has run. An alarm
-   * can be lost, for example while a spending limit holds it, so one is set again if it was.
+   * Whether the library's time is up, whether or not its alarm has run. An alarm can be lost, for
+   * example while a spending limit holds it, so one is set again if it was.
    */
-  async #refuseIfOver() {
+  async #isOver() {
     const state = this.#state();
-    if (!state || !isOver(state)) return;
+    if (!state || !isOver(state)) return false;
     try {
       if (!state.isCleared && (await this.ctx.storage.getAlarm()) === null) {
         await this.ctx.storage.setAlarm(Date.now());
@@ -150,7 +150,7 @@ export class Library extends DurableObject {
     } catch (error) {
       console.error("setting a lost alarm again failed:", error?.message);
     }
-    refuse("library_deleted");
+    return true;
   }
 
   #device(id) {
@@ -214,7 +214,7 @@ export class Library extends DurableObject {
     const route = parseTarget(target) ?? refuse("not_found");
     if (route.name === "libraries") return this.#create(request, target);
 
-    await this.#refuseIfOver();
+    if (await this.#isOver()) refuse("library_deleted");
     const longest = longestBody(route, request.method);
     const id = namedDevice(request.headers);
     this.#living();
@@ -329,6 +329,8 @@ export class Library extends DurableObject {
   // Creating and ending the library.
 
   async #create(request, target) {
+    // It is refused below like any create of an id that is taken.
+    await this.#isOver();
     const claim = new Claim(ISOLATE.create);
     try {
       const longest = longestBody({ name: "libraries" }, request.method);
