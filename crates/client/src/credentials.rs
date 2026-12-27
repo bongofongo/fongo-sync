@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fongo_sync_protocol::api::{DeviceRecord, SignedWrapKey};
 use fongo_sync_protocol::{
-    DeviceId, LibraryId, LibraryKeys, MemberCheck, SigningKey, WrapKey, WrapSecret,
+    DeviceId, LibraryId, LibraryKeys, MemberCheck, SigningKey, VerifyingKey, WrapKey, WrapSecret,
     generate_signing_key,
 };
 use thiserror::Error;
@@ -31,6 +33,10 @@ const LEN: usize = LEN_WITHOUT_WRAP + 32;
 /// any other, but registered no wrap key and no membership proof, and has no way to register them
 /// later under its key.
 ///
+/// Credentials kept from one sync to the next, and their clones, also remember in memory the public
+/// keys of the library's devices, so that a sync asks the server for the device list only for a
+/// device it does not know. [`Credentials::to_bytes`] leaves them out.
+///
 /// `Debug` shows only the public parts.
 #[derive(Clone)]
 pub struct Credentials {
@@ -38,6 +44,7 @@ pub struct Credentials {
     device: SigningKey,
     epoch: u32,
     wrap: Option<WrapSecret>,
+    listed: Arc<Mutex<HashMap<DeviceId, VerifyingKey>>>,
 }
 
 /// Why stored credentials could not be read.
@@ -64,6 +71,7 @@ impl Credentials {
             device,
             epoch,
             wrap: None,
+            listed: Arc::default(),
         }
     }
 
@@ -146,6 +154,20 @@ impl Credentials {
         self.wrap.as_ref().map(WrapSecret::wrap_key)
     }
 
+    /// The key of `device`, if the device list last fetched with these credentials holds it.
+    pub(crate) fn listed(&self, device: DeviceId) -> Option<VerifyingKey> {
+        self.last_list().get(&device).copied()
+    }
+
+    /// Keeps the keys of a device list the server answered, in place of the last one's.
+    pub(crate) fn keep_listed(&self, keys: impl Iterator<Item = VerifyingKey>) {
+        *self.last_list() = keys.map(|key| (DeviceId::of(&key), key)).collect();
+    }
+
+    fn last_list(&self) -> MutexGuard<'_, HashMap<DeviceId, VerifyingKey>> {
+        self.listed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Checks another device's record of this library against the secret these credentials hold:
     /// whether its membership proof shows that whoever registered it held the secret. See
     /// [`DeviceRecord::check_member_proof`].
@@ -214,6 +236,7 @@ impl Credentials {
             device: SigningKey::from_bytes(&seed),
             epoch: u32::from_be_bytes(epoch),
             wrap,
+            listed: Arc::default(),
         })
     }
 }

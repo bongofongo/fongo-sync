@@ -10,7 +10,8 @@ use fongo_sync_client::protocol::api::{
     StoredBatch, batches_path, devices_path,
 };
 use fongo_sync_client::protocol::{
-    DeviceId, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce, seal,
+    DeviceId, Envelope, LibraryId, LibraryKeys, SigningKey, generate_signing_key, random_nonce,
+    seal,
 };
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Conflict, Held, HeldReason, Replica};
@@ -627,6 +628,126 @@ async fn a_device_missing_from_a_stale_list_is_found_on_the_one_refresh() {
     assert!(report.refused.is_empty(), "{report:#?}");
     assert_eq!(report.blocked, None);
     assert_eq!(a.settings().await, ["font=serif", "theme=dark"]);
+}
+
+/// A device's key follows from its id and a server lists it for good, so a list fetched once
+/// answers for every later envelope of the devices on it. Another device's first envelope has the
+/// list fetched again, once.
+#[tokio::test]
+async fn the_device_list_is_fetched_only_for_a_signer_the_last_one_lacks() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let id = a.credentials.library_id();
+    let lists = || server.count(Method::Get, &devices_path(id));
+    let requests = || server.with(|s| s.requests.len());
+
+    b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.sync(&server).await.unwrap();
+    let listed = lists();
+    a.sync(&server).await.unwrap();
+    assert_eq!(lists() - listed, 1);
+
+    b.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    b.sync(&server).await.unwrap();
+    let (listed, sent) = (lists(), requests());
+    assert!(a.sync(&server).await.unwrap().received > 0);
+    assert_eq!(lists() - listed, 0);
+    // The capabilities and a page of the log.
+    assert_eq!(requests() - sent, 2);
+
+    let added = Credentials::for_new_device(a.credentials.library().clone()).unwrap();
+    let offer = added.device_offer().unwrap();
+    add_device(&server, &b.credentials, &offer, now)
+        .await
+        .unwrap();
+    let mut c = Peer::new(added).await;
+    c.run("INSERT INTO settings VALUES ('size', 'large')").await;
+    c.sync(&server).await.unwrap();
+    b.run("INSERT INTO settings VALUES ('width', 'wide')").await;
+    b.sync(&server).await.unwrap();
+    let listed = lists();
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.blocked, report.refused_total), (None, 0));
+    assert_eq!(lists() - listed, 1);
+    assert_eq!(
+        a.settings().await,
+        ["font=serif", "size=large", "theme=dark", "width=wide"]
+    );
+
+    // Credentials read back from storage, as after a restart, know no list.
+    a.credentials = Credentials::from_bytes(&a.credentials.to_bytes()).unwrap();
+    b.run("INSERT INTO settings VALUES ('zoom', 'far')").await;
+    b.sync(&server).await.unwrap();
+    let listed = lists();
+    assert!(a.sync(&server).await.unwrap().received > 0);
+    assert_eq!(lists() - listed, 1);
+}
+
+/// The server alone keeps a removed device out. What its key signed, before or after, is applied
+/// where the server places it in the log, by a device that fetches the list, which marks the key
+/// removed, as by one that knows the key already, so that the two hold the same.
+#[tokio::test]
+async fn a_removed_devices_envelope_is_treated_alike_with_its_key_known_or_fetched() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let keys = a.credentials.library().clone();
+    let added = Credentials::for_new_device(keys.clone()).unwrap();
+    let offer = added.device_offer().unwrap();
+    add_device(&server, &a.credentials, &offer, now)
+        .await
+        .unwrap();
+    let mut fetching = Peer::new(added).await;
+    b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+
+    let removed = b.credentials.device().clone();
+    server.mark_removed(keys.id, removed.verifying_key());
+    b.run("INSERT INTO settings VALUES ('font', 'serif')").await;
+    let refused = b.sync(&server).await;
+    assert!(
+        matches!(
+            refused,
+            Err(Error::Server {
+                code: ErrorCode::DeviceRemoved,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.settings().await, ["theme=dark"]);
+
+    server.inject(keys.id, sealed_by(&setting("late", 5), &keys, &removed));
+    for peer in [&mut a, &mut fetching] {
+        let report = peer.sync(&server).await.unwrap();
+        assert_eq!((report.blocked, report.refused_total), (None, 0));
+        assert_eq!(peer.settings().await, ["late=late", "theme=dark"]);
+    }
+}
+
+/// A known key vouches only for what it signed: an envelope under a known device's id that
+/// another key signed is refused.
+#[tokio::test]
+async fn an_envelope_forged_under_a_known_devices_id_is_refused() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let keys = a.credentials.library().clone();
+    b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    let mut forged = Envelope::decode(&sealed_by(
+        &setting("forged", 5),
+        &keys,
+        &generate_signing_key().unwrap(),
+    ))
+    .unwrap();
+    forged.device = b.credentials.device_id();
+    server.inject(keys.id, forged.encode());
+    let report = a.sync(&server).await.unwrap();
+    let refused: Vec<Refusal> = report.refused.iter().map(|r| r.reason).collect();
+    assert_eq!(refused, [Refusal::BadSignature]);
+    assert_eq!(a.settings().await, ["theme=dark"]);
 }
 
 /// Three envelopes from the second device follow one the first device has already read.

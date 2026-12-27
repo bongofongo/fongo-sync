@@ -209,8 +209,10 @@ async fn scripted(
     [a, b]: &[Credentials; 2],
 ) -> (Vec<String>, Vec<String>) {
     let server = copy_of(server);
-    let mut a = Peer::open(&dir.join("a.db"), a.clone()).await;
-    let mut b = Peer::open(&dir.join("b.db"), b.clone()).await;
+    // Read afresh, so that no run knows the device list from the run before it.
+    let afresh = |c: &Credentials| Credentials::from_bytes(&c.to_bytes()).unwrap();
+    let mut a = Peer::open(&dir.join("a.db"), afresh(a)).await;
+    let mut b = Peer::open(&dir.join("b.db"), afresh(b)).await;
     let mut results = vec![
         sync_via(via, &mut a, &server).await,
         sync_via(via, &mut b, &server).await,
