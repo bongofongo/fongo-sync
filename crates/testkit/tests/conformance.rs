@@ -520,7 +520,7 @@ fn cut(page: &mut BatchPage, max: usize) {
 /// The read a request makes, where it names the envelope the reader holds.
 fn conditional(request: &Request) -> Option<ReadBatches> {
     let (_, query) = request.target.split_once('?')?;
-    ReadBatches::parse_query(query)
+    ReadBatches::parse_query_with_have(query)
         .ok()
         .filter(|r| r.have.is_some())
 }

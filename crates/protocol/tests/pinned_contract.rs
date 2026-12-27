@@ -697,7 +697,10 @@ fn a_conditional_read_and_its_answers_have_this_shape() {
             "01".repeat(16)
         )
     );
-    assert_eq!(ReadBatches::parse_query(&read.to_query()), Ok(read));
+    assert_eq!(
+        ReadBatches::parse_query_with_have(&read.to_query()),
+        Ok(read)
+    );
 
     let nothing_new = BatchPage {
         matched: true,

@@ -349,8 +349,8 @@ last envelope its device already has, whole. With it the server compares hashes,
 gets a page of 3 bytes. A server that offers it states `read_have` and takes
 `after=N&limit=M&have=X`, in exactly that order, with N at least 1 and X the SHA-256 of an envelope
 as 64 lowercase hex digits ([api][api], "Conditional reads"; [route.rs][route],
-`ReadBatches::parse_query`). `limit`, optional in a plain read, is required here: `after=N&have=X`
-is `malformed_request`.
+`ReadBatches::parse_query_with_have`). `limit`, optional in a plain read, is required here:
+`after=N&have=X` is `malformed_request`.
 
 - If the envelope stored at N has the hash X, answer the page after N, with 2 added to the flag byte:
   2 where it ends the log, 3 where more follow. With nothing after N that is the bytes `01 02 00`.
@@ -370,7 +370,11 @@ is `malformed_request`.
   malformed.
 
 A server that does not state `read_have` refuses the query with `malformed_request`, as one written
-before it existed does. In Rust it has to do so itself, since `parse_query` reads all three forms.
+before it existed does. It must not pass over `have` and answer the rest: the page after N lacks the
+envelope at N and does not say that it matched, which looks to a device like a log that lost it. In
+Rust `ReadBatches::parse_query` refuses the query, and only a server that states `read_have` calls
+`parse_query_with_have`, which gives it `have` to answer by. While a deployment replaces its
+instances one by one, state `read_have` only once every instance answers it.
 
 ### What a server may never do to the log
 

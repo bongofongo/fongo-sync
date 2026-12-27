@@ -143,8 +143,8 @@ fn library_id(hex: &str) -> Option<LibraryId> {
 /// A batch-read query that is not in the form [`ReadBatches::to_query`] writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error(
-    "the query is not `after=<n>`, `after=<n>&limit=<m>` with m at least 1, or that followed by \
-     `&have=<64 lowercase hex digits>` with n at least 1"
+    "the query is not `after=<n>`, `after=<n>&limit=<m>` with m at least 1, or, where the server \
+     offers it, that followed by `&have=<64 lowercase hex digits>` with n at least 1"
 )]
 pub struct MalformedQuery;
 
@@ -168,11 +168,24 @@ impl ReadBatches {
     }
 
     /// Reads exactly what [`ReadBatches::to_query`] writes: `after` first, decimal without
-    /// leading zeros or sign, each value within its type, and `limit` at least 1; `have` only after
-    /// a `limit` and with `after` at least 1. A server that does not state
-    /// [`Capabilities::read_have`](super::Capabilities::read_have) must refuse a read with `have`
-    /// itself.
+    /// leading zeros or sign, each value within its type, and `limit` at least 1. A query with
+    /// `have` is refused, as every server has to that does not state
+    /// [`Capabilities::read_have`](super::Capabilities::read_have): a server that read the rest
+    /// of such a query and answered it would leave out the envelope the device asked about, and
+    /// the device could take that for a log that lost it. One that states the capability calls
+    /// [`ReadBatches::parse_query_with_have`].
     pub fn parse_query(query: &str) -> Result<ReadBatches, MalformedQuery> {
+        match ReadBatches::parse_query_with_have(query)? {
+            ReadBatches { have: Some(_), .. } => Err(MalformedQuery),
+            read => Ok(read),
+        }
+    }
+
+    /// Reads what [`ReadBatches::parse_query`] does, and `have` after a `limit` and with `after`
+    /// at least 1. Only for a server that states
+    /// [`Capabilities::read_have`](super::Capabilities::read_have), which has to answer by
+    /// [`ReadBatches::have`] where it is there.
+    pub fn parse_query_with_have(query: &str) -> Result<ReadBatches, MalformedQuery> {
         let (after, limit) = match query.split_once('&') {
             Some((after, limit)) => (after, Some(limit)),
             None => (query, None),
@@ -397,6 +410,7 @@ mod tests {
         fn queries_round_trip(after in any::<u64>(), limit in proptest::option::of(1u32..)) {
             let read = ReadBatches { after, limit, have: None };
             prop_assert_eq!(ReadBatches::parse_query(&read.to_query()), Ok(read));
+            prop_assert_eq!(ReadBatches::parse_query_with_have(&read.to_query()), Ok(read));
         }
 
         #[test]
@@ -406,12 +420,12 @@ mod tests {
             have in any::<[u8; 32]>(),
         ) {
             let read = ReadBatches { after, limit: Some(limit), have: Some(have) };
-            prop_assert_eq!(ReadBatches::parse_query(&read.to_query()), Ok(read));
+            prop_assert_eq!(ReadBatches::parse_query_with_have(&read.to_query()), Ok(read));
         }
 
         #[test]
         fn parsing_arbitrary_text_never_panics(text in ".{0,40}") {
-            if let Ok(read) = ReadBatches::parse_query(&text) {
+            if let Ok(read) = ReadBatches::parse_query_with_have(&text) {
                 prop_assert_eq!(read.to_query(), text);
             }
         }
@@ -466,11 +480,25 @@ mod tests {
         );
     }
 
+    /// A server written before `have` calls the same function after an upgrade, and reads only
+    /// `after` and `limit` of what it gives.
+    #[test]
+    fn a_query_with_a_hash_is_refused_unless_the_server_asks_for_it() {
+        let read = ReadBatches {
+            after: 1,
+            limit: Some(1),
+            have: Some([10; 32]),
+        };
+        let query = read.to_query();
+        assert_eq!(ReadBatches::parse_query(&query), Err(MalformedQuery));
+        assert_eq!(ReadBatches::parse_query_with_have(&query), Ok(read));
+    }
+
     #[test]
     fn a_query_has_a_hash_only_after_a_limit_and_past_the_first_envelope() {
         let hash = "0a".repeat(32);
         assert_eq!(
-            ReadBatches::parse_query(&format!("after=1&limit=1&have={hash}")),
+            ReadBatches::parse_query_with_have(&format!("after=1&limit=1&have={hash}")),
             Ok(ReadBatches {
                 after: 1,
                 limit: Some(1),
@@ -493,7 +521,11 @@ mod tests {
             "after=1&limit=1&have".into(),
             "after=1&limit=1&".into(),
         ] {
-            assert_eq!(ReadBatches::parse_query(&bad), Err(MalformedQuery), "{bad}");
+            assert_eq!(
+                ReadBatches::parse_query_with_have(&bad),
+                Err(MalformedQuery),
+                "{bad}"
+            );
         }
         for unsendable in [
             ReadBatches {
@@ -508,7 +540,10 @@ mod tests {
             },
         ] {
             let query = unsendable.to_query();
-            assert_eq!(ReadBatches::parse_query(&query), Err(MalformedQuery));
+            assert_eq!(
+                ReadBatches::parse_query_with_have(&query),
+                Err(MalformedQuery)
+            );
         }
     }
 }

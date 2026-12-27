@@ -17,7 +17,7 @@ use fongo_sync_client::sqlite::{Applied, Conflict, Held, HeldReason, Replica};
 use fongo_sync_client::{
     Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Refused, Request, Response,
     Standing, SyncReport, Transport, TransportError, add_device, clock_offset, create_library,
-    join_library, max_envelope, sync, sync_with, worth_syncing,
+    join_library, log_fault, max_envelope, sync, sync_with, worth_syncing,
 };
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -810,16 +810,11 @@ async fn a_page_that_matched_what_was_not_asked_is_an_error() {
     }
 }
 
-/// An answer that leaves the envelope at the cursor out without saying that it matched, or says so
-/// and sends it all the same, or skips the one after it, is refused as malformed. One with nothing
-/// in it that does not say that the envelope matched is a log that ends before the cursor.
+/// An answer that says that the envelope at the cursor matched and sends it all the same, or skips
+/// the one after it, is refused as malformed.
 #[tokio::test]
 async fn a_conditional_read_answered_in_another_form_applies_nothing() {
-    let cases: [(&str, PageTamper); 3] = [
-        ("left out unsaid", |mut page| {
-            page.matched = false;
-            page.encode()
-        }),
+    let cases: [(&str, PageTamper); 2] = [
         ("sent although it matched", |mut page| {
             let seq = page.batches[0].seq - 1;
             let envelope = page.batches[0].envelope.clone();
@@ -847,21 +842,82 @@ async fn a_conditional_read_answered_in_another_form_applies_nothing() {
         server.behave();
         a.sync(&server).await.unwrap();
     }
+}
 
+/// While a deployment is replaced, one instance may state `read_have` and another, which does not
+/// know `have`, answer the read with the page after the cursor. An empty page then says nothing of
+/// the log, and envelopes after the cursor do not say that the one at it is there: the device asks
+/// again as it asks a server that compares nothing, and only that answer can store a fault.
+#[tokio::test]
+async fn a_server_that_passes_over_the_envelope_named_costs_one_request_and_stores_no_fault() {
     let server = Server::new();
-    server.with(|s| s.caps.read_have = true);
-    let [mut a, _b] = behind(&server).await;
-    a.sync(&server).await.unwrap();
-    let cursor = a.cursor().await;
-    server.tamper(|mut page| {
-        page.matched = false;
-        page.encode()
+    let [mut a, b] = behind(&server).await;
+    server.with(|s| {
+        s.caps.read_have = true;
+        s.ignores_have = true;
     });
-    let found = a.sync(&server).await;
-    assert!(
-        matches!(found, Err(Error::LogFault(LogFault::Behind { cursor: c })) if c == cursor),
-        "{found:?}"
-    );
+    let id = a.credentials.library_id();
+    let read = |after: u64, have: Option<&Vec<u8>>| {
+        let have = have.map(|envelope| Sha256::digest(envelope).into());
+        ReadBatches {
+            after,
+            limit: Some(4),
+            have,
+        }
+        .target(id)
+    };
+
+    // Three envelopes follow the one at the cursor, then nothing does.
+    for (cursor, received) in [(1, 9), (4, 0)] {
+        assert_eq!(a.cursor().await, cursor);
+        let from = server.with(|s| s.requests.len());
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.received, received);
+        let held = &server.log(id)[cursor as usize - 1];
+        assert_eq!(
+            reads(&server, from),
+            [read(cursor, Some(held)), read(cursor - 1, None)]
+        );
+        assert_eq!(a.cursor().await, 4);
+        assert_eq!(log_fault(&mut a.conn, id).await.unwrap(), None);
+    }
+    assert_converged(&mut [a, b]).await;
+}
+
+/// What a plain read shows is a fault from such a server as from any other.
+#[tokio::test]
+async fn a_server_that_passes_over_the_envelope_named_is_still_found_to_have_lost_it() {
+    for ignores_have in [false, true] {
+        let server = Server::new();
+        server.with(|s| s.caps.read_have = true);
+        let [mut a, _b] = behind(&server).await;
+        let id = a.credentials.library_id();
+        a.sync(&server).await.unwrap();
+        server.with(|s| s.ignores_have = ignores_have);
+        server.roll_back(id, 3);
+        let found = a.sync(&server).await;
+        let due = LogFault::Behind { cursor: 4 };
+        assert!(
+            matches!(found, Err(Error::LogFault(fault)) if fault == due),
+            "ignores_have={ignores_have}: {found:?}"
+        );
+        assert_eq!(log_fault(&mut a.conn, id).await.unwrap(), Some(due));
+
+        let server = Server::new();
+        server.with(|s| s.caps.read_have = true);
+        let [mut a, _b] = behind(&server).await;
+        let id = a.credentials.library_id();
+        a.sync(&server).await.unwrap();
+        server.with(|s| s.ignores_have = ignores_have);
+        let other = server.log(id)[0].clone();
+        server.replace(id, 4, other);
+        let found = a.sync(&server).await;
+        let due = LogFault::Rewritten { seq: 4 };
+        assert!(
+            matches!(found, Err(Error::LogFault(fault)) if fault == due),
+            "ignores_have={ignores_have}: {found:?}"
+        );
+    }
 }
 
 /// The limit of the comparison: a server that says that the envelope matched when it did not is
