@@ -55,6 +55,11 @@ class BucketBodies {
     return stored ? new Uint8Array(await stored.arrayBuffer()) : undefined;
   }
 
+  /** How long the body is, without reading it, or undefined where there is none. */
+  async size(key) {
+    return (await this.bucket.head(key))?.size;
+  }
+
   /** Deletes every body of `library`. It may be run again after a failure. */
   async clear(library) {
     let cursor;
@@ -91,6 +96,11 @@ class OwnBodies {
   async load(key) {
     const parts = this.sql.exec("SELECT bytes FROM bodies WHERE key = ? ORDER BY part", key).toArray();
     return parts.length > 0 ? concat(parts.map(({ bytes }) => new Uint8Array(bytes))) : undefined;
+  }
+
+  async size(key) {
+    const query = "SELECT sum(length(bytes)) AS size FROM bodies WHERE key = ?";
+    return this.sql.exec(query, key).toArray()[0].size ?? undefined;
   }
 
   /** Nothing is left to delete: the table went with the library's others. */

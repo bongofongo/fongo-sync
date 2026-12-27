@@ -492,7 +492,7 @@ export class Library extends DurableObject {
     if (!(await verifyEnvelope(sender.public_key, envelope))) refuse("envelope_bad_signature");
     if (envelope.library !== this.#living().id) refuse("envelope_wrong_library");
 
-    const held = () => this.#rows("SELECT seq FROM log WHERE hash = ?", toHex(hash))[0];
+    const held = () => this.#rows("SELECT seq, size, object FROM log WHERE hash = ?", toHex(hash))[0];
     const answerHeld = (state, { seq }) => {
       this.#recordClaims(ids, state.head);
       return seq;
@@ -502,12 +502,26 @@ export class Library extends DurableObject {
     };
 
     // The log only grows, so an envelope found here is still held in the transaction.
-    if (held()) {
-      return json(200, { seq: this.#commit(sender, (state) => answerHeld(state, held())) });
+    const known = held();
+    let lost;
+    if (known) {
+      const size = await this.#bodies(this.#living()).size(known.object);
+      if (size === known.size) {
+        return json(200, { seq: this.#commit(sender, (state) => answerHeld(state, held())) });
+      }
+      // These are the very bytes that were numbered, as their hash says, so the log is whole again
+      // once they are stored. Nothing makes a device send them, though: it does so only where the
+      // answer to its append was lost, and it reads the log first, which fails at this envelope.
+      lost = known.object;
+    } else {
+      checkRoom(this.#living());
     }
-    checkRoom(this.#living());
     const seq = await this.#storeAndCommit(sender, "log", bytes, hash, (object, state) => {
       const copy = held();
+      if (copy && copy.object === lost) {
+        this.#rows("UPDATE log SET object = ? WHERE seq = ?", object, copy.seq);
+        return { value: answerHeld(state, copy), unused: lost };
+      }
       if (copy) return { value: answerHeld(state, copy), unused: object };
       checkRoom(state);
       const next = state.head + 1;

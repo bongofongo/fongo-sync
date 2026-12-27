@@ -169,7 +169,7 @@ export function testServer(store) {
     await refusedWith(await member.get("devices"), "library_not_found");
     await refusedWith(await member.append(), "library_not_found");
     assert.ok(member.storage.isEmpty);
-    if (isR2) assert.deepEqual(server.env.BODIES.counts, { put: 0, get: 0, list: 0, delete: 0 });
+    if (isR2) assert.deepEqual(server.env.BODIES.counts, { put: 0, get: 0, head: 0, list: 0, delete: 0 });
 
     // A deployment without a key, or with one too short, creates nothing for anyone.
     for (const STAGING_CREATE_KEY of [undefined, "", "0707"]) {
@@ -727,6 +727,72 @@ export function testServer(store) {
     }
     body.put(envelope);
     assert.equal(await read("after=0"), page(0, 1, 4));
+  });
+
+  test("an append sent again whose body is gone has it stored again, under its number", async (t) => {
+    const { member, read, page } = await withLog();
+    const log = await member.log();
+    const second = Uint8Array.from(Buffer.from(log[1].envelope, "hex"));
+    const claiming = (n) => concat([Uint8Array.of(1), new Uint8Array(32).fill(n), second]);
+    const before = member.storage.kv.get("library");
+    // The log has no room, and needs none for an envelope it holds.
+    limit(t, LIMITS, "max_library_bytes", before.logBytes);
+    // Stored again it is under another key, so each finds the body anew.
+    for (const damage of [(body) => body.lose(), (body) => body.put(second.slice(1))]) {
+      damage(bodyAt(member, 2));
+      await refusedWith(await member.get("batches?after=1"), "internal");
+      assert.equal(await seqOf(await member.append(second)), 2);
+      assert.equal(await read("after=0"), page(0, 1, 4));
+      assert.equal(stored(member.server), 4);
+    }
+    bodyAt(member, 2).lose();
+    assert.equal(await seqOf(await member.post("batches/claiming", claiming(9))), 2);
+    assert.equal(await read("after=0"), page(0, 1, 4));
+    assert.equal(member.rows("SELECT seq FROM claims WHERE blob = ?", blobId(9))[0].seq, 4);
+    assert.deepEqual(member.storage.kv.get("library"), before);
+  });
+
+  if (isR2) {
+    test("an append sent again while R2 does not say whether its body is there is not answered as stored", async () => {
+      const { member } = await withLog();
+      const { BODIES } = member.server.env;
+      const [first] = await member.log();
+      const envelope = Uint8Array.from(Buffer.from(first.envelope, "hex"));
+      BODIES.before = async () => {
+        throw new Error("R2 is down");
+      };
+      await refusedWith(await member.append(envelope), "internal");
+      BODIES.before = async () => {};
+      assert.equal(await seqOf(await member.append(envelope)), 1);
+    });
+  }
+
+  test("copies at once of an append whose body is gone leave one body", async () => {
+    const { member } = await withLog();
+    const log = await member.log();
+    bodyAt(member, 1).lose();
+    const envelope = Uint8Array.from(Buffer.from(log[0].envelope, "hex"));
+    const held = holdAppend(member.server);
+    const first = member.append(envelope);
+    await held.reached;
+    assert.equal(await seqOf(await member.append(envelope)), 1);
+    held.release();
+    assert.equal(await seqOf(await first), 1);
+    assert.deepEqual(await member.log(), log);
+    assert.equal(stored(member.server), 4);
+  });
+
+  test("an append sent again whose body is there stores nothing", async () => {
+    const { member } = await withLog();
+    const objects = () => member.rows("SELECT object FROM log ORDER BY seq");
+    const [log, before] = [await member.log(), objects()];
+    const puts = member.server.env.BODIES?.counts.put;
+    for (const { seq, envelope } of log) {
+      assert.equal(await seqOf(await member.append(Uint8Array.from(Buffer.from(envelope, "hex")))), seq);
+    }
+    assert.deepEqual(objects(), before);
+    assert.equal(member.server.env.BODIES?.counts.put, puts);
+    assert.equal(stored(member.server), 4);
   });
 
   test("an envelope is the sender's own, unchanged, and for this library", async () => {

@@ -17,7 +17,7 @@ registerHooks({
 /** An R2 bucket in memory. `before` may be set to run, and wait or throw, before an operation. */
 export class Bucket {
   objects = new Map();
-  counts = { put: 0, get: 0, list: 0, delete: 0 };
+  counts = { put: 0, get: 0, head: 0, list: 0, delete: 0 };
   pageSize = 1000;
   before = async (_operation, _key) => {};
 
@@ -39,6 +39,12 @@ export class Bucket {
     await this.#called("get", key);
     const bytes = this.objects.get(key);
     return bytes ? { size: bytes.length, arrayBuffer: async () => bytes.slice().buffer } : null;
+  }
+
+  async head(key) {
+    await this.#called("head", key);
+    const bytes = this.objects.get(key);
+    return bytes ? { size: bytes.length } : null;
   }
 
   async delete(keys) {
