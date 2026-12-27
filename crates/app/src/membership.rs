@@ -4,10 +4,10 @@
 
 use std::future::Future;
 
-use fongo_sync_client::protocol::LibraryId;
+use fongo_sync_client::protocol::{DeviceId, LibraryId};
 use fongo_sync_client::sqlite::{Error as KernelError, Installed};
 use fongo_sync_client::{
-    Credentials, Error as ClientError, Registered, Standing, Transport, WrapListing,
+    Credentials, Error as ClientError, Registered, Removal, Standing, Transport, WrapListing,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -257,10 +257,11 @@ pub enum MembershipError {
     /// the next leave, create, join or move removes again.
     #[error("the device's credentials could not be removed")]
     NotRemoved,
-    /// A move was asked of a library that does not sync.
+    /// A move, or a device's removal, was asked of a library that does not sync.
     #[error("sync is off for this library")]
     Off,
-    /// A move was asked, and the store holds no identity of the library this one syncs with.
+    /// A move, or a device's removal, was asked, and the store holds no identity of the library
+    /// this one syncs with.
     #[error("the device's credentials for this library are not stored")]
     NoIdentity,
     /// The remote library changed or a queued sync observed a new local replica.
@@ -485,7 +486,7 @@ impl<H: Hooks> Library<H> {
     /// A later create or join makes this device a new one, which adopts the rows here as a join
     /// does: joining the same library again duplicates, on every device, each row that has no
     /// identity of its own. No server is told, and the server goes on listing the device until
-    /// one removes it ([`fongo_sync_client::remove_device`]). Forget the device's schedule too
+    /// one removes it ([`Library::remove_device`]). Forget the device's schedule too
     /// ([`crate::Scheduler::forget`]). Takes the turn and the sync lock as [`Library::sync`]
     /// does.
     pub async fn leave<S: CredentialStore>(&self, store: &S) -> Result<(), MembershipError> {
@@ -553,6 +554,42 @@ impl<H: Hooks> Library<H> {
             .map_err(MembershipError::Database)?;
         let _ = self.refresh_unseen(&mut conn).await;
         Ok(())
+    }
+
+    /// Removes `device`, such as a lost phone, from the library this one syncs with, as the
+    /// device's identity in `store`, whose server `transport` reaches. The ids are those
+    /// [`fongo_sync_client::list_devices`] gives. From then on the server refuses the removed
+    /// device: its next sync fails so, which stops its schedule
+    /// ([`Stop::DeviceRemoved`](crate::Stop::DeviceRemoved)), and what it had not sent does not
+    /// arrive. [`fongo_sync_client::remove_device`] says what else to tell the user, what a removal
+    /// does not protect from, and how each [`Removal`] and refusal ([`MembershipError::Client`])
+    /// reads. Call again after a lost answer: removing a removed device changes nothing.
+    ///
+    /// A device may remove itself, and then keeps its rows, its identity and its record of the
+    /// library; to go for good it removes itself first and then leaves ([`Library::leave`]), since
+    /// a leave drops the credentials it asks with. [`MembershipError::Off`] where the library does
+    /// not sync. Takes the turn and the sync lock as [`Library::sync`] does.
+    pub async fn remove_device<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        store: &S,
+        device: DeviceId,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Removal, MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        if !self.installed(&mut conn).await? {
+            return Err(MembershipError::Off);
+        }
+        let identity = store
+            .load()
+            .await
+            .map_err(MembershipError::Store)?
+            .ok_or(MembershipError::NoIdentity)?;
+        fongo_sync_client::remove_device(transport, &identity.credentials, device, now)
+            .await
+            .map_err(MembershipError::Client)
     }
 
     async fn check_leave_layouts(

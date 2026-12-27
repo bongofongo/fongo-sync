@@ -207,7 +207,7 @@ the remaining devices to a new library, which has a new secret. The calls are in
 [moving.rs][moving]; they were written for moving a library, and leave the old secret behind when
 used so.
 
-1. From a device you still have, remove the lost one with `fongo_sync_client::remove_device`.
+1. From a device you still have, remove the lost one with `Library::remove_device`.
 2. Sync the remaining devices, and download any files kept only on the server that you want. Only
    what a device that moves holds reaches the new library ([client moving.rs][client-moving]).
 3. On one device, call `Library::remake` with `Remake::force` set. Without it the call fails with

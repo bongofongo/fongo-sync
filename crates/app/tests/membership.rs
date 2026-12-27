@@ -10,10 +10,14 @@ use fongo_sync_app::{
     MembershipError, MemoryKeychain, Notice, Problem, Purpose, Registration, SyncError, SyncLock,
     Told,
 };
+use fongo_sync_client::protocol::DeviceId;
 use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{Applied, Collected, Collection, Installed, Registry, Replica};
-use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
+use fongo_sync_client::{
+    Credentials, Error as ClientError, Feature, Removal, Request, Response, Standing, Transport,
+    TransportError,
+};
 use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -1343,6 +1347,141 @@ async fn removed_with_edits(server: &TestServer, name: &str) -> (Shelf, Shelf) {
         "{refused:?}"
     );
     (a, b)
+}
+
+/// Two devices of one library on a server that removes devices, each synced with the other.
+async fn two_devices(server: &TestServer, name: &str) -> (Shelf, Shelf) {
+    server.offer_removal(true);
+    let a = shelf(&format!("{name}-a"), &["Middlemarch"]).await;
+    let b = shelf(&format!("{name}-b"), &[]).await;
+    let created = a.create(server).await.unwrap();
+    a.sync(server).await.unwrap();
+    b.join(server, &created.credentials.recovery_code())
+        .await
+        .unwrap();
+    b.sync(server).await.unwrap();
+    (a, b)
+}
+
+impl Shelf {
+    fn device(&self) -> DeviceId {
+        self.store.kept().unwrap().credentials.device_id()
+    }
+
+    async fn remove(
+        &self,
+        server: &TestServer,
+        device: DeviceId,
+    ) -> Result<Removal, MembershipError> {
+        self.library
+            .remove_device(server, &self.store, device, || server.time())
+            .await
+    }
+}
+
+/// The removed device's next sync is refused, and its application is told by the refusal and by
+/// its schedule, which stops; the device that removed it syncs on.
+#[tokio::test]
+async fn a_device_removed_through_the_library_is_refused_and_its_application_told() {
+    use fongo_sync_app::{Ended, Scheduler, Status, Stop, SyncFailure};
+
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove").await;
+    let removed = a.remove(&server, b.device()).await.unwrap();
+    let Removal::Removed(list) = &removed else {
+        panic!("{removed:?}")
+    };
+    let live: Vec<_> = list.live().map(|d| d.id).collect();
+    assert_eq!(live, [a.device()]);
+
+    let id = library_of(&b.store.kept().unwrap());
+    let scheduler = Scheduler::new(&b.dir, id, "1");
+    let refused = b
+        .library
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, SyncError::Client(e) if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+    assert_eq!(refused.ended(), Ended::Stopped(Stop::DeviceRemoved));
+    assert_eq!(
+        scheduler.health().borrow().status,
+        Status::Stopped(Stop::DeviceRemoved)
+    );
+    let refused = b.remove(&server, a.device()).await;
+    assert!(
+        matches!(&refused, Err(MembershipError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+
+    // As after an answer that was lost.
+    let again = a.remove(&server, b.device()).await;
+    assert!(matches!(again, Ok(Removal::Removed(_))), "{again:?}");
+    a.sync(&server).await.unwrap();
+}
+
+/// A device that is to go for good removes itself and then leaves: after the leave it has no
+/// credentials to ask with.
+#[tokio::test]
+async fn a_device_removes_itself_and_then_leaves() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove-itself").await;
+    let gone = b.device();
+    for _ in 0..2 {
+        let removed = b.remove(&server, gone).await;
+        assert!(matches!(removed, Ok(Removal::ThisDevice)), "{removed:?}");
+    }
+    assert_eq!(b.device(), gone, "the identity stays until the leave");
+    let refused = b.sync(&server).await;
+    assert!(
+        matches!(&refused, Err(SyncError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+    b.library.leave(&b.store).await.unwrap();
+    assert_eq!(b.titles().await, ["Middlemarch"]);
+    let off = b.remove(&server, gone).await;
+    assert!(matches!(off, Err(MembershipError::Off)), "{off:?}");
+    a.sync(&server).await.unwrap();
+}
+
+/// What cannot be removed is said so, and the devices stay as they were.
+#[tokio::test]
+async fn a_removal_that_cannot_be_made_removes_nothing() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove-refused").await;
+    let unknown = Credentials::for_new_library().unwrap().device_id();
+    let got = a.remove(&server, unknown).await;
+    assert!(matches!(got, Ok(Removal::NotListed(_))), "{got:?}");
+
+    let requests = server.requests();
+    {
+        let _lock = SyncLock::take(&a.dir).unwrap();
+        let busy = a.remove(&server, b.device()).await;
+        assert!(matches!(busy, Err(MembershipError::Busy)), "{busy:?}");
+    }
+    let stored = a.store.kept().unwrap();
+    a.store.remove().await.unwrap();
+    let got = a.remove(&server, b.device()).await;
+    assert!(matches!(got, Err(MembershipError::NoIdentity)), "{got:?}");
+    assert_eq!(server.requests(), requests);
+    a.store.store(&stored).await.unwrap();
+
+    server.offer_removal(false);
+    let got = a.remove(&server, b.device()).await;
+    assert!(
+        matches!(
+            got,
+            Err(MembershipError::Client(ClientError::NotOffered(
+                Feature::DeviceRemoval
+            )))
+        ),
+        "{got:?}"
+    );
+    b.sync(&server).await.unwrap();
 }
 
 /// The way back for a removed device: registering its stored credentials again, once the user gave
