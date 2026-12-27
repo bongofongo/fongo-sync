@@ -1308,6 +1308,7 @@ free long enough for a writer waiting in SQLite's busy handler to take it. `Appl
 each step of collecting in the client's transaction, as `Apply::apply` runs each apply, and is told
 what the step wrote; `Apply::between`, called in each gap between transactions, lets an
 application send its own writers through, and `Apply::pace` sets the bounds.
+An upload or a download leaves the lock free in the same way, at the default pace, between files.
 Syncs may also run at once on several connections to one database: each seals and records what
 it sends in one transaction, so no two seal the same changes, and none erases what another
 recorded as being sent or where another's pull stopped. One that comes to send while another's

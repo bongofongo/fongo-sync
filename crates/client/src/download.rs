@@ -55,8 +55,8 @@ use crate::queue::{
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
-    DAY, FetchModes, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, begin_transfer,
-    file_failure, not_now, read_count, refused, server_failure, store_error, write,
+    DAY, FetchModes, Held, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, begin_transfer,
+    file_failure, not_now, read_count, refused, server_failure, store_error, write, write_held,
 };
 use crate::transport::Transport;
 
@@ -191,6 +191,7 @@ struct Local<'a> {
     library: LibraryId,
     token: [u8; 16],
     clock: &'a (dyn Fn() -> u64 + Sync),
+    held: &'a Held,
 }
 
 impl Local<'_> {
@@ -209,7 +210,7 @@ async fn claim(
     let (library, owner, now) = (run.library, &run.token, run.now());
     let fresh = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
     let size = size_of(file)?;
-    write(conn, async |tx: &mut SqliteConnection| {
+    write_held(run.held, conn, async |tx: &mut SqliteConnection| {
         if let Selection::Due(observed) = selection
             && observed.pending(tx, library).await?.is_none()
         {
@@ -350,7 +351,7 @@ async fn let_go<S: FileStore>(
     delete: Option<i64>,
 ) -> Result<bool, Error> {
     let (library, token) = (run.library, &claim.token);
-    let named = write(conn, async |tx: &mut SqliteConnection| {
+    let named = write_held(run.held, conn, async |tx: &mut SqliteConnection| {
         let mut named = 0;
         if let Some(added) = delete {
             named += sqlx::query(concat!(
@@ -495,7 +496,7 @@ async fn mark(
     replace: Option<Expired>,
 ) -> Result<Marked, Error> {
     let (library, owner) = (run.library, run.token);
-    write(conn, async |tx: &mut SqliteConnection| {
+    write_held(run.held, conn, async |tx: &mut SqliteConnection| {
         let now = run.now();
         let until = lease_end(now);
         if let Some(source) = replace
@@ -577,7 +578,7 @@ async fn accepted(
     claim: &Claim,
 ) -> Result<(), Error> {
     let library = run.library;
-    write(conn, async |tx: &mut SqliteConnection| {
+    write_held(run.held, conn, async |tx: &mut SqliteConnection| {
         for sql in [
             concat!(
                 "DELETE FROM main.fongo_client_downloads
@@ -896,6 +897,7 @@ pub async fn finish_download<S: FileStore>(
             library,
             clock: &now,
             token: random_request_nonce().map_err(|_| Error::Randomness)?,
+            held: &Held::default(),
         };
         match claim(conn, &run, &file, Selection::Local).await? {
             Claimed::Superseded => unreachable!("local recovery uses no transfer modes"),
@@ -1031,7 +1033,9 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         library: run.library,
         token: run.token,
         clock: run.rpc.now,
+        held: &run.held,
     };
+    run.held.turn().await;
     let claim = match claim(conn, &local, &row.file, selection).await? {
         Claimed::Superseded => return Ok(Came::Superseded),
         Claimed::Gone => return Ok(Came::Gone),
@@ -1108,7 +1112,7 @@ async fn record(
                 added: claim.added,
                 ..*row
             };
-            write(conn, async |tx: &mut SqliteConnection| {
+            write_held(run.held, conn, async |tx: &mut SqliteConnection| {
                 queue::park(
                     tx,
                     Queue::Downloads,

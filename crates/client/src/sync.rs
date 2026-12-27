@@ -125,7 +125,7 @@ impl Default for Pace {
 
 /// Waits `duration`. A thread of its own sleeps and wakes the task, so a sync needs no particular
 /// runtime's timer; if the thread cannot be made, it does not wait.
-async fn pause(duration: Duration) {
+pub(crate) async fn pause(duration: Duration) {
     let state: Arc<Mutex<(bool, Option<Waker>)>> = Arc::default();
     let mut started = false;
     std::future::poll_fn(|cx| {

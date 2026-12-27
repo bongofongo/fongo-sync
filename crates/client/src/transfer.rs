@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use fongo_sync_protocol::api::{
     BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities, CompleteBlob, CompleteBlobs, ErrorCode,
@@ -30,6 +32,7 @@ use crate::queue::{self, FileRefusal, Leased, Queue, Queued, Retry, UploadEnd};
 use crate::rpc::{Body, Rpc, json};
 use crate::state;
 use crate::store::{FileReader, FileStore};
+use crate::sync::{Pace, pause};
 use crate::transport::{Method, Transport};
 
 /// Seconds in a day: the longest wait of a parked upload, and the wait of one too large.
@@ -178,10 +181,48 @@ pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, 
 where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
 {
+    write_held(&Held::default(), conn, f).await
+}
+
+/// [`write`], counting in `held` how long it holds the lock.
+pub(crate) async fn write_held<F, R>(
+    held: &Held,
+    conn: &mut SqliteConnection,
+    f: F,
+) -> Result<R, Error>
+where
+    F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
+{
     let mut tx = writing(conn).await?;
+    let began = Instant::now();
     let out = f(&mut tx).await?;
     tx.commit().await?;
+    held.since(began);
     Ok(out)
+}
+
+/// How long a run has held the write lock, in nanoseconds, since it last left it free. Small files
+/// leave next to nothing between a run's writes, so a writer waiting in SQLite's busy handler,
+/// which sleeps up to 100 ms between tries, would find the lock free only by chance until the run
+/// ended or its timeout did. So a run leaves the lock free as a sync does by default ([`Pace`]).
+#[derive(Default)]
+pub(crate) struct Held(AtomicU64);
+
+impl Held {
+    /// Counts a write that began at `began` and has ended.
+    fn since(&self, began: Instant) {
+        let held = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.0.fetch_add(held, Ordering::Relaxed);
+    }
+
+    /// Before the next file: leaves the lock free for a while once the run has held it for long.
+    pub(crate) async fn turn(&self) {
+        let pace = Pace::default();
+        if Duration::from_nanos(self.0.load(Ordering::Relaxed)) >= pace.hold {
+            pause(pace.pause).await;
+            self.0.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What a run needs of its caller.
@@ -193,6 +234,7 @@ pub(crate) struct Run<'a, T, N> {
     pub(crate) caps: Capabilities,
     /// This run's mark on the rows it works on.
     pub(crate) token: [u8; 16],
+    pub(crate) held: Held,
 }
 
 impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
@@ -305,6 +347,7 @@ async fn contact<'a, T: Transport, N: Fn() -> u64 + Sync>(
         library,
         caps,
         token,
+        held: Held::default(),
     })
 }
 
@@ -584,7 +627,11 @@ pub async fn upload<T: Transport, S: FileStore>(
             if answer.is_none() && row.heal && due_to_look(&run, conn, &row.file).await? {
                 continue;
             }
-            match queue::lease(conn, library, &row.file, token, run.now()).await? {
+            run.held.turn().await;
+            let began = Instant::now();
+            let leased = queue::lease(conn, library, &row.file, token, run.now()).await?;
+            run.held.since(began);
+            match leased {
                 Leased::Mine => taken += 1,
                 Leased::Held => {
                     taken += 1;
@@ -630,14 +677,14 @@ pub async fn upload<T: Transport, S: FileStore>(
                 // Queued for a content this device held when it looked; the next look queues it
                 // again where it holds it then.
                 Outcome::Park(Some(FileRefusal::NotHeld), _) if row.heal => {
-                    write(conn, async |tx: &mut SqliteConnection| {
+                    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
                         queue::finish_upload(tx, library, row, token, UploadEnd::Missing).await
                     })
                     .await?;
                 }
                 Outcome::Park(refusal, retry) => {
                     report.parked += 1;
-                    write(conn, async |tx: &mut SqliteConnection| {
+                    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
                         queue::park(
                             tx,
                             Queue::Uploads,
@@ -654,7 +701,7 @@ pub async fn upload<T: Transport, S: FileStore>(
                 }
                 Outcome::Stop(refusal) => {
                     report.stopped = Some(refusal);
-                    write(conn, async |tx: &mut SqliteConnection| {
+                    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
                         queue::note(tx, library, row, refusal, token).await
                     })
                     .await?;
@@ -862,7 +909,7 @@ async fn uploaded<T: Transport, N: Fn() -> u64 + Sync>(
     row: &Queued,
 ) -> Result<(), Error> {
     let (library, replica, now, token) = (run.library, run.replica, run.now(), &run.token);
-    write(conn, async |tx: &mut SqliteConnection| {
+    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
         queue::finish_upload(tx, library, row, token, UploadEnd::Complete).await?;
         if replica.refers(tx, &[row.file.hash]).await? == [false] {
             files::add_candidates(tx, library, &[row.file.hash], now).await?;
