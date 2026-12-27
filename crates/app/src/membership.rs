@@ -7,7 +7,8 @@ use std::future::Future;
 use fongo_sync_client::protocol::{DeviceId, LibraryId};
 use fongo_sync_client::sqlite::{Error as KernelError, Installed};
 use fongo_sync_client::{
-    Credentials, Error as ClientError, Registered, Removal, Standing, Transport, WrapListing,
+    Credentials, DeviceList, Error as ClientError, Registered, Removal, Standing, Transport,
+    WrapListing,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -257,11 +258,11 @@ pub enum MembershipError {
     /// the next leave, create, join or move removes again.
     #[error("the device's credentials could not be removed")]
     NotRemoved,
-    /// A move, or a device's removal, was asked of a library that does not sync.
+    /// A move, the devices or a device's removal was asked of a library that does not sync.
     #[error("sync is off for this library")]
     Off,
-    /// A move, or a device's removal, was asked, and the store holds no identity of the library
-    /// this one syncs with.
+    /// A move, the devices or a device's removal was asked, and the store holds no identity of the
+    /// library this one syncs with.
     #[error("the device's credentials for this library are not stored")]
     NoIdentity,
     /// The remote library changed or a queued sync observed a new local replica.
@@ -556,9 +557,51 @@ impl<H: Hooks> Library<H> {
         Ok(())
     }
 
+    /// Lists the devices of the library this one syncs with, removed ones included, asking as the
+    /// device's identity in `store`, whose server `transport` reaches: what a settings page shows,
+    /// and the ids [`Library::remove_device`] takes. A device has no name here; an application
+    /// that shows names keeps them in its synced data by [`DeviceInfo::id`], and
+    /// [`DeviceInfo::member`] says what to make of a device it does not know. It changes nothing.
+    ///
+    /// Once this device was removed it is refused, as its syncs are
+    /// ([`Standing::DeviceRemoved`] of the [`MembershipError::Client`]); see
+    /// [`fongo_sync_client::list_devices`]. [`MembershipError::Off`] where the library does not
+    /// sync. Takes the turn and the sync lock as [`Library::sync`] does, so the credentials it
+    /// asks with are of the library the device is on: [`MembershipError::Busy`] while another
+    /// process syncs.
+    ///
+    /// [`DeviceInfo::id`]: fongo_sync_client::DeviceInfo::id
+    /// [`DeviceInfo::member`]: fongo_sync_client::DeviceInfo::member
+    pub async fn list_devices<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<DeviceList, MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let identity = self.syncing_as(store).await?;
+        fongo_sync_client::list_devices(transport, &identity.credentials, now)
+            .await
+            .map_err(MembershipError::Client)
+    }
+
+    /// The identity stored, of the library this one syncs with. Its caller holds the sync lock.
+    async fn syncing_as<S: CredentialStore>(&self, store: &S) -> Result<Identity, MembershipError> {
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        if !self.installed(&mut conn).await? {
+            return Err(MembershipError::Off);
+        }
+        store
+            .load()
+            .await
+            .map_err(MembershipError::Store)?
+            .ok_or(MembershipError::NoIdentity)
+    }
+
     /// Removes `device`, such as a lost phone, from the library this one syncs with, as the
     /// device's identity in `store`, whose server `transport` reaches. The ids are those
-    /// [`fongo_sync_client::list_devices`] gives. From then on the server refuses the removed
+    /// [`Library::list_devices`] gives. From then on the server refuses the removed
     /// device: its next sync fails so, which stops its schedule
     /// ([`Stop::DeviceRemoved`](crate::Stop::DeviceRemoved)), and what it had not sent does not
     /// arrive. [`fongo_sync_client::remove_device`] says what else to tell the user, what a removal
@@ -578,15 +621,7 @@ impl<H: Hooks> Library<H> {
     ) -> Result<Removal, MembershipError> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
-        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
-        if !self.installed(&mut conn).await? {
-            return Err(MembershipError::Off);
-        }
-        let identity = store
-            .load()
-            .await
-            .map_err(MembershipError::Store)?
-            .ok_or(MembershipError::NoIdentity)?;
+        let identity = self.syncing_as(store).await?;
         fongo_sync_client::remove_device(transport, &identity.credentials, device, now)
             .await
             .map_err(MembershipError::Client)

@@ -15,8 +15,8 @@ use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{Applied, Collected, Collection, Installed, Registry, Replica};
 use fongo_sync_client::{
-    Credentials, Error as ClientError, Feature, Removal, Request, Response, Standing, Transport,
-    TransportError,
+    Credentials, DeviceList, Error as ClientError, Feature, Removal, Request, Response, Standing,
+    Transport, TransportError,
 };
 use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
@@ -1368,6 +1368,12 @@ impl Shelf {
         self.store.kept().unwrap().credentials.device_id()
     }
 
+    async fn devices(&self, server: &TestServer) -> Result<DeviceList, MembershipError> {
+        self.library
+            .list_devices(server, &self.store, || server.time())
+            .await
+    }
+
     async fn remove(
         &self,
         server: &TestServer,
@@ -1377,6 +1383,62 @@ impl Shelf {
             .remove_device(server, &self.store, device, || server.time())
             .await
     }
+}
+
+/// Each device lists both, and which of them it is; a removed one stays in the list as removed,
+/// and is refused the list as it is refused a sync.
+#[tokio::test]
+async fn the_devices_of_a_library_are_listed_through_it() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "list").await;
+    let (first, second) = (a.device(), b.device());
+    let listed = |list: &DeviceList| -> Vec<(DeviceId, bool, bool)> {
+        let of = list.devices.iter();
+        of.map(|d| (d.id, d.this_device, d.removed)).collect()
+    };
+    let list = a.devices(&server).await.unwrap();
+    assert_eq!(
+        listed(&list),
+        [(first, true, false), (second, false, false)]
+    );
+    let list = b.devices(&server).await.unwrap();
+    assert_eq!(
+        listed(&list),
+        [(first, false, false), (second, true, false)]
+    );
+
+    a.remove(&server, second).await.unwrap();
+    let list = a.devices(&server).await.unwrap();
+    assert_eq!(listed(&list), [(first, true, false), (second, false, true)]);
+    assert_eq!(list.live().count(), 1);
+    let refused = b.devices(&server).await;
+    assert!(
+        matches!(&refused, Err(MembershipError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+}
+
+/// The devices are asked for as the identity stored, of a library that syncs, and beside no other
+/// process's sync; where that cannot be, no server is asked.
+#[tokio::test]
+async fn devices_that_cannot_be_listed_ask_no_server() {
+    let server = TestServer::new();
+    let a = shelf("list-refused", &["Middlemarch"]).await;
+    let got = a.devices(&server).await;
+    assert!(matches!(got, Err(MembershipError::Off)), "{got:?}");
+
+    a.create(&server).await.unwrap();
+    let requests = server.requests();
+    {
+        let _lock = SyncLock::take(&a.dir).unwrap();
+        let got = a.devices(&server).await;
+        assert!(matches!(got, Err(MembershipError::Busy)), "{got:?}");
+    }
+    a.store.remove().await.unwrap();
+    let got = a.devices(&server).await;
+    assert!(matches!(got, Err(MembershipError::NoIdentity)), "{got:?}");
+    assert_eq!(server.requests(), requests);
 }
 
 /// The removed device's next sync is refused, and its application is told by the refusal and by
