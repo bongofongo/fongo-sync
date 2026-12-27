@@ -214,7 +214,11 @@ for long; `Replica::install_step` installs and takes the first step. The steps e
 placing of ordinary collects among the same writes would; in every case the tests try, also as
 one collect of everything, but where an alias is stamped or a reference names another member of
 the group it joins. A step takes about the rows asked for, more where rows depend on later ones:
-a new row written again after the rows naming it is collected with all of them. The rows found
+a new row written again after the rows naming it is collected with all of them. An import that
+inserts parents with their children and then writes every parent again is therefore one step,
+however many rows it has. Its steps stay small if it writes each parent for the last time before it
+goes on to the next one's children, or if what it inserted is collected before the parents are
+written again. The rows found
 in a collection's tables when it is first installed in steps are recorded by that install and
 adopted by the steps after it, in batches, as a whole install at that moment would adopt them;
 what the application writes meanwhile is collected after them as its edits. The kernel's tables
