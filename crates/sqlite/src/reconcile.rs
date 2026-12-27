@@ -18,6 +18,17 @@ use crate::replica::{Ctx, HeldReason, Replica, mapping, rows_of, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, where_key};
 
+/// SQLite's error with what was being done added to its message.
+fn ending(error: Error, doing: &str) -> Error {
+    match error {
+        Error::Sqlite { code, message } => Error::Sqlite {
+            code,
+            message: format!("{message}, {doing}"),
+        },
+        e => e,
+    }
+}
+
 /// A row in a plan: one the table holds, or one to insert for an entity.
 struct Slot {
     idx: usize,
@@ -39,6 +50,20 @@ impl Slot {
         }
     }
 
+    /// Makes the row's write to `table`. An error that ends the operation says which row it was
+    /// at: the failure may be of something a trigger of the application's keeps, and its own
+    /// message then names neither.
+    fn write(&self, db: &Db, table: &str, sql: &str, params: &[Value]) -> Result<ApplicationWrite> {
+        db.write_application(sql, params)
+            .map_err(|e| ending(e, &format!("writing {}", self.named(table))))
+    }
+
+    /// The row of `table`, as an error names it.
+    fn named(&self, table: &str) -> String {
+        let gid = self.owner.unwrap_or(self.report);
+        format!("the row of `{table}` with sync ID {}", gid.to_hex())
+    }
+
     fn written(&self, cx: &mut Ctx, result: ApplicationWrite) -> bool {
         let reason = match result {
             ApplicationWrite::Changed(0) => HeldReason::NoRowsChanged,
@@ -55,6 +80,8 @@ struct Rows {
     slots: Vec<Slot>,
     existing: HashMap<(usize, String), usize>,
     fresh: HashMap<(usize, Gid), usize>,
+    /// Whether any row is pinned: nothing pins one while rows are brought to their targets.
+    pinning: bool,
 }
 
 const MARK: [u8; 8] = [0xA5; 8];
@@ -128,10 +155,14 @@ impl Replica {
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
-        for r in db.query("SELECT collection, gid FROM main.fongo_held", &[])? {
+        let waiting = db.query("SELECT collection, gid FROM main.fongo_held", &[])?;
+        for r in &waiting {
             set.insert((as_text(&r[0])?.to_string(), as_gid(&r[1])?));
         }
-        db.exec("DELETE FROM main.fongo_held", &[])?;
+        // Emptying a table writes its page, even one that is empty.
+        if !waiting.is_empty() {
+            db.exec("DELETE FROM main.fongo_held", &[])?;
+        }
         set.retain(|(c, _)| self.registry.index(c).is_some());
         let mut held: BTreeSet<(String, Gid)> = BTreeSet::new();
         // Entities left as they are because a question about them has no answer within limits.
@@ -230,6 +261,9 @@ impl Replica {
                 for (key, _) in mine {
                     entry.1.insert(key, *g);
                 }
+                if t.canonical == *g {
+                    continue;
+                }
                 for (key, was_doomed) in rows_of(db, c, t.canonical)? {
                     cx.looked_at(c, &key);
                     if was_doomed {
@@ -238,7 +272,8 @@ impl Replica {
                     entry.1.insert(key, t.canonical);
                 }
             }
-            let mut keeps: BTreeMap<(usize, Gid), Option<String>> = BTreeMap::new();
+            // The row each entity keeps, and whether it is recorded as the entity's already.
+            let mut keeps: BTreeMap<(usize, Gid), Option<(String, bool)>> = BTreeMap::new();
             for ((idx, canon), (row, keys)) in &wanted {
                 if row.is_none() {
                     for (key, was) in keys {
@@ -255,9 +290,9 @@ impl Replica {
                     .or_else(|| keys.iter().find(|(k, _)| kept_before(k)))
                     .or_else(|| keys.iter().find(|(_, was)| *was == canon))
                     .or_else(|| keys.iter().next())
-                    .map(|(k, _)| k.clone());
+                    .map(|(k, was)| (k.clone(), was == canon && kept_before(k)));
                 for (key, was) in keys {
-                    if Some(key) != keep.as_ref() {
+                    if Some(key) != keep.as_ref().map(|(k, _)| k) {
                         doomed.insert((*idx, key.clone()), (*was, *canon));
                     }
                 }
@@ -295,15 +330,17 @@ impl Replica {
         let mut row_for: BTreeMap<(usize, Gid), usize> = BTreeMap::new();
         for ((idx, canon), keep) in &keeps {
             let i = match keep {
-                Some(key) => {
-                    db.exec(
-                        "UPDATE main.fongo_ids SET gid = ?3, doomed = 0 WHERE collection = ?1 AND key = ?2",
-                        &[
-                            Value::Text(self.collection(*idx).name.clone()),
-                            Value::Text(key.clone()),
-                            Value::Ref(*canon),
-                        ],
-                    )?;
+                Some((key, recorded)) => {
+                    if !recorded {
+                        db.exec(
+                            "UPDATE main.fongo_ids SET gid = ?3, doomed = 0 WHERE collection = ?1 AND key = ?2",
+                            &[
+                                Value::Text(self.collection(*idx).name.clone()),
+                                Value::Text(key.clone()),
+                                Value::Ref(*canon),
+                            ],
+                        )?;
+                    }
                     let i = rows.existing(*idx, key);
                     rows.slots[i].owner = Some(*canon);
                     i
@@ -321,11 +358,11 @@ impl Replica {
             s.doomed = true;
         }
 
-        let columns = tables::columns(db, &self.registry)?;
-        let pinning = !db
-            .query("SELECT 1 FROM main.fongo_pins LIMIT 1", &[])?
-            .is_empty();
+        let mut columns = tables::columns(db, &self.registry)?;
+        rows.pinning = tables::any_pinned(db)?;
         let mut planned = Vec::new();
+        // The target of each planned slot; a row to be removed has none.
+        let mut targets: HashMap<usize, Row> = HashMap::new();
         for ((idx, canon), (row, _)) in &wanted {
             let Some(row) = row else { continue };
             let i = row_for[&(*idx, *canon)];
@@ -344,7 +381,9 @@ impl Replica {
                 };
                 target.insert(f.clone(), value);
             }
-            if pinning && let Some(key) = rows.slots[i].key.clone() {
+            if rows.pinning
+                && let Some(key) = rows.slots[i].key.clone()
+            {
                 for r in db.query(
                     "SELECT field, against, is_ref FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                     &[Value::Text(c.name.clone()), Value::Text(key.clone())],
@@ -383,6 +422,7 @@ impl Replica {
                 action: plan::write(Some(&target), image_rids.as_ref()),
                 image: image_rids,
             });
+            targets.insert(i, target);
         }
         for (idx, key) in doomed.keys() {
             let i = rows.existing(*idx, key);
@@ -397,34 +437,77 @@ impl Replica {
             });
         }
 
-        let plan = plan::order(&self.schema, &columns, &planned);
-        let mut failed: BTreeSet<usize> = BTreeSet::new();
-        let mut wrote = 0;
         // Each retry replans all held rows. Only the last plan explains what still waits.
         cx.hold_reasons.clear();
-        for (_, g) in &plan.stuck {
-            let Some(i) = slot_of(*g) else { continue };
-            rows.slots[i].note_hold(cx, HeldReason::ConstraintCycle);
-            failed.insert(i);
-            self.refused(db, &rows, i, &mut held)?;
-        }
-        for step in &plan.steps {
-            let Some(i) = slot_of(step.gid) else { continue };
-            if failed.contains(&i) {
-                continue;
-            }
-            let ok = match &step.action {
-                RowAction::Nothing => true,
-                RowAction::Insert(row) => self.insert(cx, &mut rows, i, row)?,
-                RowAction::Update(fields) => self.update(cx, &mut rows, i, fields)?,
-                RowAction::Delete => self.delete(cx, &mut rows, &row_for, i)?,
-            };
-            if ok {
-                wrote += usize::from(step.action != RowAction::Nothing);
-            } else {
+        let mut said = BTreeMap::new();
+        let mut wrote = 0;
+        let failed = loop {
+            let plan = plan::order(&self.schema, &columns, &planned);
+            let mut failed: BTreeSet<usize> = BTreeSet::new();
+            said.append(&mut cx.hold_reasons);
+            for (_, g) in &plan.stuck {
+                let Some(i) = slot_of(*g) else { continue };
+                // What SQLite said of the row in an earlier round says more than the cycle does.
+                let s = &rows.slots[i];
+                let reason = s.owner.and_then(|owner| said.get(&(s.idx, owner)));
+                s.note_hold(cx, reason.copied().unwrap_or(HeldReason::ConstraintCycle));
                 failed.insert(i);
-                self.refused(db, &rows, i, &mut held)?;
             }
+            let mut closed = false;
+            for step in &plan.steps {
+                let Some(i) = slot_of(step.gid) else { continue };
+                if failed.contains(&i) {
+                    continue;
+                }
+                let ok = match &step.action {
+                    RowAction::Nothing => true,
+                    RowAction::Insert(row) => self.insert(cx, &mut rows, i, row)?,
+                    RowAction::Update(fields) => self.update(cx, &mut rows, i, fields)?,
+                    RowAction::Delete => self.delete(cx, &mut rows, &row_for, i)?,
+                };
+                if ok {
+                    wrote += usize::from(step.action != RowAction::Nothing);
+                    continue;
+                }
+                failed.insert(i);
+                // The plan knows the columns that refuse NULL by themselves, not a CHECK or a
+                // trigger that refuses it for some rows. A row refused with NULLs the plan put
+                // in it may go in whole after the rows it waited on, one of them parked instead.
+                if step.parked
+                    && let RowAction::Insert(row) | RowAction::Update(row) = &step.action
+                    && let Some(target) = targets.get(&i)
+                {
+                    for (f, v) in row {
+                        let whole = target.get(f).unwrap_or(&Value::Null);
+                        if *v == Value::Null
+                            && *whole != Value::Null
+                            && columns.accepts_null(&step.collection, f)
+                        {
+                            columns = columns.not_null(&step.collection, f);
+                            closed = true;
+                        }
+                    }
+                }
+            }
+            // Each round but the last closes a column, so the columns bound the rounds, however
+            // many rows wait.
+            if !closed {
+                break failed;
+            }
+            planned.retain(|p| slot_of(p.gid).is_some_and(|i| failed.contains(&i)));
+            for p in &mut planned {
+                let Some(i) = slot_of(p.gid) else { continue };
+                let idx = rows.slots[i].idx;
+                p.image = self
+                    .load_image(db, &mut rows, i)?
+                    .map(|image| self.image_rids(&mut rows, idx, &image));
+                if let Some(target) = targets.get(&i) {
+                    p.action = plan::write(Some(target), p.image.as_ref());
+                }
+            }
+        };
+        for &i in &failed {
+            self.refused(db, &rows, i, &mut held)?;
         }
         for (c, g) in &held {
             db.exec(
@@ -744,7 +827,8 @@ impl Replica {
                 marks.join(", ")
             )
         };
-        if !rows.slots[i].written(cx, db.write_application(&sql, &params)?) {
+        let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
+        if !rows.slots[i].written(cx, result) {
             return Ok(false);
         }
         let report = rows.slots[i].report;
@@ -761,10 +845,12 @@ impl Replica {
                 Value::Blob(image::encode(&values)),
             ],
         )?;
-        db.exec(
-            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-            &[Value::Text(c.name.clone()), Value::Text(key.clone())],
-        )?;
+        if rows.pinning {
+            db.exec(
+                "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+                &[Value::Text(c.name.clone()), Value::Text(key.clone())],
+            )?;
+        }
         let s = &mut rows.slots[i];
         s.key = Some(key.clone());
         s.image = Some(values);
@@ -856,8 +942,11 @@ impl Replica {
             sets.join(", "),
             where_key(c)
         );
-        if !sets.is_empty() && !rows.slots[i].written(cx, db.write_application(&sql, &params)?) {
-            return Ok(false);
+        if !sets.is_empty() {
+            let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
+            if !rows.slots[i].written(cx, result) {
+                return Ok(false);
+            }
         }
         let (now, image) = self.stored_row(db, idx, now, image, &values)?;
         if now != key {
@@ -920,7 +1009,7 @@ impl Replica {
         if let (Some(kept), Some(gone), Key::Minted { .. }) =
             (kept.as_deref().and_then(local_of), local_of(&key), &c.key)
         {
-            self.repoint(db, idx, gone, kept)?;
+            self.repoint(db, idx, gone, kept, &rows.slots[i].named(&c.table))?;
         }
         // A row still named by another waits with it: a table's ON DELETE action would otherwise
         // remove or change, behind the kernel, a row whose own write was refused. A reference
@@ -956,7 +1045,8 @@ impl Replica {
         );
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
-            let result = db.write_application(&sql, &tables::key_params(db, c, &key)?)?;
+            let params = tables::key_params(db, c, &key)?;
+            let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
             // A trigger can skip the delete. Release the mapping if the row
             // was already gone, for example through a cascade.
             let gone = matches!(result, ApplicationWrite::Changed(0))
@@ -970,10 +1060,12 @@ impl Replica {
             "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
             &at,
         )?;
-        db.exec(
-            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-            &at,
-        )?;
+        if rows.pinning {
+            db.exec(
+                "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+                &at,
+            )?;
+        }
         let s = &mut rows.slots[i];
         s.key = None;
         let report = s.report;
@@ -1026,8 +1118,11 @@ impl Replica {
 
     /// Before a row a merge gave up is removed, moves to the row kept the rows that name it and
     /// that the kernel does not map (written here and not yet collected), and the rows of tables
-    /// outside the registry that the application declared, where their constraints allow.
-    fn repoint(&self, db: &Db, idx: usize, gone: i64, kept: i64) -> Result<()> {
+    /// outside the registry that the application declared, where their constraints allow. An
+    /// error that ends the operation says which table it was at and that `given_up` is the row
+    /// they named: those moved have no sync ID, or none yet.
+    fn repoint(&self, db: &Db, idx: usize, gone: i64, kept: i64, given_up: &str) -> Result<()> {
+        let moving = |table: &str| format!("moving rows of `{table}` that name {given_up}");
         for (referrer, field) in self.referring(idx) {
             let c = self.collection(referrer);
             db.write_application(
@@ -1043,7 +1138,8 @@ impl Replica {
                     Value::Int(gone),
                     Value::Text(c.name.clone()),
                 ],
-            )?;
+            )
+            .map_err(|e| ending(e, &moving(&c.table)))?;
         }
         for (table, column) in &self.collection(idx).local_dependents {
             db.write_application(
@@ -1053,7 +1149,8 @@ impl Replica {
                     col = quoted(column)
                 ),
                 &[Value::Int(kept), Value::Int(gone)],
-            )?;
+            )
+            .map_err(|e| ending(e, &moving(table)))?;
         }
         Ok(())
     }

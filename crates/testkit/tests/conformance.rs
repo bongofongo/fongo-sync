@@ -6,11 +6,11 @@ use std::sync::Mutex;
 
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BATCHES_PATH, BatchPage, BlobInfo, CAPABILITIES_PATH, Capabilities,
-    DeviceRecord, Devices, ErrorBody, ErrorCode, LIBRARIES_PATH, ReadBatches, RemoveDevice, Route,
-    SignedWrapKey, StoredBatch,
+    ClaimingAppend, DeviceRecord, Devices, ErrorBody, ErrorCode, LIBRARIES_PATH, ReadBatches,
+    RemoveDevice, Route, SignedWrapKey, StoredBatch,
 };
 use fongo_sync_client::protocol::{
-    HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    ContentHash, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
 use fongo_sync_testkit::conformance::{Check, Options, Outcome, Report, check};
@@ -159,6 +159,12 @@ fn case(check: &'static str, fault: &'static str, rewrite: Rewrite) -> Case {
         server,
         rewrite,
     }
+}
+
+/// `case` with a server that does not offer to compare the envelope a reader names.
+fn without_read_have(case: Case) -> Case {
+    case.server.offer_read_have(false);
+    case
 }
 
 /// Runs the suite on each broken server; its check has to fail, with something to say.
@@ -517,18 +523,75 @@ fn cut(page: &mut BatchPage, max: usize) {
     page.more |= fit < held;
 }
 
+/// Adds to `page` the envelopes that follow it in the log, at most `most`.
+fn follow_on(server: &TestServer, request: &Request, page: &mut BatchPage, most: usize) {
+    let log = log_of(server, request);
+    let Some(mut seq) = page.batches.last().map(|b| b.seq) else {
+        return;
+    };
+    for envelope in log.iter().skip(seq as usize).take(most) {
+        seq += 1;
+        let envelope = envelope.clone();
+        page.batches.push(StoredBatch { seq, envelope });
+    }
+    page.more = (seq as usize) < log.len();
+}
+
+/// A server that states pages of at most 2000 bytes and cuts to that the pages `at` holds for.
+fn bounded_in_bytes(check: &'static str, fault: &'static str, at: fn(&BatchPage) -> bool) -> Case {
+    let state = states(|caps| caps.max_page_bytes = Some(2000));
+    let bound = pages(move |_, _, page| {
+        if at(page) {
+            cut(page, 2000);
+        }
+    });
+    let case = case(
+        check,
+        fault,
+        Box::new(move |server, request, response| {
+            bound(server, request, state(server, request, response))
+        }),
+    );
+    case.server.page_batches(100);
+    case
+}
+
 /// The read a request makes, where it names the envelope the reader holds.
 fn conditional(request: &Request) -> Option<ReadBatches> {
     let (_, query) = request.target.split_once('?')?;
-    ReadBatches::parse_query(query)
+    ReadBatches::parse_query_with_have(query)
         .ok()
         .filter(|r| r.have.is_some())
+}
+
+/// Whether `request` names the envelope that the log holds at its number.
+fn names_what_is_held(server: &TestServer, request: &Request) -> bool {
+    conditional(request).is_some_and(|read| {
+        let log = log_of(server, request);
+        let held = log.get(read.after as usize - 1);
+        held.is_some_and(|envelope| read.have == Some(ContentHash::of(envelope).0))
+    })
+}
+
+/// A server that answers a read naming the envelope it holds before it makes the check that
+/// refuses the request with `refused`.
+fn compares_before(refused: ErrorCode) -> Rewrite {
+    Box::new(move |server, request, response| {
+        if code(&response) == Some(refused) && names_what_is_held(server, request) {
+            return answer(200, [1, 2, 0]);
+        }
+        response
+    })
 }
 
 const MATCHED: &str =
     "a read that has the envelope at its number is matched and gets what follows it";
 const UNMATCHED: &str =
     "a read that has another envelope gets the page from one number before, byte for byte";
+const UNOFFERED: &str =
+    "a read with have is malformed_request where the capabilities do not offer read_have";
+const HAVE_REFUSED: &str =
+    "a read with have is refused as any request is before the envelope is compared";
 const EVERY_DEVICE: &str =
     "envelopes are numbered 1, 2, 3 and read back at their numbers by every device";
 
@@ -731,6 +794,32 @@ fn broken_log_checks() -> Vec<Case> {
             pages(|_, _, page| page.more &= !page.matched),
         ),
         case(
+            MATCHED,
+            "sends more than the limit after an envelope that matched",
+            pages(|server, request, page| {
+                let limit = conditional(request).and_then(|read| read.limit);
+                if page.matched && page.batches.len() as u32 == limit.unwrap_or(0) {
+                    follow_on(server, request, page, 1);
+                }
+            }),
+        ),
+        case(
+            MATCHED,
+            "keeps to max_page_batches only where no envelope matched",
+            pages(|server, request, page| {
+                let limit = conditional(request).and_then(|read| read.limit);
+                if page.matched {
+                    let room = limit.unwrap_or(0) as usize - page.batches.len();
+                    follow_on(server, request, page, room);
+                }
+            }),
+        ),
+        bounded_in_bytes(
+            MATCHED,
+            "keeps to max_page_bytes only where no envelope matched",
+            |page| !page.matched,
+        ),
+        case(
             UNMATCHED,
             "says that every envelope matched",
             pages(|_, request, page| {
@@ -768,6 +857,46 @@ fn broken_log_checks() -> Vec<Case> {
             "takes a hash in upper case",
             serves(MalformedRequest, |r| r.target.contains("have=0A")),
         ),
+        case(
+            HAVE_REFUSED,
+            "tells anyone who names an envelope whether it holds it",
+            compares_before(Unauthenticated),
+        ),
+        case(
+            HAVE_REFUSED,
+            "compares an envelope for a device of another library",
+            compares_before(UnknownDevice),
+        ),
+        case(
+            HAVE_REFUSED,
+            "compares an envelope before it checks the signature",
+            compares_before(BadSignature),
+        ),
+        case(
+            HAVE_REFUSED,
+            "compares an envelope for the recovery key",
+            compares_before(Forbidden),
+        ),
+        case(
+            HAVE_REFUSED,
+            "answers a replayed read that has the envelope",
+            compares_before(ReplayedRequest),
+        ),
+        without_read_have(case(
+            UNOFFERED,
+            "passes over a have it does not offer to compare",
+            serves(MalformedRequest, |r| conditional(r).is_some()),
+        )),
+        without_read_have(case(
+            UNOFFERED,
+            "says that an envelope matched although it does not offer to compare it",
+            Box::new(|server, request, response| {
+                if names_what_is_held(server, request) {
+                    return answer(200, [1, 2, 0]);
+                }
+                response
+            }),
+        )),
         case(
             "what the log held stays at its number unchanged, for every device",
             "rewrites its first envelope once the log is long",
@@ -922,6 +1051,12 @@ fn broken_device_checks() -> Vec<Case> {
             }),
         ),
         case(
+            "a removed device is device_removed on a read with have, before the envelope is \
+             compared",
+            "compares an envelope for a removed device",
+            compares_before(DeviceRemoved),
+        ),
+        case(
             "only a request the removed key signed learns that it was removed",
             "tells anyone who names a removed device that it was",
             {
@@ -1021,6 +1156,8 @@ const QUERY_AND_CLAIM: &str =
 const MOST_IDS: &str =
     "a list of max_query_ids ids is accepted and one of more is malformed_request";
 const CLAIMING: &str = "a claiming append is numbered and refused as any append is";
+const CLAIMED_MATCHED: &str =
+    "a read that has the envelope of a claiming append is matched at its number";
 const STATUS: &str = "the status counts the stored bytes of files, complete or not";
 const LARGEST: &str = "a blob larger than max_blob_bytes is blob_too_large";
 const TOKENS: &str =
@@ -1180,6 +1317,35 @@ fn broken_file_checks() -> Vec<Case> {
             serves(EnvelopeBadSignature, on(Endpoint::ClaimingAppend)),
         ),
         case(
+            CLAIMED_MATCHED,
+            "keeps the hash of a claiming append's body in place of its envelope's",
+            {
+                let claiming: Mutex<HashSet<Vec<u8>>> = Mutex::default();
+                Box::new(move |server, request, mut response| {
+                    let mut claiming = claiming.lock().unwrap();
+                    if Endpoint::of(request) == Endpoint::ClaimingAppend && response.status == 200 {
+                        let append = ClaimingAppend::decode(&request.body).unwrap();
+                        claiming.insert(append.envelope);
+                    }
+                    if let (200, Some(read)) = (response.status, conditional(request)) {
+                        let mut page = BatchPage::decode(&response.body).unwrap();
+                        let at = read.after as usize;
+                        let held = log_of(server, request);
+                        if page.matched && claiming.contains(&held[at - 1]) {
+                            // The page a read from one before gets.
+                            let (seq, envelope) = (read.after, held[at - 1].clone());
+                            page.batches.insert(0, StoredBatch { seq, envelope });
+                            page.batches.truncate(read.limit.unwrap() as usize);
+                            page.more = at - 1 + page.batches.len() < held.len();
+                            page.matched = false;
+                            response.body = page.encode();
+                        }
+                    }
+                    response
+                })
+            },
+        ),
+        case(
             "a position past the head is malformed_request, to settle at or to retire through",
             "lets a device settle past the head",
             serves(MalformedRequest, on(Endpoint::Settled)),
@@ -1238,21 +1404,20 @@ async fn a_server_that_keeps_to_its_largest_blob_passes() {
 
 #[tokio::test]
 async fn a_server_that_bounds_its_pages_in_bytes_passes() {
-    let server = TestServer::new();
-    server.page_batches(100);
-    let state = states(|caps| caps.max_page_bytes = Some(2000));
-    let bound = pages(|_, _, page| cut(page, 2000));
+    let Case {
+        server, rewrite, ..
+    } = bounded_in_bytes("", "", |_| true);
     let bounded = Broken {
         server,
-        fault: Box::new(move |server, request, response| {
-            bound(server, request, state(server, request, response))
-        }),
+        fault: rewrite,
     };
     let report = run(&bounded, &bounded.server, false).await;
     assert!(report.passed(), "{report}");
     let name = "a page holds no more bytes than max_page_bytes, unless it is a single envelope";
-    let found = report.checks.iter().find(|c| c.name == name).unwrap();
-    assert_eq!(found.outcome, Outcome::Passed);
+    for name in [name, MATCHED] {
+        let found = report.checks.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(found.outcome, Outcome::Passed);
+    }
 }
 
 /// A server that sends `date` with its capabilities.
@@ -1401,6 +1566,40 @@ async fn every_check_has_a_broken_server_that_fails_it() {
     }
     let missing: Vec<_> = ran.difference(&shown).collect();
     assert!(missing.is_empty(), "no broken server fails {missing:#?}");
+}
+
+/// Whatever a server does with appends, the checks that need envelopes in the log say so.
+#[tokio::test]
+async fn a_server_whose_log_stays_short_fails_the_checks_that_read_it() {
+    const PAGES: &str =
+        "a page starts after the number asked for, keeps to the limit and says if more follow";
+    let refusing = full();
+    refusing.refuse_appends(Some(ErrorCode::LibraryFull));
+    let shows = |envelopes| {
+        let server = full();
+        server.lag_reads(Some(envelopes));
+        server
+    };
+    for (what, server, failing) in [
+        (
+            "refuses every append",
+            refusing,
+            &[PAGES, MATCHED, UNMATCHED][..],
+        ),
+        ("shows an empty log", shows(0), &[PAGES, MATCHED, UNMATCHED]),
+        ("shows one envelope", shows(1), &[MATCHED, UNMATCHED]),
+    ] {
+        let report = run(&server, &server, false).await;
+        assert!(!report.passed(), "{what}: {report}");
+        for name in failing {
+            let found = report.checks.iter().find(|c| c.name == *name);
+            let outcome = &found.unwrap().outcome;
+            assert!(
+                matches!(outcome, Outcome::Failed(why) if why.contains("this check needs")),
+                "{what}: {name:?}: {outcome:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

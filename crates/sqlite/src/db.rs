@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::ptr::{self, NonNull};
 
@@ -13,6 +13,8 @@ use fongo_sync_core::{Gid, Value};
 use libsqlite3_sys as ffi;
 
 use crate::error::{Error, Result};
+use crate::replica::meta_set;
+use crate::store::APPLYING;
 
 /// An application statement that can safely be followed by more work.
 pub(crate) enum ApplicationWrite {
@@ -32,6 +34,19 @@ enum Writes {
     Apart,
 }
 
+/// Whether the capture triggers mark what an operation writes to the application's tables. The
+/// setting that has them mark nothing is written before the operation's first such write, so an
+/// operation that makes none writes nothing for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Capture {
+    /// They mark every write.
+    On,
+    /// They are to mark nothing, and the operation has made no write yet.
+    Pausing,
+    /// They mark nothing.
+    Paused,
+}
+
 pub(crate) struct Db {
     raw: NonNull<ffi::sqlite3>,
     statements: RefCell<HashMap<String, NonNull<ffi::sqlite3_stmt>>>,
@@ -44,6 +59,10 @@ pub(crate) struct Db {
     /// rollbacks, which may undo such writes; see [`Db::facts_written`].
     facts_written: Cell<u64>,
     writes: Cell<Writes>,
+    /// The kernel's settings, all `fongo_meta` holds but the application's, while nothing has
+    /// written them since they were read whole; see [`Db::hold_settings`].
+    settings: RefCell<Option<BTreeMap<String, Value>>>,
+    capture: Cell<Capture>,
 }
 
 impl Db {
@@ -57,6 +76,8 @@ impl Db {
             altered: Cell::new(0),
             facts_written: Cell::new(0),
             writes: Cell::new(Writes::Plain),
+            settings: RefCell::new(None),
+            capture: Cell::new(Capture::On),
         }
     }
 
@@ -207,6 +228,7 @@ impl Db {
         }
         let stmt = self.statement(sql)?;
         let s = stmt.as_ptr();
+        let changes = self.total_changes();
         let outcome = self.bind(stmt, params).and_then(|()| {
             // SAFETY: the statement is prepared and bound.
             let width = unsafe { ffi::sqlite3_column_count(s) };
@@ -226,12 +248,62 @@ impl Db {
         if cfg!(debug_assertions) {
             self.note_facts_written(sql, s);
         }
+        if rolls_back(sql) || self.total_changes() != changes && sql.contains("fongo_meta") {
+            self.settings.take();
+        }
         // SAFETY: resetting a statement that failed returns its error again, already read.
         unsafe {
             ffi::sqlite3_reset(s);
         }
         self.unbind(stmt, params);
         outcome
+    }
+
+    /// Reads the kernel's settings whole, unless they are held, for [`crate::replica::meta_get`] to
+    /// answer from until another statement changes them, a rollback may have, or an application's
+    /// table is written, whose triggers run what they like. `fongo_meta` is there. The keys left
+    /// to the application are passed over, whatever they hold.
+    pub(crate) fn hold_settings(&self) -> Result<()> {
+        if self.settings.borrow().is_some() {
+            return Ok(());
+        }
+        let mut settings = BTreeMap::new();
+        for mut r in self.query(
+            "SELECT key, value FROM main.fongo_meta WHERE key < 'app:'
+             UNION ALL
+             SELECT key, value FROM main.fongo_meta WHERE key >= 'app;'",
+            &[],
+        )? {
+            let value = r.pop().unwrap_or(Value::Null);
+            if let Some(Value::Text(key)) = r.pop() {
+                settings.insert(key, value);
+            }
+        }
+        self.settings.replace(Some(settings));
+        Ok(())
+    }
+
+    /// The settings held, `None` where they are to be read from `fongo_meta`.
+    pub(crate) fn settings(&self) -> &RefCell<Option<BTreeMap<String, Value>>> {
+        &self.settings
+    }
+
+    /// Whether the capture triggers mark what the operation writes.
+    pub(crate) fn capture(&self) -> Capture {
+        self.capture.get()
+    }
+
+    pub(crate) fn set_capture(&self, capture: Capture) {
+        self.capture.set(capture);
+    }
+
+    /// Has the capture triggers mark nothing from here on, where the operation is to.
+    pub(crate) fn pause_capture(&self) -> Result<()> {
+        if self.capture.get() == Capture::Pausing {
+            meta_set(self, APPLYING, Value::Int(1))?;
+            self.capture.set(Capture::Paused);
+        }
+        Ok(())
     }
 
     /// The rows `sql` returns.
@@ -371,6 +443,9 @@ impl Db {
 
     /// Runs `work` inside a savepoint: everything it does is kept, or none of it is.
     fn atomically<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        // What an operation before this one read, or left undone, is not this one's.
+        self.settings.take();
+        self.capture.set(Capture::On);
         self.exec("SAVEPOINT fongo", &[])?;
         let outcome = work(self).and_then(|out| {
             self.check()?;
@@ -478,6 +553,8 @@ impl Db {
         sql: &str,
         params: &[Value],
     ) -> Result<ApplicationWrite> {
+        self.pause_capture()?;
+        self.settings.take();
         let apart = self.writes.get() == Writes::Apart;
         if apart {
             self.exec("SAVEPOINT fongo_write", &[])?;
@@ -529,20 +606,21 @@ impl Db {
         if cfg!(debug_assertions) {
             self.note_facts_written(sql, stmt.as_ptr());
         }
+        if rolls_back(sql) {
+            self.settings.take();
+        }
         outcome
     }
 
     /// Counts what `sql`, just run as `stmt`, may have changed of the facts: the rows it changed
     /// if it writes and names a table of them, and one for a rollback.
     fn note_facts_written(&self, sql: &str, stmt: *mut ffi::sqlite3_stmt) {
-        let words = sql.trim_start();
-        let rollback = words.len() >= 8 && words[..8].eq_ignore_ascii_case("ROLLBACK");
         // SAFETY: the statement is prepared; reading whether it writes changes nothing.
         let writes = unsafe { ffi::sqlite3_stmt_readonly(stmt) } == 0;
         let names = ["fongo_claims", "fongo_shadow", "fongo_alias"]
             .iter()
             .any(|t| sql.contains(t));
-        if rollback {
+        if rolls_back(sql) {
             self.facts_written.set(self.facts_written.get() + 1);
         } else if writes && names {
             // SAFETY: the handle is open and used by this thread only.
@@ -569,6 +647,12 @@ impl Drop for Db {
             }
         }
     }
+}
+
+/// Whether `sql` undoes what statements before it did.
+fn rolls_back(sql: &str) -> bool {
+    let words = sql.trim_start().as_bytes();
+    words.len() >= 8 && words[..8].eq_ignore_ascii_case(b"ROLLBACK")
 }
 
 /// Whether SQLite failed a write for what it wrote, rather than for the state of the database.
@@ -663,7 +747,7 @@ mod tests {
     use sqlx::{Connection, SqliteConnection};
 
     use super::*;
-    use crate::replica::with_db;
+    use crate::replica::{meta_get, with_db};
 
     /// A parent whose delete is refused only after a cascade ran, and a child whose key is
     /// checked at COMMIT.
@@ -733,6 +817,50 @@ mod tests {
             let one = db.query(sql, &all[..1])?;
             assert_eq!(one, [[Value::Int(7), Value::Null, Value::Null]]);
             Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_held_are_read_again_once_anything_else_may_have_written_them() {
+        let mut conn = refusing().await;
+        for sql in [
+            "CREATE TABLE fongo_meta (key TEXT PRIMARY KEY, value)",
+            "INSERT INTO fongo_meta VALUES ('app:own', 1), ('written', 1)",
+            "CREATE TRIGGER counted AFTER INSERT ON log BEGIN
+                 UPDATE fongo_meta SET value = value + 1 WHERE key = 'written'; END",
+        ] {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        with_db(&mut conn, |db| {
+            db.atomically_writing(|db| {
+                let holds = |db: &Db| db.settings().borrow().is_some();
+                let written = |db: &Db| meta_get(db, "written").unwrap();
+                db.hold_settings()?;
+                assert_eq!(db.settings().borrow().as_ref().unwrap().len(), 1);
+                let changes = db.total_changes();
+                meta_set(db, "written", Value::Int(1))?;
+                assert_eq!(db.total_changes(), changes, "the value it had");
+                meta_set(db, "written", Value::Int(2))?;
+                assert!(holds(db));
+                assert_eq!(written(db), Some(Value::Int(2)));
+                db.exec("UPDATE main.fongo_meta SET value = 3", &[])?;
+                assert!(!holds(db));
+                assert_eq!(written(db), Some(Value::Int(3)));
+                db.hold_settings()?;
+                db.exec("ROLLBACK TO fongo", &[])?;
+                assert_eq!(written(db), Some(Value::Int(1)));
+                db.hold_settings()?;
+                db.write_application("INSERT INTO log VALUES (1)", &[])?;
+                assert_eq!(written(db), Some(Value::Int(2)));
+                db.hold_settings()
+            })?;
+            db.exec("UPDATE main.fongo_meta SET value = 9", &[])?;
+            db.reading(|db| {
+                assert!(db.settings().borrow().is_none(), "another operation's");
+                Ok(())
+            })
         })
         .await
         .unwrap();

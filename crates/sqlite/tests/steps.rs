@@ -1391,6 +1391,126 @@ async fn steps_over_rows_that_depend_on_each_other_stay_near_their_size() {
     }
 }
 
+/// The writes of an import of `n` books, each with a note, that then writes every book again:
+/// after all of them, or each book as soon as its note is in.
+fn imported(n: usize, at_once: bool) -> Vec<String> {
+    let again = |i| format!("UPDATE books SET status = 'read', finished = {i} WHERE id = {i}");
+    let mut writes = vec!["INSERT INTO shelves (id, name) VALUES (1, 's1')".to_string()];
+    for i in 1..=n {
+        writes.push(format!(
+            "INSERT INTO books (id, shelf_id, title, seen) VALUES ({i}, 1, 't{i}', 0)"
+        ));
+        writes.push(format!(
+            "INSERT INTO notes (book_id, body) VALUES ({i}, 'b')"
+        ));
+        if at_once {
+            writes.push(again(i));
+        }
+    }
+    if !at_once {
+        writes.extend((1..=n).map(again));
+    }
+    writes
+}
+
+/// The books an author's deletion took the reference from are marked before the author is. A step
+/// that took some of them alone would send their references as cleared by the application, so one
+/// takes them all with the deletion, found before anything is tried, and sends the deletion only.
+#[tokio::test]
+async fn books_a_deleted_author_let_go_of_are_one_step_with_the_deletion() {
+    let world = World::new(23);
+    let mut a = world.connect(0).await;
+    for sql in SCHEMA {
+        sqlx::query(*sql).execute(&mut a).await.unwrap();
+    }
+    let replica = Replica::new(registry(false));
+    replica.install(&mut a).await.unwrap();
+    run(
+        &mut a,
+        &[
+            "INSERT INTO shelves (id, name) VALUES (1, 's1')".into(),
+            "INSERT INTO authors (id, name) VALUES (1, 'a')".into(),
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+             INSERT INTO books (id, shelf_id, title, author_id, seen)
+             SELECT i, 1, 't' || i, 1, 0 FROM n"
+                .into(),
+        ],
+    )
+    .await;
+    replica.collect(&mut a).await.unwrap();
+    let sent = replica.outbox(&mut a, u32::MAX).await.unwrap();
+    replica.acknowledge(&mut a, sent.through).await.unwrap();
+    run(
+        &mut a,
+        &[
+            "UPDATE shelves SET name = 's2'".into(),
+            "DELETE FROM authors WHERE id = 1".into(),
+            "UPDATE shelves SET name = 's3'".into(),
+        ],
+    )
+    .await;
+    let step = replica.collect_step(&mut a, 10).await.counted().unwrap();
+    assert_eq!((step.rows, step.abandoned, step.more), (51, 0, true));
+    let sent = replica.outbox(&mut a, u32::MAX).await.unwrap().changes;
+    let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
+    assert_eq!(fields, [fongo_sync_sqlite::core::DELETED], "{sent:#?}");
+    let step = replica.collect_step(&mut a, 10).await.counted().unwrap();
+    assert_eq!((step.rows, step.more), (1, false));
+}
+
+/// How the order an import writes in sizes its steps. A row stands in the order of writes where
+/// its last write does, and a new row named by an earlier one is taken with it, since until it is
+/// collected it has no entity to be named by. So books written again only once every note is in
+/// are one step with all the notes, however many; written again as soon as each has its note, or
+/// not until they are collected, they are not. The first is a cost, not a promise: a change that
+/// makes its step smaller should lower the number here.
+#[tokio::test]
+async fn an_import_collects_in_small_steps_where_it_finishes_each_record_before_the_next() {
+    async fn imports(writes: &[Vec<String>], rows: usize) -> Vec<(usize, usize)> {
+        let world = World::new(22);
+        let mut a = world.connect(0).await;
+        for sql in SCHEMA {
+            sqlx::query(*sql).execute(&mut a).await.unwrap();
+        }
+        let replica = Replica::new(registry(false));
+        replica.install(&mut a).await.unwrap();
+        let mut sizes = Vec::new();
+        for part in writes {
+            run(&mut a, part).await;
+            let (mut largest, mut total) = (0, 0);
+            loop {
+                let step = replica.collect_step(&mut a, rows).await.counted().unwrap();
+                largest = largest.max(step.rows);
+                total += step.rows;
+                if !step.more {
+                    break;
+                }
+            }
+            sizes.push((largest, total));
+        }
+        sizes
+    }
+    let (n, rows) = (2_000, 100);
+    let all = 2 * n + 1;
+    let last = imported(n, false);
+    let sizes = imports(std::slice::from_ref(&last), rows).await;
+    assert_eq!(sizes, [(all, all)], "books written again last");
+    let sizes = imports(&[imported(n, true)], rows).await;
+    assert_eq!(sizes[0].1, all);
+    assert!(
+        sizes[0].0 <= rows + 2,
+        "books written again at once: {sizes:?}"
+    );
+    // The same writes, collected before the books are written again.
+    let (first, again) = last.split_at(last.len() - n);
+    let sizes = imports(&[first.to_vec(), again.to_vec()], rows).await;
+    assert_eq!((sizes[0].1, sizes[1].1), (all, n));
+    assert!(
+        sizes.iter().all(|(largest, _)| *largest <= rows + 2),
+        "collected in between: {sizes:?}"
+    );
+}
+
 /// What one replica's collects, made wherever between its writes, send for an alias found and
 /// then an earlier edit of a field another replica edits later: the later edit wins in every
 /// placement, as it does when the same writes are collected in steps.

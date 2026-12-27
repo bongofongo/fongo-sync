@@ -13,7 +13,7 @@ use crate::db::{Db, as_gid, as_text, loaded, stored};
 use crate::error::{Error, Result};
 use crate::tables::{KERNEL_VARIABLES, LEAVES};
 
-/// The kernel's own tables. Layout 7, the tables of layout 6: facts as `source::admit` keeps them, a row image and the
+/// The kernel's own tables. Layout 8: facts as `source::admit` keeps them, a row image and the
 /// entity each local row stands for, the rows written since the last collect with the number of
 /// each one's last write, what waits, the rows a first install found that it has not adopted
 /// yet, and indexes of the values kept that may be file references.
@@ -65,7 +65,7 @@ use crate::tables::{KERNEL_VARIABLES, LEAVES};
 ///
 /// # Upgrades
 ///
-/// Layouts 3, 4, 5 and 6 are upgraded in place by the next install or suspend, in its transaction.
+/// Layouts 3 to 7 are upgraded in place by the next install or suspend, in its transaction.
 /// Layout 3 gains the empty `fongo_found` table; layouts 3 and 4 gain the indexes of values that
 /// may name files, and the column `shown` of `fongo_pins` with its index, filled from the rows by
 /// that install, or by the resume after that suspend (and by the suspend itself where the tables
@@ -77,20 +77,23 @@ use crate::tables::{KERNEL_VARIABLES, LEAVES};
 /// past the greatest number, and the install puts back every capture trigger, now numbering writes.
 /// Every install also puts [`WRITTEN`] back past every mark and past [`EXAMINED`] if it was lost
 /// or is not an integer.
-/// Every upgrade also records, for each collection the tables hold anything of, that the keys a
-/// build of the earlier layout kept, under a SQLite writing reals otherwise than the kernel, are
+/// Layouts 3 to 7 gain the column `cleared` of `fongo_dirty`, NULL in every mark there is: what
+/// cleared a reference before the upgrade is not known, so it is sent as it was. The install puts
+/// back the capture triggers, which fill it.
+/// Every upgrade from before layout 7 also records, for each collection the tables hold anything
+/// of, that the keys a build of the earlier layout kept, under a SQLite writing reals otherwise than the kernel, are
 /// still to be moved, which the first install, resume, collect or apply under a SQLite writing
-/// them as the kernel does, whose registry holds the collection, then does once (`rekey`); layout
-/// 6 gains nothing else. Everything else is kept as it was. The move is one way: a build of layout
-/// 3 or 4 refuses to install over layout 7, as over any layout it does not know. It must: its
+/// them as the kernel does, whose registry holds the collection, then does once (`rekey`).
+/// Everything else is kept as it was. The move is one way: a build of layout
+/// 3 or 4 refuses to install over layout 8, as over any layout it does not know. It must: its
 /// capture triggers would mark rows without a number; besides, the registry recorded with found
 /// rows (`found_registry`) may hold a field of the file kind, which a build of layout 3 or 4 cannot
 /// read, and pins it would write leave `shown` empty. A build of layout 3 or 4 calling `collect` or
 /// `apply` without installing first is not refused; an application installs at every open. A build
-/// of layout 5 or 6 refuses every call on layout 7, changing nothing, so none keeps a store under
-/// its own keys after this build has moved them. This build refuses every call on a later layout,
-/// and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
-/// suspended on layouts 3, 4, 5 and 6.
+/// of layout 5, 6 or 7 refuses every call on layout 8, changing nothing, so none keeps a store
+/// under its own keys after this build has moved them, or lays triggers that leave `cleared` out.
+/// This build refuses every call on a later layout, and every call but an install, a resume, a suspend, an uninstall or asking whether capture is
+/// suspended on layouts 3 to 7.
 pub(crate) const TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS main.fongo_meta (key TEXT PRIMARY KEY, value)",
     // The smallest clock among a gid's facts in each collection.
@@ -143,12 +146,16 @@ pub(crate) const TABLES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS main.fongo_ids_local ON fongo_ids (collection, local)",
     // A row marked as written since the last collect: when the clock read at its last write,
     // and `seq`, the number of that write (see [`WRITTEN`]); 0 for a row found at a first install.
+    // `cleared` is `seq` while every write since the last collect only cleared references whose
+    // targets were gone, as `ON DELETE SET NULL` does (see `tables::triggers`): any other write
+    // gives the row another number, so nothing needs to reset it.
     "CREATE TABLE IF NOT EXISTS main.fongo_dirty (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,
         at INTEGER NOT NULL,
         gone INTEGER NOT NULL DEFAULT 0,
         seq INTEGER NOT NULL,
+        cleared INTEGER,
         PRIMARY KEY (collection, key))",
     // The order rows are collected in, so a bounded step reads only the rows it takes.
     "CREATE INDEX IF NOT EXISTS main.fongo_dirty_order ON fongo_dirty (seq, collection, key)",
@@ -205,10 +212,10 @@ pub(crate) const TABLES: &[&str] = &[
         PRIMARY KEY (collection, gid, field))",
 ];
 
-pub(crate) const LAYOUT: i64 = 7;
+pub(crate) const LAYOUT: i64 = 8;
 
 /// Earlier layouts the next install upgrades in place, adding what `TABLES` adds.
-pub(crate) const UPGRADES: &[i64] = &[3, 4, 5, 6];
+pub(crate) const UPGRADES: &[i64] = &[3, 4, 5, 6, 7];
 
 /// The `fongo_meta` key that counts the writes the capture triggers mark: each one adds one and
 /// stamps the row it marks with the count, in the transaction of the write; an update adds two,
@@ -222,6 +229,11 @@ pub(crate) const WRITTEN: &str = "written";
 /// that looked at it. Each collect raises it and nothing lowers it: a count of writes lost goes on
 /// past it. Missing, or not an integer, it reads as 0.
 pub(crate) const EXAMINED: &str = "marks_examined";
+
+/// The `fongo_meta` key that has the capture triggers mark nothing while it holds 1: an
+/// operation's own writes to the application's tables are no edits. Set before the first of them
+/// and put back to 0 in the same transaction.
+pub(crate) const APPLYING: &str = "applying";
 
 /// What makes a kernel value one that may be a file reference: the condition of the indexes of
 /// such values in [`TABLES`], word for word, or a query naming it cannot use them.
@@ -286,7 +298,7 @@ pub(crate) fn kernel_tables() -> impl Iterator<Item = &'static str> {
 }
 
 /// The table layout 4 added to layout 3; layout 5 added indexes and a column of `fongo_pins`;
-/// layout 6 the column `seq` of `fongo_dirty`; layout 7 nothing.
+/// layout 6 the column `seq` of `fongo_dirty`; layout 7 nothing; layout 8 its column `cleared`.
 const ADDED: &str = "fongo_found";
 
 /// The suffixes of the capture triggers named `fongo_<collection>_<suffix>`; the fourth, for a
@@ -303,6 +315,8 @@ pub(crate) struct Kernel {
     pub flagged: bool,
     /// Application tables whose constraints can silently replace another row.
     pub replacing: BTreeSet<String>,
+    /// The text of each application table's definition, by its name in lower case.
+    pub definitions: BTreeMap<String, String>,
     /// The collections ever adopted.
     adopted: BTreeSet<String>,
     /// The kernel's triggers, by name, with the table each is on.
@@ -374,7 +388,7 @@ impl Kernel {
 }
 
 /// Reads [`Kernel`] in one statement: indexed reads of `fongo_meta` and one pass over the
-/// schema for the kernel's tables and triggers.
+/// schema for the kernel's tables and triggers and the text of the application's tables.
 pub(crate) fn read(db: &Db) -> Result<Kernel> {
     let schema = format!(
         "SELECT type, name, tbl_name,
@@ -385,11 +399,14 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
           WHERE type = 'table' OR (type = 'trigger' AND name LIKE 'fongo!_%' ESCAPE '!')"
     );
     let mut replacing = BTreeSet::new();
+    let mut definitions = BTreeMap::new();
     let mut table = |name: &str, definition: &Value| {
-        if let Value::Text(sql) = definition
-            && crate::tables::replaces_on_conflict(sql)
-        {
-            replacing.insert(name.to_ascii_lowercase());
+        if let Value::Text(sql) = definition {
+            let name = name.to_ascii_lowercase();
+            if crate::tables::replaces_on_conflict(sql) {
+                replacing.insert(name.clone());
+            }
+            definitions.insert(name, sql.clone());
         }
     };
     let rows = match db.query(
@@ -425,6 +442,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
                 state,
                 flagged: false,
                 replacing,
+                definitions,
                 adopted: BTreeSet::new(),
                 triggers: BTreeMap::new(),
                 leaving: BTreeSet::new(),
@@ -462,6 +480,7 @@ pub(crate) fn read(db: &Db) -> Result<Kernel> {
         state: laid_out(layout, flagged, &tables),
         flagged,
         replacing,
+        definitions,
         adopted,
         triggers,
         leaving,
@@ -536,6 +555,7 @@ fn clock_text(clock: &Hlc) -> Value {
 }
 
 /// What keeping one fact did.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Kept {
     /// Whether anything kept changed.
     pub changed: bool,
@@ -547,6 +567,18 @@ pub(crate) struct Kept {
     pub tied: bool,
     /// The value of a field's entry the fact replaced, if one went.
     pub replaced: Option<Value>,
+}
+
+/// What is known of the facts about some gids while a batch is kept, so that keeping it asks and
+/// writes nothing the answer to which is known: that a row new to the facts holds no entry of any
+/// field, and that a claim already made is no later than a change. It must hold every claim of
+/// each gid it names, and nothing else may write the facts while it is used.
+#[derive(Default)]
+pub(crate) struct Known {
+    claims: HashMap<Gid, Vec<Claim>>,
+    /// The entities first claimed in a collection since, each with the fields written since:
+    /// they hold no entry of any other, as every fact kept of a field is kept with a claim.
+    fresh: HashMap<(String, Gid), BTreeSet<String>>,
 }
 
 /// The facts, answering the evaluator.
@@ -570,19 +602,55 @@ impl Facts<'_> {
             .collect()
     }
 
-    /// Keeps a fact as [`fongo_sync_core::source::Store::keep`] does.
-    pub(crate) fn keep(&self, fact: &Fact) -> Result<Kept> {
-        let collection = Value::Text(fact.collection.clone());
+    /// Claims the fact's entity for its collection at the fact's clock, unless an earlier or
+    /// equal claim stands. Returns whether anything changed.
+    fn claim(&self, fact: &Fact, known: &mut Known) -> Result<bool> {
+        let claims = known.claims.get_mut(&fact.gid);
+        let standing = claims
+            .as_ref()
+            .and_then(|claims| claims.iter().position(|c| c.collection == fact.collection));
+        if let (Some(claims), Some(i)) = (&claims, standing)
+            && claims[i].first <= fact.clock
+        {
+            return Ok(false);
+        }
         let claimed = self.db.exec(
             "INSERT INTO main.fongo_claims (gid, collection, first) VALUES (?1, ?2, ?3)
              ON CONFLICT (gid, collection) DO UPDATE SET first = excluded.first
               WHERE excluded.first < fongo_claims.first",
             &[
                 Value::Ref(fact.gid),
-                collection.clone(),
+                Value::Text(fact.collection.clone()),
                 clock_text(&fact.clock),
             ],
         )? > 0;
+        match (claims, standing) {
+            (Some(claims), Some(i)) => claims[i].first = fact.clock,
+            (Some(claims), None) => {
+                claims.push(Claim {
+                    collection: fact.collection.clone(),
+                    first: fact.clock,
+                });
+                known
+                    .fresh
+                    .insert((fact.collection.clone(), fact.gid), BTreeSet::new());
+            }
+            (None, _) => {}
+        }
+        Ok(claimed)
+    }
+
+    /// Keeps a fact, asking the tables everything.
+    #[cfg(test)]
+    fn keep(&self, fact: &Fact) -> Result<Kept> {
+        self.keep_knowing(fact, &mut Known::default())
+    }
+
+    /// Keeps a fact as [`fongo_sync_core::source::Store::keep`] does, asking and writing only
+    /// what `known` leaves open.
+    pub(crate) fn keep_knowing(&self, fact: &Fact, known: &mut Known) -> Result<Kept> {
+        let collection = Value::Text(fact.collection.clone());
+        let claimed = self.claim(fact, known)?;
         let mut kept = Kept {
             changed: claimed,
             new: claimed,
@@ -599,8 +667,17 @@ impl Facts<'_> {
                 kept.new |= added;
             }
             Body::Field { field, value, slot } => {
-                let mut entries = self.entries_of(&fact.collection, fact.gid, field)?;
-                kept.new |= entries.is_empty();
+                let first = known
+                    .fresh
+                    .get_mut(&(fact.collection.clone(), fact.gid))
+                    .is_some_and(|written| written.insert(field.clone()));
+                let mut entries = if first {
+                    Vec::new()
+                } else {
+                    self.entries_of(&fact.collection, fact.gid, field)?
+                };
+                let held = !entries.is_empty();
+                kept.new |= !held;
                 kept.tied = entries
                     .iter()
                     .any(|(v, k)| *k == fact.clock && v.total_cmp(value) != Ordering::Equal);
@@ -613,10 +690,12 @@ impl Facts<'_> {
                         Value::Ref(fact.gid),
                         Value::Text(field.clone()),
                     ];
-                    self.db.exec(
-                        "DELETE FROM main.fongo_shadow WHERE collection = ?1 AND gid = ?2 AND field = ?3",
-                        &at,
-                    )?;
+                    if held {
+                        self.db.exec(
+                            "DELETE FROM main.fongo_shadow WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                            &at,
+                        )?;
+                    }
                     for (value, clock) in entries {
                         let (value, kind) = stored(&value);
                         self.db.exec(
@@ -973,6 +1052,26 @@ impl<'a> Remembered<'a> {
         }
     }
 
+    /// Every claim of `gid`, as [`Facts::claims_of`] reads them.
+    pub(crate) fn claims_of(&self, gid: Gid) -> Result<Vec<Claim>> {
+        self.unchanged();
+        if let Some(claims) = self.claims.borrow().get(&gid) {
+            return Ok(claims.clone());
+        }
+        let claims = self.facts.claims_of(gid)?;
+        self.claims.borrow_mut().insert(gid, claims.clone());
+        Ok(claims)
+    }
+
+    /// Forgets what was read but the claims, for keeping a batch: what is known of every gid
+    /// whose claims were asked about.
+    pub(crate) fn known(self) -> Known {
+        Known {
+            claims: self.claims.take(),
+            fresh: HashMap::new(),
+        }
+    }
+
     fn unchanged(&self) {
         debug_assert_eq!(
             self.facts.db.facts_written(),
@@ -1005,7 +1104,15 @@ impl Source for Remembered<'_> {
         let mut memory = self.entries.borrow_mut();
         memory
             .entry((collection.to_string(), gid))
-            .or_insert_with(|| self.facts.entries(collection, gid))
+            .or_insert_with(|| {
+                // Every entry is kept with a claim, so a gid with none in the collection holds none
+                // there. The evaluator asks for the claims of any gid whose entries it asks for.
+                if self.claims(gid).iter().any(|c| c.collection == collection) {
+                    self.facts.entries(collection, gid)
+                } else {
+                    Vec::new()
+                }
+            })
             .clone()
     }
 
@@ -1463,6 +1570,58 @@ mod tests {
             prop_assert_eq!(started.load(AtomicOrdering::Relaxed) - before, 2, "only gids() is read again");
             drop(remembered);
             db.check().unwrap();
+        }
+
+        /// Batches kept with what is known of the gids they name leave the tables as they are when
+        /// every fact asks the tables everything, and say the same of each fact, whether a gid is
+        /// new, claimed in another collection or claimed later than a fact of the batch, and
+        /// whether its claims were read before the batch or not (`unread`).
+        #[test]
+        fn facts_kept_with_what_is_known_of_them_are_kept_as_when_nothing_is(
+            batches in proptest::collection::vec(
+                (proptest::collection::vec(any::<(u8, u8, u8, u8, u8, u8)>(), 0..24), any::<u8>()),
+                1..6,
+            ),
+        ) {
+            let schema = schema();
+            let (knowing, asking) = (open(), open());
+            let tables = |db: &Db| -> Vec<Vec<Vec<Value>>> {
+                [
+                    "SELECT collection, gid, first FROM main.fongo_claims ORDER BY 1, 2",
+                    "SELECT collection, gid, field, clock, is_ref, quote(value)
+                       FROM main.fongo_shadow ORDER BY 1, 2, 3, 4, 5, 6",
+                    "SELECT collection, a, b FROM main.fongo_alias ORDER BY 1, 2, 3",
+                ]
+                .iter()
+                .map(|sql| db.query(sql, &[]).unwrap())
+                .collect()
+            };
+            for (raw, unread) in batches {
+                let facts: Vec<Fact> = raw
+                    .into_iter()
+                    .filter_map(|c| admit(&schema, &change(c)))
+                    .collect();
+                let before = Remembered::new(&knowing);
+                for fact in &facts {
+                    if unread >> (fact.gid.0[0] - 10) & 1 == 0 {
+                        before.claims(fact.gid);
+                    }
+                }
+                let mut known = before.known();
+                for fact in &facts {
+                    // As text, for a NaN replaced is not equal to itself.
+                    let kept = Facts { db: &knowing }.keep_knowing(fact, &mut known).unwrap();
+                    let expected = Facts { db: &asking }.keep(fact).unwrap();
+                    prop_assert_eq!(
+                        format!("{kept:?}"),
+                        format!("{expected:?}"),
+                        "{:?}",
+                        fact
+                    );
+                }
+                prop_assert_eq!(tables(&knowing), tables(&asking));
+            }
+            knowing.check().unwrap();
         }
 
         /// The adapter's `holders` names every gid the in-memory store names for the field the

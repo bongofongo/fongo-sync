@@ -647,6 +647,9 @@ async fn accepted(
 /// the server and been acted on. Treat it as any other transport failure.
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
+///
+/// An application of `fongo-sync-app` calls `Library::download` instead, which opens that connection
+/// and keeps a leave or a move of the library from running meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub async fn download<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
@@ -804,6 +807,9 @@ pub async fn queue_missing_downloads<S: FileStore>(
 /// the server and been acted on. Treat it as any other transport failure.
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
+///
+/// An application of `fongo-sync-app` calls `Library::fetch` instead, which opens that connection
+/// and keeps a leave or a move of the library from running meanwhile.
 pub async fn fetch<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
     replica: &Replica,

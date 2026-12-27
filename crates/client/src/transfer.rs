@@ -521,6 +521,9 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// the server and been acted on. Treat it as any other transport failure.
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
+///
+/// An application of `fongo-sync-app` calls `Library::upload` instead, which opens that connection
+/// and keeps a leave or a move of the library from running meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,

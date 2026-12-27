@@ -29,7 +29,7 @@
 //!
 //! - Tables of a later layout than this build's are refused by every call
 //!   ([`Error::NewerLayout`]).
-//! - Tables of layouts 3, 4, 5 and 6 are upgraded by `install`, `install_step`, `resume` and
+//! - Tables of layouts 3 to 7 are upgraded by `install`, `install_step`, `resume` and
 //!   `suspend`, removed by `uninstall`, and read by `suspended`; every other call refuses them
 //!   ([`Error::OlderLayout`]). [`Replica::installed`] reports an incompatible registry first.
 //! - Tables of any other layout, or that record none, are removed by `uninstall` and refused by

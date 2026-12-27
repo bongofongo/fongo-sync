@@ -180,8 +180,10 @@
 //! The hash a server compares with is one it computed itself from the bytes it stores, never one a
 //! device sent. It sets `matched` in no other answer, and a client takes a page with it for
 //! malformed where its request had no `have`. A server that does not state the capability refuses
-//! a query with `have` with [`ErrorCode::MalformedRequest`], as one from before it does, so a
-//! client sends `have` only where the capability is stated.
+//! a query with `have` with [`ErrorCode::MalformedRequest`], as one from before it does and as
+//! [`ReadBatches::parse_query`] does for it, so a client sends `have` only where the capability is
+//! stated. A server must never answer such a query as if it had no `have`: the page after `after`
+//! then lacks the envelope the device asked about, and does not say that it matched.
 //!
 //! # Deleted libraries
 //!
@@ -1160,7 +1162,8 @@ pub struct Appended {
 
 /// Query of a batch read: envelopes with sequence numbers greater than `after`, oldest first, at
 /// most `limit` of them (at least 1). Sent as [`ReadBatches::to_query`] and read with
-/// [`ReadBatches::parse_query`].
+/// [`ReadBatches::parse_query`], or by a server that states [`Capabilities::read_have`] with
+/// [`ReadBatches::parse_query_with_have`].
 ///
 /// `have` makes the read conditional on the envelope at `after`, as under [Conditional
 /// reads](self#conditional-reads). It needs an `after` of at least 1 and a `limit`: the query of a

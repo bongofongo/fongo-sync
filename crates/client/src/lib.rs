@@ -116,8 +116,10 @@
 //!
 //! A server that states `read_have` is sent the digest in place of being asked for the envelope. It
 //! answers with what follows where the envelope it holds there has that digest, so that a sync
-//! with nothing new reads a page of three bytes, and otherwise sends the envelope as any server
-//! does, which the device then compares itself. The device takes the server's word for a match: see
+//! with nothing new reads a page of three bytes. Any other answer, unless it brings that envelope,
+//! has the device ask again, in one request more, as it asks any server, and compare the envelope
+//! itself: no fault rests on an answer to the digest, which one instance of a server may not know
+//! while another states `read_have`. The device takes the server's word for a match: see
 //! [`LogFault`] for what that leaves unfound.
 //!
 //! After tables of layout 2 are upgraded, the next syncs read the log from its start to the cursor,

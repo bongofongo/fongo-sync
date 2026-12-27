@@ -349,22 +349,32 @@ last envelope its device already has, whole. With it the server compares hashes,
 gets a page of 3 bytes. A server that offers it states `read_have` and takes
 `after=N&limit=M&have=X`, in exactly that order, with N at least 1 and X the SHA-256 of an envelope
 as 64 lowercase hex digits ([api][api], "Conditional reads"; [route.rs][route],
-`ReadBatches::parse_query`):
+`ReadBatches::parse_query_with_have`). `limit`, optional in a plain read, is required here:
+`after=N&have=X` is `malformed_request`.
 
 - If the envelope stored at N has the hash X, answer the page after N, with 2 added to the flag byte:
   2 where it ends the log, 3 where more follow. With nothing after N that is the bytes `01 02 00`.
 - Otherwise, also where the log ends before N, answer byte for byte what `after=N-1&limit=M` would
   get, without that flag. The device then finds for itself what is wrong with the log.
-- Compare with a hash computed from the envelope's bytes as they were stored, such as the one kept
-  to [recognise a copy](#the-same-envelope-twice), and never with one a reader sent. The answer then
-  needs no read of the envelope's body.
+- X is compared with the SHA-256 of the envelope's bytes, exactly the bytes a read returns at N. It
+  is not the hash of an append's request body, which for a claiming append holds the blob ids too,
+  nor whatever other hash the server [recognises a copy](#the-same-envelope-twice) by; a hash kept
+  for that serves here only if it is this one. Compute it as the envelope is stored, and never keep
+  one a reader sent. The answer then needs no read of the envelope's body.
+- A match says that the server took that envelope at N, and nothing of whether its stored body can
+  still be read. A server that compares kept hashes does not notice a body that was lost or damaged
+  since; a device that reads the log from before N does.
 - The log the comparison reads has to be as current as a page's: one that lags gives a log that
   ends before N ([below](#what-a-server-may-never-do-to-the-log)).
 - Never set that flag in an answer to a query without `have`. A client takes such a page for
   malformed.
 
 A server that does not state `read_have` refuses the query with `malformed_request`, as one written
-before it existed does. In Rust it has to do so itself, since `parse_query` reads all three forms.
+before it existed does. It must not pass over `have` and answer the rest: the page after N lacks the
+envelope at N and does not say that it matched, which looks to a device like a log that lost it. In
+Rust `ReadBatches::parse_query` refuses the query, and only a server that states `read_have` calls
+`parse_query_with_have`, which gives it `have` to answer by. While a deployment replaces its
+instances one by one, state `read_have` only once every instance answers it.
 
 ### What a server may never do to the log
 
@@ -679,7 +689,7 @@ was skipped, with the reason. The checks cover:
 - requests: the capabilities, the order of the checks, signatures, nonces sent twice and at once,
   the skew, body limits and the error codes;
 - the log: numbering, appends at once, the same envelope twice, refused envelopes, pages, and
-  conditional reads where the capabilities offer them;
+  conditional reads where the capabilities offer them, or that they are refused where not;
 - devices: adding, listing, the limit, removal, and what a removed device is refused;
 - two and three devices with SQLite databases that edit apart and converge;
 - files, where the capabilities offer them: uploads in chunks and whole, reading, queries, claims,

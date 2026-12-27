@@ -21,15 +21,15 @@ use crate::adopt;
 use crate::collect::{
     Edits, Minted, Place, last_adopted, marked_at, marked_past, marked_through, written_at,
 };
-use crate::db::{Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
+use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
-    EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, SUSPENDED, State, TABLES, WRITTEN, as_clock,
-    read, state,
+    APPLYING, EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, Remembered, SUSPENDED, State, TABLES,
+    WRITTEN, as_clock, read, state,
 };
 use crate::tables::{self, NOW, every_row, read_row};
 
@@ -560,6 +560,10 @@ pub(crate) fn same(a: &Value, b: &Value) -> bool {
 }
 
 pub(crate) fn meta_get(db: &Db, key: &str) -> Result<Option<Value>> {
+    debug_assert!(!key.starts_with("app:"), "{key} is left to the application");
+    if let Some(held) = db.settings().borrow().as_ref() {
+        return Ok(held.get(key).cloned());
+    }
     let rows = db.query(
         "SELECT value FROM main.fongo_meta WHERE key = ?1",
         &[Value::Text(key.into())],
@@ -567,13 +571,47 @@ pub(crate) fn meta_get(db: &Db, key: &str) -> Result<Option<Value>> {
     Ok(rows.into_iter().next().and_then(|mut r| r.pop()))
 }
 
+/// The settings whose keys start with `prefix`, which ends in a colon, by the rest of the key.
+pub(crate) fn meta_under(db: &Db, prefix: &str) -> Result<Vec<(String, Value)>> {
+    debug_assert!(prefix.ends_with(':'), "{prefix}");
+    let rest = |key: &str| key[prefix.len()..].to_string();
+    if let Some(held) = db.settings().borrow().as_ref() {
+        return Ok(held
+            .range(prefix.to_string()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (rest(key), value.clone()))
+            .collect());
+    }
+    // Just past every key that starts with the prefix, so a range over the key's index finds them.
+    let end = format!("{};", &prefix[..prefix.len() - 1]);
+    db.query(
+        "SELECT key, value FROM main.fongo_meta WHERE key >= ?1 AND key < ?2",
+        &[Value::Text(prefix.into()), Value::Text(end)],
+    )?
+    .into_iter()
+    .map(|r| Ok((rest(as_text(&r[0])?), r[1].clone())))
+    .collect()
+}
+
+/// Sets `key`, writing nothing where the settings are held and it has that value already.
 pub(crate) fn meta_set(db: &Db, key: &str, value: Value) -> Result<()> {
     debug_assert!(!key.starts_with("app:"), "{key} is left to the application");
+    let held = db.settings().take();
+    if let Some(settings) = &held
+        && settings.get(key) == Some(&value)
+    {
+        db.settings().replace(held);
+        return Ok(());
+    }
     db.exec(
         "INSERT INTO main.fongo_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        &[Value::Text(key.into()), value],
+        &[Value::Text(key.into()), value.clone()],
     )?;
+    if let Some(mut settings) = held {
+        settings.insert(key.to_string(), value);
+        db.settings().replace(Some(settings));
+    }
     Ok(())
 }
 
@@ -835,16 +873,10 @@ impl Shape {
 /// declared as naming files.
 pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>> {
     let mut out = BTreeSet::new();
-    for r in db.query(
-        "SELECT key, value FROM main.fongo_meta WHERE key >= 'files:' AND key < 'files;'",
-        &[],
-    )? {
-        let Some(collection) = as_text(&r[0])?.strip_prefix("files:") else {
-            continue;
-        };
-        if let Value::Text(names) = &r[1] {
+    for (collection, names) in meta_under(db, "files:")? {
+        if let Value::Text(names) = names {
             for n in names.split(',').filter(|n| !n.is_empty()) {
-                out.insert((collection.to_string(), n.to_string()));
+                out.insert((collection.clone(), n.to_string()));
             }
         }
     }
@@ -855,15 +887,8 @@ pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>>
 /// declared as a field naming no file.
 fn recorded_plain(db: &Db) -> Result<BTreeSet<(String, String)>> {
     let mut collections = BTreeSet::new();
-    for (from, to) in [("plain:", "plain;"), ("fields:", "fields;")] {
-        for r in db.query(
-            "SELECT key FROM main.fongo_meta WHERE key >= ?1 AND key < ?2",
-            &[Value::Text(from.into()), Value::Text(to.into())],
-        )? {
-            if let Some(c) = as_text(&r[0])?.strip_prefix(from) {
-                collections.insert(c.to_string());
-            }
-        }
+    for prefix in ["plain:", "fields:"] {
+        collections.extend(meta_under(db, prefix)?.into_iter().map(|(c, _)| c));
     }
     let mut out = BTreeSet::new();
     for c in collections {
@@ -895,9 +920,9 @@ fn files_set(
 }
 
 /// Refuses where a trigger of the application's has the name of a capture trigger `registry`
-/// needs, which creating the kernel's would fail on. Returns whether
-/// every main trigger belongs to the kernel.
-fn capture_names_free(db: &Db, registry: &Registry) -> Result<bool> {
+/// needs, which creating the kernel's would fail on. Returns whether every main trigger belongs
+/// to the kernel, and those [`named_fongo`] lists, read in the same pass over the schema.
+fn capture_names_free(db: &Db, registry: &Registry) -> Result<(bool, Vec<(String, String)>)> {
     let needed: BTreeSet<String> = registry
         .collections()
         .iter()
@@ -914,20 +939,29 @@ fn capture_names_free(db: &Db, registry: &Registry) -> Result<bool> {
         })
         .collect();
     let mut only_capture = true;
+    let mut named = Vec::new();
     for row in db.query(
-        "SELECT name, CASE WHEN name LIKE 'fongo%' THEN COALESCE(sql, '') ELSE '' END
+        "SELECT name, CASE WHEN name LIKE 'fongo%' THEN COALESCE(sql, '') END
            FROM main.sqlite_master WHERE type = 'trigger'",
         &[],
     )? {
         let name = as_text(&row[0])?;
-        if !made_here("trigger", name, as_text(&row[1])?, false) {
+        let sql = match &row[1] {
+            Value::Null => "",
+            sql => {
+                let sql = as_text(sql)?;
+                named.push((name.to_string(), sql.to_string()));
+                sql
+            }
+        };
+        if !made_here("trigger", name, sql, false) {
             if needed.contains(&name.to_lowercase()) {
                 return Err(Error::Reserved { name: name.into() });
             }
             only_capture = false;
         }
     }
-    Ok(only_capture)
+    Ok((only_capture, named))
 }
 
 /// Drops every object of a type the kernel made, its capture triggers or its tables and the
@@ -1074,14 +1108,15 @@ impl Replica {
     pub async fn replace_capture(&self, conn: &mut SqliteConnection) -> Result<ReplaceCapture> {
         with_db(conn, |db| {
             db.reading(|db| {
-                self.ready(db)?.state.current()?;
-                let plan = tables::check(db, &self.registry)?;
+                let kernel = self.ready(db)?;
+                kernel.state.current()?;
+                let plan = tables::check(db, &self.registry, &kernel.definitions)?;
                 let triggers = named_fongo(db, "trigger")?;
                 let texts: BTreeSet<_> = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
                 let mut stale_collections = Vec::new();
                 for c in self.registry.collections() {
                     if plan
-                        .triggers(c)
+                        .triggers(&self.registry, c)
                         .iter()
                         .any(|sql| !texts.contains(sql.as_str()))
                     {
@@ -1257,6 +1292,8 @@ pub(crate) struct Ctx<'d> {
     pub installing: bool,
     /// The last clock this database had issued when the operation began.
     pub issued: Hlc,
+    /// Whether the database records that clock: none is before its first operation.
+    clock_kept: bool,
     /// Nodes two databases write as, each with the earliest clock that shows it.
     pub shared: BTreeMap<Gid, Hlc>,
     /// The row, by collection and key, to keep for its entity where a merge leaves it more than
@@ -1292,6 +1329,7 @@ pub(crate) struct Watch {
 
 /// What a try of a bounded step changed in its [`Ctx`], to put back when the try is undone.
 struct Saved {
+    capture: Capture,
     clock: Clock,
     produced: usize,
     collected: usize,
@@ -1325,13 +1363,15 @@ impl<'d> Ctx<'d> {
 
     pub(crate) fn begin(db: &'d Db, kernel: &'d Kernel) -> Result<Ctx<'d>> {
         let node = node_of(db)?;
-        let clock = match meta_get(db, "clock")? {
-            Some(clock) => Clock::resume(as_clock(&clock)?),
+        let kept = meta_get(db, "clock")?;
+        let clock = match &kept {
+            Some(clock) => Clock::resume(as_clock(clock)?),
             None => Clock::new(node),
         };
-        meta_set(db, "applying", Value::Int(1))?;
+        db.set_capture(Capture::Pausing);
         Ok(Ctx {
             db,
+            clock_kept: kept.is_some(),
             replacing: &kernel.replacing,
             issued: clock.last(),
             shared: BTreeMap::new(),
@@ -1422,6 +1462,7 @@ impl<'d> Ctx<'d> {
 
     fn save(&self) -> Saved {
         Saved {
+            capture: self.db.capture(),
             clock: self.clock.clone(),
             produced: self.produced,
             collected: self.collected,
@@ -1436,6 +1477,7 @@ impl<'d> Ctx<'d> {
     }
 
     fn restore(&mut self, saved: Saved) {
+        self.db.set_capture(saved.capture);
         self.clock = saved.clock;
         self.produced = saved.produced;
         self.collected = saved.collected;
@@ -1456,9 +1498,16 @@ impl<'d> Ctx<'d> {
         }
     }
 
+    /// Records the clock where it moved, and has the capture triggers mark writes again.
     pub(crate) fn finish(&self) -> Result<()> {
-        meta_set(self.db, "clock", Value::Text(self.clock.last().encode()))?;
-        meta_set(self.db, "applying", Value::Int(0))
+        if !self.clock_kept || self.clock.last() != self.issued {
+            meta_set(self.db, "clock", Value::Text(self.clock.last().encode()))?;
+        }
+        if self.db.capture() == Capture::Paused {
+            meta_set(self.db, APPLYING, Value::Int(0))?;
+        }
+        self.db.set_capture(Capture::On);
+        Ok(())
     }
 
     /// The clock of a write found in a row that predates the kernel: older than any a replica
@@ -1874,18 +1923,20 @@ impl Replica {
         local: bool,
     ) -> Result<BTreeSet<(String, Gid)>> {
         Ok(self
-            .merge_unless(cx, changes, local, None)?
+            .merge_unless(cx, changes, local, None, Remembered::new(cx.db))?
             .unwrap_or_default())
     }
 
     /// [`Replica::merge`], unless an entity the changes affect has a row marked past `place`:
-    /// then nothing is merged, and the latest such row's place is returned.
+    /// then nothing is merged, and the latest such row's place is returned. `before` is the facts
+    /// as they stand, with what the caller has read of them.
     pub(crate) fn merge_unless(
         &self,
         cx: &mut Ctx,
         changes: &[Change],
         local: bool,
         place: Option<&Place>,
+        before: Remembered<'_>,
     ) -> Result<std::result::Result<BTreeSet<(String, Gid)>, Place>> {
         let limit = cx.db.length_limit();
         let fits = |c: &&Change| storable(c, limit);
@@ -1900,8 +1951,11 @@ impl Replica {
             return Ok(Ok(BTreeSet::new()));
         }
         let ev = self.evaluator();
+        // What the changes affect depends on the claims of every gid they name: each is read once,
+        // and keeping the changes asks for none of them again.
+        let affected = ev.affected(&before, changes);
+        let mut known = before.known();
         let facts = Facts { db: cx.db };
-        let affected = ev.affected(&facts, changes);
         cx.db.check()?;
         if let Some(place) = place {
             let named = Watch {
@@ -1927,7 +1981,7 @@ impl Replica {
                     .collection(&change.collection)
                     .is_some_and(|c| !c.fields.iter().any(|f| f.name == change.field))
                 && self.keep_undeclared(cx, change)?;
-            let kept = facts.keep(&fact)?;
+            let kept = facts.keep_knowing(&fact, &mut known)?;
             if let Some(replaced) = &kept.replaced {
                 self.saw_replaced(cx, change, replaced);
             }
@@ -2007,8 +2061,12 @@ impl Replica {
             }
         }
         let late = self.may_lend_late(cx.db, incoming)?;
-        let (moved, _) = self.rehomed(&Facts { db: cx.db }, incoming, late);
-        set.extend(self.merge(cx, incoming, false)?);
+        let before = Remembered::new(cx.db);
+        let (moved, _) = self.rehomed(&before, incoming, late);
+        set.extend(
+            self.merge_unless(cx, incoming, false, None, before)?
+                .unwrap_or_default(),
+        );
         set.extend(self.merge(cx, &moved, true)?);
         self.settle(cx, set)?;
         Ok(false)
@@ -2282,11 +2340,12 @@ impl Replica {
     }
 
     /// Creates the sync tables and the triggers that notice local writes. Safe to run at every
-    /// open. Rows that existed before a collection was first installed are queued as the oldest
-    /// possible writes, so they fill gaps in a library but never overwrite it. Refuses a
+    /// open: one that finds the database as the last call left it, with no row held back, writes
+    /// nothing. Rows that existed before a collection was first installed are queued as the
+    /// oldest possible writes, so they fill gaps in a library but never overwrite it. Refuses a
     /// registry whose tables lack a column it names, or whose natural key columns accept NULL,
     /// and kernel tables of a layout it cannot upgrade, which [`Replica::uninstall`] removes;
-    /// layouts 3 to 6 are upgraded in place. Where there are no kernel tables, the client's own
+    /// layouts 3 to 7 are upgraded in place. Where there are no kernel tables, the client's own
     /// tables (named `fongo_client_...`) are removed first: they describe a state that is gone.
     /// Refuses with [`Error::Suspended`] while capture is
     /// suspended: only [`Replica::resume`] puts the triggers back then, having compared the
@@ -2383,8 +2442,10 @@ impl Replica {
                 None
             }
         };
-        let only_capture = capture_names_free(db, &self.registry)?;
-        let plan = tables::check(db, &self.registry)?;
+        // Nothing before the triggers are laid adds or drops one of the kernel's, so they are
+        // read once, for all it takes to lay them: each read is a pass over the whole schema.
+        let (only_capture, triggers) = capture_names_free(db, &self.registry)?;
+        let plan = tables::check(db, &self.registry, &kernel.definitions)?;
         if kernel.state != State::Absent {
             self.kinds_kept(db)?;
         }
@@ -2393,18 +2454,21 @@ impl Replica {
             drop_made(db, "table", |name, _| name.starts_with(CLIENT))?;
         }
         self.lay_tables(db, kernel.state)?;
-        db.exec(
-            "INSERT OR IGNORE INTO main.fongo_meta (key, value) VALUES ('node', randomblob(16))",
-            &[],
-        )?;
+        db.hold_settings()?;
+        if meta_get(db, "node")?.is_none() {
+            db.exec(
+                "INSERT INTO main.fongo_meta (key, value) VALUES ('node', randomblob(16))",
+                &[],
+            )?;
+            db.hold_settings()?;
+        }
+        // An operation sets it back itself; were it ever left at 1, no write would be captured.
+        meta_set(db, APPLYING, Value::Int(0))?;
         tables::columns(db, &self.registry)?;
         rekey::remark(db, self)?;
         self.fill_pins(db, true)?;
         // Only the triggers this build lays refuse a blob in a natural key: under others, an
         // earlier build's, one may have been written. A resume looks at the tables it compares.
-        // The triggers are read once, for this and to drop them: each read is a pass over the
-        // whole schema.
-        let triggers = named_fongo(db, "trigger")?;
         let texts: BTreeSet<_> = triggers.iter().map(|(_, sql)| sql.as_str()).collect();
         let mut desired = Vec::new();
         let mut unchanged = only_capture;
@@ -2415,7 +2479,7 @@ impl Replica {
                 Some((_, Some(only))) => only.contains(&idx),
                 None => false,
             };
-            let capture = plan.triggers(c);
+            let capture = plan.triggers(&self.registry, c);
             // Each definition includes its trigger name and target table.
             let laid = capture.iter().all(|sql| texts.contains(sql.as_str()));
             if matches!(c.key, Key::Natural { .. }) && !compared && !laid {
@@ -2653,11 +2717,13 @@ impl Replica {
         if matches!(state, State::Older(_)) {
             self.show_pins(db)?;
             number_marks(db)?;
+            tell_cleared(db)?;
         }
         for sql in TABLES {
             db.exec(sql, &[])?;
         }
-        if matches!(state, State::Older(_)) {
+        // Layout 7 was the first no build kept other keys in.
+        if matches!(state, State::Older(found) if found < 7) {
             rekey::upgraded(db)?;
         }
         count_past_marks(db)?;
@@ -2668,6 +2734,7 @@ impl Replica {
     /// installed under declared otherwise, or the reverse, and one that lacks a field such a
     /// registry declared for a collection it declares, unless it retires it.
     fn kinds_kept(&self, db: &Db) -> Result<()> {
+        db.hold_settings()?;
         for c in self.registry.collections() {
             let (files, other) = declared_before(db, &c.name)?;
             if let Some(field) = files.iter().chain(&other).find(|name| {
@@ -3297,14 +3364,15 @@ impl Replica {
         let mut session = ev.session(&facts);
         // What was written while capture was off is in no known order, and after everything
         // captured: its rows share one number, past every mark. A row a trigger marked keeps
-        // its place among the writes captured.
+        // its place among the writes captured, but may have been written otherwise since.
         let written = Value::Int(tables::next_write(db)?);
         let mark = |collection: &str, key: &str, removed: bool| {
             db.exec(
                 &format!(
                     "INSERT INTO main.fongo_dirty (collection, key, at, gone, seq)
                      VALUES (?1, ?2, {NOW}, ?3, ?4)
-                     ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone)"
+                     ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone),
+                        cleared = NULL"
                 ),
                 &[
                     Value::Text(collection.into()),
@@ -3546,7 +3614,8 @@ impl Replica {
     ///
     /// A step takes more than `rows` where rows it takes depend on later ones: a row naming
     /// one made since, made again, or removed, and written again later; rows naming a row the
-    /// step makes again; what a removed owner owned, written later; rows found to be one; and a
+    /// step makes again; what a removed owner owned, written later; the removal of a row whose
+    /// `ON DELETE SET NULL` cleared a reference; rows found to be one; and a
     /// row made again later at an id named by a row the step writes or removes; and an edit to a
     /// record several entities make one, with a later row deciding which of them is live, such as
     /// the removal of what one of them belongs to. Most of these are
@@ -4205,6 +4274,8 @@ impl Replica {
         let facts = Facts { db };
         let mut session = ev.session(&facts);
         let mut latest: BTreeMap<(String, Gid, String), &Change> = BTreeMap::new();
+        // Whether any edit is remembered, asked before the first change that may meet one.
+        let mut remembered = None;
         for change in changes {
             if change.clock.node == cx.node {
                 continue;
@@ -4222,6 +4293,16 @@ impl Replica {
                 .any(|f| f.name == change.field && f.reports_conflicts)
             {
                 continue;
+            }
+            let remembered = match remembered {
+                Some(any) => any,
+                None => *remembered.insert(
+                    !db.query("SELECT 1 FROM main.fongo_bases LIMIT 1", &[])?
+                        .is_empty(),
+                ),
+            };
+            if !remembered {
+                break;
             }
             let members = match session.target(&c.name, change.gid) {
                 Ok(t) if !t.members.is_empty() => t.members,
@@ -4998,6 +5079,27 @@ fn number_marks(db: &Db) -> Result<()> {
     Ok(())
 }
 
+/// Gives the marks of an older layout the column that says a row's writes only cleared
+/// references to rows gone, saying so of none.
+fn tell_cleared(db: &Db) -> Result<()> {
+    let columns = db.query(
+        "SELECT name FROM main.pragma_table_info('fongo_dirty', 'main')",
+        &[],
+    )?;
+    if columns.is_empty()
+        || columns
+            .iter()
+            .any(|r| r[0] == Value::Text("cleared".into()))
+    {
+        return Ok(());
+    }
+    db.exec(
+        "ALTER TABLE main.fongo_dirty ADD COLUMN cleared INTEGER",
+        &[],
+    )?;
+    Ok(())
+}
+
 /// Puts the count of writes past every mark and past [`EXAMINED`]: the greatest of itself, the
 /// highest number a mark holds and the last write collects looked through, a count that is
 /// missing or not an integer taken as 0. Writes from now on are numbered past every row marked,
@@ -5010,9 +5112,8 @@ fn count_past_marks(db: &Db) -> Result<()> {
                     COALESCE((SELECT value FROM main.fongo_meta
                               WHERE key = '{EXAMINED}' AND typeof(value) = 'integer'), 0))
              FROM main.fongo_dirty WHERE true
-             ON CONFLICT (key) DO UPDATE SET value = CASE
-                WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
-                ELSE excluded.value END"
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                WHERE NOT (typeof(value) = 'integer' AND value >= excluded.value)"
         ),
         &[],
     )?;

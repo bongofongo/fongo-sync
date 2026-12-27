@@ -78,6 +78,8 @@ pub struct State {
     pub answered: Vec<usize>,
     /// An append of bytes the log already holds stores them again, as the protocol allows.
     pub store_again: bool,
+    /// Answers a read with `have`, where the capabilities offer it, as if it had none.
+    pub ignores_have: bool,
     /// Loses the response to each request it returns true for, once handled.
     lose_if: Option<Lose>,
     /// Fails each request it returns true for before it reaches the server.
@@ -283,6 +285,7 @@ impl Server {
                 requests: Vec::new(),
                 answered: Vec::new(),
                 store_again: false,
+                ignores_have: false,
                 lose_if: None,
                 fail_if: None,
                 rate_limit_if: None,
@@ -1507,10 +1510,15 @@ impl State {
                 if self.member(request, id)?.recovery {
                     return Err(ErrorCode::Forbidden);
                 }
-                let read = ReadBatches::parse_query(query.unwrap_or(""))
-                    .map_err(|_| ErrorCode::MalformedRequest)?;
-                if read.have.is_some() && !self.caps.read_have {
-                    return Err(ErrorCode::MalformedRequest);
+                let parse = if self.caps.read_have {
+                    ReadBatches::parse_query_with_have
+                } else {
+                    ReadBatches::parse_query
+                };
+                let mut read =
+                    parse(query.unwrap_or("")).map_err(|_| ErrorCode::MalformedRequest)?;
+                if self.ignores_have {
+                    read.have = None;
                 }
                 let limit = read
                     .limit

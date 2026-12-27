@@ -1077,7 +1077,7 @@ fn reads_after(request: &fongo_sync_client::Request, after: u64) -> bool {
             .and_then(|(_, query)| {
                 fongo_sync_client::protocol::api::ReadBatches::parse_query(query.unwrap_or("")).ok()
             })
-            .is_some_and(|read| read.after == after && read.have.is_none())
+            .is_some_and(|read| read.after == after)
 }
 
 /// A sync looking for its recorded envelope in the log when another connection stores a fault

@@ -1239,11 +1239,12 @@ impl State {
             }
             (Route::Batches(id), Method::Get) => {
                 self.device(request, id)?;
-                let read = ReadBatches::parse_query(query.unwrap_or(""))
-                    .map_err(|_| ErrorCode::MalformedRequest)?;
-                if read.have.is_some() && !self.read_have {
-                    return Err(ErrorCode::MalformedRequest);
-                }
+                let parse = if self.read_have {
+                    ReadBatches::parse_query_with_have
+                } else {
+                    ReadBatches::parse_query
+                };
+                let read = parse(query.unwrap_or("")).map_err(|_| ErrorCode::MalformedRequest)?;
                 Ok(binary(self.page(id, &read).encode()))
             }
             (Route::RemoveDevice(_), _) if !self.removal => Err(ErrorCode::NotFound),

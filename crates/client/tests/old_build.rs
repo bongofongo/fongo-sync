@@ -383,17 +383,21 @@ async fn converge(a: &mut Device, b: &mut Device, server: &Server) -> Vec<String
 }
 
 #[tokio::test]
-async fn an_earlier_builds_database_opens_as_current_with_every_row_in_place() {
+async fn an_earlier_builds_database_is_upgraded_in_place_with_every_row_kept() {
     let old = recorded();
     let mut a = Device::old("old-build-opens", &old.credentials).await;
     let written = strings(&old.json["rows"]);
     assert_eq!(a.app_rows().await, written);
     assert_eq!(
         a.replica.installed_state(&mut a.conn).await.unwrap(),
-        Installed::Current
+        Installed::Older(7)
     );
-    let before = a.replica.inspect(&mut a.conn).await.unwrap();
-    assert_eq!((before.held.len(), before.uncollected.len()), (1, 5));
+    // Read from the tables: every call but an install refuses an older layout.
+    let held = "name IN ('fongo_held', 'fongo_alias')";
+    let node = "SELECT hex(value) FROM fongo_meta WHERE key = 'node'";
+    let before = (a.rows(held).await, a.lines(node).await);
+    let marked = "SELECT CAST(count(*) AS TEXT) FROM fongo_dirty";
+    assert_eq!(a.lines(marked).await, ["5"]);
 
     let opened = a.replica.install_reported(&mut a.conn).await.unwrap();
     // The five rows written since the last collect are taken; nothing is changed or held back.
@@ -407,11 +411,10 @@ async fn an_earlier_builds_database_opens_as_current_with_every_row_in_place() {
         "{opened:?}"
     );
     assert_eq!(a.app_rows().await, written);
+    assert_eq!((a.rows(held).await, a.lines(node).await), before);
+    assert_eq!(before.1.len(), 1);
     let after = a.replica.inspect(&mut a.conn).await.unwrap();
-    assert_eq!(after.node, before.node);
-    assert_eq!(after.held, before.held);
-    assert_eq!(after.aliases, before.aliases);
-    assert_eq!(after.uncollected, []);
+    assert_eq!((after.held.len(), after.uncollected), (1, vec![]));
     let again = a.replica.install_reported(&mut a.conn).await.unwrap();
     assert_eq!((again.rows, again.produced), (0, 0), "{again:?}");
 }
@@ -428,6 +431,9 @@ async fn an_earlier_builds_client_tables_are_upgraded_with_everything_they_held(
                      FROM fongo_client_state";
     assert_eq!(a.lines(sending).await, ["6 1"]);
 
+    // The kernel's own upgrade leaves the client's tables alone.
+    a.replica.install(&mut a.conn).await.unwrap();
+    assert_eq!(a.client_layout().await, ["7"]);
     // Asking for a file nothing names upgrades the tables and does nothing else.
     let asked = fetch(
         &mut a.conn,

@@ -5,12 +5,12 @@ use fongo_sync_client::protocol::api::{
     Appended, BatchPage, ErrorCode, ReadBatches, StoredBatch, batches_path,
 };
 use fongo_sync_client::protocol::{ContentHash, Envelope, SigningKey, random_nonce, seal};
-use fongo_sync_client::{Credentials, Transport};
+use fongo_sync_client::{Credentials, Request, Transport};
 
 use super::Report;
 use super::probe::{
-    Checked, Library, Suite, ensure, envelope, envelope_of, failed, get, new_credentials, post,
-    skipped,
+    Checked, Library, Suite, ensure, envelope, envelope_of, failed, forged, get, new_credentials,
+    post, skipped,
 };
 
 const NUMBERING: &str = "Numbering";
@@ -155,11 +155,42 @@ pub(super) async fn run<T: Transport>(suite: &Suite<'_, T>, report: &mut Report)
         .await;
     report
         .run(
+            READING,
+            "a read with have is refused as any request is before the envelope is compared",
+            refused_have(suite, lib),
+        )
+        .await;
+    report
+        .run(
+            READING,
+            "a read with have is malformed_request where the capabilities do not offer read_have",
+            unoffered_have(suite, lib),
+        )
+        .await;
+    report
+        .run(
             NEVER,
             "what the log held stays at its number unchanged, for every device",
             unchanged(suite, lib, &early),
         )
         .await;
+}
+
+/// The log as the device of `by` reads it, for a check that needs `least` envelopes of those
+/// appended before it.
+async fn log_with<T: Transport>(
+    suite: &Suite<'_, T>,
+    by: &Credentials,
+    least: usize,
+) -> Checked<Vec<StoredBatch>> {
+    let log = suite.log(by).await?;
+    ensure(log.len() >= least, || {
+        format!(
+            "the log holds {} envelopes after the appends before, and this check needs {least}",
+            log.len()
+        )
+    })?;
+    Ok(log)
 }
 
 /// Appends as both devices in turn; the log after it.
@@ -420,7 +451,7 @@ fn judge(page: &BatchPage, after: u64, limit: Option<u32>, head: u64) -> Checked
 }
 
 async fn pages<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
-    let log = suite.log(&lib.first).await?;
+    let log = log_with(suite, &lib.first, 1).await?;
     let head = log.len() as u64;
     for after in [0, 1, head / 2, head - 1] {
         for limit in [Some(1), Some(2), Some(u32::MAX), None] {
@@ -462,9 +493,11 @@ async fn most_envelopes<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Ch
             "max_page_batches is {max}, and a log longer than that is more than this suite appends"
         ));
     }
-    let mut head = suite.log(&lib.first).await?.len() as u64;
-    while head <= u64::from(max) {
-        head = suite.append(&lib.first, &envelope(&lib.first)).await?;
+    // One more than a page and the envelope before it, so that the pages after an envelope that
+    // matched, which `matched` reads, are held to it too.
+    let head = suite.log(&lib.first).await?.len() as u64;
+    for _ in head..u64::from(max) + 2 {
+        suite.append(&lib.first, &envelope(&lib.first)).await?;
     }
     for limit in [None, Some(max.saturating_add(1)), Some(u32::MAX)] {
         let count = suite.page(&lib.first, 0, limit).await?.batches.len();
@@ -518,7 +551,7 @@ async fn most_bytes<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checke
 }
 
 /// Skips a check of conditional reads where the server does not offer them.
-fn offers_read_have<T>(suite: &Suite<'_, T>) -> Checked {
+pub(super) fn offers_read_have<T>(suite: &Suite<'_, T>) -> Checked {
     if suite.caps.read_have {
         Ok(())
     } else {
@@ -527,13 +560,56 @@ fn offers_read_have<T>(suite: &Suite<'_, T>) -> Checked {
 }
 
 /// SHA-256 of `envelope`: the hash the protocol crate gives for a file's bytes.
-fn hash(envelope: &[u8]) -> [u8; 32] {
+pub(super) fn hash(envelope: &[u8]) -> [u8; 32] {
     ContentHash::of(envelope).0
+}
+
+/// Fails where `page` holds more than the capabilities say that a page does.
+fn within_caps<T>(suite: &Suite<'_, T>, page: &BatchPage) -> Checked {
+    let count = page.batches.len();
+    if let Some(max) = suite.caps.max_page_batches {
+        ensure(count as u64 <= u64::from(max), || {
+            format!("max_page_batches is {max}, and a matched page held {count}")
+        })?;
+    }
+    if let Some(max) = suite.caps.max_page_bytes {
+        let bytes: usize = page.batches.iter().map(|b| b.envelope.len()).sum();
+        ensure(count <= 1 || bytes as u64 <= max, || {
+            format!(
+                "max_page_bytes is {max}, and a matched page held {count} envelopes of {bytes} \
+                 bytes"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The page after `after` that a read with the envelope there in `log` gets, judged.
+async fn matched_page<T: Transport>(
+    suite: &Suite<'_, T>,
+    by: &Credentials,
+    log: &[StoredBatch],
+    after: u64,
+    limit: u32,
+) -> Checked<BatchPage> {
+    let head = log.len() as u64;
+    let have = Some(hash(&log[after as usize - 1].envelope));
+    let limit = Some(limit);
+    let (page, _) = suite.read(by, ReadBatches { after, limit, have }).await?;
+    ensure(page.matched, || {
+        format!("a read that has envelope {after} of {head} is not matched")
+    })?;
+    judge(&page, after, limit, head)?;
+    within_caps(suite, &page)?;
+    ensure(log[after as usize..].starts_with(&page.batches), || {
+        format!("a matched page after {after} holds other envelopes than the log")
+    })?;
+    Ok(page)
 }
 
 async fn matched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
     offers_read_have(suite)?;
-    let log = suite.log(&lib.first).await?;
+    let log = log_with(suite, &lib.first, 2).await?;
     let head = log.len() as u64;
     for (by, after) in [
         (&lib.first, 1),
@@ -541,25 +617,22 @@ async fn matched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
         (&lib.first, head - 1),
         (&lib.second, head),
     ] {
-        let have = Some(hash(&log[after as usize - 1].envelope));
         for limit in [1, 2, u32::MAX] {
-            let limit = Some(limit);
-            let (page, _) = suite.read(by, ReadBatches { after, limit, have }).await?;
-            ensure(page.matched, || {
-                format!("a read that has envelope {after} of {head} is not matched")
-            })?;
-            judge(&page, after, limit, head)?;
-            ensure(log[after as usize..].starts_with(&page.batches), || {
-                format!("a matched page after {after} holds other envelopes than the log")
-            })?;
+            matched_page(suite, by, &log, after, limit).await?;
         }
+    }
+    // The whole log, so that the envelopes appended to fill pages are read in matched ones.
+    let mut after = 1;
+    while after < head {
+        let page = matched_page(suite, &lib.first, &log, after, u32::MAX).await?;
+        after += page.batches.len() as u64;
     }
     Ok(())
 }
 
 async fn unmatched<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
     offers_read_have(suite)?;
-    let log = suite.log(&lib.first).await?;
+    let log = log_with(suite, &lib.first, 2).await?;
     let head = log.len() as u64;
     let last = &log[head as usize - 1].envelope;
     let mut cut = last.clone();
@@ -620,6 +693,101 @@ async fn malformed_have<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Ch
     ] {
         suite
             .ask("a read", lib.first.device(), get(format!("{path}?{query}")))
+            .await?
+            .refused(&[ErrorCode::MalformedRequest])?;
+    }
+    Ok(())
+}
+
+/// Every request here names the envelope the log holds, so that a server that compares first and
+/// answers a match, perhaps from the hash alone, is found out.
+async fn refused_have<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
+    offers_read_have(suite)?;
+    let log = log_with(suite, &lib.first, 1).await?;
+    let held = hash(&log[log.len() - 1].envelope);
+    let naming = |have| {
+        let read = ReadBatches {
+            after: log.len() as u64,
+            limit: Some(1),
+            have: Some(have),
+        };
+        get(read.target(lib.id))
+    };
+    let first = lib.first.device();
+    let recovery = lib.first.library().recovery_signing_key();
+    let stranger = new_credentials();
+    suite.create(&stranger).await?;
+    let by_stranger = suite.sign(stranger.device(), naming(held));
+    let other_have = Request {
+        target: naming(held).target,
+        ..suite.sign(first, naming([0; 32]))
+    };
+    for (what, request, code) in [
+        (
+            "a read with have, unsigned",
+            naming(held),
+            ErrorCode::Unauthenticated,
+        ),
+        (
+            "a read with have by a device of another library, its signature altered",
+            forged(by_stranger.clone()),
+            ErrorCode::UnknownDevice,
+        ),
+        (
+            "a read with have by a device of another library",
+            by_stranger,
+            ErrorCode::UnknownDevice,
+        ),
+        (
+            "a read with have, its signature altered",
+            forged(suite.sign(first, naming(held))),
+            ErrorCode::BadSignature,
+        ),
+        (
+            "a read with another have than was signed",
+            other_have,
+            ErrorCode::BadSignature,
+        ),
+        (
+            "a read with have signed by the recovery key",
+            suite.sign(&recovery, naming(held)),
+            ErrorCode::Forbidden,
+        ),
+    ] {
+        suite.send(what, request).await?.refused(&[code])?;
+    }
+    let request = suite.sign(first, naming(held));
+    suite
+        .send("a read with have", request.clone())
+        .await?
+        .body()?;
+    suite
+        .send("the same read with have again", request)
+        .await?
+        .refused(&[ErrorCode::ReplayedRequest])
+}
+
+/// A server that passed over `have` would answer the page after the envelope it names, which a
+/// device cannot tell from a log that lost that envelope.
+async fn unoffered_have<T: Transport>(suite: &Suite<'_, T>, lib: &Library) -> Checked {
+    if suite.caps.read_have {
+        return skipped("the capabilities offer read_have");
+    }
+    let log = log_with(suite, &lib.first, 1).await?;
+    for (what, have) in [
+        (
+            "a read with the hash of the last envelope",
+            hash(&log[log.len() - 1].envelope),
+        ),
+        ("a read with the hash of no envelope", [0; 32]),
+    ] {
+        let read = ReadBatches {
+            after: log.len() as u64,
+            limit: Some(1),
+            have: Some(have),
+        };
+        suite
+            .ask(what, lib.first.device(), get(read.target(lib.id)))
             .await?
             .refused(&[ErrorCode::MalformedRequest])?;
     }

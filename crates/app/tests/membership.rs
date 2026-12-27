@@ -10,10 +10,14 @@ use fongo_sync_app::{
     MembershipError, MemoryKeychain, Notice, Problem, Purpose, Registration, SyncError, SyncLock,
     Told,
 };
+use fongo_sync_client::protocol::DeviceId;
 use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{Applied, Collected, Collection, Installed, Registry, Replica};
-use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
+use fongo_sync_client::{
+    Credentials, DeviceList, Error as ClientError, Feature, Removal, Request, Response, Standing,
+    Transport, TransportError,
+};
 use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -1345,6 +1349,203 @@ async fn removed_with_edits(server: &TestServer, name: &str) -> (Shelf, Shelf) {
     (a, b)
 }
 
+/// Two devices of one library on a server that removes devices, each synced with the other.
+async fn two_devices(server: &TestServer, name: &str) -> (Shelf, Shelf) {
+    server.offer_removal(true);
+    let a = shelf(&format!("{name}-a"), &["Middlemarch"]).await;
+    let b = shelf(&format!("{name}-b"), &[]).await;
+    let created = a.create(server).await.unwrap();
+    a.sync(server).await.unwrap();
+    b.join(server, &created.credentials.recovery_code())
+        .await
+        .unwrap();
+    b.sync(server).await.unwrap();
+    (a, b)
+}
+
+impl Shelf {
+    fn device(&self) -> DeviceId {
+        self.store.kept().unwrap().credentials.device_id()
+    }
+
+    async fn devices(&self, server: &TestServer) -> Result<DeviceList, MembershipError> {
+        self.library
+            .list_devices(server, &self.store, || server.time())
+            .await
+    }
+
+    async fn remove(
+        &self,
+        server: &TestServer,
+        device: DeviceId,
+    ) -> Result<Removal, MembershipError> {
+        self.library
+            .remove_device(server, &self.store, device, || server.time())
+            .await
+    }
+}
+
+/// Each device lists both, and which of them it is; a removed one stays in the list as removed,
+/// and is refused the list as it is refused a sync.
+#[tokio::test]
+async fn the_devices_of_a_library_are_listed_through_it() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "list").await;
+    let (first, second) = (a.device(), b.device());
+    let listed = |list: &DeviceList| -> Vec<(DeviceId, bool, bool)> {
+        let of = list.devices.iter();
+        of.map(|d| (d.id, d.this_device, d.removed)).collect()
+    };
+    let list = a.devices(&server).await.unwrap();
+    assert_eq!(
+        listed(&list),
+        [(first, true, false), (second, false, false)]
+    );
+    let list = b.devices(&server).await.unwrap();
+    assert_eq!(
+        listed(&list),
+        [(first, false, false), (second, true, false)]
+    );
+
+    a.remove(&server, second).await.unwrap();
+    let list = a.devices(&server).await.unwrap();
+    assert_eq!(listed(&list), [(first, true, false), (second, false, true)]);
+    assert_eq!(list.live().count(), 1);
+    let refused = b.devices(&server).await;
+    assert!(
+        matches!(&refused, Err(MembershipError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+}
+
+/// The devices are asked for as the identity stored, of a library that syncs, and beside no other
+/// process's sync; where that cannot be, no server is asked.
+#[tokio::test]
+async fn devices_that_cannot_be_listed_ask_no_server() {
+    let server = TestServer::new();
+    let a = shelf("list-refused", &["Middlemarch"]).await;
+    let got = a.devices(&server).await;
+    assert!(matches!(got, Err(MembershipError::Off)), "{got:?}");
+
+    a.create(&server).await.unwrap();
+    let requests = server.requests();
+    {
+        let _lock = SyncLock::take(&a.dir).unwrap();
+        let got = a.devices(&server).await;
+        assert!(matches!(got, Err(MembershipError::Busy)), "{got:?}");
+    }
+    a.store.remove().await.unwrap();
+    let got = a.devices(&server).await;
+    assert!(matches!(got, Err(MembershipError::NoIdentity)), "{got:?}");
+    assert_eq!(server.requests(), requests);
+}
+
+/// The removed device's next sync is refused, and its application is told by the refusal and by
+/// its schedule, which stops; the device that removed it syncs on.
+#[tokio::test]
+async fn a_device_removed_through_the_library_is_refused_and_its_application_told() {
+    use fongo_sync_app::{Ended, Scheduler, Status, Stop, SyncFailure};
+
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove").await;
+    let removed = a.remove(&server, b.device()).await.unwrap();
+    let Removal::Removed(list) = &removed else {
+        panic!("{removed:?}")
+    };
+    let live: Vec<_> = list.live().map(|d| d.id).collect();
+    assert_eq!(live, [a.device()]);
+
+    let id = library_of(&b.store.kept().unwrap());
+    let scheduler = Scheduler::new(&b.dir, id, "1");
+    let refused = b
+        .library
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, SyncError::Client(e) if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+    assert_eq!(refused.ended(), Ended::Stopped(Stop::DeviceRemoved));
+    assert_eq!(
+        scheduler.health().borrow().status,
+        Status::Stopped(Stop::DeviceRemoved)
+    );
+    let refused = b.remove(&server, a.device()).await;
+    assert!(
+        matches!(&refused, Err(MembershipError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+
+    // As after an answer that was lost.
+    let again = a.remove(&server, b.device()).await;
+    assert!(matches!(again, Ok(Removal::Removed(_))), "{again:?}");
+    a.sync(&server).await.unwrap();
+}
+
+/// A device that is to go for good removes itself and then leaves: after the leave it has no
+/// credentials to ask with.
+#[tokio::test]
+async fn a_device_removes_itself_and_then_leaves() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove-itself").await;
+    let gone = b.device();
+    for _ in 0..2 {
+        let removed = b.remove(&server, gone).await;
+        assert!(matches!(removed, Ok(Removal::ThisDevice)), "{removed:?}");
+    }
+    assert_eq!(b.device(), gone, "the identity stays until the leave");
+    let refused = b.sync(&server).await;
+    assert!(
+        matches!(&refused, Err(SyncError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+    b.library.leave(&b.store).await.unwrap();
+    assert_eq!(b.titles().await, ["Middlemarch"]);
+    let off = b.remove(&server, gone).await;
+    assert!(matches!(off, Err(MembershipError::Off)), "{off:?}");
+    a.sync(&server).await.unwrap();
+}
+
+/// What cannot be removed is said so, and the devices stay as they were.
+#[tokio::test]
+async fn a_removal_that_cannot_be_made_removes_nothing() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove-refused").await;
+    let unknown = Credentials::for_new_library().unwrap().device_id();
+    let got = a.remove(&server, unknown).await;
+    assert!(matches!(got, Ok(Removal::NotListed(_))), "{got:?}");
+
+    let requests = server.requests();
+    {
+        let _lock = SyncLock::take(&a.dir).unwrap();
+        let busy = a.remove(&server, b.device()).await;
+        assert!(matches!(busy, Err(MembershipError::Busy)), "{busy:?}");
+    }
+    let stored = a.store.kept().unwrap();
+    a.store.remove().await.unwrap();
+    let got = a.remove(&server, b.device()).await;
+    assert!(matches!(got, Err(MembershipError::NoIdentity)), "{got:?}");
+    assert_eq!(server.requests(), requests);
+    a.store.store(&stored).await.unwrap();
+
+    server.offer_removal(false);
+    let got = a.remove(&server, b.device()).await;
+    assert!(
+        matches!(
+            got,
+            Err(MembershipError::Client(ClientError::NotOffered(
+                Feature::DeviceRemoval
+            )))
+        ),
+        "{got:?}"
+    );
+    b.sync(&server).await.unwrap();
+}
+
 /// The way back for a removed device: registering its stored credentials again, once the user gave
 /// the code they show, restores its key, and its next sync sends every edit it made meanwhile.
 #[tokio::test]
@@ -1522,6 +1723,8 @@ async fn a_newer_app_schema_blocks_create_and_join_before_storage_or_registratio
     for result in [d.create(&server).await, d.join(&server, &code).await] {
         assert!(matches!(result, Err(MembershipError::Schema(_))));
     }
+    let prepared = d.library.prepare_create(SERVER, &d.store).await;
+    assert!(matches!(prepared, Err(MembershipError::Schema(_))));
     assert_eq!(server.requests(), requests);
     assert_eq!(d.store.writes.load(Ordering::SeqCst), 0);
     assert!(d.store.kept().is_none());
@@ -1630,6 +1833,112 @@ async fn a_create_on_a_server_that_needs_an_entitlement() {
     let created = create(Some("renewed-2026")).await.unwrap();
     assert_eq!(library_of(&created), first);
     assert_eq!(server.libraries(), [first]);
+}
+
+/// A server whose tokens are each for one library: the application learns the id its create will
+/// use before the server is asked anything, and gets a token for it.
+#[tokio::test]
+async fn a_prepared_create_uses_the_id_its_entitlement_was_issued_for() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared", &["Middlemarch"]).await;
+    let prepared = shelf
+        .library
+        .prepare_create(SERVER, &shelf.store)
+        .await
+        .unwrap();
+    assert_eq!(server.requests(), 0);
+    let stored = shelf.store.kept().unwrap();
+    assert_eq!(library_of(&stored), prepared);
+    assert_eq!(
+        (stored.purpose, stored.registration),
+        (Purpose::Create, Registration::Pending)
+    );
+    assert_eq!(shelf.installed().await, Installed::Absent);
+
+    let token = format!("for {prepared:?}");
+    server.require_entitlement(&token);
+    let created = shelf
+        .library
+        .create(&server, SERVER, &shelf.store, Some(&token), || {
+            server.time()
+        })
+        .await
+        .unwrap();
+    assert_eq!(library_of(&created), prepared);
+    assert_eq!(server.libraries(), [prepared]);
+    shelf.sync(&server).await.unwrap();
+}
+
+/// Getting a token can take the user days, and the application may stop meanwhile, or lose the
+/// server's answer: preparing again gives the id the first call chose, before the create and after.
+#[tokio::test]
+async fn preparing_a_create_again_after_a_stop_or_a_lost_answer_gives_the_same_id() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared-again", &["Middlemarch"]).await;
+    let store = IdentityFile::new(&shelf.dir);
+    let prepared = shelf.library.prepare_create(SERVER, &store).await.unwrap();
+    let Shelf { dir, library, .. } = shelf;
+    drop((library, store));
+
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.clone());
+    let library = Library::open(config, (), &()).await.unwrap().library;
+    let store = IdentityFile::new(&dir);
+    let again = async || library.prepare_create(SERVER, &store).await.unwrap();
+    let create = async |token| {
+        library
+            .create(&server, SERVER, &store, token, || server.time())
+            .await
+    };
+    assert_eq!(again().await, prepared);
+
+    let token = format!("for {prepared:?}");
+    server.require_entitlement(&token);
+    let refused = create(None).await;
+    assert!(
+        matches!(refused, Err(MembershipError::EntitlementNeeded)),
+        "{refused:?}"
+    );
+    assert_eq!(again().await, prepared);
+    server.reset_after(Endpoint::Create, 1);
+    let lost = create(Some(&token)).await;
+    assert!(matches!(lost, Err(MembershipError::Client(_))), "{lost:?}");
+    assert_eq!(server.libraries(), [prepared]);
+    assert_eq!(again().await, prepared);
+    assert_eq!(library_of(&create(Some(&token)).await.unwrap()), prepared);
+    assert_eq!((server.libraries().len(), server.devices()), (1, 1));
+}
+
+/// Preparing is refused where the create would be, and changes nothing stored.
+#[tokio::test]
+async fn a_create_is_not_prepared_where_it_would_be_refused() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared-refused", &["Middlemarch"]).await;
+    let prepare = || shelf.library.prepare_create(SERVER, &shelf.store);
+    {
+        let _lock = SyncLock::take(&shelf.dir).unwrap();
+        let busy = prepare().await;
+        assert!(matches!(busy, Err(MembershipError::Busy)), "{busy:?}");
+        assert!(shelf.store.kept().is_none());
+    }
+    let created = shelf.create(&server).await.unwrap();
+    let writes = shelf.store.writes.load(Ordering::SeqCst);
+    let syncs = prepare().await;
+    assert!(
+        matches!(syncs, Err(MembershipError::AlreadySyncs)),
+        "{syncs:?}"
+    );
+
+    // As a leave whose store kept what it was told to remove.
+    let mut conn = shelf.conn().await;
+    shelf.library.replica().uninstall(&mut conn).await.unwrap();
+    let left = prepare().await;
+    assert!(matches!(left, Err(MembershipError::LeftOver)), "{left:?}");
+    assert_eq!(shelf.store.writes.load(Ordering::SeqCst), writes);
+    assert_eq!(
+        library_of(&shelf.store.kept().unwrap()),
+        library_of(&created)
+    );
 }
 
 /// Leaving removes the identity, then the kernel's tables, and keeps every row; leaving a

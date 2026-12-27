@@ -1535,6 +1535,8 @@ async fn nothing_replaces_a_link_under_way() {
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     let got = d.create_with_token(&h).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
+    let got = d.library.prepare_create(SERVER, &d.store).await;
+    assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     let got = d.join(&h, &code).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     assert_eq!(d.on().await, stored);
@@ -1545,6 +1547,8 @@ async fn nothing_replaces_a_link_under_way() {
     let got = d.start(&h).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     let got = d.create_with_token(&h).await;
+    assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
+    let got = d.library.prepare_create(SERVER, &d.store).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     let got = d.join(&h, &code).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");

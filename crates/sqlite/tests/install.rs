@@ -656,7 +656,7 @@ fn found_rows_not_adopted_yet_count_as_uncollected() {
 /// is upgraded in place by its next install, whole or in steps: what it held is kept and it goes
 /// on collecting.
 #[test]
-fn layouts_three_to_six_are_upgraded_in_place() {
+fn layouts_three_to_seven_are_upgraded_in_place() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -672,6 +672,8 @@ fn layouts_three_to_six_are_upgraded_in_place() {
             (5, true, true),
             (6, true, false),
             (6, true, true),
+            (7, true, false),
+            (7, true, true),
         ] {
             let world = World::new(10);
             let mut a = database(&world, 0).await;
@@ -688,6 +690,8 @@ fn layouts_three_to_six_are_upgraded_in_place() {
             let set = format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'");
             if layout < 6 {
                 support::unnumbered_marks(&mut a).await;
+            } else {
+                support::uncleared_marks(&mut a).await;
             }
             let mut downgrade = vec![set.as_str()];
             if layout < 5 {
@@ -717,7 +721,7 @@ fn layouts_three_to_six_are_upgraded_in_place() {
                     .fetch_one(&mut a)
                     .await
                     .unwrap();
-            assert_eq!(now, 7);
+            assert_eq!(now, 8);
             let objects: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM sqlite_master WHERE name IN ('fongo_found', 'fongo_found_batch',
                     'fongo_dirty_order', 'fongo_shadow_files', 'fongo_foreign_files',

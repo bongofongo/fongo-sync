@@ -18,7 +18,7 @@ use crate::image;
 use crate::key_text;
 use crate::registry::{Collection, Key};
 use crate::replica::Replica;
-use crate::replica::{meta_get, meta_set};
+use crate::replica::{meta_get, meta_set, meta_under};
 use crate::store::WRITTEN;
 use crate::tables::{REMOVED, mark, may_hold_real, now, where_key};
 
@@ -32,8 +32,6 @@ const SPANNED: usize = 4096;
 /// kernel's tables were upgraded from an earlier layout and the keys a build of that layout kept
 /// are still to be moved ([`remark`]).
 const UNMOVED: &str = "keys_unmoved:";
-/// Just past every key that starts with [`UNMOVED`], so a range over the key's index finds them.
-const UNMOVED_END: &str = "keys_unmoved;";
 
 /// Records, with the upgrade of the kernel's tables from an earlier layout, that the keys a build
 /// of that layout kept are still to be moved, for each collection the tables hold anything of:
@@ -83,11 +81,8 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
     }
     let (read, written) = (marks_read(db)?, written(db)?);
     let mut unmoved = BTreeSet::new();
-    for r in db.query(
-        "SELECT substr(key, length(?1) + 1) FROM main.fongo_meta WHERE key >= ?1 AND key < ?2",
-        &[Value::Text(UNMOVED.into()), Value::Text(UNMOVED_END.into())],
-    )? {
-        unmoved.insert(as_text(&r[0])?.to_string());
+    for (collection, _) in meta_under(db, UNMOVED)? {
+        unmoved.insert(collection);
     }
     if written == read
         && !registry

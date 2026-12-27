@@ -2,8 +2,8 @@
 
 use fongo_sync_client::protocol::api::{
     Appended, BlobDigest, BlobIds, BlobInfo, BlobState, ClaimingAppend, CompleteBlob,
-    CompleteBlobs, Entitlement, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, RetireBlobs,
-    Route, Settled,
+    CompleteBlobs, Entitlement, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches,
+    RetireBlobs, Route, Settled,
 };
 use fongo_sync_client::protocol::{
     BlobId, ContentHash, FILE_CHUNK_LEN, FileOpener, FileRef, FileSealer, SEALED_CHUNK_LEN,
@@ -12,6 +12,7 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::{Credentials, Request, Transport};
 
 use super::Report;
+use super::log::{hash, offers_read_have};
 use super::probe::{
     Checked, Exchange, Library, Suite, ensure, envelope, failed, forged, get, post, post_json,
     post_text, random_blob, skipped,
@@ -21,6 +22,7 @@ const UPLOADING: &str = "Uploading and reading";
 const SHAPE: &str = "Shape and chunks";
 const LIMITS: &str = "Body limits";
 const CLAIMS: &str = "Claims";
+const READING: &str = "Reading";
 const RETIREMENT: &str = "Retirement, `settled` and deletion";
 const ENTITLEMENTS: &str = "Entitlements and the hosted site";
 
@@ -128,6 +130,13 @@ pub(super) async fn run<T: Transport>(suite: &Suite<'_, T>, report: &mut Report)
             CLAIMS,
             "a claiming append is numbered and refused as any append is",
             claiming(suite, lib),
+        )
+        .await;
+    report
+        .run(
+            READING,
+            "a read that has the envelope of a claiming append is matched at its number",
+            claimed_matched(suite, lib),
         )
         .await;
     report
@@ -811,6 +820,34 @@ async fn claiming<T: Transport>(suite: &Suite<'_, T>, lib: Option<&Library>) -> 
     ensure(suite.log(&lib.first).await? == log, || {
         "claiming appends that were refused changed the log".to_owned()
     })
+}
+
+/// The body of a claiming append is its ids and then the envelope: a server that kept the hash of
+/// the body would match no read here.
+async fn claimed_matched<T: Transport>(suite: &Suite<'_, T>, lib: Option<&Library>) -> Checked {
+    let lib = library(suite, lib)?;
+    offers_read_have(suite)?;
+    for ids in [vec![random_blob()], vec![]] {
+        let envelope = envelope(&lib.first);
+        let have = Some(hash(&envelope));
+        let claiming = ClaimingAppend { ids, envelope };
+        let append = post(Route::BatchesClaiming(lib.id).path(), claiming.encode());
+        let Appended { seq: after } = ask(suite, &lib.first, "a claiming append", append)
+            .await?
+            .json()?;
+        let limit = Some(1);
+        for by in [&lib.first, &lib.second] {
+            let (page, _) = suite.read(by, ReadBatches { after, limit, have }).await?;
+            ensure(page.matched, || {
+                format!(
+                    "a read that has envelope {after}, which a claiming append with {} ids \
+                     stored, is not matched",
+                    claiming.ids.len()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 async fn past_the_head<T: Transport>(suite: &Suite<'_, T>, lib: Option<&Library>) -> Checked {

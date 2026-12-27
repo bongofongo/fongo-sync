@@ -16,6 +16,11 @@
 //! step takes a prefix of that order, and only one whose collecting reads no marked row past it:
 //! a row it names that collecting could give another entity, or one naming a row it gives a new
 //! entity, is collected with it, or the prefix grows to reach it.
+//!
+//! A reference that only `ON DELETE SET NULL` cleared is no edit where the row it named is deleted
+//! in the same collect: the deletion hides it on every replica, and a NULL sent at the deletion's
+//! clock would undo a move made elsewhere shortly before. The capture triggers mark such a row so,
+//! and a step that takes it takes the deletion too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,7 +35,7 @@ use crate::error::Result;
 use crate::image;
 use crate::key_text;
 use crate::marks;
-use crate::registry::{Key, Kind};
+use crate::registry::{Collection, Field, Key, Kind};
 use crate::replica::{
     Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
 };
@@ -168,6 +173,8 @@ struct Item {
     gone: bool,
     /// The key's row was removed, not only moved to another key: a row there again is new.
     removed: bool,
+    /// Every write since the last collect only cleared references whose targets were gone.
+    cleared: bool,
     /// Not marked by a trigger: found through a row whose local id was taken again.
     found: bool,
     /// A found row adopted from its record, with the counter of the adoption clock it takes.
@@ -239,11 +246,12 @@ impl Replica {
         let marked = match through {
             _ if !records.is_empty() => Vec::new(),
             None => db.query(
-                "SELECT collection, CAST(key AS BLOB), at, gone, seq FROM main.fongo_dirty ORDER BY seq, collection, key",
+                "SELECT collection, CAST(key AS BLOB), at, gone, seq, cleared IS seq FROM main.fongo_dirty
+                  ORDER BY seq, collection, key",
                 &[],
             )?,
             Some((seq, collection, key)) => db.query(
-                "SELECT collection, CAST(key AS BLOB), at, gone, seq FROM main.fongo_dirty
+                "SELECT collection, CAST(key AS BLOB), at, gone, seq, cleared IS seq FROM main.fongo_dirty
                   WHERE (seq, collection, key) <= (?1, ?2, ?3) ORDER BY seq, collection, key",
                 &[
                     Value::Int(*seq),
@@ -291,7 +299,7 @@ impl Replica {
                 }
                 continue;
             };
-            let item = self.item(
+            let mut item = self.item(
                 db,
                 idx,
                 key,
@@ -299,6 +307,7 @@ impl Replica {
                 as_int(&r[3])?,
                 false,
             )?;
+            item.cleared = as_int(&r[5])? != 0;
             index.insert((idx, item.key.clone()), items.len());
             items.push(item);
         }
@@ -317,6 +326,7 @@ impl Replica {
                 seq: 0,
                 gone: false,
                 removed: false,
+                cleared: false,
                 found: false,
                 recorded: Some(f.seq),
                 unsendable: None,
@@ -524,6 +534,20 @@ impl Replica {
             }
         }
 
+        if names.bounded {
+            for item in items.iter().filter(|i| i.cleared) {
+                let (Some(row), Some(m)) = (&item.row, &item.mapped) else {
+                    continue;
+                };
+                for (t, key) in self.let_go(self.collection(item.idx), &m.image, row) {
+                    if !index.contains_key(&(t, key.clone()))
+                        && let Some(past) = self.deletion_of(db, t, key)?
+                    {
+                        names.past(past);
+                    }
+                }
+            }
+        }
         if let Some(place) = names.beyond.take() {
             return Ok(Edits::Beyond(place));
         }
@@ -567,6 +591,7 @@ impl Replica {
                 }
                 None => (None, Vec::new()),
             };
+            let mut hidden = !dangling.is_empty();
             let found = match (item.keeps, item.mapped.as_ref()) {
                 (Some(_), Some(m)) => {
                     let mut before = self.image_gids(db, c, &m.image)?;
@@ -578,6 +603,22 @@ impl Replica {
                         for &field in &dangling {
                             if row.get(field) == m.image.get(field) {
                                 before.remove(field);
+                            }
+                        }
+                        if item.cleared {
+                            for f in &c.fields {
+                                if self.clears(c, f, &m.image, row).is_some_and(|at| {
+                                    index.get(&at).is_some_and(|&i| {
+                                        let target = &items[i];
+                                        !target.waits
+                                            && target.old.is_some_and(|gone| {
+                                                before.get(&f.name) == Some(&Value::Ref(gone))
+                                            })
+                                    })
+                                }) {
+                                    before.remove(&f.name);
+                                    hidden = true;
+                                }
                             }
                         }
                     }
@@ -653,11 +694,7 @@ impl Replica {
                 let new = match item.new {
                     Some(gid) => Some(NewEntity {
                         gid,
-                        known: facts
-                            .facts
-                            .claims_of(gid)?
-                            .iter()
-                            .any(|k| k.collection == name),
+                        known: facts.claims_of(gid)?.iter().any(|k| k.collection == name),
                     }),
                     None => None,
                 };
@@ -735,9 +772,10 @@ impl Replica {
                 if let Some(g) = item.new {
                     touched.insert((name.clone(), g));
                 }
-            } else if !dangling.is_empty()
-                && let Some(g) = item.keeps
-            {
+            } else if hidden && let Some(g) = item.keeps {
+                // A reference cleared with its target's deletion shows what the merge holds, which
+                // may be a move this row was yet to show.
+                //
                 // A local id naming no row reads as NULL, so there may be no edit to send.
                 // Reconcile it anyway: leaving that id in the row and its image would make
                 // both name a new entity if the id were taken again.
@@ -757,7 +795,6 @@ impl Replica {
             earlier,
         );
         let (moved, read) = self.rehomed(&facts, &changes, false);
-        drop(facts);
         if through.is_some() && !moved.is_empty() {
             decided.extend(read);
         }
@@ -769,6 +806,14 @@ impl Replica {
         }
         self.wait_behind(cx, &items, &index);
 
+        // Whether any row is pinned, asked before the first row whose pins would go.
+        let mut pinned = None;
+        let mut any_pinned = || -> Result<bool> {
+            match pinned {
+                Some(any) => Ok(any),
+                None => Ok(*pinned.insert(tables::any_pinned(db)?)),
+            }
+        };
         for i in done {
             let item = &items[i];
             let c = self.collection(item.idx);
@@ -778,14 +823,16 @@ impl Replica {
                     if let (Some(_), Some(m)) = (item.keeps, item.mapped.as_ref()) {
                         for f in &c.fields {
                             let held = m.image.get(&f.name).unwrap_or(&Value::Null);
-                            if !same(held, row.get(&f.name).unwrap_or(&Value::Null)) {
+                            if !same(held, row.get(&f.name).unwrap_or(&Value::Null))
+                                && any_pinned()?
+                            {
                                 db.exec(
                                     "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
                                     &[at[0].clone(), at[1].clone(), Value::Text(f.name.clone())],
                                 )?;
                             }
                         }
-                    } else {
+                    } else if any_pinned()? {
                         db.exec(
                             "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                             &at,
@@ -816,10 +863,12 @@ impl Replica {
                         "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
                         &at,
                     )?;
-                    db.exec(
-                        "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-                        &at,
-                    )?;
+                    if any_pinned()? {
+                        db.exec(
+                            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+                            &at,
+                        )?;
+                    }
                 }
             }
             if item.recorded.is_some() {
@@ -866,7 +915,7 @@ impl Replica {
             .iter()
             .filter(|i| !i.waits && !i.found && i.recorded.is_none())
             .count();
-        let mut set = match self.merge_unless(cx, &changes, true, through)? {
+        let mut set = match self.merge_unless(cx, &changes, true, through, facts)? {
             Ok(set) => set,
             Err(past) => return Ok(Edits::Beyond(past)),
         };
@@ -891,12 +940,12 @@ impl Replica {
         loop {
             let marked = match &after {
                 None => db.query(
-                    "SELECT collection, CAST(key AS BLOB), seq, gone FROM main.fongo_dirty
+                    "SELECT collection, CAST(key AS BLOB), seq, gone, cleared IS seq FROM main.fongo_dirty
                       ORDER BY seq, collection, key LIMIT ?1",
                     &[Value::Int(chunk)],
                 )?,
                 Some(after) => db.query(
-                    "SELECT collection, CAST(key AS BLOB), seq, gone FROM main.fongo_dirty
+                    "SELECT collection, CAST(key AS BLOB), seq, gone, cleared IS seq FROM main.fongo_dirty
                       WHERE (seq, collection, key) > (?1, ?2, ?3)
                       ORDER BY seq, collection, key LIMIT ?4",
                     &[
@@ -943,6 +992,15 @@ impl Replica {
                         break 'row;
                     };
                     self.named_past(db, idx, &row, &mut to_now)?;
+                    if as_int(&r[4])? != 0
+                        && let Some(m) = mapping(db, &c.name, &key)?
+                    {
+                        for (t, key) in self.let_go(c, &m.image, &row) {
+                            if let Some(place) = self.deletion_of(db, t, key)? {
+                                to_now = to_now.max(place);
+                            }
+                        }
+                    }
                     let remade = gone
                         && matches!(c.key, Key::Minted { .. })
                         && mapping(db, &c.name, &key)?.is_some_and(|m| !m.doomed);
@@ -969,6 +1027,41 @@ impl Replica {
                 return Ok(None);
             }
         }
+    }
+
+    /// The row, by collection and key, that field `f` named in `image` and that `row` holds NULL
+    /// for instead, where `f` is a reference that goes NULL with its target.
+    fn clears(&self, c: &Collection, f: &Field, image: &Row, row: &Row) -> Option<(usize, String)> {
+        let Kind::Ref {
+            collection,
+            owned: false,
+        } = &f.kind
+        else {
+            return None;
+        };
+        match (image.get(&f.name), row.get(&f.name)) {
+            (Some(Value::Int(local)), None | Some(Value::Null)) => {
+                debug_assert!(!key_fields(c).contains(&f.name));
+                Some((self.registry.index(collection)?, minted_key(*local)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Every row [`Replica::clears`] finds for a field of `c`.
+    fn let_go(&self, c: &Collection, image: &Row, row: &Row) -> Vec<(usize, String)> {
+        c.fields
+            .iter()
+            .filter_map(|f| self.clears(c, f, image, row))
+            .collect()
+    }
+
+    /// Where the row of collection `t` at `key` is marked, if it is marked as gone from there.
+    fn deletion_of(&self, db: &Db, t: usize, key: String) -> Result<Option<Place>> {
+        let name = &self.collection(t).name;
+        Ok(marked_at(db, name, &key)?
+            .filter(|(_, gone)| *gone)
+            .map(|(seq, _)| (seq, name.clone(), key)))
     }
 
     /// Raises `to` to each marked row past it that `row`, of collection `idx`, names and that
@@ -1497,6 +1590,7 @@ impl Replica {
             seq,
             gone: gone >= tables::MOVED,
             removed: gone == tables::REMOVED,
+            cleared: false,
             found,
             recorded: None,
             waits: false,

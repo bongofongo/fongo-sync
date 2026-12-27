@@ -6,7 +6,9 @@
 //! application's. It made a row (with all its values), set fields of a row (with the row as it
 //! then stood), or deleted a row (with the members of its group the replica knew live). Each act
 //! is named by entity once the step that sends it has run, and ordered by the clock its send
-//! carried. Once everything is exchanged, [`check`] requires every replica's rows to be what those
+//! carried. A reference set to NULL with the row it named deleted, and gone when it was set, only
+//! followed that deletion, whoever set it: it is an act if the step sends it, and none otherwise,
+//! as the deletion itself has it read NULL. Once everything is exchanged, [`check`] requires every replica's rows to be what those
 //! acts call for, whatever was sent: the model is not consulted for what is live or what a field
 //! holds, only for which entities make one group.
 
@@ -89,6 +91,8 @@ struct Pending {
     collection: String,
     key: String,
     act: Act,
+    /// The fields of an edit that were set to NULL after the row they named was deleted.
+    followed: BTreeSet<String>,
     /// For a deletion, the entity the row held.
     gid: Option<Gid>,
     row: BTreeMap<String, Value>,
@@ -217,6 +221,10 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), S
          (collection TEXT, key TEXT, n INTEGER, lo INTEGER, hi INTEGER, \
           PRIMARY KEY (collection, key))"
             .to_string(),
+        // References last changed by being set to NULL once the row they named was gone.
+        "CREATE TABLE IF NOT EXISTS ledger_followed \
+         (collection TEXT, key TEXT, field TEXT, PRIMARY KEY (collection, key, field))"
+            .to_string(),
         "CREATE TABLE IF NOT EXISTS ledger_clock (id INTEGER PRIMARY KEY, ms INTEGER)".to_string(),
         // Observe application writes only. Even a test trigger's clock
         // update contributes to SQLite's total_changes after an ABORT,
@@ -284,6 +292,34 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), S
             wrote("OLD"),
             wrote("NEW")
         ));
+        for f in &c.fields {
+            let Kind::Ref {
+                collection,
+                owned: false,
+            } = &f.kind
+            else {
+                continue;
+            };
+            let target = replica
+                .registry()
+                .collections()
+                .iter()
+                .find(|t| t.name == *collection)
+                .expect("a registered collection");
+            sql.push(format!(
+                "CREATE TRIGGER IF NOT EXISTS {trigger} AFTER UPDATE OF {field} ON {table} \
+                 WHEN {watching} AND NEW.{field} IS NOT OLD.{field} BEGIN \
+                 DELETE FROM ledger_followed WHERE (collection, key, field) = ({at}); \
+                 INSERT INTO ledger_followed SELECT {at} WHERE NEW.{field} IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM {named} WHERE {id} = OLD.{field}); END",
+                trigger = q(&format!("ledger_{}_{}_af", c.name, f.name)),
+                field = q(&f.name),
+                table = q(&c.table),
+                at = format!("'{}', {}, '{}'", c.name, key("NEW"), f.name),
+                named = q(&target.table),
+                id = q(&support::key_columns(target)[0]),
+            ));
+        }
         sql.push(format!(
             "CREATE TRIGGER IF NOT EXISTS ledger_{}_ad AFTER DELETE ON {} WHEN {watching} BEGIN {left} {} END",
             c.name,
@@ -377,6 +413,18 @@ impl Book {
                 .iter()
                 .map(|r| (support::text(&r[0]), support::text(&r[1])))
                 .collect();
+        let followed: BTreeSet<(String, String, String)> =
+            read(conn, "SELECT collection, key, field FROM ledger_followed")
+                .await?
+                .iter()
+                .map(|r| {
+                    (
+                        support::text(&r[0]),
+                        support::text(&r[1]),
+                        support::text(&r[2]),
+                    )
+                })
+                .collect();
         let made: BTreeSet<_> = now
             .keys()
             .filter(|at| !self.rows.contains_key(*at) || left.contains(*at))
@@ -422,11 +470,27 @@ impl Book {
                         })
                         .map(|(f, _)| f.clone())
                         .collect();
+                    // The row the reference named after the last step, deleted since.
+                    let deleted = |f: &str| match (target_of(&at.0, f), old.get(f)) {
+                        (Some(t), Some(Value::Int(local))) => {
+                            let named = (t, format!("[{local}]"));
+                            self.rows.contains_key(&named)
+                                && (!now.contains_key(&named) || made.contains(&named))
+                        }
+                        _ => false,
+                    };
+                    let followed = changed
+                        .iter()
+                        .filter(|f| row.get(*f) == Some(&Value::Null) && deleted(f))
+                        .filter(|f| followed.contains(&(at.0.clone(), at.1.clone(), f.to_string())))
+                        .cloned()
+                        .collect();
                     if !changed.is_empty() {
                         self.note(Pending {
                             collection: at.0.clone(),
                             key: at.1.clone(),
                             act: Act::Set(changed),
+                            followed,
                             gid: self.gids.get(at).copied(),
                             row: row.clone(),
                             floor: self.floor,
@@ -447,6 +511,7 @@ impl Book {
                         collection: at.0.clone(),
                         key: at.1.clone(),
                         act: Act::Made,
+                        followed: BTreeSet::new(),
                         gid: None,
                         row: row.clone(),
                         floor: self.floor,
@@ -489,6 +554,7 @@ impl Book {
                         collection,
                         key,
                         act: Act::Deleted(members),
+                        followed: BTreeSet::new(),
                         gid: Some(gid),
                         row: BTreeMap::new(),
                         floor: self.floor,
@@ -510,6 +576,8 @@ impl Book {
                 let q = &mut self.pending[i];
                 if let Act::Set(before) = &mut q.act {
                     before.extend(fields.iter().cloned());
+                    q.followed.retain(|f| !fields.contains(f));
+                    q.followed.extend(p.followed);
                 }
                 q.row = p.row;
                 q.floor = p.floor;
@@ -608,11 +676,25 @@ impl Book {
                 p.order,
             )
         });
-        for p in pending {
+        for mut p in pending {
             let at = (p.collection.clone(), p.key.clone());
             if waiting.contains(&at) {
                 self.pending.push(p);
                 continue;
+            }
+            if let (Act::Set(fields), Some(gid)) = (&mut p.act, p.gid) {
+                let group = |g: Gid| merge.entities.get(&g).map_or(g, |e| e.canonical);
+                fields.retain(|f| {
+                    !p.followed.contains(f)
+                        || sent.iter().any(|ch| {
+                            (&ch.collection, &ch.field) == (&p.collection, f)
+                                && ch.value == Value::Null
+                                && group(ch.gid) == group(gid)
+                        })
+                });
+                if fields.is_empty() {
+                    continue;
+                }
             }
             let c = registry
                 .collections()
@@ -1100,6 +1182,7 @@ impl Book {
             conn,
             &[
                 "DELETE FROM ledger_left".to_string(),
+                "DELETE FROM ledger_followed".to_string(),
                 "INSERT OR IGNORE INTO ledger_clock VALUES (0, NULL)".to_string(),
             ],
         )
