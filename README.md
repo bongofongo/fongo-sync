@@ -536,13 +536,20 @@ Rows that swap values a unique index holds apart, or pass them round, are writte
 one of them holds NULL in an indexed column while the others are written. The index need not be
 declared to the registry. If it is over synced columns and is not an identity's, a column that
 refuses NULL is given a value of the kernel's own instead (`fongo:` and a number in a text column,
-an integer above 2^52 in a numeric one). The application's triggers see it, but no apply leaves it
-in a row: if a `CHECK` or a trigger refuses it, or a row's final values, that swap is undone and its
-rows wait as they were. A partial index is treated as if it covered every row. Rows that swap
+a whole number from 2^52 up in a numeric one). No apply leaves either in a row of the swap: if a
+`CHECK` or a trigger refuses it, or a row's final values, that swap is undone and its rows wait as
+they were. But the application's triggers run for these writes too, and what one copies elsewhere
+stays there once the swap is made. A trigger that keeps a history of such a column should pass over
+the kernel's values, in `NEW` and, on the write after, in `OLD`: `WHEN NEW.code NOT LIKE 'fongo:%'`
+for one that copies `NEW.code`. It may see a NULL that no device wrote as well.
+
+A partial index is treated as if it covered every row. Rows that swap
 values in an index on an expression or on a column that is not synced wait, with
 `SQLITE_CONSTRAINT_UNIQUE`. So do rows that swap values of a column which a foreign key, of any
 table, names with `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`: SQLite would change the rows
-that name them for each value held on the way.
+that name them for each value held on the way. Values are compared exactly, so under an index with
+a collation such as `NOCASE` rows also wait where one takes a value that another's equals only by
+the collation.
 
 Even with foreign keys on, a move can wait if every possible first step would
 break a constraint. Suppose a book must have a shelf and each shelf must have a

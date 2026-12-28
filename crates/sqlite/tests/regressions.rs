@@ -4880,6 +4880,71 @@ async fn a_trigger_that_fails_on_a_value_held_for_a_while_ends_no_apply() {
     }
 }
 
+/// What a trigger copies of a value the kernel gives a row for a while stays where it was copied,
+/// unless the trigger passes over it.
+#[tokio::test]
+async fn a_history_kept_by_a_trigger_holds_the_kernels_values_unless_it_passes_over_them() {
+    let rules = "place TEXT NOT NULL UNIQUE";
+    let (mut peers, _) = moved(rules, "", &["UPDATE notes SET done = 1 WHERE id = 4"]).await;
+    for (table, when) in [
+        ("history", ""),
+        ("clean", "WHEN NEW.place NOT LIKE 'fongo:%'"),
+    ] {
+        peers[1]
+            .run(&format!("CREATE TABLE {table} (place TEXT)"))
+            .await;
+        peers[1]
+            .run(&format!(
+                "CREATE TRIGGER keep_{table} AFTER UPDATE OF place ON notes {when}
+                 BEGIN INSERT INTO {table} VALUES (NEW.place); END"
+            ))
+            .await;
+    }
+    later();
+    for sql in [
+        "UPDATE notes SET place = 9 WHERE id = 1",
+        "UPDATE notes SET place = 1 WHERE id = 2",
+        "UPDATE notes SET place = 2 WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    let sent = peers[0].push(&mut Vec::new()).await;
+    assert_eq!(peers[1].apply(&sent).await.waiting, 0);
+    let kept = "SELECT place FROM clean ORDER BY place";
+    assert_eq!(peers[1].lines(kept).await, ["1", "2"]);
+    let own = "SELECT count(*) FROM history WHERE place LIKE 'fongo:%'";
+    assert_eq!(peers[1].int(own).await, 1);
+    let left = "SELECT count(*) FROM notes WHERE place LIKE 'fongo:%'";
+    assert_eq!(peers[1].int(left).await, 0);
+}
+
+/// The plan compares values exactly: a swap under a collation is written where the values are the
+/// same, and waits where one row takes what another holds in other letter case.
+#[tokio::test]
+async fn a_swap_of_values_equal_only_by_a_collation_waits() {
+    for (taken, waiting) in [("a", 0), ("A", 2)] {
+        let swap = [
+            "UPDATE notes SET place = 'a' WHERE id = 1",
+            "UPDATE notes SET place = 'b' WHERE id = 2",
+        ];
+        let (mut peers, _) = moved("place TEXT UNIQUE COLLATE NOCASE", "", &swap).await;
+        later();
+        for sql in [
+            "UPDATE notes SET place = 'c' WHERE id = 1",
+            &format!("UPDATE notes SET place = '{taken}' WHERE id = 2"),
+            "UPDATE notes SET place = 'b' WHERE id = 1",
+        ] {
+            peers[0].run(sql).await;
+        }
+        let sent = peers[0].push(&mut Vec::new()).await;
+        let applied = peers[1].apply(&sent).await;
+        assert_eq!(applied.waiting, waiting, "{taken}: {applied:?}");
+        let places = "SELECT place FROM notes WHERE body IN ('a', 'b') ORDER BY body";
+        let wanted = if waiting > 0 { ["a", "b"] } else { ["b", "a"] };
+        assert_eq!(peers[1].lines(places).await, wanted, "{taken}");
+    }
+}
+
 /// The new shelf needs the old one's name, the book the new shelf, and the old shelf cannot go
 /// before the book has moved, so the new shelf goes in under a name of the kernel's own.
 #[tokio::test]
