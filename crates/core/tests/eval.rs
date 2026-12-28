@@ -1042,6 +1042,24 @@ fn a_key_whose_references_fall_in_large_groups_is_undetermined_before_its_lookup
     );
 }
 
+/// An alias written in a collection neither gid is kept in joins nothing, so however many name a
+/// gid it is decided within the limit.
+#[test]
+fn an_alias_written_in_another_collection_takes_no_room_in_a_region() {
+    let schema = things();
+    let mut changes = vec![change("things", wide(0), "name", Value::Int(0), 1)];
+    for n in 1..10 {
+        changes.push(change("things", wide(n), "name", Value::Int(0), 1));
+        changes.push(change("bits", wide(n), ALIAS, Value::Ref(wide(0)), 2));
+    }
+    let ev = Evaluator::new(&schema).unwrap().with_limits(Limits {
+        region: 4,
+        ..Limits::default()
+    });
+    let target = ev.target(&store(&schema, &changes), "things", wide(0));
+    assert_eq!(target.map(|t| t.members), Ok(vec![wide(0)]));
+}
+
 /// The region of a natural entity takes in the gid each of its keys, read through the groups,
 /// derives only where that gid holds the key: one claimed in the key's collection without it
 /// joins nothing and leaves the region the size it had, so a question is decided at the same
@@ -1095,5 +1113,8 @@ fn a_derived_gid_that_does_not_hold_its_key_takes_no_room_in_a_region() {
             .collect()
     };
     assert_eq!(decided(&without), [false, false, true, true, true, true]);
+    assert_eq!(decided(&with), [false, false, true, true, true, true]);
+    // Nor does one that holds only a part of it.
+    with.push(at("k", z, "p0", key[1].clone(), 1));
     assert_eq!(decided(&with), [false, false, true, true, true, true]);
 }
