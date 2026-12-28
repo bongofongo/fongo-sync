@@ -3,7 +3,7 @@
 
 mod support;
 
-use fongo_sync_sqlite::core::{Change, DELETED, Value};
+use fongo_sync_sqlite::core::{Change, DELETED, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, FileRef, Refusal, Registry, Replica, TooLarge};
 use sqlx::SqliteConnection;
 use support::Counted;
@@ -879,4 +879,182 @@ async fn a_value_is_held_from_the_first_byte_past_the_limit() {
     assert_eq!(names(&collected.too_large), [("books", "[1]", "title")]);
     assert_eq!(collected.too_large[0].bytes as u64, MAX + 1);
     assert!(sent(&replica, c).await.is_empty());
+}
+
+/// The fields of the changes in the outbox, in order.
+async fn waiting(replica: &Replica, conn: &mut SqliteConnection) -> Vec<String> {
+    let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
+    outbox.changes.into_iter().map(|c| c.field).collect()
+}
+
+/// Acknowledges the changes before the first to `field`, as a sync sends those before one too
+/// large.
+async fn sent_up_to(replica: &Replica, conn: &mut SqliteConnection, field: &str) {
+    while waiting(replica, conn).await[0] != field {
+        let first = replica.outbox(conn, 1).await.unwrap().through;
+        replica.acknowledge(conn, first).await.unwrap();
+    }
+}
+
+/// The front of the outbox gives way once a later write replaced it, with the rest of its write
+/// that was replaced, so a set goes whole; and once its row is deleted, where no row made later
+/// is that entity. A value still kept stays, and so does one of a deleted row of a natural
+/// collection, which making the row again brings back.
+#[tokio::test]
+async fn the_front_of_the_outbox_gives_way_only_where_no_replica_can_show_it() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id")
+                .field("a")
+                .field("b")
+                .field("c")
+                .together(&["a", "c"]),
+            Collection::natural("settings", "settings", &["key"])
+                .field("key")
+                .field("value"),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)",
+        "CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT)",
+    ];
+    let mut p = Peer::new(&schema, registry()).await;
+    p.checking = false;
+    let replica = Replica::new(registry());
+    let long = long();
+    async fn after(p: &mut Peer, replica: &Replica, sql: &str) {
+        p.run(sql).await;
+        replica.collect(&mut p.conn).await.unwrap();
+    }
+
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+    after(
+        &mut p,
+        &replica,
+        &format!("INSERT INTO t VALUES (1, '{long}', 'b', 'c')"),
+    )
+    .await;
+    sent_up_to(&replica, &mut p.conn, "a").await;
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(waiting(&replica, &mut p.conn).await, ["a", "b", "c"]);
+    after(&mut p, &replica, "UPDATE t SET a = 'short'").await;
+    assert!(replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(waiting(&replica, &mut p.conn).await, ["b", "a", "c"]);
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+
+    sent(&replica, &mut p.conn).await;
+    after(&mut p, &replica, &format!("UPDATE t SET b = '{long}'")).await;
+    after(&mut p, &replica, "DELETE FROM t").await;
+    assert!(replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(waiting(&replica, &mut p.conn).await, [DELETED]);
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+
+    sent(&replica, &mut p.conn).await;
+    let theme = format!("INSERT INTO settings VALUES ('theme', '{long}')");
+    after(&mut p, &replica, &theme).await;
+    sent_up_to(&replica, &mut p.conn, "value").await;
+    after(&mut p, &replica, "DELETE FROM settings").await;
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(waiting(&replica, &mut p.conn).await, ["value", DELETED]);
+    after(
+        &mut p,
+        &replica,
+        "INSERT INTO settings VALUES ('theme', 'dark')",
+    )
+    .await;
+    assert!(replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(
+        waiting(&replica, &mut p.conn).await,
+        [DELETED, DELETED, "key", "value"]
+    );
+}
+
+/// An edit of a row that is two records is a change to each. Its base goes with the last of them to
+/// give way, and until then the edit is compared with changes from elsewhere.
+#[tokio::test]
+async fn an_edits_base_goes_once_every_change_of_it_gave_way() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id").field_reporting_conflicts("a"),
+        ])
+        .unwrap()
+    };
+    let mut p = Peer::new(
+        &["CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)"],
+        registry(),
+    )
+    .await;
+    p.checking = false;
+    let replica = Replica::new(registry());
+    p.run("INSERT INTO t VALUES (1, 'base'), (2, 'base')").await;
+    replica
+        .declare_same(&mut p.conn, "t", "[1]", "[2]")
+        .await
+        .unwrap();
+    sent(&replica, &mut p.conn).await;
+    p.run(&format!("UPDATE t SET a = '{}'", long())).await;
+    replica.collect(&mut p.conn).await.unwrap();
+    let edit = replica.outbox(&mut p.conn, 10).await.unwrap().changes;
+    let members: Vec<Gid> = edit.iter().map(|c| c.gid).collect();
+    assert_eq!(members.len(), 2, "{edit:?}");
+    let mut clock = edit[0].clock;
+    clock.node = Gid([9; 16]);
+
+    for (to, gives_way, met) in [
+        (&members[..1], true, 1),
+        (&members[1..], true, 1),
+        (&members[..], false, 0),
+    ] {
+        clock.wall_ms += 1;
+        let theirs: Vec<Change> = to
+            .iter()
+            .map(|&gid| Change {
+                gid,
+                value: Value::Text("theirs".into()),
+                clock,
+                ..edit[0].clone()
+            })
+            .collect();
+        let applied = replica.apply(&mut p.conn, &theirs).await.unwrap();
+        assert_eq!(applied.conflicts.len(), met, "{:?}", applied.conflicts);
+        assert_eq!(replica.give_way(&mut p.conn).await.unwrap(), gives_way);
+    }
+    assert!(waiting(&replica, &mut p.conn).await.is_empty());
+}
+
+/// With the front of the outbox go the changes behind it that are too large for the recorded limit
+/// and that no replica can show either. One that fits, or is still shown, stays where it was, and
+/// nothing goes while the front itself does not give way.
+#[tokio::test]
+async fn changes_too_large_give_way_with_the_front_of_the_outbox() {
+    let mut p = peer().await;
+    let replica = Replica::new(registry());
+    let long = long();
+    p.run(&format!(
+        "INSERT INTO books (title) VALUES
+             ('{long}'), ('Romola'), ('{long}'), ('{long}'), ('Middlemarch')"
+    ))
+    .await;
+    replica.collect(&mut p.conn).await.unwrap();
+    replica
+        .record_max_envelope(&mut p.conn, Some(MAX))
+        .await
+        .unwrap();
+    p.run("DELETE FROM books WHERE id IN (2, 3)").await;
+    replica.collect(&mut p.conn).await.unwrap();
+    async fn titles(p: &mut Peer) -> Vec<String> {
+        let sql = "SELECT substr(value, 1, 6) FROM fongo_outbox WHERE field = 'title' ORDER BY seq";
+        p.lines(sql).await
+    }
+    sent_up_to(&replica, &mut p.conn, "title").await;
+    let all = ["xxxxxx", "Romola", "xxxxxx", "xxxxxx", "Middle"];
+    assert_eq!(titles(&mut p).await, all);
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(titles(&mut p).await, all);
+
+    p.run("DELETE FROM books WHERE id = 1").await;
+    replica.collect(&mut p.conn).await.unwrap();
+    assert!(replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(titles(&mut p).await, ["Romola", "xxxxxx", "Middle"]);
 }

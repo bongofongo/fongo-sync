@@ -41,13 +41,18 @@ pub enum Error {
     /// the tables made without the limit [`max_envelope`](crate::max_envelope) reads; adopted
     /// during a registry upgrade by an earlier version of the adapter; collected
     /// before the server lowered it; or put there again by [`crate::resend_all`] after the
-    /// server lowered it, which resends every value the device holds, those it received
+    /// server lowered it, or by [`crate::move_to_library`] to a library whose server accepts
+    /// less than the one left, which resend every value the device holds, those it received
     /// included, as they were sent while the limit was higher. Such a
     /// change is already this replica's own, merged and shown, and other rows may have been
     /// collected naming its entity, so it is not taken back out of the outbox. The changes before
-    /// it in the outbox were sent, those after it never are: every later sync fails so, while it
-    /// still applies what it receives. Writing the field again does not help, as the change stays
-    /// at the front of the outbox; only uninstalling clears it. `gid` is the entity the change
+    /// it in the outbox were sent, those after it wait: every later sync fails so, while it
+    /// still applies what it receives, until the change gives way
+    /// ([`Replica::give_way`](fongo_sync_sqlite::Replica::give_way)): once a later write of the
+    /// field that fits replaces it, made here or received, or once the row is deleted in a minted
+    /// collection. So ask the user to shorten the value. A natural key that is itself too long,
+    /// the value of a `Max` field, and a value of a row hidden only because its owner was deleted
+    /// do not give way, and only uninstalling clears those. `gid` is the entity the change
     /// writes, and `key` the key of the local row holding it, as
     /// [`Replica::key_for_gid`](fongo_sync_sqlite::Replica::key_for_gid) gives it, `None` if no
     /// row does. Being `#[non_exhaustive]`, it is matched with `..` and built only by this crate.

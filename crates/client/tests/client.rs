@@ -1890,6 +1890,15 @@ async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
     }
     b.sync(&server).await.unwrap();
     assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+
+    // Shortened, it is sent as it is now, with what waited behind it.
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    a.run("UPDATE notes SET body = 'short'").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT body FROM notes").await, ["short"]);
+    assert_eq!(b.settings().await, ["theme=dark"]);
+    assert_converged(&mut [a, b]).await;
 }
 
 /// Requires `report` to name the one row held back for its size: note 1's body.
@@ -2046,6 +2055,54 @@ async fn a_conflict_found_by_a_sync_whose_send_fails_is_reported() {
     // Returned once, it is forgotten.
     let report = b.sync(&server).await.unwrap();
     assert!(report.applied.conflicts.is_empty(), "{report:#?}");
+}
+
+/// An edit too long for the server, that gave way to another device's, is met by none of the edits
+/// that follow: the one that replaced it is reported, and those made knowing that one are not.
+#[tokio::test]
+async fn an_edit_that_gave_way_conflicts_with_no_later_edit() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'base')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let long = "x".repeat(500);
+    a.run(&format!("UPDATE notes SET body = '{long}'")).await;
+    a.replica.collect(&mut a.conn).await.unwrap();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let error = a.sync(&server).await.unwrap_err();
+    assert!(matches!(error, Error::ChangeTooLarge { .. }), "{error:?}");
+
+    for (body, met) in [("two", 1), ("three", 0), ("four", 0)] {
+        later();
+        b.run(&format!("UPDATE notes SET body = '{body}'")).await;
+        b.sync(&server).await.unwrap();
+        let report = a.sync(&server).await.unwrap();
+        let conflicts = &report.applied.conflicts;
+        assert_eq!(conflicts.len(), met, "{body}: {conflicts:#?}");
+        for c in conflicts {
+            assert_eq!(c.local, Value::Text(long.clone()));
+            assert_eq!(c.remote, Value::Text("two".into()));
+        }
+        assert_eq!(a.lines("SELECT body FROM notes").await, [body]);
+    }
+
+    // An edit made since is remembered with what it replaced.
+    a.run("UPDATE notes SET body = 'five'").await;
+    later();
+    b.run("UPDATE notes SET body = 'six'").await;
+    b.sync(&server).await.unwrap();
+    let report = a.sync(&server).await.unwrap();
+    let met = report.applied.conflicts.iter();
+    let met: Vec<_> = met.map(|c| (c.base.clone(), c.local.clone())).collect();
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(met, [(Some(text("four")), text("five"))], "{report:#?}");
+    let mut peers = [a, b];
+    settle(&mut peers, &server).await;
+    assert_converged(&mut peers).await;
 }
 
 /// A failed send leaves two reports in one batch. A bad second row must
@@ -2476,6 +2533,42 @@ async fn an_append_whose_answer_never_came_is_found_and_its_edits_released() {
     }
 }
 
+/// The device's own changes, read back where an append was never answered, count as sent and not as
+/// received, and tell the application nothing; another device's read with them count as received.
+#[tokio::test]
+async fn changes_whose_append_was_never_answered_are_not_counted_as_received() {
+    for theirs in [false, true] {
+        let server = Server::new();
+        let [mut a, mut b] = pair(&server).await;
+        a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+            .await;
+        a.run("INSERT INTO notes (book_id, body) VALUES (1, 'base')")
+            .await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+
+        a.run("UPDATE notes SET body = 'one'").await;
+        server.lose_if(is_append);
+        a.sync(&server).await.unwrap_err();
+        server.behave();
+        let mut received = 0;
+        if theirs {
+            b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+            received = b.sync(&server).await.unwrap().sent;
+            assert!(received > 0);
+        }
+
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.sent, report.received), (1, received), "{report:#?}");
+        assert_eq!(report.applied.conflicts, [], "{report:#?}");
+        assert_eq!(report.applied.accepted, received, "{report:#?}");
+        let touched = report.applied.touched.iter();
+        let touched: Vec<_> = touched.map(|t| t.collection.as_str()).collect();
+        let expected: &[&str] = if theirs { &["settings"] } else { &[] };
+        assert_eq!(touched, expected, "{report:#?}");
+    }
+}
+
 #[tokio::test]
 async fn a_sync_dropped_at_any_request_loses_and_repeats_nothing() {
     for handled in [false, true] {
@@ -2590,7 +2683,8 @@ async fn edits_before_this_devices_envelope_in_the_log_conflict_and_edits_after_
     let report = a.sync(&server).await.unwrap();
     let remote: Vec<&Value> = report.applied.conflicts.iter().map(|c| &c.remote).collect();
     assert_eq!(remote, [&Value::Text("stranger".into())], "{report:#?}");
-    assert_eq!(report.received, 3);
+    // Its own is not counted.
+    assert_eq!(report.received, 2);
     let mut peers = [a, b];
     settle(&mut peers, &server).await;
     assert_converged(&mut peers).await;

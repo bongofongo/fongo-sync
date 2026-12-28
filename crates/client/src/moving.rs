@@ -70,6 +70,11 @@ use crate::sync::in_transaction;
 /// ([`crate::FilesReport::skipped`]), as after [`crate::resend_all`]; a device that joins `to`
 /// afresh retires as any does.
 ///
+/// Where `to`'s server accepts shorter envelopes than `from`'s did, a value here that is longer
+/// stops the sending: each sync of `to` applies what it receives, sends the changes before that
+/// one and fails with [`Error::ChangeTooLarge`], which names the row and the field, until the
+/// value is shortened, on this device or on one whose write reaches it.
+///
 /// Every device that moves sends everything it holds, so the server keeps as many copies of each
 /// change as devices move; applying one twice changes nothing. Near `to`'s storage limit the
 /// server refuses part of it, and each sync then fails with

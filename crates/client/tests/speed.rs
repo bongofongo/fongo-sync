@@ -383,6 +383,45 @@ async fn single_write(table: &mut Table, baseline: bool) {
     });
 }
 
+/// The work of a sync that sends `books` books again, each made after one deleted since, whose title
+/// the server no longer takes, and the envelopes it appends.
+async fn send_past_long_titles(books: u32) -> (Tally, usize) {
+    let server = server();
+    let (made, _) = library(&server).await;
+    let id = made.library_id();
+    let mut a = Peer::new(made).await;
+    a.run(&format!(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 2 * {books})
+         INSERT INTO books (title, year)
+         SELECT iif(x % 2, hex(zeroblob(2500)), 'Romola'), 1863 FROM n"
+    ))
+    .await;
+    a.sync(&server).await.unwrap();
+    a.run("DELETE FROM books WHERE title <> 'Romola'").await;
+    a.sync(&server).await.unwrap();
+    server.with(|s| s.caps.max_batch_bytes = Some(4096));
+    a.replica.resend(&mut a.conn).await.unwrap();
+    let before = server.log(id).len();
+    let visits = Visits::watch(&mut a.conn).await;
+    a.sync(&server).await.unwrap();
+    (visits.take(), server.log(id).len() - before)
+}
+
+/// Values too long for the server give way together, though changes that are sent lie between
+/// them: the work of sending past them grows with their number and not its square, and what lies
+/// between them does not go out in an envelope for each.
+#[tokio::test]
+async fn sending_past_values_that_give_way_takes_work_in_proportion() {
+    let (few, _) = send_past_long_titles(200).await;
+    let (many, appended) = send_past_long_titles(400).await;
+    let (steps, more) = (few.total().steps, many.total().steps);
+    assert!(
+        more < 3 * steps && appended < 100,
+        "{steps} steps for 200, {more} for 400 in {appended} envelopes:\n{}",
+        many.busiest(6)
+    );
+}
+
 /// The memory SQLite holds in this process, in bytes.
 fn sqlite_memory() -> i64 {
     // SAFETY: a counter SQLite keeps for the process; reading it has no precondition.

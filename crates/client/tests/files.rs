@@ -2850,6 +2850,79 @@ async fn a_file_given_up_that_no_envelope_named_is_deleted_in_a_quiet_library() 
     }
 }
 
+/// A file of a value a migration wrote, kept as the device's own and sent in no envelope, that the
+/// application gives up only once it is uploaded, whether it clears the value, puts another file
+/// in its place or deletes the row: only this device can know of it, and retires it, and the
+/// server deletes it once every device has reported.
+#[tokio::test]
+async fn a_file_kept_as_the_devices_own_and_given_up_once_uploaded_is_deleted() {
+    for (n, given_up) in [
+        "UPDATE books SET cover = NULL",
+        "UPDATE books SET cover = ?",
+        "DELETE FROM books",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut w = library(None, 1040 + n as u64).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+        w.devices[0]
+            .run("INSERT INTO books (title) VALUES ('Emma')", None)
+            .await;
+        for d in &mut w.devices {
+            d.sync(&server).await.unwrap();
+        }
+        let a = &mut w.devices[0];
+        a.store.put(&content_bytes(1));
+        a.replica.suspend(&mut a.conn).await.unwrap();
+        a.run("UPDATE books SET cover = ?", Some(content(1))).await;
+        let resumed = a
+            .replica
+            .resume_reported(&mut a.conn, Resume::Baseline)
+            .await
+            .unwrap();
+        note_files(&mut a.conn, id, &resumed.files, server.time())
+            .await
+            .unwrap();
+        assert_eq!(a.sync(&server).await.unwrap().files.claimed, 1);
+        let sent = upload(
+            &mut a.conn,
+            &a.replica,
+            &a.wire,
+            &a.credentials,
+            &a.store,
+            || server.time(),
+            9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.done, 1);
+        assert!(server.files(id).is_complete(&blob));
+
+        let instead = given_up.contains('?').then(|| content(2));
+        a.run(given_up, instead).await;
+        // The others report at the latest a week after they first left a report out.
+        for _ in 0..9 {
+            for d in &mut w.devices {
+                d.sync(&server).await.unwrap();
+            }
+            server.advance(DAY);
+            server.sweep(id);
+        }
+        let named = envelopes(&server, &w.keys)
+            .concat()
+            .iter()
+            .any(|c| reference(&c.value).is_some_and(|f| f.hash == content(1).hash));
+        assert!(!named, "{given_up}: no envelope names the file");
+        assert!(
+            !server.files(id).is_complete(&blob),
+            "{given_up}: the server still holds the file"
+        );
+    }
+}
+
 /// The week is counted anew where it was counted from a clock that ran ahead, so a clock set right
 /// does not put the report off until it reaches that time.
 #[tokio::test]

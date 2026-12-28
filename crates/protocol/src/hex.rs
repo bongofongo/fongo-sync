@@ -106,3 +106,20 @@ pub(crate) fn decode_lower<const N: usize>(text: &str) -> Option<[u8; N]> {
     }
     decode_array(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_hex_digits_are_read() {
+        for c in (0..=0x7f).map(char::from) {
+            let value = c.to_digit(16).map(|v| [v as u8]);
+            assert_eq!(decode_array::<1>(&format!("0{c}")), value, "{c:?}");
+            let high = value.map(|[v]| [v << 4]);
+            assert_eq!(decode_array::<1>(&format!("{c}0")), high, "{c:?}");
+            let lower = value.filter(|_| !c.is_ascii_uppercase());
+            assert_eq!(decode_lower::<1>(&format!("0{c}")), lower, "{c:?}");
+        }
+    }
+}

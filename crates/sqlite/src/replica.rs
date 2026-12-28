@@ -59,6 +59,9 @@ enum Install {
 /// share the number of a write, or follow rows that cannot be collected yet.
 pub const COLLECT_ROWS: usize = 1_000;
 
+/// How many changes at the front of the outbox [`Replica::give_way`] reads at once.
+const GIVING_WAY: usize = 1_000;
+
 /// What one bounded step of collecting did; see [`Replica::collect_step`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1635,7 +1638,8 @@ impl Replica {
     /// nothing, unless the kernel is installed, of this build's layout.
     ///
     /// A change collected before the limit was recorded, or before it was lowered, is already in
-    /// the outbox and stays there; see `fongo-sync-client`'s `ChangeTooLarge`.
+    /// the outbox and stays there until it gives way ([`Replica::give_way`]); see
+    /// `fongo-sync-client`'s `ChangeTooLarge`.
     pub async fn record_max_envelope(
         &self,
         conn: &mut SqliteConnection,
@@ -2021,7 +2025,8 @@ impl Replica {
         mut set: BTreeSet<(String, Gid)>,
         take: Option<usize>,
     ) -> Result<bool> {
-        rekey::remark(cx.db, self)?;
+        let unpinned = rekey::remark(cx.db, self)?;
+        self.saw_dropped_pins(cx, &unpinned)?;
         cx.collected += self.adopt_as_recorded(cx)?;
         if adopt::recorded(cx.db)? {
             // Found rows are adopted before anything written since: a step adopts the next
@@ -2466,7 +2471,7 @@ impl Replica {
         // An operation sets it back itself; were it ever left at 1, no write would be captured.
         meta_set(db, APPLYING, Value::Int(0))?;
         tables::columns(db, &self.registry)?;
-        rekey::remark(db, self)?;
+        let unpinned = rekey::remark(db, self)?;
         self.fill_pins(db, true)?;
         // Only the triggers this build lays refuse a blob in a natural key: under others, an
         // earlier build's, one may have been written. A resume looks at the tables it compares.
@@ -2502,6 +2507,7 @@ impl Replica {
         }
         let mut cx = Ctx::begin(db, &kernel)?;
         self.watch_files(&mut cx)?;
+        self.saw_dropped_pins(&mut cx, &unpinned)?;
         let mut set = BTreeSet::new();
         let mut adopted = Vec::new();
         cx.collected += self.adopt_as_recorded(&mut cx)?;
@@ -2684,7 +2690,7 @@ impl Replica {
             // What was written while suspended is told apart from images, so every found row
             // gets one first.
             cx.collected += self.adopt(&mut cx, None)?;
-            self.resume_in(db, how, only.as_ref(), &untrusted, &fresh)?;
+            self.resume_in(&mut cx, how, only.as_ref(), &untrusted, &fresh)?;
             db.exec(
                 "DELETE FROM main.fongo_meta WHERE key = ?1",
                 &[Value::Text(SUSPENDED.into())],
@@ -3354,12 +3360,13 @@ impl Replica {
     /// collections in `untrusted` are dropped first: they may stand for writes to another table.
     fn resume_in(
         &self,
-        db: &Db,
+        cx: &mut Ctx,
         how: Resume,
         only: Option<&BTreeSet<usize>>,
         untrusted: &BTreeSet<usize>,
         fresh: &BTreeSet<usize>,
     ) -> Result<()> {
+        let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
@@ -3478,6 +3485,7 @@ impl Replica {
                                 .or_else(|| target.as_ref()?.row.as_ref()?.get(f).cloned())
                                 .unwrap_or(Value::Null);
                             let (against, kind) = stored(&against);
+                            self.saw_unpinned(cx, &c.name, &key, Some(f))?;
                             db.exec(
                                 "INSERT OR REPLACE INTO main.fongo_pins (collection, key, field, against, is_ref, shown)
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -3879,6 +3887,163 @@ impl Replica {
             })
         })
         .await
+    }
+
+    /// Takes the first change in the outbox out of it where no replica can come to show it, and
+    /// with it those of the same write no replica can, so that a set written whole gives way
+    /// whole. Returns whether it did; the others stay in their order. `fongo-sync-client` calls it
+    /// for a change too large for the server, which would otherwise keep every change behind it
+    /// from being sent. With the first go those among the next thousand or so that are too large
+    /// for an envelope of the recorded length ([`Replica::record_max_envelope`]) and can give way
+    /// too, so that many are not each read past, nor what lies between them sent in an envelope
+    /// for each. A change gives way that:
+    ///
+    /// - this replica no longer keeps, holding other writes of its field, as [`Replica::resend`]
+    ///   sends none. What it keeps instead is in the outbox too, or came from the shared log, and
+    ///   passes this change wherever the two meet;
+    /// - writes a field of a deleted entity of a minted collection. Only making a row restores an
+    ///   entity, and a row made in such a collection is always a new one.
+    ///
+    /// A deletion and an alias always stay. The edit a change taken out made is no longer compared
+    /// with changes from elsewhere, once no other change of it waits: the one that replaced it was
+    /// as it was applied, and no replica ever sees the edit.
+    pub async fn give_way(&self, conn: &mut SqliteConnection) -> Result<bool> {
+        with_db(conn, |db| {
+            db.atomically_writing(|db| {
+                state(db)?.current()?;
+                let mut limit = GIVING_WAY;
+                let mut rows = loop {
+                    let rows = db
+                        .query(
+                            "SELECT seq, collection, gid, field, value, is_ref, clock
+                             FROM main.fongo_outbox ORDER BY seq LIMIT ?1",
+                            &[Value::Int(limit as i64)],
+                        )?
+                        .iter()
+                        .map(|r| Ok((r[0].clone(), outboxed(&r[1..])?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    // The first write is read whole.
+                    match (rows.first(), rows.last()) {
+                        (Some((_, a)), Some((_, b))) if rows.len() == limit && one_write(a, b) => {
+                            limit *= 2;
+                        }
+                        _ => break rows,
+                    }
+                };
+                // The last may go on past what was read, and is left for when it comes first.
+                if rows.len() == limit
+                    && let Some((_, last)) = rows.last().cloned()
+                {
+                    rows.retain(|(_, change)| !one_write(change, &last));
+                }
+                let max = self.envelope_limit(db)?;
+                let too_large = |change: &Change| {
+                    let batch = fongo_sync_protocol::encode_batch(std::slice::from_ref(change));
+                    max.is_some_and(|max| fongo_sync_protocol::sealed_len(batch.len()) as u64 > max)
+                };
+                for (n, write) in rows.chunk_by(|(_, a), (_, b)| one_write(a, b)).enumerate() {
+                    let mut gives_way = false;
+                    if n == 0 {
+                        gives_way = self.passed(db, &write[0].1)?;
+                        if !gives_way {
+                            return Ok(false);
+                        }
+                    }
+                    for (_, change) in write {
+                        gives_way = gives_way || (too_large(change) && self.passed(db, change)?);
+                    }
+                    if !gives_way {
+                        continue;
+                    }
+                    for (seq, change) in write {
+                        if self.passed(db, change)? {
+                            db.exec(
+                                "DELETE FROM main.fongo_outbox WHERE seq = ?1",
+                                std::slice::from_ref(seq),
+                            )?;
+                            self.forget_base(db, change)?;
+                        }
+                    }
+                }
+                Ok(!rows.is_empty())
+            })
+        })
+        .await
+    }
+
+    /// Forgets the base of the edit `change` is of, unless another change of that edit waits in
+    /// the outbox: an edit of a group is a change to each of its members, with one base kept under
+    /// one of them.
+    fn forget_base(&self, db: &Db, change: &Change) -> Result<()> {
+        if !self
+            .registry
+            .index(&change.collection)
+            .is_some_and(|i| self.collection(i).remembers_edits(&change.field))
+        {
+            return Ok(());
+        }
+        let ev = self.evaluator();
+        let facts = Facts { db };
+        let members = match ev.session(&facts).target(&change.collection, change.gid) {
+            Ok(t) if !t.members.is_empty() => t.members,
+            _ => vec![change.gid],
+        };
+        for member in members {
+            db.exec(
+                "DELETE FROM main.fongo_bases
+                  WHERE collection = ?1 AND gid = ?2 AND field = ?3 AND local_clock = ?4
+                    AND NOT EXISTS (
+                        SELECT 1 FROM main.fongo_outbox o
+                         WHERE o.collection = fongo_bases.collection
+                           AND o.field = fongo_bases.field
+                           AND o.clock = fongo_bases.local_clock)",
+                &[
+                    Value::Text(change.collection.clone()),
+                    Value::Ref(member),
+                    Value::Text(change.field.clone()),
+                    Value::Text(change.clock.encode()),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether no replica can come to show `change`, which this one made or resends; see
+    /// [`Replica::give_way`].
+    fn passed(&self, db: &Db, change: &Change) -> Result<bool> {
+        use fongo_sync_core::DELETED;
+        if change.field == DELETED || change.field == ALIAS {
+            return Ok(false);
+        }
+        let kept = |field: &str| {
+            db.query(
+                "SELECT value, is_ref, clock FROM main.fongo_shadow
+                  WHERE collection = ?1 AND gid = ?2 AND field = ?3
+                 UNION ALL
+                 SELECT value, is_ref, clock FROM main.fongo_foreign
+                  WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &[
+                    Value::Text(change.collection.clone()),
+                    Value::Ref(change.gid),
+                    Value::Text(field.into()),
+                ],
+            )?
+            .iter()
+            .map(|r| Ok((loaded(&r[0], &r[1])?, as_clock(&r[2])?)))
+            .collect::<Result<Vec<_>>>()
+        };
+        let minted = self
+            .registry
+            .index(&change.collection)
+            .is_some_and(|i| matches!(self.collection(i).key, Key::Minted { .. }));
+        if minted && kept(DELETED)?.iter().any(|(v, _)| *v == Value::Int(1)) {
+            return Ok(true);
+        }
+        let kept = kept(&change.field)?;
+        Ok(!kept.is_empty()
+            && !kept
+                .iter()
+                .any(|(v, k)| *k == change.clock && same(v, &change.value)))
     }
 
     /// Merges changes from other replicas and brings the application's tables in line. Local

@@ -2823,3 +2823,116 @@ async fn a_stored_sync_that_finishes_a_move_to_another_server_forgets_the_librar
     send(&a, &server, "Felix Holt").await;
     assert_eq!(lists_to_receive(&b, &server).await, 1);
 }
+
+/// Moves `d` by force to a library made on `to`, which still leaves the one it synced with served.
+async fn forced(d: &Shelf, to: &Server) -> Result<Identity, MembershipError> {
+    let asked = Remake {
+        force: true,
+        ..asked(d.on().await)
+    };
+    d.remake_as(to, asked).await
+}
+
+/// Syncs, which fails for the one title of `d`'s too long for `server`, naming its row.
+async fn too_long(d: &Shelf, server: &Server) {
+    let got = d.sync(server).await;
+    let Err(SyncError::Client(ClientError::ChangeTooLarge {
+        collection,
+        field,
+        key,
+        max: 4096,
+        ..
+    })) = &got
+    else {
+        panic!("{got:?}");
+    };
+    let long = d
+        .rows("SELECT '[' || id || ']' FROM books WHERE length(title) > 4096")
+        .await;
+    assert_eq!((collection.as_str(), field.as_str()), ("books", "title"));
+    assert_eq!(key.as_slice(), long);
+}
+
+/// A library moved to a server that takes shorter envelopes than the one it left: the value the
+/// old server took and the new one does not stops the sending, named by each sync, until it is
+/// shortened on one of the devices that hold it; then every device sends again. So too where the
+/// move is finished by a sync after it stopped.
+#[tokio::test]
+async fn a_value_too_long_for_the_server_moved_to_stops_sending_only_until_it_is_shortened() {
+    for stopped in [false, true] {
+        let (wide, narrow) = (Server::default(), Server::default());
+        narrow.max_batch_bytes(4096);
+        let a = shelf("narrow-a", &[&"M".repeat(10_000), "Romola"]).await;
+        let b = shelf("narrow-b", &[]).await;
+        let code = a.create(&wide).await.credentials.recovery_code();
+        b.join(&wide, &code).await;
+        converge(&[&a, &b], &wide).await;
+        assert_eq!(b.titles().await.len(), 2);
+
+        if stopped {
+            *a.store.stop.lock().unwrap() = Some(Stop::Moved);
+            assert!(matches!(
+                forced(&a, &narrow).await,
+                Err(MembershipError::Store(_))
+            ));
+            *a.store.stop.lock().unwrap() = None;
+            let got = a
+                .library
+                .sync_stored(&narrow, &a.store, || narrow.time(), &mut ())
+                .await;
+            assert!(
+                matches!(
+                    &got,
+                    Err(SyncError::Client(ClientError::ChangeTooLarge { .. }))
+                ),
+                "{got:?}"
+            );
+        } else {
+            forced(&a, &narrow).await.unwrap();
+        }
+        let code = a.identity().await.credentials.recovery_code();
+        b.follow(&narrow, &code).await;
+        a.add("Felix Holt").await;
+        b.add("Adam Bede").await;
+        for _ in 0..2 {
+            too_long(&a, &narrow).await;
+            too_long(&b, &narrow).await;
+        }
+
+        // b held the long title too, and is given the short one by a.
+        a.exec("UPDATE books SET title = 'Middlemarch' WHERE id = 1")
+            .await;
+        converge(&[&a, &b], &narrow).await;
+        let c = shelf("narrow-c", &[]).await;
+        c.join(&narrow, &code).await;
+        c.sync(&narrow).await.unwrap();
+        for d in [&a, &b, &c] {
+            assert_eq!(
+                d.titles().await,
+                ["Adam Bede", "Felix Holt", "Middlemarch", "Romola"],
+                "stopped: {stopped}"
+            );
+        }
+    }
+}
+
+/// The kernel keeps the values of a row deleted long ago and a move sends them again, though no
+/// device will show them: one too long for the server moved to stops nothing.
+#[tokio::test]
+async fn a_value_too_long_for_the_server_moved_to_stops_nothing_once_its_row_is_deleted() {
+    let (wide, narrow) = (Server::default(), Server::default());
+    narrow.max_batch_bytes(4096);
+    let a = shelf("deleted-a", &[&"M".repeat(10_000), "Romola"]).await;
+    a.create(&wide).await;
+    a.sync(&wide).await.unwrap();
+    a.exec("DELETE FROM books WHERE id = 1").await;
+    a.sync(&wide).await.unwrap();
+
+    forced(&a, &narrow).await.unwrap();
+    a.sync(&narrow).await.unwrap();
+    let b = shelf("deleted-b", &[]).await;
+    let code = a.identity().await.credentials.recovery_code();
+    b.join(&narrow, &code).await;
+    b.sync(&narrow).await.unwrap();
+    assert_eq!(b.titles().await, ["Romola"]);
+}

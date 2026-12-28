@@ -77,20 +77,27 @@ pub const SCHEDULE_LOCK_WAIT: Duration = Duration::from_secs(3);
 /// ask again at once, over and over, while another process holds the lock.
 const NO_ATTEMPT_WAIT: Duration = Duration::from_secs(5);
 
-/// The durations a [`Scheduler`] decides by.
+/// The durations a [`Scheduler`] decides by. With the defaults a device that is not writing can
+/// take up to 15 minutes to show an edit another device has sent: this crate opens no channel on
+/// which the server could say that something new is there. An application that learns of a change
+/// by its own means calls [`Scheduler::notified`]. These times are for rows alone: no sync moves
+/// a file, and the application calls [`crate::Library::upload`] and [`crate::Library::download`]
+/// itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulePolicy {
-    /// How long after the last local write a sync waits for more.
+    /// How long after the last local write a sync waits for more. Default 30 s.
     pub settle: Duration,
     /// How long after the first local write yet to be delivered a sync waits at most while
-    /// writes go on.
+    /// writes go on. Default 5 min.
     pub max_wait: Duration,
     /// How often a library with nothing to deliver syncs, to bring in what other devices sent,
     /// and how often one stopped by a refusal that may be put right elsewhere checks again
-    /// ([`Stop::rechecks`]).
+    /// ([`Stop::rechecks`]). Counted from the end of the last sync. Default 15 min.
     pub interval: Duration,
     /// The wait after the first failure in a row; it doubles with each, up to `max_backoff`.
+    /// Default 30 s.
     pub first_backoff: Duration,
+    /// The longest wait after a failure. Default 30 min.
     pub max_backoff: Duration,
 }
 

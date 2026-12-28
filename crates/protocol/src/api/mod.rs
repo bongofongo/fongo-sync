@@ -1651,13 +1651,15 @@ mod tests {
         let bytes = page.encode();
         assert_eq!(bytes, [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0xaa]);
 
-        let mut other = bytes.clone();
-        other[0] = 2;
-        assert_eq!(
-            BatchPage::decode(&other),
-            Err(DecodeError::UnsupportedVersion(2))
-        );
-        for flags in [0x04, 0x07, 0x80, 0xff] {
+        for version in [0, 2, u8::MAX] {
+            let mut other = bytes.clone();
+            other[0] = version;
+            assert_eq!(
+                BatchPage::decode(&other),
+                Err(DecodeError::UnsupportedVersion(version))
+            );
+        }
+        for flags in 0x04..=u8::MAX {
             let mut flagged = bytes.clone();
             flagged[1] = flags;
             assert_eq!(
@@ -1679,6 +1681,21 @@ mod tests {
         let mut huge = vec![1, 0];
         put_varint(&mut huge, u64::MAX >> 1);
         assert_eq!(BatchPage::decode(&huge), Err(DecodeError::Truncated));
+    }
+
+    #[test]
+    fn a_page_of_empty_envelopes_round_trips() {
+        let page = BatchPage {
+            batches: (1..=100)
+                .map(|seq| StoredBatch {
+                    seq,
+                    envelope: Vec::new(),
+                })
+                .collect(),
+            more: false,
+            matched: true,
+        };
+        assert_eq!(BatchPage::decode(&page.encode()), Ok(page));
     }
 
     proptest! {
