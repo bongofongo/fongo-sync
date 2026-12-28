@@ -4722,6 +4722,56 @@ async fn a_thing_taken_out_of_a_box_its_deletion_made_again_stays_out() {
     }
 }
 
+/// A limit: with foreign keys on, SQLite clears what named the box before such a trigger puts
+/// another at its id, and once one is there the kernel's cannot tell those NULLs from edits. They
+/// are sent, and undo a move made earlier elsewhere.
+#[tokio::test]
+async fn a_box_its_deletion_made_again_has_the_nulls_it_left_sent_as_edits() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    let a = &mut peers[0];
+    a.run(
+        "CREATE TRIGGER inbox AFTER DELETE ON boxes WHEN OLD.id = 1
+         BEGIN INSERT INTO boxes VALUES (1, 'inbox'); END",
+    )
+    .await;
+    a.run("DELETE FROM boxes WHERE id = 1").await;
+    a.run("DROP TRIGGER inbox").await;
+    let sent = a.push(&mut hub).await;
+    assert_eq!(boxes_set(&sent), 2, "{sent:#?}");
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in none", "jug in none"]
+    );
+}
+
+/// A limit: `RAISE(FAIL)` keeps what its statement did so far and runs nothing more of it. From a
+/// trigger that runs before the kernel's, it leaves the box gone and nothing that says so but the
+/// mark that a deletion began, as one that was skipped leaves too, so the NULLs are sent as edits.
+#[tokio::test]
+async fn a_deletion_failed_once_the_box_is_gone_has_the_nulls_it_left_sent_as_edits() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    let a = &mut peers[0];
+    a.run(
+        "CREATE TRIGGER failing AFTER DELETE ON boxes
+         BEGIN SELECT RAISE(FAIL, 'too late'); END",
+    )
+    .await;
+    let deleted = sqlx::query("DELETE FROM boxes WHERE id = 1")
+        .execute(&mut a.conn)
+        .await;
+    assert!(deleted.is_err());
+    assert_eq!(a.int("SELECT count(*) FROM boxes WHERE id = 1").await, 0);
+    a.run("DROP TRIGGER failing").await;
+    let sent = a.push(&mut hub).await;
+    assert_eq!(boxes_set(&sent), 2, "{sent:#?}");
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in none", "jug in none"]
+    );
+}
+
 /// Where the rows that name a deleted row are of its own table, one may itself be marked as going,
 /// by a deletion that was skipped. What the application then clears in it is its edit, and what
 /// the deletion of the row it names clears reads the same everywhere.

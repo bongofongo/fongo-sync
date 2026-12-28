@@ -349,7 +349,10 @@ and is sent, also just before you delete the target. If you also wrote the row i
 since the last collect, the NULL is sent with that and competes with a move by clock. So is one
 left by a `REPLACE` that removed the target for a conflict with recursive triggers off, as SQLite
 then runs no delete trigger, and one left by a deletion during which a trigger of yours skipped
-another. A `BEFORE DELETE` trigger of yours that clears the references itself runs while the target
+another. So is one left by a deletion during which an `AFTER DELETE` trigger of yours, made after
+the kernel's and so run before it, puts a row back at the target's id, or calls `RAISE(FAIL, ...)`,
+which leaves the target gone and the kernel's trigger never run.
+A `BEFORE DELETE` trigger of yours that clears the references itself runs while the target
 is there: its NULLs count as the deletion's only where it runs after the kernel's trigger, that is
 where you made it before the install that laid the kernel's, since SQLite runs the newest trigger
 first; otherwise they are sent. A bounded
