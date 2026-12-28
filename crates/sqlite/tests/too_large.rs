@@ -1022,3 +1022,39 @@ async fn an_edits_base_goes_once_every_change_of_it_gave_way() {
     }
     assert!(waiting(&replica, &mut p.conn).await.is_empty());
 }
+
+/// With the front of the outbox go the changes behind it that are too large for the recorded limit
+/// and that no replica can show either. One that fits, or is still shown, stays where it was, and
+/// nothing goes while the front itself does not give way.
+#[tokio::test]
+async fn changes_too_large_give_way_with_the_front_of_the_outbox() {
+    let mut p = peer().await;
+    let replica = Replica::new(registry());
+    let long = long();
+    p.run(&format!(
+        "INSERT INTO books (title) VALUES
+             ('{long}'), ('Romola'), ('{long}'), ('{long}'), ('Middlemarch')"
+    ))
+    .await;
+    replica.collect(&mut p.conn).await.unwrap();
+    replica
+        .record_max_envelope(&mut p.conn, Some(MAX))
+        .await
+        .unwrap();
+    p.run("DELETE FROM books WHERE id IN (2, 3)").await;
+    replica.collect(&mut p.conn).await.unwrap();
+    async fn titles(p: &mut Peer) -> Vec<String> {
+        let sql = "SELECT substr(value, 1, 6) FROM fongo_outbox WHERE field = 'title' ORDER BY seq";
+        p.lines(sql).await
+    }
+    sent_up_to(&replica, &mut p.conn, "title").await;
+    let all = ["xxxxxx", "Romola", "xxxxxx", "xxxxxx", "Middle"];
+    assert_eq!(titles(&mut p).await, all);
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(titles(&mut p).await, all);
+
+    p.run("DELETE FROM books WHERE id = 1").await;
+    replica.collect(&mut p.conn).await.unwrap();
+    assert!(replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(titles(&mut p).await, ["Romola", "xxxxxx", "Middle"]);
+}

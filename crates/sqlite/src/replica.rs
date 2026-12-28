@@ -59,6 +59,9 @@ enum Install {
 /// share the number of a write, or follow rows that cannot be collected yet.
 pub const COLLECT_ROWS: usize = 1_000;
 
+/// How many changes at the front of the outbox [`Replica::give_way`] reads at once.
+const GIVING_WAY: usize = 1_000;
+
 /// What one bounded step of collecting did; see [`Replica::collect_step`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -3890,7 +3893,10 @@ impl Replica {
     /// with it those of the same write no replica can, so that a set written whole gives way
     /// whole. Returns whether it did; the others stay in their order. `fongo-sync-client` calls it
     /// for a change too large for the server, which would otherwise keep every change behind it
-    /// from being sent. Such a change is one that:
+    /// from being sent. With the first go those among the next thousand or so that are too large
+    /// for an envelope of the recorded length ([`Replica::record_max_envelope`]) and can give way
+    /// too, so that many are not each read past, nor what lies between them sent in an envelope
+    /// for each. A change gives way that:
     ///
     /// - this replica no longer keeps, holding other writes of its field, as [`Replica::resend`]
     ///   sends none. What it keeps instead is in the outbox too, or came from the shared log, and
@@ -3905,37 +3911,61 @@ impl Replica {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
-                let mut after = Value::Int(i64::MIN);
-                let mut first: Option<Change> = None;
-                loop {
-                    let rows = db.query(
-                        "SELECT seq, collection, gid, field, value, is_ref, clock
-                         FROM main.fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT 1",
-                        std::slice::from_ref(&after),
-                    )?;
-                    let Some(row) = rows.first() else {
-                        break;
-                    };
-                    let change = outboxed(&row[1..])?;
-                    if first
-                        .as_ref()
-                        .is_some_and(|first| !one_write(first, &change))
-                    {
-                        break;
+                let mut limit = GIVING_WAY;
+                let mut rows = loop {
+                    let rows = db
+                        .query(
+                            "SELECT seq, collection, gid, field, value, is_ref, clock
+                             FROM main.fongo_outbox ORDER BY seq LIMIT ?1",
+                            &[Value::Int(limit as i64)],
+                        )?
+                        .iter()
+                        .map(|r| Ok((r[0].clone(), outboxed(&r[1..])?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    // The first write is read whole.
+                    match (rows.first(), rows.last()) {
+                        (Some((_, a)), Some((_, b))) if rows.len() == limit && one_write(a, b) => {
+                            limit *= 2;
+                        }
+                        _ => break rows,
                     }
-                    after = row[0].clone();
-                    if self.passed(db, &change)? {
-                        db.exec(
-                            "DELETE FROM main.fongo_outbox WHERE seq = ?1",
-                            std::slice::from_ref(&after),
-                        )?;
-                        self.forget_base(db, &change)?;
-                    } else if first.is_none() {
-                        return Ok(false);
-                    }
-                    first.get_or_insert(change);
+                };
+                // The last may go on past what was read, and is left for when it comes first.
+                if rows.len() == limit
+                    && let Some((_, last)) = rows.last().cloned()
+                {
+                    rows.retain(|(_, change)| !one_write(change, &last));
                 }
-                Ok(first.is_some())
+                let max = self.envelope_limit(db)?;
+                let too_large = |change: &Change| {
+                    let batch = fongo_sync_protocol::encode_batch(std::slice::from_ref(change));
+                    max.is_some_and(|max| fongo_sync_protocol::sealed_len(batch.len()) as u64 > max)
+                };
+                for (n, write) in rows.chunk_by(|(_, a), (_, b)| one_write(a, b)).enumerate() {
+                    let mut gives_way = false;
+                    if n == 0 {
+                        gives_way = self.passed(db, &write[0].1)?;
+                        if !gives_way {
+                            return Ok(false);
+                        }
+                    }
+                    for (_, change) in write {
+                        gives_way = gives_way || (too_large(change) && self.passed(db, change)?);
+                    }
+                    if !gives_way {
+                        continue;
+                    }
+                    for (seq, change) in write {
+                        if self.passed(db, change)? {
+                            db.exec(
+                                "DELETE FROM main.fongo_outbox WHERE seq = ?1",
+                                std::slice::from_ref(seq),
+                            )?;
+                            self.forget_base(db, change)?;
+                        }
+                    }
+                }
+                Ok(!rows.is_empty())
             })
         })
         .await
