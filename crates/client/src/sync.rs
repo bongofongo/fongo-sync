@@ -2113,7 +2113,7 @@ async fn check_cursor<T: Transport, N: Fn() -> u64 + Sync>(
 /// The envelope at the cursor is read first, as every sync that sends has seen it: the answer may
 /// move the cursor on, past where a changed log would be found. A server that fails that read too
 /// is sent nothing, so that one which stores a copy of an envelope it holds does not gain one from
-/// each sync.
+/// each sync. With the cursor at 0 there is no such envelope, and this one is sent without a read.
 async fn send_unanswered<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
