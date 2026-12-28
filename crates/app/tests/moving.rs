@@ -513,6 +513,24 @@ impl<S: CredentialStore> Shelf<S> {
     fn next_file(&self) -> PathBuf {
         self.dir.join(NEXT_IDENTITY_FILE)
     }
+
+    /// A copy of the database, beside it.
+    async fn back_up(&self) -> PathBuf {
+        let copy = self.dir.join("backup.db");
+        self.exec(&format!("VACUUM INTO '{}'", copy.display()))
+            .await;
+        copy
+    }
+
+    /// Puts the copy `saved` in the database's place and stores `identity`, as a restore of both
+    /// while the library stays open would.
+    async fn put_back(&self, saved: &Path, identity: &Identity) {
+        for beside in ["library.db-wal", "library.db-shm"] {
+            let _ = std::fs::remove_file(self.dir.join(beside));
+        }
+        std::fs::copy(saved, self.dir.join("library.db")).unwrap();
+        self.store.store(identity).await.unwrap();
+    }
 }
 
 impl Shelf {
@@ -2728,4 +2746,80 @@ async fn a_stored_sync_goes_as_the_identity_another_process_stored() {
     }
     send(&a, &server, "Adam Bede").await;
     assert_eq!(lists_to_receive(&b, &server).await, 0);
+}
+
+/// A scheduled sync that finds the library gone, or the schedule and the stored identity on two
+/// libraries, keeps none of what the last sync went as, as one asked for keeps none: were the same
+/// identity stored again, the next sync asks for the device list afresh. One that only finds
+/// automatic sync turned off keeps it, as the device is still on the library.
+#[tokio::test]
+async fn a_scheduled_sync_that_finds_the_library_left_forgets_what_it_synced_as() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    for (case, lists) in [("turned-off", 0), ("uninstalled", 1), ("changed", 1)] {
+        let server = Server::default();
+        let (a, b) = pair(&server, &format!("lists-{case}")).await;
+        send(&a, &server, "Romola").await;
+        lists_to_receive(&b, &server).await;
+        let (identity, id) = (b.identity().await, b.on().await);
+        let saved = b.back_up().await;
+
+        let mut scheduled = id;
+        if case == "changed" {
+            scheduled.0[0] ^= 1;
+        }
+        let scheduler = Scheduler::new(scratch(&format!("lists-{case}-schedule")), scheduled, "1");
+        match case {
+            "turned-off" => scheduler.set_automatic(false).await.unwrap(),
+            "uninstalled" => {
+                let elsewhere = open(&b.dir).await;
+                elsewhere.leave(&b.store).await.unwrap();
+            }
+            _ => {}
+        }
+        let outcome = b
+            .library
+            .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+            .await;
+        match &outcome {
+            Ok(IfDue::Off) => assert_ne!(case, "changed"),
+            Err(SyncError::Identity(e)) if matches!(**e, MembershipError::LibraryChanged) => {
+                assert_eq!(case, "changed");
+            }
+            _ => panic!("{case}: {outcome:?}"),
+        }
+
+        b.put_back(&saved, &identity).await;
+        send(&a, &server, "Felix Holt").await;
+        assert_eq!(lists_to_receive(&b, &server).await, lists, "{case}");
+    }
+}
+
+/// A sync that finishes a move to a library on another server syncs nothing more, and keeps
+/// nothing of the library left either.
+#[tokio::test]
+async fn a_stored_sync_that_finishes_a_move_to_another_server_forgets_the_library_left() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-server").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let (identity, id) = (b.identity().await, b.on().await);
+    let saved = b.back_up().await;
+
+    delete(&server, &b).await;
+    b.stopped_at(&server, Stop::Moved).await;
+    let mut next = b.next().await;
+    next.server = "https://elsewhere.example.org".into();
+    b.store.store_next(&next).await.unwrap();
+    let synced = b
+        .library
+        .sync_stored(&server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert_eq!(synced.moved_to, Some(next.credentials.library_id()));
+
+    server.serve(id);
+    b.put_back(&saved, &identity).await;
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
 }
