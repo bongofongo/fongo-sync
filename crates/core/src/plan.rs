@@ -797,6 +797,10 @@ impl<'a> Rows<'a> {
                 let Some(t) = tuple(finished, set) else {
                     continue;
                 };
+                // Values the row keeps are not taken from others that hold them.
+                if p.image.as_ref().and_then(|i| tuple(i, set)).as_ref() == Some(&t) {
+                    continue;
+                }
                 let holding = holders.get(&(p.collection.clone(), u, t));
                 let leaving = holding.into_iter().flatten().filter(|&&h| {
                     let was = planned[h].image.as_ref().and_then(|i| tuple(i, set));

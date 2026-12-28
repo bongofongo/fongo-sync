@@ -1440,7 +1440,6 @@ fn a_row_taking_values_several_hold_waits_for_the_first_that_lets_go() {
 /// 1 and 2 both hold the code `x`, which a set only some rows are held to allows. 2 takes the tag
 /// 1 lets go of, and 1 keeps its code, so 1 waits for nothing and 2 only for 1.
 #[test]
-#[ignore = "defect: a row that keeps the values of a set several rows hold waits for another to let go of them"]
 fn a_row_keeping_values_several_hold_waits_for_none_of_them() {
     let schema = Schema::new(vec![
         Collection::minted("sites")

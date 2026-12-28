@@ -4717,6 +4717,65 @@ async fn a_swap_of_values_one_of_which_other_rows_hold_in_place_waits() {
     }
 }
 
+/// Rows a partial index does not hold to it may share a value. One that keeps such a value waits
+/// for no other to let go of it.
+#[tokio::test]
+async fn a_row_outside_a_partial_index_that_keeps_a_shared_value_is_written() {
+    let schema = [
+        "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, live INTEGER, tag TEXT NOT NULL UNIQUE,
+                             book_id INTEGER NOT NULL UNIQUE REFERENCES things(id),
+                             shelf_id INTEGER NOT NULL REFERENCES things(id))",
+        "CREATE UNIQUE INDEX live_on ON notes (shelf_id) WHERE live = 1",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("things", "things", "id").field("name"),
+            Collection::minted("notes", "notes", "id")
+                .field("live")
+                .field("tag")
+                .reference("book_id", "things")
+                .reference("shelf_id", "things"),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run(
+            "INSERT INTO things VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 's'),
+                                       (6, 't')",
+        )
+        .await;
+    peers[0]
+        .run(
+            "INSERT INTO notes VALUES (1, 0, 'a', 1, 5), (2, 0, 'c', 2, 5), (3, 0, 'b', 3, 6),
+                                      (4, 1, 'd', 4, 5)",
+        )
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    // The first and third swap tags; the second takes the book the first leaves, and leaves the
+    // shelf the first stays on.
+    for sql in [
+        "UPDATE notes SET tag = 'z' WHERE id = 3",
+        "UPDATE notes SET tag = 'b', book_id = 6 WHERE id = 1",
+        "UPDATE notes SET tag = 'a' WHERE id = 3",
+        "UPDATE notes SET book_id = 1, shelf_id = 6 WHERE id = 2",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert!(applied.held.is_empty(), "{:#?}", applied.held);
+    let shown = "SELECT tag || ' ' || b.name || ' ' || s.name FROM notes
+                   JOIN things b ON b.id = book_id JOIN things s ON s.id = shelf_id ORDER BY tag";
+    assert_eq!(
+        same_everywhere(&mut peers, shown).await,
+        ["a three t", "b t s", "c one t", "d four s"]
+    );
+}
+
 /// The new shelf needs the old one's name, the book the new shelf, and the old shelf cannot go
 /// before the book has moved, so the new shelf goes in under a name of the kernel's own.
 #[tokio::test]
