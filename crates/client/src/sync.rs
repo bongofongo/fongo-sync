@@ -411,7 +411,11 @@ pub struct SyncReport {
 /// stops between the two, whether or not the server stored the envelope, the next sync appends
 /// the same recorded bytes again before anything new, unless it finds them in the log: by its
 /// pull, or, when the pull stopped before the end of the log, among the 16 envelopes after the
-/// head it knew when it recorded them, comparing bytes only. Found, they are not sent again.
+/// head it knew when it recorded them, comparing bytes only. Found, they are not sent again. They
+/// are also sent, and nothing new is, by a sync that fails because the server answers its read with
+/// [`ErrorCode::Internal`](fongo_sync_protocol::api::ErrorCode::Internal) while it still serves the
+/// envelope at the cursor: a server that numbered the envelope and lost its bytes can serve no
+/// device what follows until it has them again.
 ///
 /// A copy of an envelope can still reach the log: when the recorded envelope landed further on
 /// than that, as when other devices appended meanwhile or the pull that preceded it stopped short
@@ -1043,6 +1047,22 @@ async fn run<T: Transport, A: Apply>(
         pull.commit(conn, &mut steps, library, &mut report, collect)
             .await
     };
+    let unreadable = matches!(
+        pulled,
+        Err(Error::Server {
+            code: ErrorCode::Internal,
+            ..
+        })
+    );
+    if unreadable && committed.is_ok() {
+        let files = &mut report.files;
+        let sent =
+            send_unanswered(&rpc, conn, &mut steps, credentials, &caps, &mut pull, files).await;
+        // Otherwise the read's error says why the sync failed, whether or not this went through.
+        if let Err(error @ (Error::LogFault(_) | Error::ConnectionUnsound { .. })) = sent {
+            return Err(error);
+        }
+    }
     pulled.and(committed)?;
     // Until the log is hashed to the cursor, what the device read is not known whole, so it
     // neither settles nor sends.
@@ -1830,17 +1850,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if done {
             probe = false;
         } else {
-            let page = read_page(rpc, keys.credentials, pull.read - 1, None, 1).await?;
-            let Some(at_cursor) = page.batches.first() else {
-                return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
-            };
-            if pull
-                .anchor
-                .is_some_and(|anchor| state::digest(&at_cursor.envelope) != anchor)
-            {
-                return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
-            }
-            return Ok(());
+            return check_cursor(rpc, keys.credentials, pull).await;
         }
     }
     let mut first = true;
@@ -2071,6 +2081,63 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     Ok(done)
 }
 
+/// Reads the envelope at `pull.read` alone, and fails where the log ends before it or holds another
+/// there.
+async fn check_cursor<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    pull: &Pull,
+) -> Result<(), Error> {
+    let page = read_page(rpc, credentials, pull.read - 1, None, 1).await?;
+    let Some(at_cursor) = page.batches.first() else {
+        return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
+    };
+    if pull
+        .anchor
+        .is_some_and(|anchor| state::digest(&at_cursor.envelope) != anchor)
+    {
+        return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
+    }
+    Ok(())
+}
+
+/// Sends again the envelope recorded before an append whose answer never came, after the server
+/// failed to read the log on from `pull.read`. It may have numbered that envelope and lost its
+/// bytes, and then serves no device what follows until this one, which alone has them, gives them
+/// back. Nothing new is sealed: the log is not read.
+///
+/// The envelope at the cursor is read first, as every sync that sends has seen it: the answer may
+/// move the cursor on, past where a changed log would be found. A server that fails that read too
+/// is sent nothing, so that one which stores a copy of an envelope it holds does not gain one from
+/// each sync.
+async fn send_unanswered<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    credentials: &Credentials,
+    caps: &Capabilities,
+    pull: &mut Pull,
+    report: &mut FilesReport,
+) -> Result<(), Error> {
+    let library = steps.library;
+    // As for any other sending, not before the log is hashed to the cursor.
+    let Some(sending) = pull.sending.take().filter(|_| pull.chain.is_some()) else {
+        return Ok(());
+    };
+    let ours = Envelope::decode(&sending.envelope).is_ok_and(|envelope| {
+        envelope.library == library && envelope.device == credentials.device_id()
+    });
+    if !ours || !state::still_sending(conn, library, &sending.envelope).await? {
+        return Ok(());
+    }
+    if pull.read > 0 {
+        check_cursor(rpc, credentials, pull).await?;
+    }
+    state::check_turn(conn, library, steps.resets).await?;
+    let seq = deliver(rpc, conn, steps, credentials, caps, &sending, false, report).await?;
+    confirm(rpc, credentials, conn, steps, &sending, seq).await
+}
+
 /// The page of at most `limit` envelopes after `after`, checked to continue the log from there.
 /// With `have`, which a server has to offer, it is that page and says `matched` where the envelope
 /// at `after` has that digest, and otherwise the page after the number before, checked from there,
@@ -2109,8 +2176,8 @@ async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
 }
 
 /// [`read_page`], asked for again at half the `limit`, down to one envelope, while the transport
-/// runs out of time for the answer. The lower limit stays for the pages after it, so a link too
-/// slow for a server's pages pays for finding their size once a sync.
+/// runs out of time for the answer or finds it longer than it reads. The lower limit stays for the
+/// pages after it, so a link too slow for a server's pages pays for finding their size once a sync.
 async fn read_fitting<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,

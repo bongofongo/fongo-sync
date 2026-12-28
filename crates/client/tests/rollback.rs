@@ -11,10 +11,11 @@ mod support;
 
 use std::sync::Arc;
 
+use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Applied, Replica};
 use fongo_sync_client::{
-    Apply, Error, LogFault, Method, Pace, create_library, fingerprint, join_library, log_fault,
-    resend_all, sync, sync_with,
+    Apply, Error, LogFault, Method, Pace, Response, create_library, fingerprint, join_library,
+    log_fault, resend_all, sync, sync_with,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
@@ -602,6 +603,123 @@ async fn a_rollback_with_an_envelope_in_flight_is_resolved_by_sending_everything
     }
     let [_, _, ref mut c] = peers;
     assert_eq!(stored(c).await, None);
+}
+
+/// `a` sent the setting `a` to a log of `before` envelopes of `b`'s, which it had read, and never
+/// got the answer.
+async fn unanswered(server: &Server, before: usize) -> [Peer; 2] {
+    let [mut a, mut b] = pair(server).await;
+    for n in 0..before {
+        send(&mut b, server, &format!("b{n}")).await;
+    }
+    a.sync(server).await.unwrap();
+    a.run("INSERT INTO settings VALUES ('a', 'x')").await;
+    server.lose_if(is_append);
+    assert!(matches!(a.sync(server).await, Err(Error::Transport(_))));
+    server.behave();
+    assert_eq!(server.log(a.credentials.library_id()).len(), before + 1);
+    [a, b]
+}
+
+fn appends(server: &Server) -> usize {
+    server.count(Method::Post, "/v1/libraries/")
+}
+
+/// A server that numbers an envelope and loses its bytes serves nobody what follows. Only the
+/// device that sent it can give them back, and does where it never got the answer, though its own
+/// read fails there too. It seals nothing new until it can read.
+#[tokio::test]
+async fn an_unanswered_envelope_whose_bytes_the_server_lost_is_sent_again() {
+    for before in [0, 1, 6] {
+        let server = new_server();
+        let [mut a, mut b] = unanswered(&server, before).await;
+        let id = a.credentials.library_id();
+        server.lose_body(id, before as u64 + 1);
+        let failed = |result| matches!(result, Err(Error::Server { status: 500, .. }));
+        assert!(failed(b.sync(&server).await));
+
+        a.run("INSERT INTO settings VALUES ('later', 'x')").await;
+        assert!(failed(a.sync(&server).await));
+        assert!(
+            server.with(|s| s.lost.is_empty()),
+            "before={before}: the bytes were not sent again"
+        );
+        assert_eq!(server.log(id).len(), before + 1);
+        assert_eq!(stored(&mut a).await, None);
+
+        assert!(a.sync(&server).await.unwrap().sent > 0);
+        assert_eq!(server.log(id).len(), before + 2);
+        let keys = a.credentials.library().clone();
+        let mut peers = [a, b];
+        settle(&mut peers, &server).await;
+        assert_eq!(assert_converged(&mut peers).await.len(), before + 2);
+        assert_no_change_sent_twice(&server, &keys);
+    }
+}
+
+/// A server that fails every read is sent nothing: one that stores a copy of an envelope it holds
+/// would gain one from each sync.
+#[tokio::test]
+async fn an_unanswered_envelope_is_not_sent_again_while_no_read_succeeds() {
+    let server = new_server();
+    let [mut a, _] = unanswered(&server, 1).await;
+    let id = a.credentials.library_id();
+    server.with(|s| s.store_again = true);
+    server.respond(|r| {
+        is_read(r).then(|| Response {
+            status: 500,
+            headers: Vec::new(),
+            body: br#"{"code":"internal"}"#.to_vec(),
+        })
+    });
+    let sent = appends(&server);
+    for _ in 0..3 {
+        let failed = a.sync(&server).await;
+        assert!(
+            matches!(
+                failed,
+                Err(Error::Server {
+                    code: ErrorCode::Internal,
+                    ..
+                })
+            ),
+            "{failed:?}"
+        );
+    }
+    assert_eq!(appends(&server), sent);
+    server.behave();
+    a.sync(&server).await.unwrap();
+    assert_eq!(server.log(id).len(), 2);
+}
+
+/// The read that failed may be the one that looks at the envelope at the cursor. It is looked at
+/// before the unanswered envelope is sent again, which would otherwise move the cursor past a
+/// place the log was rewritten at.
+#[tokio::test]
+async fn an_unanswered_envelope_is_not_sent_again_to_a_log_rewritten_at_the_cursor() {
+    let server = new_server();
+    let [mut a, _] = unanswered(&server, 2).await;
+    let id = a.credentials.library_id();
+    let first = server.log(id)[0].clone();
+    server.replace(id, 2, first);
+    let mut failures = 1;
+    server.respond(move |r| {
+        (is_read(r) && std::mem::take(&mut failures) > 0).then(|| Response {
+            status: 500,
+            headers: Vec::new(),
+            body: br#"{"code":"internal"}"#.to_vec(),
+        })
+    });
+    let sent = appends(&server);
+    assert!(a.sync(&server).await.is_err());
+    let found = a.sync(&server).await;
+    let rewritten = LogFault::Rewritten { seq: 2 };
+    assert!(
+        matches!(found, Err(Error::LogFault(f)) if f == rewritten),
+        "{found:?}"
+    );
+    assert_eq!(appends(&server), sent);
+    stays_stopped(&mut a, &server, rewritten).await;
 }
 
 #[tokio::test]

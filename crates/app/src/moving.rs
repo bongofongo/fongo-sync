@@ -232,6 +232,11 @@ impl<H: Hooks> Library<H> {
     /// the sync's. Holds the turn and the sync
     /// lock from before reading `store` through any move and the last round, so a leave or a
     /// change of library cannot intervene between choosing the identity and using it.
+    ///
+    /// `store` is read for every call. In between, the library and its clones keep in memory the
+    /// credentials last read, with what they learned of the library's devices, so that a call which
+    /// reads the same ones need not ask the server for the device list again. They are dropped by
+    /// [`Library::leave`], by a call that finds no identity or cannot read it, and with the library.
     pub async fn sync_stored<T: Transport, S: CredentialStore, A: Apply>(
         &self,
         transport: &T,
@@ -251,6 +256,8 @@ impl<H: Hooks> Library<H> {
     /// delay that now prevents the attempt returns [`IfDue::NotDue`].
     /// Cancelling while queued counts as no attempt. Once the stored
     /// sync starts, cancellation counts as a failure.
+    /// Where another operation holds the sync lock ([`SyncError::Busy`]) or the database cannot
+    /// be opened, nothing is counted and the next automatic sync is due a few seconds on.
     /// An interrupted move updates the scheduler as soon as the identity
     /// switches, even if syncing the destination then fails. The job selects
     /// the scheduler's library before opening the database. If the schedule
@@ -278,10 +285,14 @@ impl<H: Hooks> Library<H> {
         let job = scheduler.stored_turn(&self.turn, || {
             SyncError::Identity(Box::new(MembershipError::LibraryChanged))
         });
-        let mut conn = self
-            .connect_for_round()
-            .await
-            .map_err(SyncError::Database)?;
+        let mut conn = match self.connect_for_round().await {
+            Ok(conn) => conn,
+            Err(error) => {
+                // No run began to record it.
+                scheduler.put_off();
+                return Err(SyncError::Database(error));
+            }
+        };
         let result = scheduler
             .sync_if_due_with_turn(
                 &mut conn,
@@ -349,6 +360,10 @@ impl<H: Hooks> Library<H> {
         if expected.is_some_and(|(scheduler, library)| !scheduler.still_on(library)) {
             return Err(identity(MembershipError::LibraryChanged));
         }
+        if !matches!(loaded, Ok(Some(_))) {
+            // The store gives no secrets now, removed or locked away, so none are kept here.
+            self.forget_synced_as();
+        }
         let current = loaded
             .map_err(|e| identity(MembershipError::Store(e)))?
             .ok_or(identity(MembershipError::NoIdentity))?;
@@ -356,10 +371,8 @@ impl<H: Hooks> Library<H> {
         if expected.is_some_and(|(_, library)| library != from) {
             return Err(identity(MembershipError::LibraryChanged));
         }
-        let refused = match self
-            .rounds_held(transport, &current.credentials, &now, apply)
-            .await
-        {
+        let credentials = self.remembered(current.credentials);
+        let refused = match self.rounds_held(transport, &credentials, &now, apply).await {
             Err(SyncError::Client(refused)) => refused,
             synced => return synced,
         };
@@ -394,7 +407,8 @@ impl<H: Hooks> Library<H> {
                 })?;
         switched(next.library);
         let mut synced = if moved.server == current.server {
-            self.rounds_held(transport, &moved.credentials, &now, apply)
+            let credentials = self.remembered(moved.credentials);
+            self.rounds_held(transport, &credentials, &now, apply)
                 .await?
         } else {
             Synced::default()

@@ -80,7 +80,10 @@ pub async fn uncleared_marks(conn: &mut SqliteConnection) {
         let old = format!("{}{}", &sql[..closing], &sql[marking..])
             .replace(", cleared)", ")")
             .replace(&format!("{written}, {written})"), &format!("{written})"))
-            .replace(", cleared = excluded.cleared", "");
+            .replace(
+                ", cleared = CASE WHEN cleared + seq < 0 THEN excluded.cleared END",
+                "",
+            );
         assert!(!old.contains("cleared"), "{old}");
         sqlx::query(AssertSqlSafe(old.as_str()))
             .execute(&mut *conn)
@@ -101,8 +104,8 @@ pub async fn uncleared_marks(conn: &mut SqliteConnection) {
         let end = " END)";
         let after = case + sql[case..].find(end).unwrap() + end.len() - 1;
         let old = format!("{}{}", &sql[..case], &sql[after..]).replace(", cleared)", ")");
-        let set = old.rfind(',').unwrap();
-        assert!(old[set..].contains("cleared = CASE"), "{old}");
+        let set = old.find("cleared = CASE").unwrap();
+        let set = old[..set].rfind(',').unwrap();
         let old = format!("{}; END", &old[..set]);
         assert!(!old.contains("cleared"), "{old}");
         for sql in [format!("DROP TRIGGER \"{name}\""), old] {

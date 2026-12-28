@@ -80,6 +80,8 @@ pub struct State {
     pub store_again: bool,
     /// Answers a read with `have`, where the capabilities offer it, as if it had none.
     pub ignores_have: bool,
+    /// Numbers of envelopes whose bytes the server lost, as [`Server::lose_body`] has it.
+    pub lost: HashSet<(LibraryId, u64)>,
     /// Loses the response to each request it returns true for, once handled.
     lose_if: Option<Lose>,
     /// Fails each request it returns true for before it reaches the server.
@@ -286,6 +288,7 @@ impl Server {
                 answered: Vec::new(),
                 store_again: false,
                 ignores_have: false,
+                lost: HashSet::new(),
                 lose_if: None,
                 fail_if: None,
                 rate_limit_if: None,
@@ -443,6 +446,13 @@ impl Server {
     /// what was stored there would serve it.
     pub fn replace(&self, library: LibraryId, seq: u64, envelope: Vec<u8>) {
         self.with(|s| s.libraries.get_mut(&library).unwrap().log[seq as usize - 1] = envelope);
+    }
+
+    /// Loses the bytes stored at `seq`, though the log still numbers and recognises the envelope: a
+    /// page ends before it, one that would begin with it fails, and an append of the same bytes
+    /// stores them again.
+    pub fn lose_body(&self, library: LibraryId, seq: u64) {
+        self.with(|s| s.lost.insert((library, seq)));
     }
 
     /// Keeps the first `len` envelopes of a library's log and drops the rest, as a server restored
@@ -1122,6 +1132,7 @@ impl State {
         };
         let at = if new { seq } else { library.log.len() as u64 };
         library.files.claim(ids, at, now);
+        self.lost.remove(&(id, seq));
         Ok((seq, new))
     }
 
@@ -1539,11 +1550,15 @@ impl State {
                     .iter()
                     .take(limit)
                     .enumerate()
+                    .take_while(|(i, _)| !self.lost.contains(&(id, (after + i + 1) as u64)))
                     .map(|(i, envelope)| StoredBatch {
                         seq: (after + i + 1) as u64,
                         envelope: envelope.clone(),
                     })
                     .collect();
+                if batches.is_empty() && after < log.len() {
+                    return Err(ErrorCode::Internal);
+                }
                 let page = BatchPage {
                     more: after + batches.len() < log.len(),
                     batches,

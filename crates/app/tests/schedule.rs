@@ -1809,7 +1809,8 @@ async fn a_stop_ends_the_count_of_failures() {
     assert_eq!((schedule.why, schedule.backoff), (Some(Due::Open), None));
 }
 
-/// A sync that was no attempt changes nothing: no back-off, and the next sync due as before.
+/// A sync that was no attempt changes nothing: no back-off, and the next sync due for the same
+/// reason, but a few seconds later, so that asking again when one is due does not spin.
 #[tokio::test]
 async fn a_sync_that_was_no_attempt_changes_nothing() {
     let server = TestServer::new();
@@ -1824,7 +1825,7 @@ async fn a_sync_that_was_no_attempt_changes_nothing() {
     let schedule = d.schedule().await;
     assert_eq!(
         (schedule.next_at, schedule.why),
-        (Some(t + interval), Some(Due::Idle))
+        (Some(t + interval + 5_000), Some(Due::Idle))
     );
 }
 

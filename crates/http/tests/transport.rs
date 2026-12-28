@@ -342,6 +342,8 @@ async fn an_answer_at_its_limit_is_read_and_one_past_it_is_refused() {
     let t = transport(&server.origin);
     assert_eq!(t.send(read(1)).await.unwrap().body.len(), PAGE);
     assert_eq!(failure(t.send(read(2)).await), Some(Failure::TooLarge));
+    // Fewer envelopes may fit.
+    assert!(t.send(read(2)).await.unwrap_err().is_too_slow());
     assert_eq!(t.send(chunk(1)).await.unwrap().body.len(), CHUNK);
     assert_eq!(failure(t.send(chunk(2)).await), Some(Failure::TooLarge));
     assert_eq!(
@@ -763,4 +765,75 @@ async fn a_clone_shares_its_connections_and_a_new_transport_does_not() {
     let after = server.per_connection();
     assert_eq!(after.iter().sum::<usize>(), 4, "{after:?}");
     assert_eq!(after.iter().max(), Some(&3), "{after:?}");
+}
+
+/// A server on a loopback port that speaks HTTP/2 without TLS and answers every request with the
+/// frame `refusal` builds from the request's stream. Counts the requests, over all connections.
+fn refusing_http2(refusal: fn([u8; 4]) -> Vec<u8>) -> (String, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(0));
+    let count = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let count = count.clone();
+            std::thread::spawn(move || refuse_each(stream, &count, refusal));
+        }
+    });
+    (url, requests)
+}
+
+/// Reads frames off `stream` until the client closes it: a length of three bytes, a kind, flags
+/// and the stream's number, then that many bytes.
+fn refuse_each(
+    mut stream: TcpStream,
+    count: &Mutex<usize>,
+    refusal: fn([u8; 4]) -> Vec<u8>,
+) -> Option<()> {
+    const HEADERS: u8 = 1;
+    const SETTINGS: u8 = 4;
+    const ACK: u8 = 1;
+    let mut preface = [0; 24];
+    stream.read_exact(&mut preface).ok()?;
+    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    stream.write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0]).ok()?;
+    loop {
+        let mut head = [0; 9];
+        stream.read_exact(&mut head).ok()?;
+        let [a, b, c, kind, flags, id @ ..] = head;
+        let mut payload = vec![0; u32::from_be_bytes([0, a, b, c]) as usize];
+        stream.read_exact(&mut payload).ok()?;
+        if kind == SETTINGS && flags & ACK == 0 {
+            stream
+                .write_all(&[0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0])
+                .ok()?;
+        }
+        if kind == HEADERS {
+            *count.lock().unwrap() += 1;
+            stream.write_all(&refusal(id)).ok()?;
+        }
+    }
+}
+
+/// A server that turns an HTTP/2 request away, saying it did nothing with it, is sent it once.
+#[tokio::test]
+async fn a_request_turned_away_over_http2_is_not_sent_again() {
+    // RST_STREAM with REFUSED_STREAM.
+    let refused_stream = |id: [u8; 4]| [&[0, 0, 4, 3, 0], &id[..], &[0, 0, 0, 7]].concat();
+    // GOAWAY with NO_ERROR, naming no stream as handled.
+    let go_away = |_| [&[0, 0, 8, 7, 0, 0, 0, 0, 0], &[0u8; 8][..]].concat();
+    for refusal in [refused_stream as fn([u8; 4]) -> Vec<u8>, go_away] {
+        let (url, requests) = refusing_http2(refusal);
+        let timeout = Duration::from_secs(5);
+        let client = fongo_sync_http::client_builder("test-app/1", timeout, timeout, timeout)
+            .http2_prior_knowledge()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let error = client.get(&url).send().await.unwrap_err();
+        assert_eq!(Failure::of(&error), Failure::Request);
+        assert!(!fongo_sync_http::unsent(&error));
+        assert_eq!(*requests.lock().unwrap(), 1);
+    }
 }

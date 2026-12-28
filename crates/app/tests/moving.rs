@@ -11,8 +11,8 @@ use fongo_sync_app::{
     BoxError, Config, CredentialStore, Identity, IdentityFile, Keychain, KeychainError, Library,
     MembershipError, MemoryKeychain, NEXT_IDENTITY_FILE, Purpose, Registration, Remake, SyncError,
 };
-use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::{Devices, ErrorBody, ErrorCode};
+use fongo_sync_client::protocol::{Envelope, LibraryId};
 use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_client::{
     Credentials, Error as ClientError, Request, Response, Transport, TransportError,
@@ -2577,4 +2577,155 @@ async fn a_move_before_admission_cannot_retarget_a_stored_job() {
         .await
         .unwrap();
     assert!(matches!(retry, IfDue::Ran(synced) if synced.sent() > 0));
+}
+
+/// How many device lists the server is asked for while `d`, as its application would, syncs as
+/// the identity it stores and receives something.
+async fn lists_to_receive(d: &Shelf, server: &Server) -> usize {
+    let asked = server.count(Endpoint::Devices);
+    let synced = d
+        .library
+        .sync_stored(server, &d.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(synced.received() > 0, "{synced:?}");
+    server.count(Endpoint::Devices) - asked
+}
+
+/// `a` writes `title` and sends it.
+async fn send(a: &Shelf, server: &Server, title: &str) {
+    a.add(title).await;
+    a.sync(server).await.unwrap();
+}
+
+/// The identity is read from its store for every sync, and what the last one learned of the
+/// library's devices is kept beside it: only an envelope of a device not met before costs a
+/// device list, whichever clone syncs and whatever asked it to.
+#[tokio::test]
+async fn a_stored_sync_asks_for_the_device_list_only_for_a_device_not_met_before() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists").await;
+    send(&a, &server, "Romola").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+
+    send(&a, &server, "Adam Bede").await;
+    let asked = server.count(Endpoint::Devices);
+    let scheduler = Scheduler::new(&b.dir, b.on().await, "1");
+    let ran = b
+        .library
+        .with_round_limit(1)
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&ran, IfDue::Ran(synced) if synced.received() > 0),
+        "{ran:?}"
+    );
+    assert_eq!(server.count(Endpoint::Devices) - asked, 0);
+
+    let c = shelf("lists-c", &[]).await;
+    c.join(&server, &a.identity().await.credentials.recovery_code())
+        .await;
+    c.sync(&server).await.unwrap();
+    send(&c, &server, "Silas Marner").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    send(&c, &server, "Theophrastus Such").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+    assert_eq!(
+        b.titles().await,
+        [
+            "Adam Bede",
+            "Felix Holt",
+            "Middlemarch",
+            "Romola",
+            "Silas Marner",
+            "Theophrastus Such"
+        ]
+    );
+}
+
+/// What was learned of one library's devices is not carried into the library a device moves to,
+/// whether the application asked for the move or a sync finished it.
+#[tokio::test]
+async fn a_stored_sync_asks_for_the_device_list_afresh_after_a_move() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-move").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    delete(&server, &a).await;
+    let code = a.remake(&server).await;
+    b.follow(&server, &code).await;
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    send(&a, &server, "Adam Bede").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+
+    delete(&server, &b).await;
+    b.stopped_at(&server, Stop::Moved).await;
+    let to = b.next().await.credentials;
+    a.follow(&server, &to.recovery_code()).await;
+    send(&a, &server, "Silas Marner").await;
+    // This sync finishes the move, then receives from the library moved to.
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    assert_eq!(b.on().await, to.library_id());
+    send(&a, &server, "Theophrastus Such").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+}
+
+/// A device that left and joined again is another device, which learns the library's devices
+/// itself.
+#[tokio::test]
+async fn a_stored_sync_asks_for_the_device_list_afresh_after_a_rejoin() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-rejoin").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let left = b.identity().await.credentials;
+    b.library.leave(&b.store).await.unwrap();
+    b.join(&server, &left.recovery_code()).await;
+    assert_ne!(b.identity().await.credentials.device_id(), left.device_id());
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+}
+
+/// Another process may leave and join again while this one has the library open. The next sync
+/// here goes as the device stored now, and with nothing learned as the one before.
+#[tokio::test]
+async fn a_stored_sync_goes_as_the_identity_another_process_stored() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-elsewhere").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let left = b.identity().await.credentials;
+
+    let elsewhere = open(&b.dir).await;
+    let store = Stopping::new(&b.dir, &b.keys);
+    elsewhere.leave(&store).await.unwrap();
+    elsewhere
+        .join(&server, SERVER, &store, &left.recovery_code(), || {
+            server.time()
+        })
+        .await
+        .unwrap();
+    let stored = store.load().await.unwrap().unwrap().credentials;
+    assert_ne!(stored.device_id(), left.device_id());
+
+    let sent = server.log(left.library_id()).len();
+    b.add("Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    let log = server.log(left.library_id());
+    assert!(log.len() > sent);
+    for envelope in &log[sent..] {
+        assert_eq!(
+            Envelope::decode(envelope).unwrap().device,
+            stored.device_id()
+        );
+    }
+    send(&a, &server, "Adam Bede").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
 }

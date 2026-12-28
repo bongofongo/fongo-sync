@@ -598,6 +598,86 @@ async fn two_apps_recover_a_truncated_second_page_over_http() {
     );
 }
 
+/// A page of the log longer than the transport reads, from a server that states no limit on a
+/// page's bytes, is asked for again with fewer envelopes. One envelope longer than that by itself
+/// still fails the sync, saying so.
+#[tokio::test]
+async fn a_page_larger_than_the_transport_reads_is_asked_for_again_smaller() {
+    let server = TestServer::new();
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let http = |page_limit| {
+        let settings = fongo_sync_http::Settings {
+            page_limit,
+            ..Default::default()
+        };
+        HttpTransport::with_settings(Origin::parse(&url).unwrap(), &settings).unwrap()
+    };
+    let now = || server.time();
+    let first = shelf("large-source", &[]).await;
+    let second = shelf("large-target", &[]).await;
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let whole = http(fongo_sync_http::PAGE_LIMIT);
+    let created = first
+        .library
+        .create(&whole, &url, &a, None, now)
+        .await
+        .unwrap();
+    let code = created.credentials.recovery_code();
+    second
+        .library
+        .join(&whole, &url, &b, &code, now)
+        .await
+        .unwrap();
+    let mut titles = Vec::new();
+    for n in 0..8 {
+        // Text that compresses little: some 1.5 KB of an envelope.
+        titles.push(
+            (0..200u64)
+                .map(|i| {
+                    format!(
+                        "{:016x}",
+                        (n as u64 * 200 + i + 1).wrapping_mul(0x9e3779b97f4a7c15)
+                    )
+                })
+                .collect::<String>(),
+        );
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(&titles[n])
+            .execute(&mut first.conn().await)
+            .await
+            .unwrap();
+        first
+            .library
+            .sync_stored(&whole, &a, now, &mut ())
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.log_len(), 8);
+
+    let result = second
+        .library
+        .sync_stored(&http(1000), &b, now, &mut ())
+        .await;
+    let Err(SyncError::Client(fongo_sync_client::Error::Transport(error))) = result else {
+        panic!("expected an envelope too large: {result:?}");
+    };
+    assert_eq!(
+        error
+            .into_inner()
+            .downcast_ref::<fongo_sync_http::Failure>(),
+        Some(&fongo_sync_http::Failure::TooLarge)
+    );
+    let synced = second
+        .library
+        .sync_stored(&http(6000), &b, now, &mut ())
+        .await;
+    assert!(synced.is_ok(), "{synced:?}");
+    titles.sort();
+    assert_eq!(second.titles().await, titles);
+}
+
 /// Stop the child without dropping its scheduler, database or sync lock.
 /// The second exit is after acceptance but before the client sees the reply.
 struct ExitAtAppend {
@@ -2246,6 +2326,96 @@ async fn a_stored_sync_checks_the_lock_before_reporting_a_missing_identity() {
         .await;
     assert!(matches!(result, Err(SyncError::Busy)), "{result:?}");
     assert_eq!(server.requests(), 0);
+}
+
+/// A due sync that never began, as another process holds the sync lock or the database cannot be
+/// opened, is due again in a few seconds: an application that wakes at `next_at` does not spin.
+/// It is no failure, nothing of it is saved, and the sync runs at that time once it can.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_due_sync_that_could_not_begin_is_due_again_in_a_few_seconds() {
+    use fongo_sync_app::{Due, IfDue, SCHEDULE_FILE, Scheduler};
+    use std::sync::atomic::AtomicI64;
+
+    for locked in [true, false] {
+        let server = TestServer::new();
+        let a = shelf("not-begun", &["Middlemarch"]).await;
+        let id = library_of(&a.create(&server).await.unwrap());
+        let start = server.time() as i64 * 1000;
+        let clock = Arc::new(AtomicI64::new(start));
+        let read = clock.clone();
+        let scheduler =
+            Scheduler::new(&a.dir, id, "1").with_clock(move || read.load(Ordering::SeqCst));
+        let mut conn = a.conn().await;
+        let requests = server.requests();
+        let database = a.dir.join("library.db");
+        let aside = a.dir.join("aside.db");
+        let lock = locked.then(|| SyncLock::take(&a.dir).unwrap());
+        if !locked {
+            std::fs::rename(&database, &aside).unwrap();
+            std::fs::create_dir(&database).unwrap();
+        }
+        let if_due = async || {
+            a.library
+                .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+                .await
+        };
+
+        let error = if_due().await.unwrap_err();
+        assert_eq!(matches!(error, SyncError::Busy), locked, "{error:?}");
+        assert_eq!(
+            matches!(error, SyncError::Database(_)),
+            !locked,
+            "{error:?}"
+        );
+        let next = scheduler
+            .schedule(&mut conn, a.library.replica())
+            .await
+            .unwrap()
+            .unwrap();
+        let at = next.next_at.unwrap();
+        assert!(at > start && at <= start + 10_000, "{}", at - start);
+        assert_eq!((next.why, next.backoff), (Some(Due::Open), None));
+        assert!(!a.dir.join(SCHEDULE_FILE).exists());
+
+        drop(lock);
+        if !locked {
+            std::fs::remove_dir(&database).unwrap();
+            std::fs::rename(&aside, &database).unwrap();
+        }
+        assert_eq!(server.requests(), requests);
+        clock.store(at, Ordering::SeqCst);
+        let ran = if_due().await.unwrap();
+        assert!(matches!(ran, IfDue::Ran(_)), "{ran:?}");
+        // Nor does the wait outlive the sync that ran.
+        scheduler.notified();
+        assert!(matches!(if_due().await.unwrap(), IfDue::Ran(_)));
+    }
+}
+
+/// A clock set back during that wait does not lengthen it.
+#[tokio::test]
+async fn a_clock_set_back_does_not_put_off_a_sync_that_could_not_begin() {
+    use fongo_sync_app::{IfDue, Scheduler};
+    use std::sync::atomic::AtomicI64;
+
+    let server = TestServer::new();
+    let a = shelf("not-begun-clock", &["Middlemarch"]).await;
+    let id = library_of(&a.create(&server).await.unwrap());
+    let start = server.time() as i64 * 1000;
+    let clock = Arc::new(AtomicI64::new(start));
+    let read = clock.clone();
+    let scheduler = Scheduler::new(&a.dir, id, "1").with_clock(move || read.load(Ordering::SeqCst));
+    let lock = SyncLock::take(&a.dir).unwrap();
+    let if_due = async || {
+        a.library
+            .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+            .await
+    };
+    assert!(matches!(if_due().await, Err(SyncError::Busy)));
+    drop(lock);
+    clock.store(start - 86_400_000, Ordering::SeqCst);
+    assert!(matches!(if_due().await.unwrap(), IfDue::Ran(_)));
 }
 
 /// The install keeps to the limit on envelopes the server states, and records it.

@@ -1,6 +1,7 @@
 //! [`HttpTransport`]: the client's [`Transport`] over HTTP, for an application that has no HTTP
 //! client of its own to carry the requests. It uses reqwest with rustls and the web PKI's root
-//! certificates, so it needs no system TLS library.
+//! certificates alone, whatever features of reqwest another crate turns on, so it needs no system
+//! TLS library and trusts no certificate added to the system's.
 //!
 //! ```
 //! use fongo_sync_http::{HttpTransport, Origin, Settings};
@@ -21,16 +22,22 @@
 //!   server under a further path could not verify them; [`Origin::parse`] accepts an address with
 //!   nothing after the host but an optional `/`, and no user name or password.
 //! - **`https://`, except nearby.** Plain `http://` is accepted only for this computer and private
-//!   networks ([`Origin::require_secure`]), and never through a proxy.
+//!   networks ([`Origin::require_secure`]), and never through a proxy. `https://` goes through the
+//!   HTTP proxy that `HTTPS_PROXY` names in the process's environment, or else `ALL_PROXY`, but for
+//!   the hosts in `NO_PROXY` (each also in lower case); where another crate turns on reqwest's
+//!   `system-proxy` feature, macOS's and Windows's own setting counts too. The proxy carries the
+//!   TLS connection to the server and learns the server's name and port, not what is sent.
 //! - **No redirects.** A redirect would carry the signed headers to a target they were not signed
 //!   for, perhaps on another host, so a 3xx is handed to the client as the answer.
 //! - **No retries.** The client decides what a failed request means, and its next sync tries again.
+//!   A request a server turned away over HTTP/2 without acting on it is not sent again either. Only
+//!   one that a kept connection closed on before any of it was written goes out over another.
 //!   A request that never left, because no connection was made for it, fails
 //!   [unsent](fongo_sync_client::TransportError::unsent) ([`unsent`]).
 //! - **Bounded answers.** A read of the log may be large; a file chunk is at most
 //!   [`SEALED_CHUNK_LEN`]; anything else is small JSON. An answer over its bound fails with
-//!   [`Failure::TooLarge`], whatever its `Content-Length` said, rather than exhaust memory.
-//!   Answers are never decompressed.
+//!   [`Failure::TooLarge`], whatever its `Content-Length` said, rather than exhaust memory; a sync asks
+//!   again for a page of the log over it, with fewer envelopes. Answers are never decompressed.
 //! - **Nothing of a request in an error or in this crate's log lines.** A target carries the
 //!   library's id and the log position being read, and the headers a signature, so neither
 //!   appears: errors say what failed ([`Failure`]) and this crate's `debug` lines name the
@@ -62,8 +69,11 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// tells when the last byte of it has left: a body of a megabyte or more is bounded by
 /// [`REQUEST_TIMEOUT`] alone.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// A whole request, answer included: short enough that a server trickling bytes cannot hold a sync
-/// for ever. A page at [`PAGE_LIMIT`] takes a link of some 3.6 Mbit/s to arrive within it; over a
+/// A whole request, answer included: short enough that a server trickling bytes cannot hold a
+/// request for ever. It does not bound a sync: a server that gives its log one envelope a page, each
+/// just in time, holds the sync and the library's turn for as many requests as it has envelopes to
+/// give. An application that bounds the whole drops the sync's future, which keeps what was
+/// committed. A page at [`PAGE_LIMIT`] takes a link of some 3.6 Mbit/s to arrive within it; over a
 /// slower one the sync asks for smaller pages ([`TransportError::too_slow`]). It bounds sending too:
 /// a file chunk of 4 MiB takes a link that carries some 115 kbit/s of it, and below that no chunk
 /// is ever sent; an application for slower links sets a longer one in [`Settings`].
@@ -72,7 +82,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// The largest answer to a read of the log. A page's size is bounded only by capabilities a
 /// server may leave out (`max_page_batches`, `max_batch_bytes`, `max_page_bytes`; absent means
 /// unlimited), so no legitimate maximum is knowable here: this is a fixed ceiling, far above what
-/// a page of a real library reaches.
+/// a page of a real library reaches. The sync asks for smaller pages where one does
+/// ([`TransportError::too_slow`]), and fails where one envelope alone is over it.
 pub const PAGE_LIMIT: usize = 128 << 20;
 /// The largest answer to a read of a file chunk: a sealed chunk, which is never longer.
 pub const CHUNK_LIMIT: usize = SEALED_CHUNK_LEN;
@@ -178,9 +189,10 @@ impl HttpTransport {
 }
 
 /// A reqwest client builder as this crate's transport is built: the user agent and timeouts
-/// given, no redirect followed (a 3xx is the answer), and no decompression. Unlike the transport's,
-/// `read` is reqwest's own read timeout, which also runs while a request's body is being sent: a
-/// body that takes longer to send fails.
+/// given, rustls trusting the web PKI's root certificates alone, no redirect followed (a 3xx is the
+/// answer), no request sent again, and no decompression. Unlike the transport's, `read` is reqwest's
+/// own read timeout, which also runs while a request's body is being sent: a body that takes longer
+/// to send fails.
 pub fn client_builder(
     user_agent: &str,
     connect: Duration,
@@ -191,11 +203,23 @@ pub fn client_builder(
 }
 
 fn builder(user_agent: &str, connect: Duration, request: Duration) -> reqwest::ClientBuilder {
+    // Another crate in an application's build may turn on features of the same reqwest: its default
+    // ones make the system's TLS library the backend, and `rustls-tls-native-roots` adds the
+    // system's root certificates, where a user or a company may have put one that can read the
+    // traffic. So the backend and its roots are named, not left to the defaults. The second call
+    // turns off every built-in root, the web PKI's among them, as no call for the system's alone
+    // exists without that feature; the third turns the web PKI's on again.
     reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .tls_built_in_webpki_certs(true)
         .user_agent(user_agent)
         .connect_timeout(connect)
         .timeout(request)
         .redirect(reqwest::redirect::Policy::none())
+        // reqwest would send a request again, twice at most, where the server refused its HTTP/2
+        // stream or was closing the connection.
+        .retry(reqwest::retry::never())
         .no_gzip()
         .no_brotli()
         .no_deflate()
@@ -347,7 +371,8 @@ impl Transport for HttpTransport {
             .map_err(|failure| {
                 tracing::debug!(endpoint, status, %failure, "sync server's answer was not read");
                 match failure {
-                    Failure::Timeout => TransportError::too_slow(failure),
+                    // A page with fewer envelopes may arrive in time, or within the limit.
+                    Failure::Timeout | Failure::TooLarge => TransportError::too_slow(failure),
                     _ => TransportError::new(failure),
                 }
             })?;
