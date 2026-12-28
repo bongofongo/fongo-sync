@@ -13,6 +13,7 @@ use fongo_sync_app::{
 };
 use fongo_sync_client::protocol::api::{Devices, ErrorBody, ErrorCode};
 use fongo_sync_client::protocol::{Envelope, LibraryId};
+use fongo_sync_client::sqlite::core::{Gid, Strategy};
 use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_client::{
     Credentials, Error as ClientError, Request, Response, Transport, TransportError,
@@ -2935,4 +2936,289 @@ async fn a_value_too_long_for_the_server_moved_to_stops_nothing_once_its_row_is_
     b.join(&narrow, &code).await;
     b.sync(&narrow).await.unwrap();
     assert_eq!(b.titles().await, ["Romola"]);
+}
+
+/// A device whose tables can hold each kind of value that, too long for a server, stops the
+/// sending: a plain field, a natural key, a `Max` field and a field of an owned row.
+async fn varied(name: &str) -> Shelf {
+    let registry = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field_with("best", Strategy::Max),
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
+        Collection::natural("settings", "settings", &["key"])
+            .field("key")
+            .field("value"),
+    ])
+    .unwrap();
+    let dir = scratch(name);
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    for sql in SCHEMA.iter().chain(&[
+        "ALTER TABLE books ADD COLUMN best TEXT",
+        "CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT)",
+    ]) {
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
+    }
+    conn.close().await.unwrap();
+    let mut config = Config::new(options(&dir.join("library.db")), registry);
+    config.state_dir = Some(dir.clone());
+    let keys = Arc::new(Keys::default());
+    Shelf {
+        library: Library::open(config, (), &()).await.unwrap().library,
+        store: Stopping::new(&dir, &keys),
+        dir,
+        keys,
+    }
+}
+
+/// Such a device that wrote `sql` and synced it, to a server that takes long envelopes.
+async fn varied_with(name: &str, sql: &str) -> Shelf {
+    let (a, wide) = (varied(name).await, Server::default());
+    a.exec(sql).await;
+    a.create(&wide).await;
+    a.sync(&wide).await.unwrap();
+    a
+}
+
+/// Moves `a` to a server that takes envelopes of 4096 bytes, then makes a small edit there.
+async fn narrowed(a: &Shelf) -> Server {
+    let narrow = Server::default();
+    narrow.max_batch_bytes(4096);
+    forced(a, &narrow).await.unwrap();
+    a.exec("INSERT INTO settings VALUES ('theme', 'dark')")
+        .await;
+    narrow
+}
+
+/// What a sync of `a` tells is too long to send: the collection, the field, and the row by its
+/// key and, where an error tells it, its gid.
+async fn told_too_long(
+    a: &Shelf,
+    server: &Server,
+) -> Vec<(String, String, Option<String>, Option<Gid>)> {
+    let credentials = a.identity().await.credentials;
+    let got = a
+        .library
+        .sync(server, &credentials, || server.time(), &mut ())
+        .await;
+    match got {
+        Ok(synced) => synced
+            .last()
+            .unwrap()
+            .applied
+            .too_large
+            .iter()
+            .cloned()
+            .map(|too| (too.collection, too.field, Some(too.key), None))
+            .collect(),
+        Err(SyncError::Client(ClientError::ChangeTooLarge {
+            collection,
+            field,
+            gid,
+            key,
+            ..
+        })) => vec![(collection, field, key, Some(gid))],
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// The theme a device that joins `a`'s library now is given.
+async fn theme_elsewhere(a: &Shelf, server: &Server) -> Vec<String> {
+    let b = varied("elsewhere").await;
+    let code = a.identity().await.credentials.recovery_code();
+    b.join(server, &code).await;
+    b.sync(server).await.unwrap();
+    b.rows("SELECT value FROM settings WHERE key = 'theme'")
+        .await
+}
+
+/// Leaves and joins again, as a new device that takes the rows as it finds them.
+async fn rejoin(a: &Shelf, server: &Server) {
+    let code = a.identity().await.credentials.recovery_code();
+    a.library.leave(&a.store).await.unwrap();
+    a.join(server, &code).await;
+}
+
+/// Asks that a value the device still shows, too long for the server moved to, is named by the
+/// sync and holds back nothing else: a small edit made after it reaches another device.
+///
+/// Today the sync names it and stops there: `ChangeTooLarge` for `books.title`, row `[1]`, each
+/// time, and the other device is given nothing. Shortening the value lets everything through
+/// ([`a_value_too_long_for_the_server_moved_to_stops_sending_only_until_it_is_shortened`]). Whether
+/// to refuse the move, to send the rest or to keep a notice is the owner's to choose.
+#[tokio::test]
+#[ignore = "owner question 9: a value still shown and too long to send stops all behind it"]
+async fn a_shown_value_too_long_for_the_server_moved_to_holds_back_nothing_else() {
+    let long = "M".repeat(10_000);
+    let a = varied_with(
+        "stuck-shown",
+        &format!("INSERT INTO books (title) VALUES ('{long}')"),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+
+    let told = told_too_long(&a, &narrow).await;
+    assert_eq!(told.len(), 1);
+    let (collection, field, key, _) = &told[0];
+    assert_eq!((collection.as_str(), field.as_str()), ("books", "title"));
+    assert_eq!(key.as_deref(), Some("[1]"));
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// Asks the same where the value is a natural key.
+///
+/// Today: `ChangeTooLarge` for `settings.key`, whose key is the long one itself, on each sync, and
+/// the other device is given nothing. Giving the row a shorter key makes another entity of it and
+/// leaves the long key waiting, after which the error names no local row. The choice is the
+/// owner's.
+#[tokio::test]
+#[ignore = "owner question 9: a natural key too long to send stops all behind it"]
+async fn a_natural_key_too_long_for_the_server_moved_to_holds_back_nothing_else() {
+    let long = "K".repeat(10_000);
+    let a = varied_with(
+        "stuck-key",
+        &format!("INSERT INTO settings VALUES ('{long}', 'on')"),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+
+    let told = told_too_long(&a, &narrow).await;
+    assert_eq!(told.len(), 1);
+    let (collection, field, key, _) = &told[0];
+    assert_eq!((collection.as_str(), field.as_str()), ("settings", "key"));
+    assert!(*key == Some(format!("[\"{long}\"]")));
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// The way out where a natural key is too long: the application shortens it, leaves and joins
+/// again, which takes the rows as found, and what waited is sent. The rows of a minted collection
+/// the server already took are doubled by it, as by any join, so this is no remedy to advise
+/// lightly.
+#[tokio::test]
+async fn a_natural_key_too_long_for_the_server_moved_to_is_cleared_by_joining_again_without_it() {
+    let long = "K".repeat(10_000);
+    let a = varied_with(
+        "cleared-key",
+        &format!("INSERT INTO settings VALUES ('{long}', 'on')"),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+    assert_eq!(told_too_long(&a, &narrow).await.len(), 1);
+
+    a.exec("UPDATE settings SET key = 'short' WHERE key LIKE 'K%'")
+        .await;
+    rejoin(&a, &narrow).await;
+    assert!(told_too_long(&a, &narrow).await.is_empty());
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// Asks the same where the value is that of a `Max` field.
+///
+/// Today: `ChangeTooLarge` for `books.best`, row `[1]`, on each sync, and the other device is given
+/// nothing. A smaller value, or NULL, written in its place is put back to the long one and
+/// changes nothing. The choice is the owner's.
+#[tokio::test]
+#[ignore = "owner question 9: a Max field's value too long to send stops all behind it"]
+async fn a_greatest_value_too_long_for_the_server_moved_to_holds_back_nothing_else() {
+    let long = "M".repeat(10_000);
+    let a = varied_with(
+        "stuck-greatest",
+        &format!("INSERT INTO books (best) VALUES ('{long}')"),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+
+    let told = told_too_long(&a, &narrow).await;
+    assert_eq!(told.len(), 1);
+    let (collection, field, key, _) = &told[0];
+    assert_eq!((collection.as_str(), field.as_str()), ("books", "best"));
+    assert_eq!(key.as_deref(), Some("[1]"));
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// The ways out where the value of a `Max` field is too long: a shorter value that is greater, or
+/// the row's deletion, takes its place, and what waited is sent.
+#[tokio::test]
+async fn a_greatest_value_too_long_for_the_server_moved_to_gives_way_to_a_greater_or_a_deletion() {
+    for way_out in ["UPDATE books SET best = 'N'", "DELETE FROM books"] {
+        let long = "M".repeat(10_000);
+        let a = varied_with(
+            "cleared-greatest",
+            &format!("INSERT INTO books (best) VALUES ('{long}')"),
+        )
+        .await;
+        let narrow = narrowed(&a).await;
+        assert_eq!(told_too_long(&a, &narrow).await.len(), 1);
+
+        a.exec(way_out).await;
+        assert!(told_too_long(&a, &narrow).await.is_empty(), "{way_out}");
+        assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"], "{way_out}");
+    }
+}
+
+/// A device moved to a server its long note is too long for, whose book another device that was
+/// never given the note then deleted: the note is gone with its owner and is not itself deleted.
+/// Also the server and the note's gid.
+async fn orphaned(name: &str) -> (Shelf, Server, Gid) {
+    let long = "N".repeat(10_000);
+    let a = varied_with(
+        name,
+        &format!(
+            "INSERT INTO books (title) VALUES ('Romola'); \
+             INSERT INTO notes (body, book_id) VALUES ('{long}', 1)"
+        ),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    let note = replica.gid_of(&mut conn, "notes", 1).await.unwrap();
+    drop(conn);
+    // The book goes out before the note stops the sending.
+    assert_eq!(told_too_long(&a, &narrow).await.len(), 1);
+
+    let b = varied(&format!("{name}-b")).await;
+    let code = a.identity().await.credentials.recovery_code();
+    b.join(&narrow, &code).await;
+    b.sync(&narrow).await.unwrap();
+    assert_eq!(b.titles().await, ["Romola"]);
+    b.exec("DELETE FROM books").await;
+    b.sync(&narrow).await.unwrap();
+    (a, narrow, note.unwrap())
+}
+
+/// Asks the same where the value is of a row that went with its owner, which another device
+/// deleted.
+///
+/// Today: `ChangeTooLarge` for `notes.body` on each sync, with the note's gid but no key, as no
+/// row is left to name or to shorten, and the other device is given nothing. Where the device that
+/// deletes the owner holds the row too, the row is deleted with it and gives way. The choice is
+/// the owner's.
+#[tokio::test]
+#[ignore = "owner question 9: a value too long to send of a row gone with its owner stops all behind it"]
+async fn a_value_too_long_for_the_server_moved_to_holds_back_nothing_else_once_its_owner_is_gone() {
+    let (a, narrow, note) = orphaned("stuck-orphan").await;
+
+    let told = told_too_long(&a, &narrow).await;
+    assert!(a.notes().await.is_empty());
+    assert_eq!(told.len(), 1);
+    let (collection, field, _, gid) = &told[0];
+    assert_eq!((collection.as_str(), field.as_str()), ("notes", "body"));
+    assert_eq!(*gid, Some(note));
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// The way out where the value is of a row that went with its owner: leaving and joining again,
+/// which takes the rows as found, that one no longer among them.
+#[tokio::test]
+async fn a_value_too_long_whose_owner_is_gone_is_cleared_by_joining_again() {
+    let (a, narrow, _) = orphaned("cleared-orphan").await;
+    assert_eq!(told_too_long(&a, &narrow).await.len(), 1);
+    assert!(a.notes().await.is_empty());
+
+    rejoin(&a, &narrow).await;
+    assert!(told_too_long(&a, &narrow).await.is_empty());
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
 }
