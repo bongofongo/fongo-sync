@@ -781,6 +781,68 @@ async fn an_edit_only_sent_again_is_not_taken_for_one_a_delete_never_saw() {
     assert_eq!(lost(&a.pull(&hub).await), expected);
 }
 
+/// A second resend before the first is sent puts the same old edits in the outbox twice, and none
+/// of them is new to anyone; an edit made between the two is.
+#[tokio::test]
+async fn edits_sent_again_twice_are_not_taken_for_ones_a_delete_never_saw() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch'), ('Romola')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let [a, b] = &mut peers;
+    a.replica.resend(&mut a.conn).await.unwrap();
+    a.run("UPDATE books SET year = 1863 WHERE id = 2").await;
+    let romola = a.gid("books", 2).await;
+    a.replica.collect(&mut a.conn).await.unwrap();
+    a.replica.resend(&mut a.conn).await.unwrap();
+    later();
+    b.run("DELETE FROM books").await;
+    b.push(&mut hub).await;
+    assert_eq!(lost(&a.pull(&hub).await), [("books".into(), romola, true)]);
+}
+
+/// Looking for work a deletion may have taken costs an apply that brings no deletion nothing, also
+/// where it brings edits of rows with an owner: as many reads of
+/// the facts as when nothing looked, 9, and none of the outbox.
+#[tokio::test]
+async fn an_apply_that_brings_no_deletion_asks_nothing_about_work_lost() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    peers[0]
+        .run("INSERT INTO notes (book_id, body) VALUES (1, 'a'), (1, 'b')")
+        .await;
+    peers[0]
+        .run("INSERT INTO marks (note_id, place) VALUES (1, 7)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let [a, b] = &mut peers;
+    a.run("UPDATE notes SET body = body || '!'").await;
+    a.run("UPDATE marks SET place = 8").await;
+    a.run("UPDATE books SET year = 1871").await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'c')")
+        .await;
+    a.push(&mut hub).await;
+    let statements = support::statements::Statements::watch(&mut b.conn).await;
+    let applied = b
+        .replica
+        .apply(&mut b.conn, &hub[b.cursor..])
+        .await
+        .unwrap();
+    assert_eq!(applied.conflicts, []);
+    let read = statements.started("SELECT field, value, is_ref, clock FROM main.fongo_shadow");
+    assert_eq!(read, 9, "{}", statements.busiest(8));
+    let texts = statements.texts();
+    assert!(
+        !texts.iter().any(|t| t.contains("fongo_outbox")),
+        "{texts:#?}"
+    );
+}
+
 #[tokio::test]
 async fn a_reused_local_id_is_a_new_entity() {
     let mut hub = Vec::new();

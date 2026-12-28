@@ -17,10 +17,10 @@ use fongo_sync_core::model::FieldKind;
 use fongo_sync_core::source::{Entry, Source, keep, slot, well_formed};
 use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 
-use crate::db::{as_gid, as_int, as_text};
+use crate::db::{Db, as_gid, as_int, as_text};
 use crate::error::Result;
-use crate::replica::{Conflict, Ctx, Replica, storable};
-use crate::store::{Facts, RESENT_AFTER, RESENT_THROUGH, Remembered};
+use crate::replica::{Conflict, Ctx, Replica, meta_get, meta_set, storable};
+use crate::store::{Facts, NOT_WORK, Remembered};
 
 /// An entity, by collection and id.
 type Entity = (String, Gid);
@@ -270,23 +270,26 @@ impl Replica {
     /// kept until they are read back. With each, whether the latest such write that made or
     /// deleted it deleted it.
     fn unseen(&self, cx: &Ctx) -> Result<BTreeMap<Entity, bool>> {
+        // Never empty, as a list of values must not be.
+        let mut not_work = String::from("(0, 0)");
+        for (first, last) in ranges(cx.db)? {
+            not_work.push_str(&format!(", ({first}, {last})"));
+        }
         let rows = cx.db.query(
             // A clock's text ends with its node's id, after 20 digits. The greatest
             // `seq * 2 + value` is that of the last `$deleted`, and odd where it is 1.
-            "SELECT collection, gid,
-                    coalesce(max(CASE WHEN field = '$deleted' THEN seq * 2 + value END), 0) % 2
-               FROM main.fongo_outbox
-              WHERE field <> '$alias' AND substr(clock, 21) = ?1
-                AND (seq <= coalesce((SELECT value FROM main.fongo_meta WHERE key = ?2), 0)
-                     OR seq > coalesce((SELECT value FROM main.fongo_meta WHERE key = ?3), 0))
-              GROUP BY collection, gid
-             UNION ALL
-             SELECT collection, gid, 0 FROM main.fongo_bases",
-            &[
-                Value::Text(cx.node.to_hex()),
-                Value::Text(RESENT_AFTER.into()),
-                Value::Text(RESENT_THROUGH.into()),
-            ],
+            &format!(
+                "WITH not_work(first, last) AS (VALUES {not_work})
+                 SELECT collection, gid,
+                        coalesce(max(CASE WHEN field = '$deleted' THEN seq * 2 + value END), 0) % 2
+                   FROM main.fongo_outbox
+                  WHERE field <> '$alias' AND substr(clock, 21) = ?1
+                    AND NOT EXISTS (SELECT 1 FROM not_work WHERE seq BETWEEN first AND last)
+                  GROUP BY collection, gid
+                 UNION ALL
+                 SELECT collection, gid, 0 FROM main.fongo_bases"
+            ),
+            &[Value::Text(cx.node.to_hex())],
         )?;
         let mut unseen = BTreeMap::new();
         for r in rows {
@@ -295,6 +298,50 @@ impl Replica {
         }
         Ok(unseen)
     }
+}
+
+/// The sequence of the last change in the outbox, or 0.
+pub(crate) fn last_sent(db: &Db) -> Result<i64> {
+    let rows = db.query("SELECT coalesce(max(seq), 0) FROM main.fongo_outbox", &[])?;
+    rows.first().map_or(Ok(0), |r| as_int(&r[0]))
+}
+
+/// Notes that the first `count` changes put in the outbox past `after` are not new work; see
+/// [`NOT_WORK`].
+pub(crate) fn not_work(db: &Db, after: i64, count: usize) -> Result<()> {
+    let least = |after| -> Result<Option<i64>> {
+        let rows = db.query(
+            "SELECT seq FROM main.fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT 1",
+            &[Value::Int(after)],
+        )?;
+        rows.first().map(|r| as_int(&r[0])).transpose()
+    };
+    let (Some(oldest), Some(first), true) = (least(0)?, least(after)?, count > 0) else {
+        return Ok(());
+    };
+    let last = first.saturating_add(i64::try_from(count).unwrap_or(i64::MAX) - 1);
+    let mut noted = ranges(db)?;
+    noted.retain(|(_, last)| *last >= oldest);
+    match noted.last_mut() {
+        Some(before) if before.1 >= first - 1 => before.1 = last,
+        _ => noted.push((first, last)),
+    }
+    let noted: Vec<String> = noted.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+    meta_set(db, NOT_WORK, Value::Text(noted.join(",")))
+}
+
+/// The ranges [`NOT_WORK`] holds. One that does not parse is none.
+fn ranges(db: &Db) -> Result<Vec<(i64, i64)>> {
+    let Some(Value::Text(noted)) = meta_get(db, NOT_WORK)? else {
+        return Ok(Vec::new());
+    };
+    Ok(noted
+        .split(',')
+        .filter_map(|range| {
+            let (first, last) = range.split_once('-')?;
+            Some((first.parse().ok()?, last.parse().ok()?))
+        })
+        .collect())
 }
 
 /// The clock of the deletion that wins among an entity's entries, if one does.

@@ -251,10 +251,11 @@ pub(crate) const PINS_UNSHOWN: &str = "pins_unshown";
 /// the triggers, removed by `resume` with putting them back.
 pub(crate) const SUSPENDED: &str = "suspended";
 
-/// The `fongo_meta` keys that hold the outbox sequences the last [`crate::Replica::resend`] put
-/// its changes between: past the first, through the second. Others may have seen those before.
-pub(crate) const RESENT_AFTER: &str = "resent_after";
-pub(crate) const RESENT_THROUGH: &str = "resent_through";
+/// The `fongo_meta` key that holds which changes in the outbox are not new work, as ranges of
+/// their sequences, `first-last` between commas: those [`crate::Replica::resend`] put there again,
+/// which others may have seen. A range the outbox holds nothing of any more is dropped when the
+/// next is noted.
+pub(crate) const NOT_WORK: &str = "outbox_not_work";
 
 /// What the kernel's tables are, as every operation reads them before anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

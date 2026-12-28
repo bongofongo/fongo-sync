@@ -25,12 +25,12 @@ use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
-use crate::lost::Met;
+use crate::lost::{Met, last_sent, not_work};
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
-    APPLYING, EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, RESENT_AFTER, RESENT_THROUGH,
-    Remembered, SUSPENDED, State, TABLES, WRITTEN, as_clock, read, state,
+    APPLYING, EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, Remembered, SUSPENDED, State, TABLES,
+    WRITTEN, as_clock, read, state,
 };
 use crate::tables::{self, NOW, every_row, read_row};
 
@@ -3873,14 +3873,7 @@ impl Replica {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
-                let last = || -> Result<Value> {
-                    let rows = db.query(
-                        "SELECT coalesce(max(seq), 0) FROM main.fongo_outbox",
-                        &[],
-                    )?;
-                    Ok(rows.first().map_or(Value::Int(0), |r| r[0].clone()))
-                };
-                meta_set(db, RESENT_AFTER, last()?)?;
+                let before = last_sent(db)?;
                 let mut sent = 0;
                 for table in ["fongo_shadow", "fongo_foreign"] {
                     let n = db.exec(
@@ -3916,9 +3909,9 @@ impl Replica {
                         ],
                     )?;
                 }
-                meta_set(db, RESENT_THROUGH, last()?)?;
-                let aliases = aliases.len();
-                Ok(sent + aliases)
+                let sent = sent + aliases.len();
+                not_work(db, before, sent)?;
+                Ok(sent)
             })
         })
         .await
