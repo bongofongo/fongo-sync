@@ -66,7 +66,12 @@ pub(crate) const LAYOUT: i64 = 8;
 /// while it offers them and 0 while it does not: no envelope the device read and nothing it holds
 /// ever named a file in the library. Only a row made with the cursor at 0 begins with it, so a
 /// row of an earlier build, which kept no such record, never says so. A build that does not know
-/// it stores 0 or 1 over it, which says no more than that the device cannot tell.
+/// it stores 0 or 1 over it, which says no more than that the device cannot tell, but only in a
+/// sync that gets through sending. Should such a build move the cursor past an envelope naming a
+/// file and complete no sync from then on, this stays, and is false. The files that build kept a
+/// record of are found all the same; for any other, the device reports where it settled only once
+/// the log has grown enough, and the server meanwhile keeps a retired file, never deleting one
+/// early.
 pub(crate) const NONE_NAMED: i64 = 2;
 
 pub(crate) const META: &str =

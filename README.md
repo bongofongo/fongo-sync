@@ -1986,6 +1986,11 @@ up to four such lists of retirement candidates. Claims attached to an
 outgoing batch still use the server’s limit for that batch.
 The client ignores IDs outside the list it asked about when deciding which
 local copies may go and which files a claim should queue for upload.
+A device that knows of no file in the library reports the position it settled at, which the
+server waits for before it deletes a retired file, only each time the log has grown by 100
+envelopes. One that was put back to an earlier build for a while may not know of a file that build
+read of, if the build kept no record of the file and none of its syncs since got through sending:
+the server then keeps a retired file until the log has grown so far, and deletes none early.
 
 The look makes sure the server holds every such content the store holds, whoever
 named it, so that a file another device named and could not upload, because it named it without
