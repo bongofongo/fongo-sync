@@ -1230,7 +1230,8 @@ the SQLite error. This includes changes made by the trigger itself, even when
 SQLite may already have undone them. The error's message names the table and the
 row's sync ID, which `Replica::key_for_gid` finds the row by. For rows that a merge
 moves from the row it gives up to the one it keeps, it names their table and the row
-given up. The caller can retry a failed operation after correcting the trigger. A write
+given up. The caller can retry a failed operation after correcting the trigger. Where the write
+was one of those by which rows swap unique values, only those rows wait. A write
 that a table's own constraint refuses is always undone, and its row waits for a later apply. That includes a delete that
 `ON DELETE RESTRICT`, or `ON DELETE SET NULL` on a `NOT NULL` column, refuses
 after another table's cascade ran, and one that would leave a deferred foreign

@@ -102,6 +102,7 @@ impl Around {
         // Undone, the pause would be too, while the kernel takes it to stand.
         cx.db.pause_capture()?;
         cx.db.exec("SAVEPOINT fongo_around", &[])?;
+        cx.db.undoable();
         cx.untouch = Some(Vec::new());
         Ok(Around {
             until,
@@ -643,7 +644,7 @@ impl Replica {
                     }
                 }
                 if let Some(now) = around.take_if(|a| a.until == n) {
-                    let keep = now.given.is_disjoint(&failed);
+                    let keep = !db.spoiled() && now.given.is_disjoint(&failed);
                     if !keep {
                         wrote = now.wrote;
                     }

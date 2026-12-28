@@ -4827,6 +4827,59 @@ async fn a_folder_refused_for_its_name_goes_in_later_with_its_cover_null_at_firs
     );
 }
 
+/// A trigger of the application's that writes and then refuses what the kernel puts in a row for
+/// a while keeps the swap waiting, and nothing else.
+#[tokio::test]
+async fn a_trigger_that_fails_on_a_value_held_for_a_while_ends_no_apply() {
+    for (rules, refuses, waiting) in [
+        ("", "NEW.place IS NULL OR NEW.place > 99", 2),
+        ("", "NEW.place IS NULL", 0),
+        ("NOT NULL", "NEW.place > 99", 2),
+        // Of the two final values, one is refused.
+        ("", "NEW.place = 1", 2),
+        ("NOT NULL", "NEW.place = 2", 2),
+    ] {
+        for raise in ["ABORT", "FAIL"] {
+            let case = format!("{rules} {refuses} {raise}");
+            let place = format!("place INTEGER {rules} UNIQUE");
+            let (mut peers, _) =
+                moved(&place, "", &["UPDATE notes SET body = 'a' WHERE id = 1"]).await;
+            let mut hub: Vec<Change> = peers[0].taken.clone();
+            peers[1].run("CREATE TABLE log (body TEXT)").await;
+            peers[1]
+                .run(&format!(
+                    "CREATE TRIGGER logged AFTER UPDATE OF place ON notes WHEN {refuses}
+                     BEGIN INSERT INTO log VALUES (NEW.body);
+                           SELECT RAISE({raise}, 'not here'); END"
+                ))
+                .await;
+            later();
+            for sql in [
+                "UPDATE notes SET place = 9 WHERE id = 1",
+                "UPDATE notes SET place = 1 WHERE id = 2",
+                "UPDATE notes SET place = 2 WHERE id = 1",
+                "UPDATE notes SET body = 'e' WHERE id = 4",
+            ] {
+                peers[0].run(sql).await;
+            }
+            let sent = peers[0].push(&mut hub).await;
+            let applied = peers[1].apply(&sent).await;
+            assert_eq!(applied.waiting, waiting, "{case}: {applied:?}");
+            let shown = "SELECT body || ' ' || place FROM notes ORDER BY body";
+            let wanted = match waiting {
+                0 => ["a 2", "b 1", "c 3", "e 4"],
+                _ => ["a 1", "b 2", "c 3", "e 4"],
+            };
+            assert_eq!(peers[1].lines(shown).await, wanted, "{case}");
+            assert_eq!(peers[1].int("SELECT count(*) FROM log").await, 0, "{case}");
+            peers[1].run("DROP TRIGGER logged").await;
+            assert_eq!(peers[1].apply(&[]).await.waiting, 0, "{case}");
+            let shown = same_everywhere(&mut peers, shown).await;
+            assert_eq!(shown, ["a 2", "b 1", "c 3", "e 4"], "{case}");
+        }
+    }
+}
+
 /// The new shelf needs the old one's name, the book the new shelf, and the old shelf cannot go
 /// before the book has moved, so the new shelf goes in under a name of the kernel's own.
 #[tokio::test]

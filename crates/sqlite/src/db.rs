@@ -59,6 +59,9 @@ pub(crate) struct Db {
     /// rollbacks, which may undo such writes; see [`Db::facts_written`].
     facts_written: Cell<u64>,
     writes: Cell<Writes>,
+    /// While application writes are made in a savepoint their maker may undo, whether it must:
+    /// one was refused and may have left something. See [`Db::undoable`].
+    spoiled: Cell<Option<bool>>,
     /// The kernel's settings, all `fongo_meta` holds but the application's, while nothing has
     /// written them since they were read whole; see [`Db::hold_settings`].
     settings: RefCell<Option<BTreeMap<String, Value>>>,
@@ -76,6 +79,7 @@ impl Db {
             altered: Cell::new(0),
             facts_written: Cell::new(0),
             writes: Cell::new(Writes::Plain),
+            spoiled: Cell::new(None),
             settings: RefCell::new(None),
             capture: Cell::new(Capture::On),
         }
@@ -486,6 +490,7 @@ impl Db {
     /// alone: it starts with writes as they are and puts back what it found.
     fn repeating<T>(&self, mut work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
         let found = self.writes.replace(Writes::Plain);
+        self.spoiled.set(None);
         let owing = self.owes_parents();
         let mut outcome = self.atomically(|db| {
             let out = work(db)?;
@@ -500,6 +505,7 @@ impl Db {
         });
         if outcome.is_err() && self.writes.get() == Writes::Repeat && self.in_transaction() {
             self.writes.set(Writes::Apart);
+            self.spoiled.set(None);
             outcome = self.atomically(&mut work);
         }
         self.writes.set(found);
@@ -547,7 +553,8 @@ impl Db {
     /// write, nothing tells whether it added another, and it stands.
     ///
     /// A trigger that fails after changes were made still ends the operation with its error, as
-    /// RAISE(ROLLBACK), which ends the transaction, always does.
+    /// RAISE(ROLLBACK), which ends the transaction, always does. Between [`Db::undoable`] and
+    /// [`Db::spoiled`] it is refused like any other: what it left is undone with the rest.
     pub(crate) fn write_application(
         &self,
         sql: &str,
@@ -575,10 +582,15 @@ impl Db {
                 }
                 let clean =
                     *code == ffi::SQLITE_CONSTRAINT_FOREIGNKEY || self.total_changes() == before;
+                let undoable = self.spoiled.get().is_some();
                 if !clean && !by_constraint(*code, message) {
-                    return Err(e);
-                }
-                if !clean && !apart {
+                    if !undoable {
+                        return Err(e);
+                    }
+                    if !apart {
+                        self.spoiled.set(Some(true));
+                    }
+                } else if !clean && !apart {
                     self.writes.set(Writes::Repeat);
                     return Err(e);
                 }
@@ -592,6 +604,16 @@ impl Db {
             self.exec("RELEASE fongo_write", &[])?;
         }
         Ok(written)
+    }
+
+    /// Says that the application writes from here on are in a savepoint that can be undone.
+    pub(crate) fn undoable(&self) {
+        self.spoiled.set(Some(false));
+    }
+
+    /// Whether the writes since [`Db::undoable`] must be undone, which ends what it said.
+    pub(crate) fn spoiled(&self) -> bool {
+        self.spoiled.take() == Some(true)
     }
 
     fn exec_unchecked(&self, sql: &str) -> Result<()> {
