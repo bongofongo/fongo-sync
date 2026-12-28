@@ -680,10 +680,16 @@ report after opening its library.
 let mut conn = library.connect().await?;
 let capture = library.replica().replace_capture(&mut conn).await?;
 if !capture.stale_collections.is_empty() {
-    eprintln!("Reinstall capture before writing to {:?}", capture.stale_collections);
+    eprintln!(
+        "Reinstall capture before writing to {:?}",
+        capture.stale_collections
+    );
 }
 if !capture.recursive_triggers && !capture.unsupported_indexes.is_empty() {
-    eprintln!("REPLACE can miss deletions through {:?}", capture.unsupported_indexes);
+    eprintln!(
+        "REPLACE can miss deletions through {:?}",
+        capture.unsupported_indexes
+    );
 }
 ```
 
@@ -706,14 +712,16 @@ can run the edit and check capture in one write transaction. Another
 connection cannot change the indexes between those operations.
 
 ```rust
-let report = library.edit_with_replacements(library_id, now, Some(&scheduler), async |db| {
-    sqlx::query("UPDATE OR REPLACE books SET year = ? WHERE id = ?")
-        .bind(year)
-        .bind(book_id)
-        .execute(db)
-        .await?;
-    Ok(())
-}).await?;
+let report = library
+    .edit_with_replacements(library_id, now, Some(&scheduler), async |db| {
+        sqlx::query("UPDATE OR REPLACE books SET year = ? WHERE id = ?")
+            .bind(year)
+            .bind(book_id)
+            .execute(db)
+            .await?;
+        Ok(())
+    })
+    .await?;
 ```
 
 Use the supplied connection and let the library commit. An import can create
@@ -2269,18 +2277,20 @@ use fongo_sync_client::FileStore;
 // First setup on a known volume. Save id in device-local settings.
 let store = DirectoryStore::new(&attachment_dir).await?;
 let id = store.ensure_id().await?;
-let (file, book_id) = library.import_attachment(
-    &store,
-    std::io::Cursor::new(cover_bytes),
-    async |conn, cover| {
-        let row = sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
-            .bind("Romola")
-            .bind(cover.encode())
-            .execute(conn)
-            .await?;
-        Ok(row.last_insert_rowid())
-    },
-).await?;
+let (file, book_id) = library
+    .import_attachment(
+        &store,
+        std::io::Cursor::new(cover_bytes),
+        async |conn, cover| {
+            let row = sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
+                .bind("Romola")
+                .bind(cover.encode())
+                .execute(conn)
+                .await?;
+            Ok(row.last_insert_rowid())
+        },
+    )
+    .await?;
 let reader = store.open(&file).await?;
 ```
 
@@ -2398,10 +2408,16 @@ this store or your own `FileStore`. Pass a clock returning Unix seconds.
 Each call opens its own connection and can run alongside row sync.
 
 ```rust
-let sent = library.upload(&transport, &credentials, &store, &now, 8).await?;
-let received = library.download(&transport, &credentials, &store, &now, 8).await?;
+let sent = library
+    .upload(&transport, &credentials, &store, &now, 8)
+    .await?;
+let received = library
+    .download(&transport, &credentials, &store, &now, 8)
+    .await?;
 // When the reader selects an attachment, request it ahead of the queue.
-let status = library.fetch(&transport, &credentials, &store, &now, file).await?;
+let status = library
+    .fetch(&transport, &credentials, &store, &now, file)
+    .await?;
 ```
 
 The last argument to `upload` and `download` limits files per call.
@@ -2438,7 +2454,9 @@ ask which copies can be removed now. Both methods leave the files in place.
 
 ```rust
 let pending = library.queued_uploads(credentials.library_id()).await?;
-let allowed = library.may_drop(&transport, &credentials, &now, &[file.hash]).await?;
+let allowed = library
+    .may_drop(&transport, &credentials, &now, &[file.hash])
+    .await?;
 ```
 
 Keep all contents in `pending`, including parked uploads. An empty queue alone
@@ -2453,7 +2471,9 @@ includes parked uploads and requires no network access.
 ```rust
 let mut after = None;
 loop {
-    let page = library.queued_uploads_page(credentials.library_id(), after, 100).await?;
+    let page = library
+        .queued_uploads_page(credentials.library_id(), after, 100)
+        .await?;
     let Some(&last) = page.last() else { break };
     // Display or process this page before reading the next one.
     after = Some(last);
@@ -2469,7 +2489,9 @@ successive pages inside a single transaction.
 For a Unix `DirectoryStore`, request removal of one local copy directly.
 
 ```rust
-let removed = library.evict(&transport, &credentials, &store, &now, file).await?;
+let removed = library
+    .evict(&transport, &credentials, &store, &now, file)
+    .await?;
 ```
 
 Use the private store for this database and library. `evict` runs its own
@@ -2616,7 +2638,9 @@ Use a positive page size and advance even if a file still needs more chunks.
 ```rust
 let mut after = None;
 loop {
-    let page = library.recover_downloads(library_id, &store, &now, after, 8).await?;
+    let page = library
+        .recover_downloads(library_id, &store, &now, after, 8)
+        .await?;
     let Some(&(last, _)) = page.last() else { break };
     after = Some(last);
 }
@@ -2649,7 +2673,9 @@ the file store or contacting the server.
 ```rust
 let mut after = None;
 loop {
-    let page = library.queued_downloads_page(library_id, after, 100).await?;
+    let page = library
+        .queued_downloads_page(library_id, after, 100)
+        .await?;
     let Some(&(last, _)) = page.last() else { break };
     // Each pair holds a file reference and its FileStatus::ToDownload.
     after = Some(last);
