@@ -15,7 +15,7 @@ use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Error, SyncReport, TransportError};
-use fongo_sync_testkit::{Device, TestServer, join, new_library};
+use fongo_sync_testkit::{Device, Endpoint, TestServer, join, new_library};
 use sqlx::ConnectOptions;
 use sqlx::sqlite::SqliteConnectOptions;
 
@@ -346,6 +346,119 @@ async fn failures_back_off_doubling_to_a_cap_and_a_success_resets() {
     assert!(d.ran(&server).await);
     assert_eq!(d.status(), Status::Idle);
     assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
+/// Over a link that drops every sync, or in an application given a few seconds at a time, each
+/// sync still reads some of a long log. Only syncs that got no further lengthen the wait.
+#[tokio::test]
+async fn a_failed_sync_that_got_further_in_the_log_waits_as_after_a_first_failure() {
+    async fn position(d: &mut Synced) -> u64 {
+        let library = d.library();
+        fongo_sync_client::cursor(&mut d.device.conn, library)
+            .await
+            .unwrap()
+    }
+    for cancelled in [false, true] {
+        let server = TestServer::new();
+        let t = base();
+        let mut d = opened_and_synced(&server, "further", t).await;
+        let joined = join(&server, &d.device.credentials).await.unwrap();
+        let mut other = Device::in_memory(SCHEMA, replica(), joined).await.unwrap();
+        for n in 0..12 {
+            other
+                .execute(&format!("INSERT INTO books (title) VALUES ('Volume {n}')"))
+                .await
+                .unwrap();
+            other.sync(&server).await.unwrap();
+        }
+        server.page_batches(1);
+        let mut now = t + ms(SchedulePolicy::default().interval);
+        // Whether each sync gets further, and the wait after it.
+        let syncs = [
+            (true, 30),
+            (true, 30),
+            (true, 30),
+            (false, 60),
+            (false, 120),
+            (true, 30),
+            (false, 60),
+            (true, 30),
+        ];
+        for (n, (further, wait)) in syncs.into_iter().enumerate() {
+            d.set_clock(now);
+            let before = position(&mut d).await;
+            let Device {
+                conn,
+                replica,
+                credentials,
+            } = &mut d.device;
+            let (replica, credentials) = (&*replica, &*credentials);
+            let failed = tokio::sync::Notify::new();
+            let sync = d.scheduler.sync_if_due(conn, replica, async |conn| {
+                server.drop_at(Endpoint::Read, if further { 3 } else { 1 });
+                let result =
+                    fongo_sync_client::sync(conn, replica, &server, credentials, || server.time())
+                        .await;
+                failed.notify_one();
+                if cancelled {
+                    std::future::pending::<()>().await;
+                }
+                result
+            });
+            tokio::select! {
+                biased;
+                result = sync => assert!(!cancelled && result.is_err(), "{result:?}"),
+                () = failed.notified(), if cancelled => {}
+            }
+            assert_eq!(position(&mut d).await > before, further, "sync {n}");
+            if n % 2 == 1 {
+                d.reopen("1.0");
+            }
+            let due = Some(now + wait * 1000);
+            let schedule = d.schedule().await;
+            assert_eq!(
+                (schedule.next_at, schedule.why),
+                (due, Some(Due::Retry)),
+                "sync {n}, cancelled: {cancelled}"
+            );
+            assert_eq!(d.not_due(&server).await, (due, Due::Retry));
+            assert_eq!(d.status(), Status::Failing(schedule.backoff.unwrap()));
+            now += wait * 1000;
+        }
+    }
+}
+
+/// What a sync sent before it failed is further in the log too.
+#[tokio::test]
+async fn a_failed_sync_that_sent_an_envelope_waits_as_after_a_first_failure() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "sent-some", t).await;
+    server.max_batch_bytes(1_000);
+    for n in 0..60 {
+        let title = "Middlemarch ".repeat(5);
+        d.device
+            .execute(&format!("INSERT INTO books (title) VALUES ('{title}{n}')"))
+            .await
+            .unwrap();
+    }
+    let mut now = t + ms(SchedulePolicy::default().interval);
+    // Whether each sync has an envelope accepted, and the wait after it.
+    for (further, wait) in [
+        (false, 30),
+        (false, 60),
+        (true, 30),
+        (true, 30),
+        (false, 60),
+    ] {
+        d.set_clock(now);
+        let held = server.log_len();
+        server.drop_at(Endpoint::Append, if further { 2 } else { 1 });
+        assert!(d.if_due(&server).await.is_err());
+        assert_eq!(server.log_len() > held, further);
+        now += wait * 1000;
+        assert_eq!(d.not_due(&server).await, (Some(now), Due::Retry));
+    }
 }
 
 #[tokio::test]
@@ -2305,6 +2418,14 @@ async fn another_process() {
                 sqlx::query(SCHEMA[0]).execute(&mut db).await.unwrap();
                 let replica = replica();
                 replica.install(&mut db).await.unwrap();
+                // This database only stands in for the one the test's device has, so how far in
+                // the log it is must not be read: a later build's client tables prevent it.
+                for sql in [
+                    "CREATE TABLE fongo_client_meta (layout INTEGER NOT NULL)",
+                    "INSERT INTO fongo_client_meta VALUES (1000)",
+                ] {
+                    sqlx::query(sql).execute(&mut db).await.unwrap();
+                }
                 let run = scheduler.begin(&mut db, &replica).await.unwrap();
                 let result = match line.as_str() {
                     "failed" => Err(Chosen(Ended::Failed)),

@@ -307,8 +307,9 @@ loop {
 By default a sync is due at the first ask, then 30 seconds after the last local write
 (`SchedulePolicy::settle`) but at most 5 minutes after the first one while writes go on
 (`max_wait`), and otherwise 15 minutes after the last sync (`interval`). After a failure the wait
-is 30 seconds, doubled with each further one up to 30 minutes. `Scheduler::with_policy` takes
-other times.
+is 30 seconds, doubled with each further one up to 30 minutes, and waited out after a restart too.
+A sync that got further in the server's log before it failed, as over a link that drops each one,
+starts that count again. `Scheduler::with_policy` takes other times.
 
 So an edit made on another device can take up to 15 minutes from when that device sent it to
 show on one that is not writing. The app crate has no push channel. An app that learns of a

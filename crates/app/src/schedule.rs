@@ -95,7 +95,9 @@ pub struct SchedulePolicy {
     /// ([`Stop::rechecks`]). Counted from the end of the last sync. Default 15 min.
     pub interval: Duration,
     /// The wait after the first failure in a row; it doubles with each, up to `max_backoff`.
-    /// Default 30 s.
+    /// A sync that got further in the server's log before it failed, reading it or adding to it,
+    /// starts the count again, so that a long log is read in short waits over a link that drops
+    /// every sync. Default 30 s.
     pub first_backoff: Duration,
     /// The longest wait after a failure. Default 30 min.
     pub max_backoff: Duration,
@@ -138,13 +140,15 @@ pub enum Due {
     LocalChanges,
     /// Nothing waits to be delivered; the sync brings in what other devices sent.
     Idle,
-    /// The last sync failed, and its back-off ends then.
+    /// The last sync failed, and its back-off ends then. The back-off is waited out after a
+    /// restart too, where [`Due::Open`] would sync at once.
     Retry,
     /// What stopped automatic syncs still stands ([`Schedule::stopped_by`]).
     Stopped,
 }
 
-/// How long automatic syncs wait after failures in a row.
+/// How long automatic syncs wait after failures in a row, counted from the last sync that got
+/// further in the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backoff {
     pub failures: u32,
@@ -619,7 +623,7 @@ impl Scheduler {
             return Ok(IfDue::Off);
         }
         let (run, observed_node) = loop {
-            let (library, mark, waiting) = {
+            let (library, mark, waiting, failures) = {
                 let state = self.state();
                 if let Some(job) = &turn
                     && job.stale(&state)
@@ -632,16 +636,24 @@ impl Scheduler {
                 if state.running {
                     return Ok(IfDue::Running);
                 }
-                (state.library, since(&state.kept), state.seen.waiting)
+                (
+                    state.library,
+                    since(&state.kept),
+                    state.seen.waiting,
+                    state.kept.failures,
+                )
             };
             // Keep the schedule lock free during the database read. If the
             // mark moved meanwhile, read again from the new position.
-            let Some(found) = self
+            let Some(mut found) = self
                 .pending(conn, replica, &installed, &mark, waiting)
                 .await?
             else {
                 return Ok(IfDue::Off);
             };
+            if failures > 1 {
+                found.position = position(conn, library).await;
+            }
             let node = found.node;
             let observed_at = self.now();
             match self
@@ -718,7 +730,8 @@ impl Scheduler {
             run.finish(Some(Ended::NoAttempt), None).await;
             return Err((job.changed)());
         }
-        let mut run = run.started(mark);
+        let position = position(conn, run.library).await;
+        let mut run = run.started(mark, position);
         let result = sync(conn, &mut run).await;
         drop(sync_lock);
         drop(guard);
@@ -806,6 +819,10 @@ impl Scheduler {
                 stopped_by,
             }));
         }
+        if state.kept.failures > 1 {
+            let position = position(conn, state.library).await;
+            state.kept.got_to(position);
+        }
         let now = self.now();
         if !state.running {
             observe_writes(&mut state.seen, &found, observed_at.min(now));
@@ -834,7 +851,9 @@ impl Scheduler {
             }
             self.start(&mut state, self.now())
         };
-        Some(run.started(replica.mark(conn).await))
+        let mark = replica.mark(conn).await;
+        let position = position(conn, run.library).await;
+        Some(run.started(mark, position))
     }
 
     /// Turns automatic sync on or off for this device alone. Off, the device syncs only when
@@ -1380,6 +1399,7 @@ impl Scheduler {
                 kept.failures
             };
             kept.failures = previous.saturating_add(local.failures);
+            kept.failed_from = local.failed_from;
             kept.ended_at = Some(failed_at);
             return true;
         }
@@ -1436,6 +1456,7 @@ impl Scheduler {
             newer: times.and_then(|t| t.latest_new.map(|last| (observed, last))),
             times: times.map(|t| (current, t.first, t.last)),
             rewound: current < since.mark,
+            position: None,
         }))
     }
 
@@ -1452,6 +1473,7 @@ impl Scheduler {
             scheduler: self.handle(),
             library: state.library,
             started: None,
+            position: None,
             on_drop: Some(Ended::NoAttempt),
             ended: false,
             generation: state.kept.generation,
@@ -1515,7 +1537,8 @@ impl Scheduler {
         if found.rewound {
             state.kept.started = None;
         }
-        if normalize(&mut state.kept, now) || found.rewound {
+        let further = state.kept.got_to(found.position);
+        if normalize(&mut state.kept, now) || found.rewound || further {
             self.keep(&mut state, "could not record when to sync next");
         }
         let next = self.decide(&state.kept, &state.seen, now);
@@ -1810,6 +1833,13 @@ struct PendingWrites {
     /// Last date among writes since a previously observed future date.
     newer: Option<(Mark, i64)>,
     rewound: bool,
+    /// How far in the log the device is, read where failures are counted.
+    position: Option<u64>,
+}
+
+/// How far in the log of `library` the device is; `None` where that cannot be read.
+async fn position(conn: &mut SqliteConnection, library: LibraryId) -> Option<u64> {
+    fongo_sync_client::cursor(conn, library).await.ok()
 }
 
 /// Takes in the writes an ask found waiting, each taken at its date or, where that is after
@@ -1868,6 +1898,8 @@ pub struct Run {
     pub(crate) library: LibraryId,
     /// The mark of the local writes as the sync began.
     started: Option<Start>,
+    /// How far in the log the device was as the sync began.
+    position: Option<u64>,
     /// What to record on cancellation. As in record(), None means success.
     on_drop: Option<Ended>,
     ended: bool,
@@ -1886,7 +1918,8 @@ pub struct Run {
 }
 
 impl Run {
-    fn started(mut self, mark: Result<Mark, sqlite::Error>) -> Self {
+    fn started(mut self, mark: Result<Mark, sqlite::Error>, position: Option<u64>) -> Self {
+        self.position = position;
         self.started = match mark {
             Ok(mark) => Some(Start {
                 mark,
@@ -2049,12 +2082,15 @@ impl Run {
             scheduler.put_off_in(&mut state);
         }
         let mut notices = self.notices;
+        let mut position = self.position;
         if let Some((library, before)) = state.switched.take() {
             if !scheduler.start_destination(&mut state, lock, library, before) {
                 scheduler.publish(&state);
                 return;
             }
             notices = 0;
+            // It counts the log of the library left.
+            position = None;
             if matches!(ended, None | Some(Ended::NoAttempt)) {
                 scheduler.keep(&mut state, "could not record the new library's schedule");
                 return;
@@ -2097,6 +2133,7 @@ impl Run {
             None => {
                 kept.success_generation = NonZeroU64::new(next);
                 kept.failures = 0;
+                kept.failed_from = None;
                 if scheduler.stop_of(kept).is_some() {
                     kept.stopped = None;
                     kept.stopped_at = None;
@@ -2104,7 +2141,10 @@ impl Run {
                 }
             }
             Some(_) => {
+                // How far this run got is read at the next ask: a run dropped here cannot.
+                kept.got_to(position);
                 kept.failures = kept.failures.saturating_add(1);
+                kept.failed_from = position;
                 // A due check stays due if the clock moves back mid-run, unless
                 // another process has already moved the deadline. An early
                 // manual failure must leave the automatic deadline alone.
@@ -2142,6 +2182,7 @@ impl Drop for Run {
                     scheduler: self.scheduler.handle(),
                     library: self.library,
                     started: self.started,
+                    position: self.position,
                     on_drop: ended,
                     ended: true,
                     generation: self.generation,
@@ -2206,6 +2247,10 @@ struct Kept {
     started: Option<KeptMark>,
     ended_at: Option<i64>,
     failures: u32,
+    /// How far in the log the device was before the last failure counted: once it is further, that
+    /// sync or one since got something done, and only what failed after it counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_from: Option<u64>,
     stopped: Option<KeptStop>,
     /// Start of the current wait, initially the time of the refusal.
     stopped_at: Option<i64>,
@@ -2229,6 +2274,19 @@ impl Kept {
     /// Whether this is `library`'s schedule; one that names none is taken as the library's.
     fn names(&self, library: LibraryId) -> bool {
         self.library.is_none_or(|named| named == library)
+    }
+
+    /// Forgets all but the last failure where the device has got to `position` in the log since,
+    /// and answers whether that changed the wait.
+    fn got_to(&mut self, position: Option<u64>) -> bool {
+        let further = matches!((self.failed_from, position), (Some(from), Some(to)) if to > from);
+        if !further {
+            return false;
+        }
+        self.failed_from = position;
+        let fewer = self.failures > 1;
+        self.failures = self.failures.min(1);
+        fewer
     }
 }
 
@@ -2409,6 +2467,7 @@ fn read(dir: &Path) -> Read {
         }),
         ended_at: parse(&fields, "ended_at", &mut whole),
         failures: parse(&fields, "failures", &mut whole).unwrap_or(0),
+        failed_from: parse(&fields, "failed_from", &mut whole),
         stopped: parse(&fields, "stopped", &mut whole),
         stopped_at: parse(&fields, "stopped_at", &mut whole),
         success_generation: event("success_generation", &mut whole),
