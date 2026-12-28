@@ -167,6 +167,7 @@ mod error;
 mod files;
 mod image;
 mod key_text;
+mod lost;
 mod marks;
 mod reconcile;
 mod registry;

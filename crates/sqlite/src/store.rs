@@ -251,6 +251,11 @@ pub(crate) const PINS_UNSHOWN: &str = "pins_unshown";
 /// the triggers, removed by `resume` with putting them back.
 pub(crate) const SUSPENDED: &str = "suspended";
 
+/// The `fongo_meta` keys that hold the outbox sequences the last [`crate::Replica::resend`] put
+/// its changes between: past the first, through the second. Others may have seen those before.
+pub(crate) const RESENT_AFTER: &str = "resent_after";
+pub(crate) const RESENT_THROUGH: &str = "resent_through";
+
 /// What the kernel's tables are, as every operation reads them before anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {

@@ -728,6 +728,34 @@ async fn purging_spares_a_shown_group_and_a_row_gone_only_with_its_owner() {
     );
 }
 
+/// The device that deleted the row is told of work it lost to the deletion, and clearing its file
+/// is not.
+#[tokio::test]
+async fn a_purge_elsewhere_is_no_work_lost_to_the_delete() {
+    let world = World::new(29);
+    let replica = Replica::new(registry(2));
+    let mut a = database(&world, 1, &replica).await;
+    let mut b = database(&world, 2, &replica).await;
+    run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+    sqlx::query("UPDATE books SET cover = ?")
+        .bind(file(1).encode())
+        .execute(&mut a)
+        .await
+        .unwrap();
+    replica.collect(&mut a).await.unwrap();
+    let made = sent(&replica, &mut a).await;
+    replica.apply(&mut b, &made).await.unwrap();
+    run(&mut a, "DELETE FROM books").await;
+    replica.collect(&mut a).await.unwrap();
+    let deleted = sent(&replica, &mut a).await;
+    replica.apply(&mut b, &deleted).await.unwrap();
+    let steps = purge(&replica, &mut b, u64::MAX, 10).await;
+    assert_eq!(steps.iter().map(|p| p.cleared).sum::<usize>(), 1);
+    let cleared = sent(&replica, &mut b).await;
+    let applied = replica.apply(&mut a, &cleared).await.unwrap();
+    assert_eq!((applied.accepted, applied.conflicts), (1, Vec::new()));
+}
+
 /// A field already cleared, or whose winner a clearing cannot beat, is not written again.
 #[tokio::test]
 async fn purging_writes_only_where_its_null_wins() {

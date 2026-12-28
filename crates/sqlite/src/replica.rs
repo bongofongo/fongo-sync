@@ -25,11 +25,12 @@ use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
+use crate::lost::Met;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
-    APPLYING, EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, Remembered, SUSPENDED, State, TABLES,
-    WRITTEN, as_clock, read, state,
+    APPLYING, EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, RESENT_AFTER, RESENT_THROUGH,
+    Remembered, SUSPENDED, State, TABLES, WRITTEN, as_clock, read, state,
 };
 use crate::tables::{self, NOW, every_row, read_row};
 
@@ -225,7 +226,9 @@ pub struct Applied {
     /// collect remembers the base of each local edit to such a field, and every apply compares
     /// the changes it receives with every base remembered until [`Replica::release_bases`]
     /// forgets it, whether or not the edit has been sent. A field of a set that changes together
-    /// is reported here only where its set is not reported in `set_conflicts`.
+    /// is reported here only where its set is not reported in `set_conflicts`. After them come the
+    /// rows whose work a deletion took, of any collection, by collection and entity; see
+    /// [`Conflict`].
     pub conflicts: Vec<Conflict>,
     /// Sets of fields that change together, one of which reports conflicts, written here and
     /// elsewhere concurrently: each reported once, with every field of the set, where a field of
@@ -365,6 +368,24 @@ pub enum HeldReason {
 /// `local` and a `remote` equal to `base` gives `local` back, so these reports are harmless;
 /// `remote` equal to `base` is not an error.
 ///
+/// A deletion that took concurrent work is reported as a conflict over the row's `$deleted`
+/// ([`fongo_sync_core::DELETED`]), whatever fields report conflicts: an edit of a row another
+/// replica deleted, or a row added or edited under one, which goes with its owner. `base` is
+/// `Int(0)`, the row there, and `key` is `None`, as the row is gone. Each row whose work was lost is
+/// reported, by the apply on which the two meet:
+///
+/// - on the replica that did the work, with `local` `Int(0)`, `remote` `Int(1)` and `remote_won`
+///   true, by the apply that brings the deletion. It is reported only where the deletion cannot have
+///   been made knowing the work: the work was not sent, or is dated after the deletion. For a
+///   sent edit dated before it nothing tells, and only the other replica reports it;
+/// - on the replica that deleted, with `local` `Int(1)`, `remote` `Int(0)` and `remote_won` false,
+///   by each apply that brings such work. Work a third replica's deletion took too is reported by
+///   the replica whose deletion is the later.
+///
+/// [`Replica::merged`] still reads what the row held. A reference that reads as NULL because its
+/// target was deleted is not reported, as its row stays, and neither is the clearing of a file
+/// field, which is what [`Replica::purge_step`] writes to deleted rows.
+///
 /// A device that keeps conflicts until it has reported them, as the client's sync does, can
 /// report one twice after a crash or a failed sync.
 #[derive(Debug, Clone, PartialEq)]
@@ -373,6 +394,7 @@ pub struct Conflict {
     pub gid: Gid,
     /// The key of the entity's local row, when it has one.
     pub key: Option<String>,
+    /// The field, or `$deleted` for a deletion that took concurrent work.
     pub field: String,
     /// The value both edits were made against, unless the field had none.
     pub base: Option<Value>,
@@ -505,7 +527,7 @@ pub struct Replica {
 
 /// Whether SQLite can store a change: no text or blob in it is longer than its limit. One that
 /// is not is ignored, as `source::admit` ignores a change it cannot keep.
-fn storable(change: &Change, limit: usize) -> bool {
+pub(crate) fn storable(change: &Change, limit: usize) -> bool {
     let long = match &change.value {
         Value::Text(t) => t.len(),
         Value::Blob(b) => b.len(),
@@ -1327,6 +1349,8 @@ pub(crate) struct Ctx<'d> {
     pub sequence: Option<bool>,
     /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
     pub cascades: Option<Vec<tables::Cascade>>,
+    /// What an apply brings that may cost this replica or another its work.
+    pub met: Met,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -1408,6 +1432,7 @@ impl<'d> Ctx<'d> {
             recorded: Vec::new(),
             sequence: None,
             cascades: None,
+            met: Met::default(),
         })
     }
 
@@ -1815,10 +1840,15 @@ impl Replica {
     /// Whether the registry dates writes to `change`'s field by a stamp
     /// ([`Collection::field_stamped`]): its clock is then not a reading of any replica's clock.
     pub(crate) fn stamped(&self, change: &Change) -> bool {
+        self.dated_by_stamp(&change.collection, &change.field)
+    }
+
+    /// [`Replica::stamped`], of a field.
+    pub(crate) fn dated_by_stamp(&self, collection: &str, field: &str) -> bool {
         self.registry
-            .index(&change.collection)
+            .index(collection)
             .map(|idx| self.collection(idx))
-            .and_then(|c| c.fields.iter().find(|f| f.name == change.field))
+            .and_then(|c| c.fields.iter().find(|f| f.name == field))
             .is_some_and(|f| f.stamp.is_some())
     }
 
@@ -2077,6 +2107,7 @@ impl Replica {
         }
         let late = self.may_lend_late(cx.db, incoming)?;
         let before = Remembered::new(cx.db);
+        cx.met = self.met(cx, &before, incoming);
         let (moved, _) = self.rehomed(&before, incoming, late);
         set.extend(
             self.merge_unless(cx, incoming, false, None, before)?
@@ -3842,6 +3873,14 @@ impl Replica {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
+                let last = || -> Result<Value> {
+                    let rows = db.query(
+                        "SELECT coalesce(max(seq), 0) FROM main.fongo_outbox",
+                        &[],
+                    )?;
+                    Ok(rows.first().map_or(Value::Int(0), |r| r[0].clone()))
+                };
+                meta_set(db, RESENT_AFTER, last()?)?;
                 let mut sent = 0;
                 for table in ["fongo_shadow", "fongo_foreign"] {
                     let n = db.exec(
@@ -3877,6 +3916,7 @@ impl Replica {
                         ],
                     )?;
                 }
+                meta_set(db, RESENT_THROUGH, last()?)?;
                 let aliases = aliases.len();
                 Ok(sent + aliases)
             })
@@ -4072,7 +4112,8 @@ impl Replica {
         let mut cx = Ctx::begin(db, kernel)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
-        let (conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
+        let (mut conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
+        conflicts.extend(self.lost_work(&cx, &cx.met)?);
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
         let held = self.held(db, &cx.hold_reasons)?;

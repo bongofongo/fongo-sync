@@ -2186,6 +2186,48 @@ async fn damaged_saved_conflicts_survive_until_the_batch_can_be_read() {
     assert_no_change_sent_twice(&server, b.credentials.library());
 }
 
+/// Work a deletion took is reported by one sync on each device, also after a sync that found it
+/// failed to send, and the row's values can still be read.
+#[tokio::test]
+async fn work_lost_to_a_deletion_is_reported_once_on_each_device() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch'), ('Romola')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let book = b.replica.gid_of(&mut b.conn, "books", 1).await.unwrap();
+    let lost = |remote_won: bool| Conflict {
+        collection: "books".into(),
+        gid: book.unwrap(),
+        key: None,
+        field: "$deleted".into(),
+        base: Some(Value::Int(0)),
+        local: Value::Int(i64::from(!remote_won)),
+        remote: Value::Int(i64::from(remote_won)),
+        remote_won,
+    };
+
+    b.run("UPDATE books SET year = 1871 WHERE id = 1").await;
+    later();
+    a.run("DELETE FROM books").await;
+    assert_eq!(a.sync(&server).await.unwrap().applied.conflicts, []);
+    server.fail_if(is_append);
+    assert!(b.sync(&server).await.is_err());
+    server.behave();
+    let report = b.sync(&server).await.unwrap();
+    assert_eq!(report.applied.conflicts, [lost(true)]);
+    let merged = b.replica.merged(&mut b.conn, "books", book.unwrap()).await;
+    assert_eq!(merged.unwrap()["year"], Value::Int(1871));
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.applied.conflicts, [lost(false)]);
+    for peer in [&mut a, &mut b] {
+        let report = peer.sync(&server).await.unwrap();
+        assert_eq!(report.applied.conflicts, [], "{report:#?}");
+    }
+    assert_converged(&mut [a, b]).await;
+}
+
 /// Keeps its conflicts, and once caught up begins to read on a second connection at its next turn.
 struct ReadsOnceCaughtUp {
     reader: SqliteConnection,

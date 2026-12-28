@@ -34,6 +34,10 @@ pub enum Told {
     /// is told. The other takes the winning value without a notice, even where its own edit lost.
     /// The notice holds neither value: they are in the `applied.conflicts` of the [`SyncReport`]
     /// of the sync that found the conflict.
+    ///
+    /// Where `field` is `$deleted`, a deletion took concurrent work on the row: work done here
+    /// where `remote_won` is true, work done elsewhere where this device deleted the row. `key`
+    /// is then `None`, and `Replica::merged` reads what the row held by [`Notice::conflict_gid`].
     Conflict {
         collection: String,
         key: Option<String>,

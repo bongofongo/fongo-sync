@@ -168,6 +168,32 @@ async fn an_applys_conflicts_outlive_a_round_that_fails_after_it() {
     assert_eq!(a.notices().await, notices);
 }
 
+/// Work a deletion elsewhere took is one notice, which names the row whose values can still be read.
+#[tokio::test]
+async fn an_edit_lost_to_a_deletion_is_told_once() {
+    let (server, a, b) = two_shelves("lost", 2).await;
+    a.exec("UPDATE books SET title = 'Silas Marner' WHERE id = 1")
+        .await;
+    b.exec("DELETE FROM books").await;
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    let [notice] = &notices[..] else {
+        panic!("{notices:?}")
+    };
+    assert!(
+        matches!(&notice.told, Told::Conflict { collection, key: None, field, remote_won: true }
+            if collection == "books" && field == "$deleted"),
+        "{notice:?}"
+    );
+    let mut db = a.conn().await;
+    let gid = notice.conflict_gid(&mut db).await.unwrap().unwrap();
+    let held = a.library.replica().merged(&mut db, "books", gid).await;
+    assert!(format!("{:?}", held.unwrap()["title"]).contains("Silas Marner"));
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.notices().await, notices);
+}
+
 /// A conflict's entity is looked up in the transaction that reads its row. The lookup dropped as
 /// it begins, as by a timeout, leaves that transaction open with what was written in it: a begin of
 /// sqlx 0.9's dropped there would end it.

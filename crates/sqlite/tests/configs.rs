@@ -5294,6 +5294,57 @@ async fn a_required_reference_holds_the_delete_until_reassigned() {
     }
 }
 
+/// A deletion that waits for a row still naming its own has beaten the edit all the same: the
+/// apply that brings it reports the edit, and none after it does.
+#[tokio::test]
+async fn an_edit_lost_to_a_delete_that_waits_is_reported_once() {
+    let schema = &[
+        "CREATE TABLE parents(id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE children(id INTEGER PRIMARY KEY,
+            parent INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("parents", "parents", "id").field("name"),
+            Collection::minted("children", "children", "id").reference("parent", "parents"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(28);
+    let mut peers = peers_in(&world, 2, schema, registry).await;
+    let mut hub = Vec::new();
+    peers[0].run("INSERT INTO parents VALUES (1,'old')").await;
+    settle(&mut peers, &mut hub).await;
+    let old = peers[0].gid("parents", 1).await;
+    world.later(5);
+    peers[0].run("INSERT INTO children VALUES (1,1)").await;
+    peers[0].run("UPDATE parents SET name='older'").await;
+    peers[1].run("DELETE FROM parents").await;
+    peers[1].push(&mut hub).await;
+    let kept = peers[0].pull(&hub).await;
+    assert!(
+        kept.held
+            .iter()
+            .any(|row| row.gid == old && row.reason == Some(HeldReason::StillReferenced)),
+        "{kept:?}"
+    );
+    let [lost] = &kept.conflicts[..] else {
+        panic!("{kept:?}")
+    };
+    assert_eq!(
+        (lost.gid, &lost.field[..], lost.remote_won),
+        (old, "$deleted", true)
+    );
+    let again = peers[0].apply(&hub.clone()).await;
+    assert_eq!(again.conflicts, [], "{again:?}");
+    world.later(5);
+    peers[0].run("INSERT INTO parents VALUES (2,'new')").await;
+    peers[0].run("UPDATE children SET parent=2").await;
+    let gone = peers[0].apply(&[]).await;
+    assert!(gone.touched.iter().any(|t| t.gid == old && t.deleted));
+    assert_eq!(gone.conflicts, [], "{gone:?}");
+}
+
 /// A self-reference vanishes with the deleted row. A second row in the
 /// same table must still block deletion until its own write succeeds.
 #[tokio::test]

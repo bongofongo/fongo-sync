@@ -495,6 +495,292 @@ async fn a_delete_takes_what_the_row_owned_even_if_added_elsewhere_meanwhile() {
     assert_eq!(assert_converged(&mut peers).await, Vec::<String>::new());
 }
 
+/// The deletions `applied` reports as having met concurrent work: the collection and the entity
+/// whose work went, and whether the deletion was made elsewhere.
+fn lost(applied: &Applied) -> Vec<(String, Gid, bool)> {
+    let mut lost = Vec::new();
+    for c in applied.conflicts.iter().filter(|c| c.field == "$deleted") {
+        let (deleted, kept) = (Value::Int(1), Value::Int(0));
+        let (local, remote) = if c.remote_won {
+            (&kept, &deleted)
+        } else {
+            (&deleted, &kept)
+        };
+        assert_eq!((&c.local, &c.remote), (local, remote), "{c:?}");
+        assert_eq!((&c.base, &c.key), (&Some(Value::Int(0)), &None), "{c:?}");
+        lost.push((c.collection.clone(), c.gid, c.remote_won));
+    }
+    lost
+}
+
+/// Syncs until nothing moves, and checks that no apply reports work lost and that all converge.
+async fn settle_losing_nothing(peers: &mut [Peer], hub: &mut Vec<Change>) -> Vec<String> {
+    for _ in 0..3 {
+        for peer in peers.iter_mut() {
+            let applied = peer.sync(hub).await;
+            assert_eq!(lost(&applied), [], "{applied:#?}");
+        }
+    }
+    settle(peers, hub).await;
+    assert_converged(peers).await
+}
+
+#[tokio::test]
+async fn an_unsent_edit_lost_to_a_delete_elsewhere_is_reported_once_where_it_was_made() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch'), ('Romola')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let book = peers[1].gid("books", 1).await;
+
+    peers[1]
+        .run("UPDATE books SET title = 'Middlemarch: A Study' WHERE id = 1")
+        .await;
+    later();
+    peers[0].run("DELETE FROM books").await;
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    // Romola went too, but nobody else had touched it.
+    assert_eq!(lost(&applied), [("books".into(), book, true)]);
+    // What the row held can still be read, to show it.
+    let held = peers[1]
+        .replica
+        .merged(&mut peers[1].conn, "books", book)
+        .await
+        .unwrap();
+    assert_eq!(held["title"], Value::Text("Middlemarch: A Study".into()));
+
+    // The same deletion again says nothing new.
+    let again = peers[1].apply(&hub.clone()).await;
+    assert_eq!(lost(&again), []);
+    // The edit reaches the device that deleted the row, which is told once as well.
+    peers[1].push(&mut hub).await;
+    let told = peers[0].pull(&hub).await;
+    assert_eq!(lost(&told), [("books".into(), book, false)]);
+    let again = peers[0].apply(&hub.clone()).await;
+    assert_eq!(lost(&again), []);
+    let state = settle_losing_nothing(&mut peers, &mut hub).await;
+    assert_eq!(state, Vec::<String>::new());
+}
+
+/// The device that deleted the row was offline while another edited it and sent the edit.
+#[tokio::test]
+async fn a_sent_edit_lost_to_an_earlier_delete_is_reported_on_both_devices() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let book = peers[1].gid("books", 1).await;
+
+    peers[0].run("DELETE FROM books").await;
+    later();
+    peers[1].run("UPDATE books SET year = 1871").await;
+    peers[1].sync(&mut hub).await;
+    let deleter = peers[0].pull(&hub).await;
+    assert_eq!(lost(&deleter), [("books".into(), book, false)]);
+    peers[0].push(&mut hub).await;
+    let editor = peers[1].sync(&mut hub).await;
+    assert_eq!(lost(&editor), [("books".into(), book, true)]);
+    // A device that neither deleted the row nor edited it is told nothing.
+    let state = settle_losing_nothing(&mut peers, &mut hub).await;
+    assert_eq!(state, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn rows_added_under_a_row_deleted_elsewhere_are_reported() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    peers[0]
+        .run("INSERT INTO notes (book_id, body) VALUES (1, 'known to both')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+
+    peers[1]
+        .run("INSERT INTO notes (book_id, body) VALUES (1, 'late')")
+        .await;
+    peers[1]
+        .run("INSERT INTO marks (note_id, place) VALUES (2, 7)")
+        .await;
+    peers[1]
+        .run("INSERT INTO tags (book_id, tag) VALUES (1, 'unread')")
+        .await;
+    peers[1].replica.collect(&mut peers[1].conn).await.unwrap();
+    let note = peers[1].gid("notes", 2).await;
+    let mark = peers[1].gid("marks", 1).await;
+    let tag = peers[1]
+        .replica
+        .gid_for_key(&mut peers[1].conn, "tags", "[1,\"unread\"]");
+    let tag = tag.await.unwrap().unwrap();
+    later();
+    peers[0].run("DELETE FROM books").await;
+    peers[0].push(&mut hub).await;
+
+    let of = |remote_won| {
+        let mut all = vec![
+            ("notes".to_string(), note, remote_won),
+            ("marks".to_string(), mark, remote_won),
+            ("tags".to_string(), tag, remote_won),
+        ];
+        all.sort();
+        all
+    };
+    let mut found = lost(&peers[1].pull(&hub).await);
+    found.sort();
+    assert_eq!(found, of(true));
+    peers[1].push(&mut hub).await;
+    let mut found = lost(&peers[0].pull(&hub).await);
+    found.sort();
+    assert_eq!(found, of(false));
+    let state = settle_losing_nothing(&mut peers, &mut hub).await;
+    assert_eq!(state, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_delete_nobody_worked_against_is_not_reported() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("UPDATE books SET title = 'Middlemarch: A Study'")
+        .await;
+    peers[1]
+        .run("INSERT INTO notes (book_id, body) VALUES (1, 'slow start')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    // Both know all of it when one deletes the book; the other works on another book meanwhile.
+    peers[0].run("DELETE FROM books").await;
+    peers[1]
+        .run("INSERT INTO books (title) VALUES ('Romola')")
+        .await;
+    let state = settle_losing_nothing(&mut peers, &mut hub).await;
+    assert_eq!(state.len(), 1, "{state:#?}");
+}
+
+#[tokio::test]
+async fn a_devices_own_delete_of_what_it_edited_is_not_reported() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch'), ('Romola')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[0].run("UPDATE books SET year = 1871").await;
+    peers[0]
+        .run("INSERT INTO notes (book_id, body) VALUES (1, 'mine')")
+        .await;
+    peers[0].run("DELETE FROM books").await;
+    later();
+    // Another device deletes the same books, later.
+    peers[1].run("DELETE FROM books").await;
+    peers[1].push(&mut hub).await;
+    let applied = peers[0].pull(&hub).await;
+    assert_eq!(lost(&applied), [], "{applied:#?}");
+    let state = settle_losing_nothing(&mut peers, &mut hub).await;
+    assert_eq!(state, Vec::<String>::new());
+}
+
+/// With foreign keys off the kernel, not SQLite, removes what a deleted row owned: in the apply
+/// that brings another device's deletion of the same row, but for this device's own.
+#[tokio::test]
+async fn what_a_devices_own_delete_took_is_not_reported_when_another_deletes_the_owner_too() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let [a, b] = &mut peers;
+    a.run("PRAGMA foreign_keys = OFF").await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'mine')")
+        .await;
+    a.replica.collect(&mut a.conn).await.unwrap();
+    a.run("DELETE FROM books").await;
+    later();
+    b.run("DELETE FROM books").await;
+    b.push(&mut hub).await;
+    let applied = a
+        .replica
+        .apply(&mut a.conn, &hub[a.cursor..])
+        .await
+        .unwrap();
+    assert!(
+        applied
+            .touched
+            .iter()
+            .any(|t| t.collection == "notes" && t.deleted),
+        "{applied:#?}"
+    );
+    assert_eq!(lost(&applied), [], "{applied:#?}");
+}
+
+/// A record two devices made apart stays while either half lives, and a row made again at its
+/// natural key after the deletion comes back: neither loses anything to the deletion.
+#[tokio::test]
+async fn a_delete_that_leaves_the_record_shown_is_not_reported() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title, isbn) VALUES ('Middlemarch', 'v')")
+        .await;
+    peers[0]
+        .run("INSERT INTO settings VALUES ('theme', 'dark')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[0].run("DELETE FROM settings").await;
+    later();
+    peers[1].run("UPDATE settings SET value = 'light'").await;
+    peers[1].run("DELETE FROM settings").await;
+    peers[1]
+        .run("INSERT INTO settings VALUES ('theme', 'sepia')")
+        .await;
+    // One device deletes its copy before it hears of the other's.
+    peers[0].run("DELETE FROM books").await;
+    peers[1].run("DELETE FROM books").await;
+    peers[1]
+        .run("INSERT INTO books (title, isbn) VALUES ('Middlemarch: A Study', 'v')")
+        .await;
+    let state = settle_losing_nothing(&mut peers, &mut hub).await;
+    assert_eq!(state.len(), 2, "{state:#?}");
+}
+
+/// After a resend the outbox holds edits others saw long ago: a deletion made knowing them loses
+/// nobody's work, and one that meets an edit made since does.
+#[tokio::test]
+async fn an_edit_only_sent_again_is_not_taken_for_one_a_delete_never_saw() {
+    let mut hub = Vec::new();
+    let mut peers = [Peer::new().await, Peer::new().await];
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch'), ('Romola'), ('Adam Bede')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let [a, b] = &mut peers;
+    a.run("UPDATE books SET year = 1863 WHERE id = 2").await;
+    let romola = a.gid("books", 2).await;
+    a.replica.collect(&mut a.conn).await.unwrap();
+    a.replica.resend(&mut a.conn).await.unwrap();
+    a.run("UPDATE books SET year = 1859 WHERE id = 3").await;
+    let bede = a.gid("books", 3).await;
+    later();
+    b.run("DELETE FROM books").await;
+    b.push(&mut hub).await;
+    let mut expected = vec![
+        ("books".to_string(), romola, true),
+        ("books".into(), bede, true),
+    ];
+    expected.sort();
+    assert_eq!(lost(&a.pull(&hub).await), expected);
+}
+
 #[tokio::test]
 async fn a_reused_local_id_is_a_new_entity() {
     let mut hub = Vec::new();

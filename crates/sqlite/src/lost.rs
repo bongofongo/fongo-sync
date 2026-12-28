@@ -1,0 +1,306 @@
+//! Work lost to a deletion. A deletion beats every edit of its row, and takes the rows the row
+//! owns, so work one replica does while another deletes shows nowhere. The apply on which the two
+//! meet reports it, as a [`Conflict`] over the row's `$deleted`: the one that brings the deletion
+//! to the replica that did the work, and the one that brings the work to the replica that deleted.
+//!
+//! No replica records what another had seen, so each reports what it can tell from the facts it
+//! holds. An edit this replica has not sent, or whose envelope it has not read back, was not seen
+//! by whoever deleted the row, and neither was one dated after the deletion, as every clock is
+//! later than those its replica had seen. A sent edit dated before the deletion may have been
+//! seen, and is not reported here. The other way there is no doubt: a change new to a replica
+//! that has already deleted the row was not known to it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fongo_sync_core::eval::Session;
+use fongo_sync_core::model::FieldKind;
+use fongo_sync_core::source::{Entry, Source, keep, slot, well_formed};
+use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
+
+use crate::db::{as_gid, as_int, as_text};
+use crate::error::Result;
+use crate::replica::{Conflict, Ctx, Replica, storable};
+use crate::store::{Facts, RESENT_AFTER, RESENT_THROUGH, Remembered};
+
+/// An entity, by collection and id.
+type Entity = (String, Gid);
+
+/// What an apply brings that may cost someone their work, read before it is merged.
+#[derive(Default)]
+pub(crate) struct Met {
+    /// Deletions made elsewhere, new to the facts, with their clocks.
+    deletions: BTreeMap<Entity, Hlc>,
+    /// Entities a deletion made here removed, themselves or by an owner, that the apply brings
+    /// work on from elsewhere.
+    late: BTreeSet<Entity>,
+}
+
+impl Replica {
+    /// Reads `incoming` against the facts before it is merged. It asks nothing of them that
+    /// merging does not, so it costs no statement.
+    pub(crate) fn met(&self, cx: &Ctx, before: &Remembered<'_>, incoming: &[Change]) -> Met {
+        let mut met = Met::default();
+        let limit = cx.db.length_limit();
+        // The entities with an owner that `incoming` brings work on, and the owners it gives them.
+        let mut owned: BTreeSet<Entity> = BTreeSet::new();
+        let mut owners: BTreeMap<(Gid, &str), &Value> = BTreeMap::new();
+        // The changes to one entity mostly come together, so its entries are read once for them.
+        let mut read: Option<(&str, Gid, Vec<Entry>)> = None;
+        for change in incoming {
+            let Some(c) = self.schema.collection(&change.collection) else {
+                continue;
+            };
+            // Clearing the file of a row long deleted, as `Replica::purge_step` does, is no work.
+            let cleared = change.value == Value::Null
+                && self.registry.is_file(&change.collection, &change.field);
+            if change.clock.node == cx.node
+                || change.field == ALIAS
+                || cleared
+                || !well_formed(change)
+                || !storable(change, limit)
+            {
+                continue;
+            }
+            if read
+                .as_ref()
+                .is_none_or(|(c, gid, _)| (*c, *gid) != (&change.collection, change.gid))
+            {
+                let entries = before.entries(&change.collection, change.gid);
+                read = Some((&change.collection, change.gid, entries));
+            }
+            let entries = read.as_ref().map_or(&[][..], |(_, _, entries)| entries);
+            let deletes = change.field == DELETED && change.value == Value::Int(1);
+            let deleted_here = deletion(entries).is_some_and(|clock| clock.node == cx.node);
+            let has_owner = c
+                .fields
+                .iter()
+                .any(|f| matches!(f.kind, FieldKind::Owner(_)));
+            if !(deletes || deleted_here || has_owner) {
+                continue;
+            }
+            let mut kept: Vec<(Value, Hlc)> = entries
+                .iter()
+                .filter(|e| e.field == change.field)
+                .map(|e| (e.value.clone(), e.clock))
+                .collect();
+            let slot = slot(&self.schema, &change.collection, &change.field);
+            if !keep(slot, &mut kept, &change.value, change.clock).0 {
+                continue;
+            }
+            let entity = (change.collection.clone(), change.gid);
+            if deletes {
+                met.deletions.insert(entity, change.clock);
+            } else if deleted_here {
+                met.late.insert(entity);
+            } else {
+                owners.insert((change.gid, &change.field), &change.value);
+                owned.insert(entity);
+            }
+        }
+        for (collection, gid) in owned {
+            let mut seen = BTreeSet::new();
+            if self.deleted_by(before, &owners, &collection, gid, &mut seen) == Some(cx.node) {
+                met.late.insert((collection, gid));
+            }
+        }
+        met
+    }
+
+    /// The node whose deletion removed the entity, itself or by an owner, as its own facts and
+    /// its owners' tell without the groups they are in. Looks at the owners in the order the
+    /// evaluator does, and at none past the first removed.
+    fn deleted_by(
+        &self,
+        before: &Remembered<'_>,
+        owners: &BTreeMap<(Gid, &str), &Value>,
+        collection: &str,
+        gid: Gid,
+        seen: &mut BTreeSet<Gid>,
+    ) -> Option<Gid> {
+        if !seen.insert(gid) {
+            return None;
+        }
+        let entries = before.entries(collection, gid);
+        if let Some(clock) = deletion(&entries) {
+            return Some(clock.node);
+        }
+        for f in &self.schema.collection(collection)?.fields {
+            let FieldKind::Owner(target) = &f.kind else {
+                continue;
+            };
+            let brought = owners.get(&(gid, f.name.as_str())).copied();
+            let held = || entries.iter().find(|e| e.field == f.name);
+            if let Some(Value::Ref(owner)) = brought.or_else(|| held().map(|e| &e.value))
+                && let Some(node) = self.deleted_by(before, owners, target, *owner, seen)
+            {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    /// The conflicts between deletions and concurrent work that `met` holds, once it is merged and
+    /// the rows are up to date. An apply that brings neither a deletion nor work on a row deleted
+    /// here asks nothing.
+    pub(crate) fn lost_work(&self, cx: &Ctx, met: &Met) -> Result<Vec<Conflict>> {
+        let ev = self.evaluator();
+        let facts = Facts { db: cx.db };
+        let mut session = ev.session(&facts);
+        let mut lost: BTreeSet<(Entity, bool)> = BTreeSet::new();
+        for (collection, gid) in &met.late {
+            let deaths = self.deaths(&facts, &mut session, collection, *gid);
+            // Whoever did the work may have deleted the row too.
+            if deaths.values().any(|clock| clock.node == cx.node)
+                && !deaths.keys().any(|e| met.deletions.contains_key(e))
+                && let Ok(target) = session.target(collection, *gid)
+            {
+                lost.insert(((collection.clone(), target.canonical), false));
+            }
+        }
+        // The rows this apply removed, and those it would have but for another that needs them.
+        let removed: BTreeSet<(usize, Gid)> = cx
+            .touched
+            .iter()
+            .filter(|(_, (_, deleted))| *deleted)
+            .map(|((idx, _, gid), _)| (*idx, *gid))
+            .chain(cx.hold_reasons.keys().copied())
+            .collect();
+        if let Some(earliest) = met.deletions.values().min()
+            && !removed.is_empty()
+        {
+            let unseen = self.unseen(cx)?;
+            // Nothing this replica wrote is later than its clock when the apply began, but what
+            // the apply collected, which is not sent.
+            if !unseen.is_empty() || cx.issued > *earliest {
+                for (idx, gid) in removed {
+                    let collection = &self.collection(idx).name;
+                    let deaths = self.deaths(&facts, &mut session, collection, gid);
+                    let since = deaths
+                        .keys()
+                        .filter_map(|e| met.deletions.get(e))
+                        .min()
+                        .copied();
+                    let here = deaths.iter().any(|(e, clock)| {
+                        clock.node == cx.node || unseen.get(e).is_some_and(|deleted| *deleted)
+                    });
+                    let (Some(since), false) = (since, here) else {
+                        continue;
+                    };
+                    let Ok(target) = session.target(collection, gid) else {
+                        continue;
+                    };
+                    let worked = target.members.iter().any(|&m| {
+                        unseen.contains_key(&(collection.clone(), m))
+                            || facts.entries(collection, m).iter().any(|e| {
+                                e.clock.node == cx.node
+                                    && e.clock > since
+                                    && !self.dated_by_stamp(collection, &e.field)
+                            })
+                    });
+                    if worked {
+                        lost.insert(((collection.clone(), target.canonical), true));
+                    }
+                }
+            }
+        }
+        cx.db.check()?;
+        Ok(lost
+            .into_iter()
+            .map(|((collection, gid), remote_won)| Conflict {
+                collection,
+                gid,
+                key: None,
+                field: DELETED.into(),
+                base: Some(Value::Int(0)),
+                local: Value::Int(i64::from(!remote_won)),
+                remote: Value::Int(i64::from(remote_won)),
+                remote_won,
+            })
+            .collect())
+    }
+
+    /// The deletions that leave the entity's group without a live member: its members' own, and
+    /// those of the rows that own them. Empty while a member lives.
+    fn deaths<S: Source>(
+        &self,
+        facts: &Facts<'_>,
+        session: &mut Session<'_, S>,
+        collection: &str,
+        gid: Gid,
+    ) -> BTreeMap<Entity, Hlc> {
+        let mut deaths = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut queue = vec![(collection.to_string(), gid)];
+        while let Some((collection, gid)) = queue.pop() {
+            let Ok(target) = session.target(&collection, gid) else {
+                continue;
+            };
+            if !target.live.is_empty() {
+                continue;
+            }
+            for m in target.members {
+                if !seen.insert((collection.clone(), m)) {
+                    continue;
+                }
+                let entries = facts.entries(&collection, m);
+                if let Some(clock) = deletion(&entries) {
+                    deaths.insert((collection.clone(), m), clock);
+                    continue;
+                }
+                for f in self
+                    .schema
+                    .collection(&collection)
+                    .into_iter()
+                    .flat_map(|c| &c.fields)
+                {
+                    if let FieldKind::Owner(owner) = &f.kind
+                        && let Some(Value::Ref(named)) =
+                            entries.iter().find(|e| e.field == f.name).map(|e| &e.value)
+                    {
+                        queue.push((owner.clone(), *named));
+                    }
+                }
+            }
+        }
+        deaths
+    }
+
+    /// The entities with writes of this replica that no other can have seen before it deleted
+    /// something: those not sent, but for what was only put in the outbox again, and the edits
+    /// kept until they are read back. With each, whether the latest such write that made or
+    /// deleted it deleted it.
+    fn unseen(&self, cx: &Ctx) -> Result<BTreeMap<Entity, bool>> {
+        let rows = cx.db.query(
+            // A clock's text ends with its node's id, after 20 digits. The greatest
+            // `seq * 2 + value` is that of the last `$deleted`, and odd where it is 1.
+            "SELECT collection, gid,
+                    coalesce(max(CASE WHEN field = '$deleted' THEN seq * 2 + value END), 0) % 2
+               FROM main.fongo_outbox
+              WHERE field <> '$alias' AND substr(clock, 21) = ?1
+                AND (seq <= coalesce((SELECT value FROM main.fongo_meta WHERE key = ?2), 0)
+                     OR seq > coalesce((SELECT value FROM main.fongo_meta WHERE key = ?3), 0))
+              GROUP BY collection, gid
+             UNION ALL
+             SELECT collection, gid, 0 FROM main.fongo_bases",
+            &[
+                Value::Text(cx.node.to_hex()),
+                Value::Text(RESENT_AFTER.into()),
+                Value::Text(RESENT_THROUGH.into()),
+            ],
+        )?;
+        let mut unseen = BTreeMap::new();
+        for r in rows {
+            let entity = (as_text(&r[0])?.to_string(), as_gid(&r[1])?);
+            *unseen.entry(entity).or_insert(false) |= as_int(&r[2])? == 1;
+        }
+        Ok(unseen)
+    }
+}
+
+/// The clock of the deletion that wins among an entity's entries, if one does.
+fn deletion(entries: &[Entry]) -> Option<Hlc> {
+    entries
+        .iter()
+        .find(|e| e.field == DELETED && e.value == Value::Int(1))
+        .map(|e| e.clock)
+}
