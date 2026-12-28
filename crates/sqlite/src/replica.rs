@@ -384,7 +384,8 @@ pub enum HeldReason {
 ///
 /// [`Replica::merged`] still reads what the row held. A reference that reads as NULL because its
 /// target was deleted is not reported, as its row stays, and neither is the clearing of a file
-/// field, which is what [`Replica::purge_step`] writes to deleted rows.
+/// field, which is what [`Replica::purge_step`] writes to deleted rows, or what an install or an
+/// upgrade recorded of rows it found.
 ///
 /// A device that keeps conflicts until it has reported them, as the client's sync does, can
 /// report one twice after a crash or a failed sync.
@@ -523,6 +524,17 @@ pub struct Replica {
     pub(crate) registry: Registry,
     pub(crate) schema: Schema,
     pub(crate) max_envelope: Option<u64>,
+}
+
+/// The wall time and counter of the reading [`Ctx::successor`] gives.
+pub(crate) fn just_past(latest: Hlc) -> (u64, u32) {
+    if latest.wall_ms == 0 {
+        return (1, 0);
+    }
+    match latest.counter.checked_add(1) {
+        Some(counter) => (latest.wall_ms, counter),
+        None => (latest.wall_ms.saturating_add(1), 0),
+    }
 }
 
 /// Whether SQLite can store a change: no text or blob in it is longer than its limit. One that
@@ -1593,14 +1605,7 @@ impl<'d> Ctx<'d> {
     /// elsewhere never moves this replica's own numbering. `None` past the last millisecond the
     /// clock observes.
     pub(crate) fn successor(&mut self, latest: Hlc) -> Option<Hlc> {
-        let (wall_ms, counter) = if latest.wall_ms == 0 {
-            (1, 0)
-        } else {
-            match latest.counter.checked_add(1) {
-                Some(counter) => (latest.wall_ms, counter),
-                None => (latest.wall_ms.saturating_add(1), 0),
-            }
-        };
+        let (wall_ms, counter) = just_past(latest);
         let next = Hlc {
             wall_ms,
             counter,

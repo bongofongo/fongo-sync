@@ -9,6 +9,10 @@
 //! later than those its replica had seen. A sent edit dated before the deletion may have been
 //! seen, and is not reported here. The other way there is no doubt: a change new to a replica
 //! that has already deleted the row was not known to it.
+//!
+//! Only what someone did is work, not what the kernel recorded for them: the values rows held when
+//! an install or an upgrade found them, or a set it drew anew ([`Replica::works`]). Where the two
+//! cannot be told apart nothing is reported, since one upgrade writes every row.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,11 +23,25 @@ use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 
 use crate::db::{Db, as_gid, as_int, as_text};
 use crate::error::Result;
-use crate::replica::{Conflict, Ctx, Replica, meta_get, meta_set, storable};
+use crate::replica::{Conflict, Ctx, Replica, just_past, meta_get, meta_set, same, storable};
 use crate::store::{Facts, NOT_WORK, Remembered};
+
+/// The wall time of a clock at which a row was found, as its text begins.
+const FOUND: &str = "000000000000";
 
 /// An entity, by collection and id.
 type Entity = (String, Gid);
+
+/// What an entity's writes that no other replica can have seen hold.
+#[derive(Default)]
+struct Unseen {
+    /// Work, as [`Replica::works`] tells it.
+    work: bool,
+    /// The row's creation, as an install found it.
+    found: bool,
+    /// The latest of them that made or deleted the row deleted it.
+    deleted: bool,
+}
 
 /// What an apply brings that may cost someone their work, read before it is merged.
 #[derive(Default)]
@@ -90,10 +108,15 @@ impl Replica {
             let entity = (change.collection.clone(), change.gid);
             if deletes {
                 met.deletions.insert(entity, change.clock);
-            } else if deleted_here {
+                continue;
+            }
+            owners.insert((change.gid, &change.field), &change.value);
+            if !self.works(change, entries) {
+                continue;
+            }
+            if deleted_here {
                 met.late.insert(entity);
             } else {
-                owners.insert((change.gid, &change.field), &change.value);
                 owned.insert(entity);
             }
         }
@@ -104,6 +127,35 @@ impl Replica {
             }
         }
         met
+    }
+
+    /// Whether a change from elsewhere, other than a deletion, is something someone did, as far as
+    /// it and `entries`, what the facts hold of its entity, tell. It is not:
+    ///
+    /// - at wall 0, the value of a row an install or an upgrade found. Only the row's creation
+    ///   counts, where nothing here made or deleted the row: a row the application puts in every
+    ///   database is found in each, and one of them may have been deleted long ago;
+    /// - a set an upgrade drew anew, dated just past a write the entity holds, that alters no value
+    ///   held. An edit at that reading, by a device whose clock is behind, passes for one;
+    /// - a write dated by a stamp, which a value found takes as an edit does. The stamp an edit
+    ///   writes beside it counts;
+    /// - a field the registry does not declare, which the application could not show.
+    fn works(&self, change: &Change, entries: &[Entry]) -> bool {
+        let held = entries.iter().find(|e| e.field == change.field);
+        if change.field == DELETED {
+            return change.clock.wall_ms != 0 || held.is_none();
+        }
+        let declared = self
+            .schema
+            .collection(&change.collection)
+            .is_some_and(|c| c.fields.iter().any(|f| f.name == change.field));
+        let redrawn = held.is_none_or(|e| e.value == Value::Null || same(&e.value, &change.value))
+            && entries.iter().any(|e| {
+                // Two devices that drew the set anew dated it alike.
+                let at = (change.clock.wall_ms, change.clock.counter);
+                at == just_past(e.clock) || at == (e.clock.wall_ms, e.clock.counter)
+            });
+        declared && change.clock.wall_ms != 0 && !redrawn && !self.stamped(change)
     }
 
     /// The node whose deletion removed the entity, itself or by an owner, as its own facts and
@@ -181,7 +233,7 @@ impl Replica {
                         .min()
                         .copied();
                     let here = deaths.iter().any(|(e, clock)| {
-                        clock.node == cx.node || unseen.get(e).is_some_and(|deleted| *deleted)
+                        clock.node == cx.node || unseen.get(e).is_some_and(|u| u.deleted)
                     });
                     let (Some(since), false) = (since, here) else {
                         continue;
@@ -190,8 +242,17 @@ impl Replica {
                         continue;
                     };
                     let worked = target.members.iter().any(|&m| {
-                        unseen.contains_key(&(collection.clone(), m))
-                            || facts.entries(collection, m).iter().any(|e| {
+                        let entries = facts.entries(collection, m);
+                        // A row found that another replica made or deleted too was known to it.
+                        let own = || {
+                            entries
+                                .iter()
+                                .any(|e| e.field == DELETED && e.clock.node == cx.node)
+                        };
+                        unseen
+                            .get(&(collection.clone(), m))
+                            .is_some_and(|u| u.work || u.found && own())
+                            || entries.iter().any(|e| {
                                 e.clock.node == cx.node
                                     && e.clock > since
                                     && !self.dated_by_stamp(collection, &e.field)
@@ -266,35 +327,45 @@ impl Replica {
     }
 
     /// The entities with writes of this replica that no other can have seen before it deleted
-    /// something: those not sent, but for what was only put in the outbox again, and the edits
-    /// kept until they are read back. With each, whether the latest such write that made or
-    /// deleted it deleted it.
-    fn unseen(&self, cx: &Ctx) -> Result<BTreeMap<Entity, bool>> {
+    /// something, and what those hold: the writes not sent, but for those [`NOT_WORK`] notes, and
+    /// the edits kept until they are read back.
+    fn unseen(&self, cx: &Ctx) -> Result<BTreeMap<Entity, Unseen>> {
         // Never empty, as a list of values must not be.
         let mut not_work = String::from("(0, 0)");
         for (first, last) in ranges(cx.db)? {
             not_work.push_str(&format!(", ({first}, {last})"));
         }
         let rows = cx.db.query(
-            // A clock's text ends with its node's id, after 20 digits. The greatest
-            // `seq * 2 + value` is that of the last `$deleted`, and odd where it is 1.
+            // A clock's text is 12 digits of wall time, 8 of counter and its node's id. The value
+            // and clock of a group are those of its last change.
             &format!(
                 "WITH not_work(first, last) AS (VALUES {not_work})
-                 SELECT collection, gid,
-                        coalesce(max(CASE WHEN field = '$deleted' THEN seq * 2 + value END), 0) % 2
+                 SELECT collection, gid, field, substr(clock, 1, 12) = '{FOUND}', value, max(seq)
                    FROM main.fongo_outbox
                   WHERE field <> '$alias' AND substr(clock, 21) = ?1
+                    AND (field = '$deleted' OR substr(clock, 1, 12) <> '{FOUND}')
                     AND NOT EXISTS (SELECT 1 FROM not_work WHERE seq BETWEEN first AND last)
-                  GROUP BY collection, gid
+                  GROUP BY collection, gid, field
                  UNION ALL
-                 SELECT collection, gid, 0 FROM main.fongo_bases"
+                 SELECT collection, gid, field, 0, NULL, 0 FROM main.fongo_bases
+                  WHERE local IS NOT base AND substr(local_clock, 1, 12) <> '{FOUND}'"
             ),
             &[Value::Text(cx.node.to_hex())],
         )?;
-        let mut unseen = BTreeMap::new();
+        let mut unseen: BTreeMap<Entity, Unseen> = BTreeMap::new();
         for r in rows {
-            let entity = (as_text(&r[0])?.to_string(), as_gid(&r[1])?);
-            *unseen.entry(entity).or_insert(false) |= as_int(&r[2])? == 1;
+            let (collection, field) = (as_text(&r[0])?, as_text(&r[2])?);
+            let of = unseen
+                .entry((collection.to_string(), as_gid(&r[1])?))
+                .or_default();
+            if field != DELETED {
+                of.work |= !self.dated_by_stamp(collection, field);
+            } else if as_int(&r[3])? == 1 {
+                of.found = true;
+            } else {
+                of.work = true;
+                of.deleted = r[4] == Value::Int(1);
+            }
         }
         Ok(unseen)
     }

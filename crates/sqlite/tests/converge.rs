@@ -803,6 +803,170 @@ async fn edits_sent_again_twice_are_not_taken_for_ones_a_delete_never_saw() {
     assert_eq!(lost(&a.pull(&hub).await), [("books".into(), romola, true)]);
 }
 
+/// An upgrade that declares a field, or draws a set, writes every row that holds a value for it.
+/// Nobody did that work, so a deletion of those rows loses only the edit someone made.
+#[tokio::test]
+async fn what_an_upgrade_records_is_no_work_lost_to_a_delete() {
+    let schema = [
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, status TEXT,
+        finished INTEGER, place INTEGER, at INTEGER)",
+    ];
+    let books = || {
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("status")
+            .field("finished")
+    };
+    let upgrades = [
+        ("a field", books().field("place")),
+        (
+            "a stamped field",
+            books()
+                .field_with("at", Merge::Max)
+                .field_stamped("place", "at"),
+        ),
+        ("a set", books().together(&["status", "finished"])),
+        (
+            "a set with a new field",
+            books()
+                .field("place")
+                .together(&["status", "finished", "place"]),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, after) in upgrades {
+        let after = || Registry::new(vec![after.clone()]).unwrap();
+        for (sends_first, both) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{what}, sends_first={sends_first}, both={both}");
+            let before = || Registry::new(vec![books()]).unwrap();
+            let mut hub = Vec::new();
+            let mut peers = [
+                Peer::with(&schema, before()).await,
+                Peer::with(&schema, before()).await,
+            ];
+            peers[0]
+                .run("INSERT INTO books (title, status) VALUES ('Middlemarch', 'read'), ('Romola', 'read')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            later();
+            peers[0].run("UPDATE books SET finished = 1").await;
+            settle(&mut peers, &mut hub).await;
+            let [a, b] = &mut peers;
+            b.run("UPDATE books SET place = 7, at = 1600000000000")
+                .await;
+            let romola = b.gid("books", 2).await;
+            later();
+            a.run("DELETE FROM books").await;
+            a.push(&mut hub).await;
+            if both {
+                a.replica = Replica::new(after());
+                a.install().await;
+            }
+            later();
+            b.replica = Replica::new(after());
+            b.install().await;
+            b.run("UPDATE books SET title = 'Romola!' WHERE id = 2")
+                .await;
+            let editor = if sends_first {
+                b.sync(&mut hub).await
+            } else {
+                b.pull(&hub).await
+            };
+            b.push(&mut hub).await;
+            let deleter = a.pull(&hub).await;
+            for (applied, remote_won) in [(editor, true), (deleter, false)] {
+                let found = lost(&applied);
+                if found != [("books".into(), romola, remote_won)] {
+                    wrong.push(format!("{case}, remote_won={remote_won}: {found:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A device joins with the settings its application starts with, one of which was deleted long
+/// ago: that row's values are nobody's work.
+#[tokio::test]
+async fn a_default_a_joining_device_holds_is_no_work_lost_to_an_old_delete() {
+    let mut hub = Vec::new();
+    let mut a = Peer::new().await;
+    a.run("INSERT INTO settings VALUES ('theme', 'dark'), ('font', 'serif')")
+        .await;
+    a.push(&mut hub).await;
+    a.run("DELETE FROM settings WHERE key = 'theme'").await;
+    a.push(&mut hub).await;
+    let mut b = Peer::bare().await;
+    b.run("INSERT INTO settings VALUES ('theme', 'light'), ('font', 'sans')")
+        .await;
+    b.install().await;
+    let joined = b.pull(&hub).await;
+    assert_eq!(lost(&joined), [], "{joined:#?}");
+    let state = settle_losing_nothing(&mut [a, b], &mut hub).await;
+    assert_eq!(state, ["setting font=serif"]);
+}
+
+/// Rows a table held before the registry declared it are someone's work where no other device
+/// holds them, though they are dated as rows found are.
+#[tokio::test]
+async fn rows_found_when_their_table_is_declared_are_lost_to_a_delete_of_their_owner() {
+    let books = || {
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field("isbn")
+            .identity(&["isbn"])
+    };
+    let mut hub = Vec::new();
+    let mut peers = [
+        Peer::new().await,
+        Peer::bare_with(SCHEMA, Registry::new(vec![books()]).unwrap()).await,
+    ];
+    peers[1].install().await;
+    peers[0]
+        .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    peers[0]
+        .run("INSERT INTO tags (book_id, tag) VALUES (1, 'both')")
+        .await;
+    for _ in 0..2 {
+        for peer in &mut peers {
+            peer.sync(&mut hub).await;
+        }
+    }
+    let [a, b] = &mut peers;
+    b.run("INSERT INTO notes (book_id, body) VALUES (1, 'found')")
+        .await;
+    b.run("INSERT INTO tags (book_id, tag, note) VALUES (1, 'both', 'b'), (1, 'own', 'b')")
+        .await;
+    later();
+    a.run("DELETE FROM books").await;
+    a.push(&mut hub).await;
+    b.replica = Replica::new(registry());
+    b.install().await;
+    let note = b.gid("notes", 1).await;
+    let own = b
+        .replica
+        .gid_for_key(&mut b.conn, "tags", "[1,\"own\"]")
+        .await
+        .unwrap()
+        .unwrap();
+    let of = |remote_won| {
+        let mut all = vec![
+            ("notes".to_string(), note, remote_won),
+            ("tags".to_string(), own, remote_won),
+        ];
+        all.sort();
+        all
+    };
+    let mut found = lost(&b.pull(&hub).await);
+    found.sort();
+    assert_eq!(found, of(true));
+    b.push(&mut hub).await;
+    let mut found = lost(&a.pull(&hub).await);
+    found.sort();
+    assert_eq!(found, of(false));
+}
+
 /// Looking for work a deletion may have taken costs an apply that brings no deletion nothing, also
 /// where it brings edits of rows with an owner: as many reads of
 /// the facts as when nothing looked, 9, and none of the outbox.
