@@ -1415,6 +1415,214 @@ fn a_rotation_in_a_set_only_the_table_holds_unique_parks_one_row() {
     }
 }
 
+/// A set only some rows are held to may be held by rows that keep it, and by several: a row
+/// taking what they hold waits for the first of those that let go of it, and for no other.
+#[test]
+fn a_row_taking_values_several_hold_waits_for_the_first_that_lets_go() {
+    let schema = Schema::new(vec![
+        Collection::minted("sites")
+            .plain("code", Merge::Lww)
+            .plain("tag", Merge::Lww),
+    ]);
+    let site = |code: &str, tag: &str| row(&[("code", text(code)), ("tag", text(tag))]);
+    let planned = [
+        update("sites", 1, site("w", "a"), site("x", "a")),
+        update("sites", 2, site("x", "a"), site("x", "a")),
+        update("sites", 3, site("x", "a"), site("y", "a")),
+        update("sites", 4, site("x", "a"), site("z", "a")),
+    ];
+    let columns = Columns::new().unique("sites", vec!["code".into()]);
+    let plan = order(&schema, &columns, &planned);
+    let whole = |n: u8, to: &str| step("sites", n, &[("code", text(to))], false);
+    assert_eq!(plan.steps, [whole(3, "y"), whole(1, "x"), whole(4, "z")]);
+}
+
+/// 1 and 2 both hold the code `x`, which a set only some rows are held to allows. 2 takes the tag
+/// 1 lets go of, and 1 keeps its code, so 1 waits for nothing and 2 only for 1.
+#[test]
+#[ignore = "defect: a row that keeps the values of a set several rows hold waits for another to let go of them"]
+fn a_row_keeping_values_several_hold_waits_for_none_of_them() {
+    let schema = Schema::new(vec![
+        Collection::minted("sites")
+            .plain("code", Merge::Lww)
+            .plain("tag", Merge::Lww)
+            .identity_key(&["tag"]),
+    ]);
+    let site = |code: &str, tag: &str| row(&[("code", text(code)), ("tag", text(tag))]);
+    let planned = [
+        update("sites", 1, site("x", "a"), site("x", "b")),
+        update("sites", 2, site("x", "c"), site("y", "a")),
+    ];
+    let columns = Columns::new()
+        .not_null("sites", "code")
+        .not_null("sites", "tag")
+        .unique("sites", vec!["code".into()]);
+    let plan = order(&schema, &columns, &planned);
+    assert_eq!(plan.stuck, []);
+    assert_eq!(
+        plan.steps,
+        [
+            step("sites", 1, &[("tag", text("b"))], false),
+            step(
+                "sites",
+                2,
+                &[("code", text("y")), ("tag", text("a"))],
+                false
+            ),
+        ]
+    );
+}
+
+/// A row to be deleted may keep its stand-in, as no write follows to leave it NULL.
+#[test]
+fn a_row_being_deleted_takes_a_stand_in_for_what_another_waits_for() {
+    let schema = Schema::new(vec![
+        Collection::minted("n")
+            .plain("code", Merge::Lww)
+            .reference("next", "n")
+            .identity_key(&["code"]),
+    ]);
+    let at = |code: &str, next: u8| row(&[("code", text(code)), ("next", Value::Ref(gid(next)))]);
+    // 1 takes the code of 2, which cannot go while 1 names it.
+    let planned = [
+        update("n", 1, at("a", 2), at("b", 1)),
+        Planned {
+            collection: "n".into(),
+            gid: gid(2),
+            image: Some(at("b", 1)),
+            action: RowAction::Delete,
+        },
+    ];
+    let columns = Columns::new()
+        .not_null("n", "code")
+        .not_null("n", "next")
+        .stand_in("n", "code");
+    let plan = order(&schema, &columns, &planned);
+    assert!(plan.stuck.is_empty(), "{plan:?}");
+    assert_eq!(plan.steps[0], step("n", 2, &[("code", Value::Null)], true));
+    assert_eq!(plan.steps[2].action, RowAction::Delete);
+    assert_eq!(plan.steps.len(), 3);
+}
+
+/// As for a NULL, the field that takes a stand-in is one the row's write changes, and another
+/// only where none of those takes one.
+#[test]
+fn a_stand_in_goes_in_the_field_that_moves_where_that_takes_one() {
+    let schema = Schema::new(vec![
+        Collection::minted("sites")
+            .plain("area", Merge::Lww)
+            .plain("n", Merge::Lww)
+            .identity_key(&["area", "n"]),
+    ]);
+    let at = |n: i64| row(&[("area", text("a")), ("n", Value::Int(n))]);
+    let planned = [
+        update("sites", 1, at(1), at(2)),
+        update("sites", 2, at(2), at(1)),
+    ];
+    let only_area = Columns::new()
+        .not_null("sites", "area")
+        .not_null("sites", "n")
+        .stand_in("sites", "area");
+    let first = |columns: &Columns| {
+        let plan = order(&schema, columns, &planned);
+        assert!(plan.stuck.is_empty(), "{plan:?}");
+        plan.steps[0].clone()
+    };
+    assert_eq!(
+        first(&only_area),
+        step("sites", 1, &[("area", Value::Null)], true)
+    );
+    assert_eq!(
+        first(&only_area.stand_in("sites", "n")),
+        step("sites", 1, &[("n", Value::Null)], true)
+    );
+}
+
+/// More rows are parked only in the set that holds a row said to refuse NULL.
+#[test]
+fn a_ring_apart_from_a_row_that_refuses_null_is_parked_at_one_row() {
+    let schema = Schema::new(vec![Collection::minted("n").reference("next", "n")]);
+    let ring = |first: u8| {
+        (0..3).map(move |i| Planned {
+            collection: "n".into(),
+            gid: gid(first + i),
+            image: None,
+            action: RowAction::Insert(row(&[("next", Value::Ref(gid(first + (i + 1) % 3)))])),
+        })
+    };
+    let planned: Vec<Planned> = ring(1).chain(ring(4)).collect();
+    let columns = Columns::new().row_not_null("n", gid(1), "next");
+    let plan = order(&schema, &columns, &planned);
+    assert!(plan.stuck.is_empty(), "{plan:?}");
+    assert_eq!(parked_rows(&plan), vec![gid(2), gid(3), gid(4)]);
+}
+
+/// Neither a row with nothing to write nor one no field of which can be set to NULL gets a step
+/// that changes nothing.
+#[test]
+fn no_step_changes_nothing() {
+    let schema = Schema::new(vec![
+        Collection::minted("sites")
+            .plain("code", Merge::Lww)
+            .identity_key(&["code"]),
+    ]);
+    let site = |code: &str| row(&[("code", text(code))]);
+    let planned = [
+        update("sites", 1, site("x"), site("y")),
+        update("sites", 2, site("y"), site("x")),
+        update("sites", 3, site("z"), site("z")),
+    ];
+    assert_eq!(planned[2].action, RowAction::Nothing);
+    let columns = Columns::new().row_not_null("sites", gid(1), "code");
+    assert_eq!(
+        order(&schema, &columns, &planned).steps,
+        [
+            step("sites", 2, &[("code", Value::Null)], true),
+            step("sites", 1, &[("code", text("y"))], false),
+            step("sites", 2, &[("code", text("x"))], false),
+        ]
+    );
+}
+
+/// Once a parking has split a set, a row parked next lets go only of what the rows still on a
+/// cycle with it wait for.
+#[test]
+fn a_parking_leaves_a_reference_that_keeps_no_cycle_waiting() {
+    // Deleted together, 1 names 4, 2 names 1, 4 names 3, and 3 names 4 and 2. Parking 1 leaves 3
+    // and 4 on a cycle, and 2 waiting on 3 but on none.
+    let schema = Schema::new(vec![
+        Collection::minted("n")
+            .reference("r1", "n")
+            .reference("r2", "n"),
+    ]);
+    let deleted = |n: u8, refs: &[(&str, u8)]| Planned {
+        collection: "n".into(),
+        gid: gid(n),
+        image: Some(
+            refs.iter()
+                .map(|(f, t)| (f.to_string(), Value::Ref(gid(*t))))
+                .collect(),
+        ),
+        action: RowAction::Delete,
+    };
+    let planned = [
+        deleted(1, &[("r1", 4)]),
+        deleted(2, &[("r1", 1)]),
+        deleted(3, &[("r1", 4), ("r2", 2)]),
+        deleted(4, &[("r1", 3)]),
+    ];
+    let plan = order(&schema, &Columns::new(), &planned);
+    let parked: Vec<&Step> = plan.steps.iter().filter(|s| s.parked).collect();
+    assert_eq!(
+        parked,
+        [
+            &step("n", 1, &[("r1", Value::Null)], true),
+            &step("n", 3, &[("r1", Value::Null)], true),
+        ]
+    );
+    assert!(plan.stuck.is_empty());
+}
+
 #[test]
 fn a_row_on_no_cycle_is_never_parked() {
     let schema = Schema::new(vec![
@@ -2010,6 +2218,133 @@ fn a_row_that_could_not_be_parked_is_tried_again_once_what_it_waited_on_is_parke
     let plan = order(&schema, &columns, &planned);
     assert!(plan.stuck.is_empty(), "{plan:#?}");
     assert_eq!(parked_rows(&plan), vec![gid(1), gid(4), gid(2)]);
+}
+
+/// The set is planned parking every row that can be, as 1 is said to refuse a NULL it need not
+/// hold. 2 waits on another by a field that refuses NULL and by one that accepts it, so it cannot
+/// be inserted early until the other is there, written whole or parked.
+#[test]
+fn where_every_row_is_parked_one_that_could_not_be_is_tried_again_once_it_can() {
+    let (schema, columns) = linked();
+    let columns = columns.row_not_null("a", gid(1), "z");
+    for waited in [6, 4] {
+        let planned = [
+            inserted(1, &[("y", 3)]),
+            inserted(2, &[("x", waited), ("y", 3), ("z", waited)]),
+            inserted(3, &[("x", 2)]),
+            inserted(4, &[("x", 4), ("y", 5), ("z", 1)]),
+            inserted(5, &[("x", 5), ("y", 6), ("z", 4)]),
+            inserted(6, &[("x", 4)]),
+        ];
+        let plan = order(&schema, &columns, &planned);
+        assert!(plan.stuck.is_empty(), "{plan:#?}");
+        assert_eq!(parked_rows(&plan), vec![gid(1), gid(4), gid(5), gid(2)]);
+    }
+}
+
+/// As above, but 1 waits on 2 for its code, which refuses NULL. 2 is deleted once 3 has stopped
+/// naming it, and only then can 1 go in early for 4, which must name it.
+#[test]
+fn where_every_row_is_parked_one_is_tried_again_once_the_code_it_takes_is_free() {
+    let schema = Schema::new(vec![
+        Collection::minted("n")
+            .plain("code", Merge::Lww)
+            .reference("next", "n")
+            .identity_key(&["code"]),
+    ]);
+    let at = |code: &str, next: u8| row(&[("code", text(code)), ("next", Value::Ref(gid(next)))]);
+    let insert = |n: u8, r: Row| Planned {
+        collection: "n".into(),
+        gid: gid(n),
+        image: None,
+        action: RowAction::Insert(r),
+    };
+    let planned = [
+        insert(1, at("p", 4)),
+        Planned {
+            collection: "n".into(),
+            gid: gid(2),
+            image: Some(at("p", 2)),
+            action: RowAction::Delete,
+        },
+        update("n", 3, at("q", 2), at("q", 1)),
+        insert(4, at("r", 1)),
+    ];
+    let columns = Columns::new()
+        .not_null("n", "code")
+        .row_not_null("n", gid(4), "next");
+    let plan = order(&schema, &columns, &planned);
+    assert!(plan.stuck.is_empty(), "{plan:#?}");
+    assert_eq!(parked_rows(&plan), vec![gid(3), gid(1)]);
+}
+
+/// 1 cannot go in early until the row its `x` names is there. By then the parking of 2 has left
+/// 1 on no cycle, waiting on one of the two that remain, so it waits and is not parked.
+#[test]
+fn a_row_that_could_not_be_parked_and_is_left_off_every_cycle_is_not_tried_again() {
+    let (schema, columns) = linked();
+    // What 1 waits on is written after 4 is parked, or is 4 itself, which parking inserts.
+    for waited in [6, 4] {
+        let planned = [
+            inserted(1, &[("x", waited), ("y", 9)]),
+            inserted(2, &[("y", 3)]),
+            inserted(3, &[("x", 1)]),
+            inserted(4, &[("y", 5), ("z", 2)]),
+            inserted(5, &[("x", 4)]),
+            inserted(6, &[("x", 5)]),
+            inserted(7, &[("y", 8), ("z", 2)]),
+            inserted(8, &[("x", 7)]),
+            inserted(9, &[("x", 8)]),
+        ];
+        let plan = order(&schema, &columns, &planned);
+        assert!(plan.stuck.is_empty(), "{plan:#?}");
+        assert_eq!(parked_rows(&plan), vec![gid(2), gid(4), gid(7)]);
+    }
+}
+
+/// Of rows inserted together, each naming the one before and 1 the last, 1 refuses NULL. Once 2
+/// is parked, 3 waits on nothing and is written whole.
+#[test]
+fn where_every_row_is_parked_one_that_a_parking_frees_is_not() {
+    let (schema, columns) = linked();
+    let planned = [
+        inserted(1, &[("y", 3)]),
+        inserted(2, &[("y", 1)]),
+        inserted(3, &[("y", 2)]),
+    ];
+    let columns = columns.row_not_null("a", gid(1), "y");
+    let plan = order(&schema, &columns, &planned);
+    assert!(plan.stuck.is_empty(), "{plan:#?}");
+    assert_eq!(parked_rows(&plan), vec![gid(2)]);
+}
+
+/// 1 takes a reference to 2, which refuses NULL, and 2 the code of 1, which 2 must hold. That 1
+/// cannot be written before 2 is there does not keep it from letting go of its code.
+#[test]
+fn where_every_row_is_parked_an_updated_row_lets_go_though_it_waits_on_an_insert() {
+    let schema = Schema::new(vec![
+        Collection::minted("n")
+            .plain("code", Merge::Lww)
+            .reference("next", "n")
+            .identity_key(&["code"]),
+    ]);
+    let at = |code: &str, next: u8| row(&[("code", text(code)), ("next", Value::Ref(gid(next)))]);
+    let planned = [
+        update("n", 1, at("p", 1), at("q", 2)),
+        Planned {
+            collection: "n".into(),
+            gid: gid(2),
+            image: None,
+            action: RowAction::Insert(at("p", 2)),
+        },
+    ];
+    let columns = Columns::new()
+        .not_null("n", "next")
+        .row_not_null("n", gid(2), "code");
+    let plan = order(&schema, &columns, &planned);
+    assert!(plan.stuck.is_empty(), "{plan:#?}");
+    assert_eq!(plan.steps[0], step("n", 1, &[("code", Value::Null)], true));
+    assert_eq!(parked_rows(&plan), vec![gid(1)]);
 }
 
 /// From one table of `n` rows referring to each other at random to another, with `x` refusing
