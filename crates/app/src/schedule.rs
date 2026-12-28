@@ -582,6 +582,11 @@ impl Scheduler {
         preview.still_on(library)
     }
 
+    /// Whether the last sync found the library not entitled, in this process or before it.
+    pub(crate) fn unentitled(&self) -> bool {
+        self.stop_of(&self.state().kept) == Some(Stop::NotEntitled)
+    }
+
     /// Capture the library before even opening the round's database connection.
     pub(crate) fn stored_turn<'a, E>(
         &self,

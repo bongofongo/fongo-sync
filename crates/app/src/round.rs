@@ -1,17 +1,19 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{self, Applied, Collected, Error as KernelError, Replica};
 use fongo_sync_client::{
-    Apply, Credentials, Error as ClientError, Pace, Refused, SyncReport, Transport,
+    Apply, Credentials, Error as ClientError, Pace, Refused, Standing, SyncReport, Transport,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
+use crate::lapsed::Asking;
 use crate::library::{Hooks, Library, Problem, Step, kernel_present, stop_waiting};
 use crate::notices::{self, NoticesError};
 use crate::schedule::{Ended, Stop, SyncFailure};
@@ -341,6 +343,12 @@ impl<H: Hooks> Library<H> {
     /// After the client finishes, saving the report gets its own busy retries
     /// under the same policy. These retry only the local transaction. A failure
     /// here returns [`SyncError::Report`] without replaying the network round.
+    ///
+    /// Once the server refused what this device has to send as the library is not entitled
+    /// ([`Standing::NotEntitled`]), later syncs still receive what others sent, but ask for the
+    /// library's status in place of sending the refused envelope again, and fail the same way
+    /// until the server says that the library is entitled. A server that offers no status is sent
+    /// the envelope each time.
     pub async fn sync<T: Transport, A: Apply>(
         &self,
         transport: &T,
@@ -359,6 +367,28 @@ impl<H: Hooks> Library<H> {
 
     /// The caller holds the turn and the sync lock for all rounds.
     pub(crate) async fn rounds_held<T: Transport, A: Apply>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        now: &(impl Fn() -> u64 + Sync),
+        apply: &mut A,
+    ) -> Result<Synced, SyncError> {
+        let asking = Asking {
+            transport,
+            credentials,
+            now,
+            refused: &self.unentitled,
+        };
+        let result = self.rounds_with(&asking, credentials, now, apply).await;
+        if let Err(SyncError::Client(e)) = &result
+            && e.standing() == Some(Standing::NotEntitled)
+        {
+            self.unentitled.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn rounds_with<T: Transport, A: Apply>(
         &self,
         transport: &T,
         credentials: &Credentials,

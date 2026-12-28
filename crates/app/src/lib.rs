@@ -41,6 +41,7 @@ mod fence;
 mod hosted;
 mod identity;
 mod keychain;
+mod lapsed;
 mod library;
 mod membership;
 mod moving;

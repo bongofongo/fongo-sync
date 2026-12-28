@@ -7,8 +7,9 @@ use fongo_sync_app::{
     BoxError, Config, Ended, Hooks, Library, Pacer, Problem, Rounds, SYNC_LOCK_FILE, SyncError,
     SyncFailure, SyncLock, Synced,
 };
+use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
-use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
+use fongo_sync_client::{Credentials, Request, Response, Standing, Transport, TransportError};
 use fongo_sync_testkit::seeded::{Replicas, Rng, Schedule, assert_settled, play};
 use fongo_sync_testkit::{Device, Endpoint, TestServer, join, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -928,6 +929,69 @@ async fn two_syncs_at_once_take_turns_and_both_succeed() {
         "{first:?} {second:?}"
     );
     assert_eq!(server.count(Endpoint::Append) - before, 1);
+}
+
+/// A library's subscription lapsed: what waits to be sent went up once and was refused. Until the
+/// server says that the library is entitled again, a sync receives what others sent and asks for
+/// the library's status in place of sending the envelope again, and the first after it sends it.
+#[tokio::test]
+async fn an_envelope_refused_for_want_of_a_subscription_is_not_sent_again_until_it_is_renewed() {
+    fn unentitled(synced: Result<Synced, SyncError>) -> bool {
+        matches!(synced, Err(SyncError::Client(e)) if e.standing() == Some(Standing::NotEntitled))
+    }
+    let server = TestServer::new();
+    let pair = shelves(&server, "lapsed", 2).await;
+    let (a, b) = (&pair[0], &pair[1]);
+    server.offer_files(true);
+    server.require_entitlement("renewal");
+    let renew = async || {
+        fongo_sync_client::present_entitlement(&server, &b.credentials, "renewal", || server.time())
+            .await
+            .unwrap()
+    };
+    a.exec("INSERT INTO books (title) VALUES ('Romola')").await;
+    server.lapse();
+    let sent = server.count(Endpoint::Append);
+    assert!(unentitled(a.sync(&server).await));
+    assert_eq!(server.count(Endpoint::Append), sent + 1);
+
+    b.exec("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    renew().await;
+    b.sync(&server).await.unwrap();
+    server.lapse();
+    let sent = server.count(Endpoint::Append);
+    for _ in 0..3 {
+        assert!(unentitled(a.sync(&server).await));
+    }
+    assert_eq!(server.count(Endpoint::Append), sent);
+    assert_eq!(titles(a).await, ["Middlemarch", "Romola"]);
+
+    renew().await;
+    let asked = server.count(Endpoint::Status);
+    assert!(a.sync(&server).await.unwrap().sent() > 0);
+    a.exec("INSERT INTO books (title) VALUES ('Adam Bede')")
+        .await;
+    assert!(a.sync(&server).await.unwrap().sent() > 0);
+    assert_eq!(server.count(Endpoint::Append), sent + 2);
+    assert_eq!(server.count(Endpoint::Status), asked + 1);
+}
+
+/// A server that offers no status can only be asked by sending the envelope again.
+#[tokio::test]
+async fn an_envelope_is_sent_again_to_a_server_with_no_status_to_ask_for() {
+    let server = TestServer::new();
+    let shelf = shelf("lapsed-no-status", new_library(&server).await.unwrap()).await;
+    shelf
+        .exec("INSERT INTO books (title) VALUES ('Romola')")
+        .await;
+    server.refuse_appends(Some(ErrorCode::NotEntitled));
+    for _ in 0..2 {
+        assert!(shelf.sync(&server).await.is_err());
+    }
+    assert_eq!(server.count(Endpoint::Append), 2);
+    server.refuse_appends(None);
+    assert!(shelf.sync(&server).await.unwrap().sent() > 0);
 }
 
 /// Another program's sync of the library, holding its sync lock, makes a sync fail at once, as no

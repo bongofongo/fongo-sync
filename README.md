@@ -1474,7 +1474,9 @@ no such library, lapsed, deleted, not entitled, full, over its file allowance or
 what to tell the user and do. A library that is not entitled is read-only: its syncs still
 receive, and the device's own edits wait in its outbox until a renewed entitlement lets the next
 sync send them. Where the server offers files, `library_status` reads whether the library is
-entitled and `present_entitlement` hands the server a renewed token.
+entitled and `present_entitlement` hands the server a renewed token; there `Library::sync` asks for
+the status rather than send a refused envelope again, so a check on a lapsed library costs a few
+small requests.
 A device moves to another library, as when the server deleted this one, with `move_to_library`,
 after creating or joining that library and before switching to its credentials, ideally in the
 transaction that records the switch: it keeps its replica, entity ids, node and clock, puts

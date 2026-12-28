@@ -2,6 +2,7 @@
 //! with: one device makes it ([`Library::remake`]), the others follow it ([`Library::follow`]).
 
 use std::fmt;
+use std::sync::atomic::Ordering;
 
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{Error as KernelError, Replica};
@@ -311,6 +312,9 @@ impl<H: Hooks> Library<H> {
                 Some(job),
                 || self.sync_lock(),
                 async |_, run| {
+                    if scheduler.unentitled() {
+                        self.unentitled.store(true, Ordering::Relaxed);
+                    }
                     let synced = self
                         .sync_stored_held(
                             transport,

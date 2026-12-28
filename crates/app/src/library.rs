@@ -2,6 +2,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use fongo_sync_client::Credentials;
@@ -403,6 +404,8 @@ pub struct Library<H: Hooks = ()> {
     pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
     /// The credentials the last stored sync went as, which remember the library's devices.
     synced_as: Arc<std::sync::Mutex<Option<Credentials>>>,
+    /// The last sync was refused as the library is not entitled.
+    pub(crate) unentitled: Arc<AtomicBool>,
     /// The link to a hosted site under way, and what a status shows of it.
     pub(crate) link: Arc<tokio::sync::Mutex<Option<PendingLink>>>,
     pub(crate) shown: Arc<std::sync::Mutex<Option<Shown>>>,
@@ -441,6 +444,7 @@ impl<H: Hooks> Clone for Library<H> {
             transfers: self.transfers.clone(),
             turn: self.turn.clone(),
             synced_as: self.synced_as.clone(),
+            unentitled: self.unentitled.clone(),
             link: self.link.clone(),
             shown: self.shown.clone(),
             abandoning: self.abandoning.clone(),
@@ -711,6 +715,7 @@ impl<H: Hooks> Library<H> {
             transfers: Arc::default(),
             turn: Arc::default(),
             synced_as: Arc::default(),
+            unentitled: Arc::default(),
             link: Arc::default(),
             shown: Arc::default(),
             abandoning: Arc::default(),

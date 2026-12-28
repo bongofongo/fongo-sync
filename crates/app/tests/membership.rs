@@ -2313,6 +2313,54 @@ async fn an_identity_lookup_failure_on_the_current_schedule_still_backs_off() {
     }
 }
 
+/// An application that starts anew for each check, as a background job does, knows from the
+/// schedule that the library was found not entitled.
+#[tokio::test]
+async fn an_envelope_refused_for_want_of_a_subscription_is_not_sent_again_after_a_restart() {
+    use fongo_sync_app::{IfDue, SchedulePolicy, Scheduler};
+
+    let server = TestServer::new();
+    let mut a = shelf("lapsed-restart", &["Middlemarch"]).await;
+    let id = library_of(&a.create(&server).await.unwrap());
+    server.offer_files(true);
+    server.require_entitlement("renewal");
+    server.lapse();
+    let start = i64::try_from(server.time()).unwrap() * 1000;
+    let interval = i64::try_from(SchedulePolicy::default().interval.as_millis()).unwrap();
+    for check in 0..4 {
+        let mut config = Config::new(options(&a.dir.join("library.db")), registry());
+        config.state_dir = Some(a.dir.clone());
+        a.library = Library::open(config, (), &()).await.unwrap().library;
+        let scheduler =
+            Scheduler::new(&a.dir, id, "1").with_clock(move || start + check * interval);
+        let renewed = check == 3;
+        if renewed {
+            let credentials = a.store.kept().unwrap().credentials;
+            fongo_sync_client::present_entitlement(&server, &credentials, "renewal", || {
+                server.time()
+            })
+            .await
+            .unwrap();
+        }
+        let checked = a
+            .library
+            .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+            .await;
+        match checked {
+            Ok(IfDue::Ran(synced)) if renewed => assert!(synced.sent() > 0),
+            Err(SyncError::Client(e)) if !renewed => {
+                assert_eq!(e.standing(), Some(Standing::NotEntitled));
+            }
+            other => panic!("check {check}: {other:?}"),
+        }
+        assert_eq!(
+            server.count(Endpoint::Append),
+            if renewed { 2 } else { 1 },
+            "check {check}"
+        );
+    }
+}
+
 /// A leave can temporarily remove the identity before putting it back.
 /// The other opener must report a busy sync to the scheduler.
 #[tokio::test]
