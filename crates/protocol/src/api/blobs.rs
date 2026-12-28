@@ -398,6 +398,11 @@ mod tests {
             (39, 1),
             (40 + 9, 1),
             (SEALED + 1, 1),
+            // Padded lengths of files that need another chunk.
+            (2 * (SEALED - 40) + 40, 1),
+            (3 * (SEALED - 40) + 80, 2),
+            // The full chunks' bytes are a multiple of 2^64.
+            (50, (1 << 61) + 1),
             (SEALED + 40, 2),
             (SEALED - 1 + 40 + 4, 2),
             (u64::MAX, u64::MAX),
@@ -589,6 +594,17 @@ mod tests {
                 prop_assert_eq!(body.encode(), bytes);
             }
         }
+    }
+
+    #[test]
+    fn a_claiming_append_of_many_ids_round_trips() {
+        let body = ClaimingAppend {
+            ids: (0..1000u32)
+                .map(|n| BlobId(Sha256::digest(n.to_be_bytes()).into()))
+                .collect(),
+            envelope: envelope(),
+        };
+        assert_eq!(ClaimingAppend::decode(&body.encode()), Ok(body));
     }
 
     #[test]

@@ -241,15 +241,40 @@ pub(crate) mod tests {
         assert_eq!(decode_batch(&bytes), Ok(vec![]));
         bytes.push(0);
         assert_eq!(decode_batch(&bytes), Err(DecodeError::TrailingBytes));
-        assert_eq!(
-            decode_batch(&[2, 0, 0]),
-            Err(DecodeError::UnsupportedVersion(2))
-        );
-        assert_eq!(
-            decode_batch(&[1, 1, 0]),
-            Err(DecodeError::UnsupportedFlags(1))
-        );
+        for version in (0..=u8::MAX).filter(|&v| v != BATCH_FORMAT) {
+            assert_eq!(
+                decode_batch(&[version, 0, 0]),
+                Err(DecodeError::UnsupportedVersion(version))
+            );
+        }
+        for flags in 1..=u8::MAX {
+            assert_eq!(
+                decode_batch(&[1, flags, 0]),
+                Err(DecodeError::UnsupportedFlags(flags))
+            );
+        }
         assert_eq!(decode_batch(&[]), Err(DecodeError::Truncated));
+    }
+
+    #[test]
+    fn a_batch_of_the_shortest_changes_round_trips() {
+        let shortest = Change {
+            collection: String::new(),
+            gid: Gid([1; 16]),
+            field: String::new(),
+            value: Value::Null,
+            clock: Hlc {
+                wall_ms: 2,
+                counter: 3,
+                node: Gid([4; 16]),
+            },
+        };
+        for count in [1, 2, 100] {
+            let changes = vec![shortest.clone(); count];
+            let bytes = encode_batch(&changes);
+            assert_eq!(bytes.len(), 3 + count * MIN_CHANGE_LEN);
+            assert_eq!(decode_batch(&bytes), Ok(changes));
+        }
     }
 
     #[test]
