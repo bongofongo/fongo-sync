@@ -97,6 +97,20 @@ fn a_natural_rows_key_change_is_a_new_entity() {
             set("label", text("b")),
         ]
     );
+    // Every key field is set, though NULL is what an absent field holds.
+    assert_eq!(
+        edits(
+            &schema,
+            "rooms",
+            None,
+            Some(&row(&[("site", Value::Ref(gid(1)))]))
+        ),
+        vec![
+            FieldEdit::Created,
+            set("site", Value::Ref(gid(1))),
+            set("label", Value::Null),
+        ]
+    );
 }
 
 #[test]
@@ -107,6 +121,11 @@ fn writes_bring_a_row_to_its_target() {
     assert_eq!(
         write(Some(&t), Some(&i)),
         RowAction::Update(row(&[("name", text("n"))]))
+    );
+    // A field the image does not hold is written.
+    assert_eq!(
+        write(Some(&t), Some(&row(&[("name", text("n"))]))),
+        RowAction::Update(row(&[("x", Value::Int(1))]))
     );
     assert_eq!(write(Some(&t), None), RowAction::Insert(t.clone()));
     assert_eq!(write(None, Some(&t)), RowAction::Delete);
@@ -546,6 +565,65 @@ fn clashes_answer_where_a_holder_of_the_chosen_field_is_undetermined() {
     assert!(session.target("items", big).is_err());
     let t = session.target("items", s).unwrap();
     assert_eq!(clashes(&mut session, &t), Ok(BTreeSet::new()));
+}
+
+/// As above, but the first key field names an owner, whose group has two members. The holders
+/// of either are found.
+#[test]
+fn clashes_by_the_first_field_look_through_the_group_of_the_owner_it_names() {
+    let schema = Schema::new(vec![
+        Collection::minted("boxes").plain("name", Merge::Lww),
+        Collection::minted("items")
+            .owner("box", "boxes")
+            .plain("b", Merge::Lww)
+            .identity_key(&["box", "b"]),
+    ]);
+    let ch = |c: &str, g: u8, f: &str, v: Value| Change {
+        collection: c.into(),
+        gid: gid(g),
+        field: f.into(),
+        value: v,
+        clock: Hlc {
+            wall_ms: 1,
+            counter: 0,
+            node: gid(1),
+        },
+    };
+    let alias = fongo_sync_core::model::ALIAS;
+    let (s, twin, big) = (4, 5, 6);
+    let mut changes = vec![ch("boxes", 2, alias, Value::Ref(gid(1)))];
+    for b in 1..=3 {
+        changes.push(ch("boxes", b, "name", Value::Int(b.into())));
+    }
+    let mut item = |g: u8, owner: u8, b: i64| {
+        changes.push(ch("items", g, "box", Value::Ref(gid(owner))));
+        changes.push(ch("items", g, "b", Value::Int(b)));
+    };
+    item(s, 1, 2);
+    item(twin, 2, 2);
+    item(big, 3, 2);
+    for g in 10..13 {
+        item(g, 1, 9);
+    }
+    for g in 20..26 {
+        item(g, 3, 7);
+    }
+    for g in 20..26 {
+        changes.push(ch("items", g, alias, Value::Ref(gid(big))));
+    }
+    let store = store(&schema, &changes);
+    let ev = Evaluator::new(&schema).unwrap().with_limits(Limits {
+        region: 4,
+        ..Limits::default()
+    });
+    let forced = Forced {
+        inner: &store,
+        field: 1,
+    };
+    let mut session = ev.session(&forced);
+    assert!(session.target("items", gid(big)).is_err());
+    let t = session.target("items", gid(s)).unwrap();
+    assert_eq!(clashes(&mut session, &t), Ok([gid(twin)].into()));
 }
 
 /// A store answering `holders` for the field at index `field` (the last, if there are fewer),
@@ -1494,6 +1572,86 @@ fn an_entity_created_again_under_its_natural_key_does_not_bring_back_old_values(
         ("hits", Value::Int(5)),
     ]);
     assert_eq!(view(&schema, &log).row("tags", tag), Some(&expected));
+}
+
+/// What `record` writes, as (gid, field, value).
+fn written(changes: Vec<Change>) -> Vec<(Gid, String, Value)> {
+    changes
+        .into_iter()
+        .map(|c| (c.gid, c.field, c.value))
+        .collect()
+}
+
+fn note(g: Gid, field: &str, value: Value) -> (Gid, String, Value) {
+    (g, field.into(), value)
+}
+
+/// Only an entity that has facts already needs its other fields written NULL, and a greatest
+/// value cannot be taken back by writing one.
+#[test]
+fn an_unset_field_is_written_null_only_for_an_entity_created_again() {
+    let schema = Schema::new(vec![
+        Collection::minted("sites")
+            .plain("name", Merge::Lww)
+            .plain("note", Merge::Lww)
+            .plain("hits", Merge::Max),
+    ]);
+    let found = [FieldEdit::Created, set("name", text("n"))];
+    let recorded = |known: bool| {
+        let new = NewEntity { gid: gid(1), known };
+        written(record(&schema, "sites", &found, None, Some(new), fresh(0)))
+    };
+    let mut expected = vec![
+        note(gid(1), fongo_sync_core::DELETED, Value::Int(0)),
+        note(gid(1), "name", text("n")),
+    ];
+    assert_eq!(recorded(false), expected);
+    expected.push(note(gid(1), "note", Value::Null));
+    assert_eq!(recorded(true), expected);
+}
+
+/// A dead member takes only a move to another owner. Where none is live, the edit goes to the
+/// canonical gid.
+#[test]
+fn an_edit_goes_to_the_live_members_or_else_to_the_canonical_gid() {
+    let schema = Schema::new(vec![
+        Collection::minted("sites").plain("name", Merge::Lww),
+        Collection::minted("items")
+            .plain("text", Merge::Lww)
+            .reference("see", "sites")
+            .owner("site", "sites"),
+    ]);
+    let group = |live: &[u8]| Target {
+        collection: "items".into(),
+        canonical: gid(10),
+        members: vec![gid(10), gid(11), gid(12)],
+        live: live.iter().map(|&g| gid(g)).collect(),
+        row: None,
+    };
+    let to = Value::Ref(gid(1));
+    let found = [
+        set("text", text("t")),
+        set("see", to.clone()),
+        set("site", to.clone()),
+    ];
+    let recorded = |live: &[u8]| {
+        let old = group(live);
+        written(record(&schema, "items", &found, Some(&old), None, fresh(0)))
+    };
+    let edit = |f: &str, v: &Value, gids: &[u8]| -> Vec<(Gid, String, Value)> {
+        gids.iter().map(|&g| note(gid(g), f, v.clone())).collect()
+    };
+    for (live, writers) in [(&[11, 12][..], &[11, 12][..]), (&[], &[10])] {
+        assert_eq!(
+            recorded(live),
+            [
+                edit("text", &text("t"), writers),
+                edit("see", &to, writers),
+                edit("site", &to, &[10, 11, 12]),
+            ]
+            .concat()
+        );
+    }
 }
 
 #[test]

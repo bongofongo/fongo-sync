@@ -981,3 +981,47 @@ fn a_together_set_may_hold_no_reference_of_either_kind() {
             .is_ok()
     );
 }
+
+/// A change already held wins over itself under neither strategy, so taking it again is no news.
+#[test]
+fn a_change_that_is_held_already_does_not_replace_itself() {
+    let clock = Hlc {
+        wall_ms: 5,
+        counter: 0,
+        node: gid(1),
+    };
+    let change = Change {
+        collection: "sites".into(),
+        gid: gid(2),
+        field: "name".into(),
+        value: Value::Int(1),
+        clock,
+    };
+    for strategy in [Merge::Lww, Merge::Max] {
+        let mut state = State::default();
+        assert!(state.apply(&change, strategy));
+        assert!(!state.apply(&change, strategy), "{strategy:?}");
+    }
+}
+
+/// A restored entity stays restored whatever strategy a caller names for its tombstone, though
+/// deleted is the greater value.
+#[test]
+fn a_tombstone_goes_by_its_clock_whatever_the_strategy() {
+    let at = |wall_ms: u64, value: i64| Change {
+        collection: "sites".into(),
+        gid: gid(2),
+        field: DELETED.into(),
+        value: Value::Int(value),
+        clock: Hlc {
+            wall_ms,
+            counter: 0,
+            node: gid(1),
+        },
+    };
+    let mut state = State::default();
+    assert!(state.apply(&at(1, 1), Merge::Max));
+    assert!(state.is_deleted("sites", gid(2)));
+    assert!(state.apply(&at(2, 0), Merge::Max));
+    assert!(!state.is_deleted("sites", gid(2)));
+}

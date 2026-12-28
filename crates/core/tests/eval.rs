@@ -6,7 +6,7 @@ use common::{
 };
 use std::collections::BTreeMap;
 
-use fongo_sync_core::eval::{Evaluator, Limits, Undetermined};
+use fongo_sync_core::eval::{Evaluator, Limits, Target, Undetermined};
 use fongo_sync_core::model::{ALIAS, Collection, Merge as Merged, Schema, View, merge, view};
 use fongo_sync_core::source::{Source, Store};
 use fongo_sync_core::{Change, DELETED, Gid, Hlc, Strategy as Merge, Value, wins};
@@ -223,6 +223,32 @@ fn things() -> Schema {
             .plain("name", Merge::Lww)
             .owner("thing", "things"),
     ])
+}
+
+/// Whichever part of two targets differs, they are not equal, or a change to it alone would
+/// go unseen.
+#[test]
+fn targets_are_equal_only_where_every_part_is() {
+    let target = Target {
+        collection: "things".into(),
+        canonical: gid(1),
+        members: vec![gid(1), gid(2)],
+        live: vec![gid(1)],
+        row: Some([("name".to_string(), Value::Int(1))].into()),
+    };
+    assert_eq!(target, target.clone());
+    let differ: [fn(&mut Target); 5] = [
+        |t| t.collection = "bits".into(),
+        |t| t.canonical = gid(2),
+        |t| t.members = vec![gid(1)],
+        |t| t.live = vec![gid(2)],
+        |t| t.row = None,
+    ];
+    for (i, change) in differ.into_iter().enumerate() {
+        let mut other = target.clone();
+        change(&mut other);
+        assert_ne!(target, other, "part {i}");
+    }
 }
 
 /// Only the new edit moves. In particular an unrelated old value on the
@@ -618,6 +644,59 @@ fn a_group_undetermined_takes_nothing_from_another_dying_in_the_same_batch() {
         tight.rehomed(&before, &batch).moved,
         [change("bits", wide(101), "name", Value::Int(2), 4)]
     );
+}
+
+/// Whether a member lives under an owner whose group is over the limit cannot be told. That is
+/// said only where the answer turns on it: a group with a live member is live whatever the
+/// others are, and a member with a dead owner is dead whatever its other owner is.
+#[test]
+fn a_member_that_cannot_be_decided_makes_undetermined_only_what_turns_on_it() {
+    let schema = Schema::new(vec![
+        Collection::minted("things").plain("name", Merge::Lww),
+        Collection::minted("bits")
+            .owner("thing", "things")
+            .owner("other", "things"),
+        Collection::minted("links").reference("see", "bits"),
+    ]);
+    let (big, gone) = (wide(100), wide(200));
+    let mut changes = vec![change("things", gone, DELETED, Value::Int(1), 1)];
+    for n in 0..6 {
+        changes.push(change("things", wide(100 + n), "name", Value::Int(0), 1));
+        changes.push(change("things", wide(100 + n), ALIAS, Value::Ref(big), 1));
+    }
+    let hangs = |n: u32| change("bits", wide(n), "thing", Value::Ref(big), 1);
+    let joins = |n: u32, to: u32| change("bits", wide(n), ALIAS, Value::Ref(wide(to)), 1);
+    let link = |n: u32, to: u32| change("links", wide(n), "see", Value::Ref(wide(to)), 1);
+    changes.extend([
+        // 10 with 11, which is deleted; 12 with 13, which lives; 14 and 15 with a dead owner too.
+        hangs(10),
+        change("bits", wide(11), DELETED, Value::Int(1), 1),
+        joins(11, 10),
+        link(1, 10),
+        hangs(12),
+        change("bits", wide(13), DELETED, Value::Int(0), 1),
+        joins(13, 12),
+        link(2, 12),
+        hangs(14),
+        change("bits", wide(14), "other", Value::Ref(gone), 1),
+        link(3, 14),
+        change("bits", wide(15), "thing", Value::Ref(gone), 1),
+        change("bits", wide(15), "other", Value::Ref(big), 1),
+        link(4, 15),
+    ]);
+    let ev = Evaluator::new(&schema).unwrap().with_limits(Limits {
+        region: 4,
+        ..Limits::default()
+    });
+    let store = store(&schema, &changes);
+    let seen = |n: u32| {
+        ev.target(&store, "links", wide(n))
+            .map(|t| t.row.unwrap()["see"].clone())
+    };
+    assert_eq!(seen(1), Err(Undetermined));
+    assert_eq!(seen(2), Ok(Value::Ref(wide(12))));
+    assert_eq!(seen(3), Ok(Value::Null));
+    assert_eq!(seen(4), Ok(Value::Null));
 }
 
 #[test]
