@@ -72,6 +72,11 @@ const LEFT_TEMPORARY: Duration = Duration::from_secs(3600);
 /// How long a change waits for [`SCHEDULE_LOCK_FILE`] by default before it goes on without.
 pub const SCHEDULE_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long automatic syncs wait after one that was no attempt. Nothing of it is recorded that
+/// would move the next one on, so an application that wakes when a sync is due would otherwise
+/// ask again at once, over and over, while another process holds the lock.
+const NO_ATTEMPT_WAIT: Duration = Duration::from_secs(5);
+
 /// The durations a [`Scheduler`] decides by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulePolicy {
@@ -231,7 +236,8 @@ pub enum Ended {
     Failed,
     /// It was refused in a way that stands: automatic syncs stop.
     Stopped(Stop),
-    /// It was no attempt, as when another sync held the turn: nothing is recorded.
+    /// It was no attempt, as when another sync held the turn: nothing is recorded, and the next
+    /// automatic sync is due as before, though not for a few seconds.
     NoAttempt,
 }
 
@@ -440,6 +446,8 @@ struct Seen {
     /// Notifications counted, and how many of them a sync took.
     notices: u64,
     notices_taken: u64,
+    /// No sync is due before this, set by one that was no attempt.
+    put_off: Option<i64>,
 }
 
 /// Deadlines only carry over while the same database counts forward.
@@ -923,6 +931,7 @@ impl Scheduler {
         state.kept.ended_at = None;
         state.kept.stop_generation = NonZeroU64::new(state.next_generation());
         state.kept.reset_generation = state.kept.stop_generation;
+        state.seen.put_off = None;
         state.epoch += 1;
         self.keep(
             &mut state,
@@ -1447,6 +1456,7 @@ impl Scheduler {
             },
             notices: state.seen.notices,
             follow_up: false,
+            put_off: false,
         }
     }
 
@@ -1505,6 +1515,25 @@ impl Scheduler {
     }
 
     fn decide(&self, kept: &Kept, seen: &Seen, now: i64) -> Next {
+        let mut next = self.decide_by_record(kept, seen, now);
+        // One further ahead than the wait was set before the clock was set back.
+        let furthest = now.saturating_add(ms(NO_ATTEMPT_WAIT));
+        if let Some(until) = seen.put_off.filter(|&at| at > now && at <= furthest) {
+            next.at = next.at.map(|at| at.max(until));
+        }
+        next
+    }
+
+    /// Puts the next automatic sync off for a few seconds, for one that was no attempt.
+    pub(crate) fn put_off(&self) {
+        self.put_off_in(&mut self.state());
+    }
+
+    fn put_off_in(&self, state: &mut State) {
+        state.seen.put_off = Some(self.now().saturating_add(ms(NO_ATTEMPT_WAIT)));
+    }
+
+    fn decide_by_record(&self, kept: &Kept, seen: &Seen, now: i64) -> Next {
         let policy = &self.policy;
         if let Some(stop) = self.stop_of(kept) {
             return Next {
@@ -1838,6 +1867,8 @@ pub struct Run {
     notices: u64,
     /// Queue another turn only if this run's success still applies.
     pub(crate) follow_up: bool,
+    /// The sync answered that it was no attempt, as distinct from a run dropped while queued.
+    put_off: bool,
 }
 
 impl Run {
@@ -1885,7 +1916,8 @@ impl Run {
 
     /// Records how the sync ended: a success resets the back-off and ends a stop recorded before
     /// it began; a refusal that stands stops automatic syncs; any other failure backs off; one
-    /// that was no attempt changes nothing. A transient failure or cancellation
+    /// that was no attempt changes nothing, but that no automatic sync is due for a few
+    /// seconds. A transient failure or cancellation
     /// leaves a success saved by another process during the run intact.
     /// If a later attempt already failed after that success, this run's
     /// success also leaves the newer retry in place.
@@ -1901,10 +1933,12 @@ impl Run {
     /// A failure to record is logged. Once the future is
     /// first polled the end is recorded, even if it is then dropped.
     pub fn end<T, E: SyncFailure>(
-        self,
+        mut self,
         result: &Result<T, E>,
     ) -> impl Future<Output = ()> + Send + use<T, E> {
-        self.finish(ended(result), None)
+        let ended = ended(result);
+        self.put_off = ended == Some(Ended::NoAttempt);
+        self.finish(ended, None)
     }
 
     /// Like [`Self::end`], checking collection progress on success so a
@@ -1913,12 +1947,14 @@ impl Run {
     /// check still records success. An interrupted or failed read leaves the
     /// starting mark in effect without confirming collection.
     pub fn end_with_collection<'a, T, E: SyncFailure>(
-        self,
+        mut self,
         result: &Result<T, E>,
         conn: &'a mut SqliteConnection,
         replica: &'a Replica,
     ) -> impl Future<Output = ()> + Send + use<'a, T, E> {
-        self.finish(ended(result), Some((conn, replica)))
+        let ended = ended(result);
+        self.put_off = ended == Some(Ended::NoAttempt);
+        self.finish(ended, Some((conn, replica)))
     }
 
     async fn finish(
@@ -1995,6 +2031,9 @@ impl Run {
             scheduler.publish(&state);
             return;
         }
+        if self.put_off {
+            scheduler.put_off_in(&mut state);
+        }
         let mut notices = self.notices;
         if let Some((library, before)) = state.switched.take() {
             if !scheduler.start_destination(&mut state, lock, library, before) {
@@ -2013,6 +2052,7 @@ impl Run {
         let seen = &mut state.seen;
         seen.attempted = true;
         seen.waiting = None;
+        seen.put_off = None;
         seen.notices_taken = seen.notices_taken.max(notices);
         if ended.is_none() && self.follow_up {
             seen.notices += 1;
@@ -2097,6 +2137,7 @@ impl Drop for Run {
                     renewal: self.renewal,
                     notices: self.notices,
                     follow_up: self.follow_up,
+                    put_off: self.put_off,
                 };
                 drop(runtime.spawn_blocking(move || run.record(ended, &Lock::wait(file, wait))));
             }

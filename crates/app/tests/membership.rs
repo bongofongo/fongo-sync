@@ -2328,6 +2328,96 @@ async fn a_stored_sync_checks_the_lock_before_reporting_a_missing_identity() {
     assert_eq!(server.requests(), 0);
 }
 
+/// A due sync that never began, as another process holds the sync lock or the database cannot be
+/// opened, is due again in a few seconds: an application that wakes at `next_at` does not spin.
+/// It is no failure, nothing of it is saved, and the sync runs at that time once it can.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_due_sync_that_could_not_begin_is_due_again_in_a_few_seconds() {
+    use fongo_sync_app::{Due, IfDue, SCHEDULE_FILE, Scheduler};
+    use std::sync::atomic::AtomicI64;
+
+    for locked in [true, false] {
+        let server = TestServer::new();
+        let a = shelf("not-begun", &["Middlemarch"]).await;
+        let id = library_of(&a.create(&server).await.unwrap());
+        let start = server.time() as i64 * 1000;
+        let clock = Arc::new(AtomicI64::new(start));
+        let read = clock.clone();
+        let scheduler =
+            Scheduler::new(&a.dir, id, "1").with_clock(move || read.load(Ordering::SeqCst));
+        let mut conn = a.conn().await;
+        let requests = server.requests();
+        let database = a.dir.join("library.db");
+        let aside = a.dir.join("aside.db");
+        let lock = locked.then(|| SyncLock::take(&a.dir).unwrap());
+        if !locked {
+            std::fs::rename(&database, &aside).unwrap();
+            std::fs::create_dir(&database).unwrap();
+        }
+        let if_due = async || {
+            a.library
+                .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+                .await
+        };
+
+        let error = if_due().await.unwrap_err();
+        assert_eq!(matches!(error, SyncError::Busy), locked, "{error:?}");
+        assert_eq!(
+            matches!(error, SyncError::Database(_)),
+            !locked,
+            "{error:?}"
+        );
+        let next = scheduler
+            .schedule(&mut conn, a.library.replica())
+            .await
+            .unwrap()
+            .unwrap();
+        let at = next.next_at.unwrap();
+        assert!(at > start && at <= start + 10_000, "{}", at - start);
+        assert_eq!((next.why, next.backoff), (Some(Due::Open), None));
+        assert!(!a.dir.join(SCHEDULE_FILE).exists());
+
+        drop(lock);
+        if !locked {
+            std::fs::remove_dir(&database).unwrap();
+            std::fs::rename(&aside, &database).unwrap();
+        }
+        assert_eq!(server.requests(), requests);
+        clock.store(at, Ordering::SeqCst);
+        let ran = if_due().await.unwrap();
+        assert!(matches!(ran, IfDue::Ran(_)), "{ran:?}");
+        // Nor does the wait outlive the sync that ran.
+        scheduler.notified();
+        assert!(matches!(if_due().await.unwrap(), IfDue::Ran(_)));
+    }
+}
+
+/// A clock set back during that wait does not lengthen it.
+#[tokio::test]
+async fn a_clock_set_back_does_not_put_off_a_sync_that_could_not_begin() {
+    use fongo_sync_app::{IfDue, Scheduler};
+    use std::sync::atomic::AtomicI64;
+
+    let server = TestServer::new();
+    let a = shelf("not-begun-clock", &["Middlemarch"]).await;
+    let id = library_of(&a.create(&server).await.unwrap());
+    let start = server.time() as i64 * 1000;
+    let clock = Arc::new(AtomicI64::new(start));
+    let read = clock.clone();
+    let scheduler = Scheduler::new(&a.dir, id, "1").with_clock(move || read.load(Ordering::SeqCst));
+    let lock = SyncLock::take(&a.dir).unwrap();
+    let if_due = async || {
+        a.library
+            .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+            .await
+    };
+    assert!(matches!(if_due().await, Err(SyncError::Busy)));
+    drop(lock);
+    clock.store(start - 86_400_000, Ordering::SeqCst);
+    assert!(matches!(if_due().await.unwrap(), IfDue::Ran(_)));
+}
+
 /// The install keeps to the limit on envelopes the server states, and records it.
 #[tokio::test]
 async fn the_install_records_the_servers_limit_on_envelopes() {

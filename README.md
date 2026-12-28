@@ -1335,7 +1335,8 @@ same `Config::state_dir`. Clones of a `Library` already share a turn. Independen
 the sync lock in that directory. `Library::sync_stored` takes the lock before reading the
 device identity and holds it through any unfinished move and the last sync round. If another
 opener holds the lock, the call returns `SyncError::Busy` without reading the identity or
-contacting the server. The scheduler counts this as no attempt.
+contacting the server. The scheduler counts this as no attempt: it neither backs off nor saves
+anything, and the next automatic sync is due a few seconds later.
 
 The scheduler and identity store reserve temporary names of the form
 `.schedule.json.<pid>.<counter>` and `.identity.<pid>.<counter>` in the state

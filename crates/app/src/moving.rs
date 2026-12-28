@@ -256,6 +256,8 @@ impl<H: Hooks> Library<H> {
     /// delay that now prevents the attempt returns [`IfDue::NotDue`].
     /// Cancelling while queued counts as no attempt. Once the stored
     /// sync starts, cancellation counts as a failure.
+    /// Where another operation holds the sync lock ([`SyncError::Busy`]) or the database cannot
+    /// be opened, nothing is counted and the next automatic sync is due a few seconds on.
     /// An interrupted move updates the scheduler as soon as the identity
     /// switches, even if syncing the destination then fails. The job selects
     /// the scheduler's library before opening the database. If the schedule
@@ -283,10 +285,14 @@ impl<H: Hooks> Library<H> {
         let job = scheduler.stored_turn(&self.turn, || {
             SyncError::Identity(Box::new(MembershipError::LibraryChanged))
         });
-        let mut conn = self
-            .connect_for_round()
-            .await
-            .map_err(SyncError::Database)?;
+        let mut conn = match self.connect_for_round().await {
+            Ok(conn) => conn,
+            Err(error) => {
+                // No run began to record it.
+                scheduler.put_off();
+                return Err(SyncError::Database(error));
+            }
+        };
         let result = scheduler
             .sync_if_due_with_turn(
                 &mut conn,
