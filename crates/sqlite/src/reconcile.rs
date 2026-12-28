@@ -3,6 +3,7 @@
 //! `plan::order` gives. A row the plan reports stuck, and a write the database refuses, is held:
 //! its row and image stay as they were and it is tried again by every later operation.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fongo_sync_core::model::Row;
@@ -564,9 +565,30 @@ impl Replica {
         let mut wrote = 0;
         // The collections whose tables' unique indexes the plan has been told of.
         let mut told: BTreeSet<usize> = BTreeSet::new();
+        // Of each collection a plan was to clear a value in, the fields other rows follow.
+        let mut followed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         let mut round = 1;
         let failed = loop {
-            let plan = plan::order(&self.schema, &columns, &planned);
+            let plan = loop {
+                let plan = plan::order(&self.schema, &columns, &planned);
+                let clears = self.clears_followed(db, &rows, &plan.steps, &mut followed)?;
+                if clears.is_empty() {
+                    break plan;
+                }
+                // A new row's values are not named yet, so it may still go in with NULL there.
+                for p in &planned {
+                    let Some(i) = slot_of(p.gid) else { continue };
+                    let Some(image) = &p.image else { continue };
+                    if !clears.contains(&rows.slots[i].idx) {
+                        continue;
+                    }
+                    for f in &followed[&rows.slots[i].idx] {
+                        if image.get(f).is_some_and(|v| *v != Value::Null) {
+                            columns = columns.row_not_null(&p.collection, p.gid, f);
+                        }
+                    }
+                }
+            };
             let mut failed: BTreeSet<usize> = BTreeSet::new();
             said.append(&mut cx.hold_reasons);
             // What SQLite said of the row in an earlier round says more than the cycle does.
@@ -711,6 +733,39 @@ impl Replica {
         }
         db.check()?;
         Ok(wrote)
+    }
+
+    /// The collections in which `steps` set to NULL for a while a value that a row in the table
+    /// holds and rows of any table follow by an ON UPDATE action. SQLite would carry the NULL
+    /// into those, and a NULL there names nothing that would bring them back. What is followed is
+    /// read into `followed`, with one statement for each collection, only where a plan clears
+    /// a value of it: most applies clear none.
+    fn clears_followed(
+        &self,
+        db: &Db,
+        rows: &Rows,
+        steps: &[Step],
+        followed: &mut BTreeMap<usize, Vec<String>>,
+    ) -> Result<BTreeSet<usize>> {
+        let mut clears = BTreeSet::new();
+        for step in steps.iter().filter(|s| s.parked) {
+            let RowAction::Update(fields) = &step.action else {
+                continue;
+            };
+            let Some(i) = slot_of(step.gid) else { continue };
+            let idx = rows.slots[i].idx;
+            if fields.is_empty() || clears.contains(&idx) {
+                continue;
+            }
+            let names = match followed.entry(idx) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => new.insert(tables::followed(db, self.collection(idx))?),
+            };
+            if names.iter().any(|f| fields.contains_key(f)) {
+                clears.insert(idx);
+            }
+        }
+        Ok(clears)
     }
 
     /// Whether `step`, to a row of collection `idx` bound for `target`, makes the row let go of a

@@ -1482,6 +1482,33 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     Ok(columns)
 }
 
+/// The columns of table ?1 that a foreign key of any table names with an ON UPDATE action, by
+/// which SQLite changes the rows that name a value along with it. None while foreign keys are off.
+const FOLLOWED: &str = r#"WITH followed (name) AS (
+     SELECT COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(?1, 'main') AS p
+                               WHERE p.pk = k.seq + 1))
+       FROM main.sqlite_master AS m
+       CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+      WHERE m.type = 'table' AND k."table" = ?1 COLLATE NOCASE
+        AND k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+        AND (SELECT foreign_keys FROM main.pragma_foreign_keys))"#;
+
+/// The fields of collection `c` whose values rows of some table follow by an ON UPDATE action.
+/// One statement.
+pub(crate) fn followed(db: &Db, c: &Collection) -> Result<Vec<String>> {
+    let names = db.query(
+        &format!("{FOLLOWED} SELECT DISTINCT name FROM followed WHERE name IS NOT NULL"),
+        &[Value::Text(c.table.clone())],
+    )?;
+    let mut fields = Vec::new();
+    for name in &names {
+        let name = as_text(&name[0])?;
+        let field = c.fields.iter().find(|f| f.name.eq_ignore_ascii_case(name));
+        fields.extend(field.map(|f| f.name.clone()));
+    }
+    Ok(fields)
+}
+
 /// `columns`, with the sets of fields that collection `c`'s table holds unique besides its
 /// identities and natural key, and the fields of those that take a stand-in: plain ones outside
 /// the key. A partial index counts as if it held every row; an index on a
@@ -1495,19 +1522,14 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
 /// statement.
 pub(crate) fn uniques(db: &Db, c: &Collection, mut columns: Columns) -> Result<Columns> {
     let parts = db.query(
-        r#"WITH followed (name) AS (
-             SELECT COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(?1, 'main') AS p
-                                       WHERE p.pk = k.seq + 1))
-               FROM main.sqlite_master AS m
-               CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
-              WHERE m.type = 'table' AND k."table" = ?1 COLLATE NOCASE
-                AND k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
-                AND (SELECT foreign_keys FROM main.pragma_foreign_keys))
+        &format!(
+            r#"{FOLLOWED}
            SELECT i.name, l.name,
                   EXISTS (SELECT 1 FROM followed AS f WHERE f.name = i.name COLLATE NOCASE)
              FROM main.pragma_index_list(?1, 'main') AS l
              CROSS JOIN main.pragma_index_info(l.name, 'main') AS i
-            WHERE l."unique" ORDER BY l.seq, i.seqno"#,
+            WHERE l."unique" ORDER BY l.seq, i.seqno"#
+        ),
         &[Value::Text(c.table.clone())],
     )?;
     let key: &[String] = match &c.key {

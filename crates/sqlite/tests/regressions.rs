@@ -7,7 +7,7 @@ mod support;
 use std::collections::BTreeSet;
 
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
-use fongo_sync_sqlite::{Applied, Collection, HeldReason, Registry, Resume};
+use fongo_sync_sqlite::{Applied, Collection, Held, HeldReason, Registry, Resume};
 use support::peer::{Peer, later, make, same_everywhere, settle};
 
 fn change(collection: &str, gid: Gid, field: &str, value: Value, wall_ms: u64) -> Change {
@@ -4489,8 +4489,9 @@ async fn a_swap_of_required_values_that_a_table_refuses_leaves_the_rows_as_they_
 
 /// Shelves at codes x and y, a label naming each, synced to a second device, which then pulls a
 /// swap of the codes. The labels are of a registered table or in the second device's alone, and
-/// name codes by a foreign key with `action`.
+/// name codes by a foreign key with `action`. The code is the shelves' `identity`, or not.
 async fn codes_swapped(
+    identity: bool,
     code: &str,
     action: &str,
     registered: bool,
@@ -4507,7 +4508,12 @@ async fn codes_swapped(
         let labels = Collection::minted("labels", "labels", "id")
             .field("body")
             .field("code");
-        let mut all = vec![Collection::minted("shelves", "shelves", "id").field("code")];
+        let shelves = Collection::minted("shelves", "shelves", "id").field("code");
+        let mut all = vec![if identity {
+            shelves.identity(&["code"])
+        } else {
+            shelves
+        }];
         all.extend(registered.then_some(labels));
         Registry::new(all).unwrap()
     };
@@ -4566,12 +4572,19 @@ async fn codes_as_they_were((mut peers, applied): (Vec<Peer>, Applied), case: &s
 /// an ON UPDATE action, and those do not all come back: such a swap waits.
 #[tokio::test]
 async fn a_swap_of_values_other_rows_follow_waits_and_leaves_them_as_they_were() {
-    for code in ["", "NOT NULL"] {
+    for (identity, code) in [
+        (false, ""),
+        (false, "NOT NULL"),
+        (true, ""),
+        (true, "NOT NULL"),
+    ] {
         for action in ["CASCADE", "SET NULL", "SET DEFAULT"] {
             for registered in [false, true] {
-                let case = format!("{code} {action} {registered}");
+                let case = format!("{identity} {code} {action} {registered}");
                 let action = format!("ON UPDATE {action}");
-                let swapped = codes_swapped(code, &action, registered, &["x", "y"]).await;
+                let swapped = codes_swapped(identity, code, &action, registered, &["x", "y"]).await;
+                let cycle = |h: &Held| h.reason == Some(HeldReason::ConstraintCycle);
+                assert_eq!(swapped.1.held.iter().all(cycle), identity, "{case}");
                 let mut peers = codes_as_they_were(swapped, &case).await;
                 if registered {
                     later();
@@ -4582,15 +4595,114 @@ async fn a_swap_of_values_other_rows_follow_waits_and_leaves_them_as_they_were()
                     assert_eq!(sent.len(), 1, "{case}: {sent:#?}");
                     assert_eq!(sent[0].field, "body", "{case}");
                 }
-                // With foreign keys off nothing follows.
+                // With foreign keys off nothing follows. An identity that refuses NULL takes no
+                // value of the kernel's own, so its swap waits all the same.
                 peers[1].run("PRAGMA foreign_keys = OFF").await;
                 let labels = peers[1].lines(LABELS).await;
                 let applied = peers[1].apply(&[]).await;
-                assert_eq!(applied.waiting, 0, "{case}: {applied:?}");
+                let waiting = if identity && code == "NOT NULL" { 2 } else { 0 };
+                assert_eq!(applied.waiting, waiting, "{case}: {applied:?}");
                 assert_eq!(peers[1].lines(LABELS).await, labels, "{case}");
             }
         }
     }
+}
+
+/// A book's shelf is deleted and the one it moves to takes the old one's name, so the book would
+/// be on no shelf for a while, and the marks that name it by its shelf would be left with none.
+#[tokio::test]
+async fn a_reference_other_rows_follow_is_not_cleared_for_a_while() {
+    for action in ["CASCADE", "SET NULL"] {
+        let marks = format!(
+            "CREATE TABLE marks (body TEXT, shelf INTEGER REFERENCES books(shelf) ON UPDATE {action})"
+        );
+        let schema = [
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, shelf INTEGER UNIQUE REFERENCES shelves(id))",
+            &marks,
+        ];
+        let registry = || {
+            Registry::new(vec![
+                Collection::minted("shelves", "shelves", "id")
+                    .field("name")
+                    .identity(&["name"]),
+                Collection::minted("books", "books", "id").reference("shelf", "shelves"),
+            ])
+            .unwrap()
+        };
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, registry).await;
+        peers[0].run("INSERT INTO shelves VALUES (1, 'x')").await;
+        peers[0].run("INSERT INTO books VALUES (1, 1)").await;
+        settle(&mut peers, &mut hub).await;
+        peers[1]
+            .run("INSERT INTO marks SELECT 'here', shelf FROM books")
+            .await;
+        later();
+        for sql in [
+            "INSERT INTO shelves VALUES (2, 'z')",
+            "UPDATE books SET shelf = 2",
+            "DELETE FROM shelves WHERE id = 1",
+            "UPDATE shelves SET name = 'x' WHERE id = 2",
+        ] {
+            peers[0].run(sql).await;
+        }
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].pull(&hub).await;
+        let named = "SELECT count(*) FROM marks JOIN books ON books.shelf = marks.shelf";
+        assert_eq!(peers[1].int(named).await, 1, "{action}: {applied:?}");
+        assert_eq!(applied.waiting, 3, "{action}: {applied:?}");
+        let cycle = |h: &Held| h.reason == Some(HeldReason::ConstraintCycle);
+        assert!(applied.held.iter().all(cycle), "{action}: {applied:?}");
+        assert!(applied.touched.is_empty(), "{action}: {applied:?}");
+    }
+}
+
+/// No row names a new one yet, so new rows that name each other go in, one with NULL at first,
+/// though a swap of values in the same column waits.
+#[tokio::test]
+async fn new_rows_take_values_other_rows_follow_while_a_swap_of_them_waits() {
+    let schema = [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT,
+                             pair INTEGER UNIQUE REFERENCES notes(id))",
+        "CREATE TABLE marks (body TEXT, pair INTEGER REFERENCES notes(pair) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("notes", "notes", "id")
+                .field("body")
+                .reference("pair", "notes")
+                .identity(&["pair"]),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run("INSERT INTO notes VALUES (3, 'c', NULL), (4, 'd', NULL), (1, 'a', 3), (2, 'b', 4)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("INSERT INTO marks SELECT body, pair FROM notes WHERE pair IS NOT NULL")
+        .await;
+    later();
+    for sql in [
+        "UPDATE notes SET pair = NULL WHERE id = 1",
+        "UPDATE notes SET pair = 3 WHERE id = 2",
+        "UPDATE notes SET pair = 4 WHERE id = 1",
+        "INSERT INTO notes VALUES (5, 'e', NULL), (6, 'f', 5)",
+        "UPDATE notes SET pair = 6 WHERE id = 5",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    let marks = "SELECT m.body || n.body FROM marks m JOIN notes n USING (pair) ORDER BY 1";
+    assert_eq!(peers[1].lines(marks).await, ["aa", "bb"], "{applied:?}");
+    assert_eq!(applied.waiting, 2, "{applied:?}");
+    let pairs = "SELECT n.body || p.body FROM notes n JOIN notes p ON p.id = n.pair ORDER BY 1";
+    let pairs = peers[1].lines(pairs).await;
+    assert_eq!(pairs, ["ac", "bd", "ef", "fe"], "{applied:?}");
 }
 
 /// Where nothing need hold a value for a while, the rows are written in turn, and those that
@@ -4632,11 +4744,11 @@ async fn a_value_other_rows_follow_moves_down_a_chain() {
 /// A foreign key that lets no named value change refuses the kernel's too: the swap waits.
 #[tokio::test]
 async fn a_swap_of_values_other_rows_hold_in_place_waits() {
-    for code in ["", "NOT NULL"] {
+    for (identity, code) in [(false, ""), (false, "NOT NULL"), (true, "")] {
         for action in ["", "ON UPDATE RESTRICT"] {
             for registered in [false, true] {
-                let case = format!("{code} {action} {registered}");
-                let swapped = codes_swapped(code, action, registered, &["x", "y"]).await;
+                let case = format!("{identity} {code} {action} {registered}");
+                let swapped = codes_swapped(identity, code, action, registered, &["x", "y"]).await;
                 codes_as_they_were(swapped, &case).await;
             }
         }
@@ -4710,7 +4822,7 @@ async fn a_swap_of_values_one_of_which_other_rows_hold_in_place_waits() {
         for named in ["x", "y"] {
             for registered in [false, true] {
                 let case = format!("{action} {named} {registered}");
-                let swapped = codes_swapped("", action, registered, &[named]).await;
+                let swapped = codes_swapped(false, "", action, registered, &[named]).await;
                 codes_as_they_were(swapped, &case).await;
             }
         }
