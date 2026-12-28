@@ -1438,7 +1438,7 @@ impl Sealing<'_> {
 /// The replica received changes are applied to, how, and the turns the sync takes at writing.
 pub(crate) struct Steps<'a, A> {
     pub(crate) replica: &'a Replica,
-    library: fongo_sync_protocol::LibraryId,
+    pub(crate) library: fongo_sync_protocol::LibraryId,
     /// How many faults were resolved when this sync loaded its state.
     pub(crate) resets: i64,
     apply: &'a mut A,
@@ -1447,8 +1447,9 @@ pub(crate) struct Steps<'a, A> {
     committed: bool,
     /// A turn was given, in which the application may have written, since this was last cleared.
     pub(crate) turned: bool,
-    /// An envelope this sync read names a file, which the state may have given up since.
-    pub(crate) named_files: bool,
+    /// An envelope this sync read names a file, which the state may have given up since:
+    /// recorded in the transaction that moves the cursor past it.
+    named_files: bool,
     /// Something in this sync failed: no turn is given after that.
     failed: bool,
     /// How long this sync held the write lock since it last paused.
@@ -1763,6 +1764,9 @@ impl Pull {
                     let registry = replica.registry();
                     batch = conflicts::keep(&mut tx, library, found, sets, registry).await?;
                 }
+            }
+            if steps.named_files {
+                files::record_file(&mut tx, library).await?;
             }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
             if let Some((through, envelope)) = &self.landed {

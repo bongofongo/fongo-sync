@@ -6,7 +6,7 @@
 //! it reads the log past it; and where its latest appends that it has read past landed. For files:
 //! the ids the envelope being sent claims, ids appended without their claims and not claimed since,
 //! whether the device ever skipped an envelope, the last position it reported settled at, whether
-//! the server last offered files, the contents it may retire, the files it is to upload, with
+//! the server last offered files, with whether no file was ever named, the contents it may retire, the files it is to upload, with
 //! whether only the look at the contents the state refers to queued each, and to download, whether
 //! the state's references are to be walked into the download queue or only into the contents and
 //! the fetch modes they were last walked under, and the contents the state refers to with when the
@@ -61,6 +61,13 @@ use crate::fault::LogFault;
 
 /// The layout of the client's tables this build reads and writes.
 pub(crate) const LAYOUT: i64 = 8;
+
+/// Added to `blobs_seen`, which is otherwise NULL until the server is seen offering files, then 1
+/// while it offers them and 0 while it does not: no envelope the device read and nothing it holds
+/// ever named a file in the library. Only a row made with the cursor at 0 begins with it, so a
+/// row of an earlier build, which kept no such record, never says so. A build that does not know
+/// it stores 0 or 1 over it, which says no more than that the device cannot tell.
+pub(crate) const NONE_NAMED: i64 = 2;
 
 pub(crate) const META: &str =
     "CREATE TABLE IF NOT EXISTS main.fongo_client_meta (layout INTEGER NOT NULL)";
@@ -459,10 +466,11 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     // One statement, so that a move committing on another connection comes wholly before or after
     // it, even outside a transaction: a row the move dropped is never made again.
     sqlx::query(
-        "INSERT OR IGNORE INTO main.fongo_client_state (library)
-         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
+        "INSERT OR IGNORE INTO main.fongo_client_state (library, blobs_seen)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
     )
     .bind(&library.0[..])
+    .bind(NONE_NAMED)
     .execute(&mut *conn)
     .await?;
     check_moved(conn, library).await

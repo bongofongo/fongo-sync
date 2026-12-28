@@ -2651,6 +2651,71 @@ async fn a_file_come_and_gone_while_a_device_was_away_is_reported_past_when_it_r
     assert_eq!(server.sweep(id).len(), 1);
 }
 
+/// The report a device owes over a file that came and went while it was away outlives the sync
+/// that read of the file: where it was lost, or that sync ended before it, the next sync sends
+/// it though it reads nothing new, and so does every sync after that moves the position. In a
+/// library nobody writes to, the server would otherwise keep the file for good.
+#[tokio::test]
+async fn a_report_lost_over_a_file_come_and_gone_is_sent_by_the_next_sync() {
+    for (seed, ends_before) in [(1036, false), (1037, true)] {
+        let mut w = library(None, seed).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+        w.devices[0]
+            .run(
+                "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+                Some(content(1)),
+            )
+            .await;
+        server.complete_directly(id, blob);
+        w.devices[0].sync(&server).await.unwrap();
+        w.devices[0]
+            .run("UPDATE books SET cover = NULL", None)
+            .await;
+        for _ in 0..2 {
+            w.devices[0].sync(&server).await.unwrap();
+        }
+        assert_eq!(server.files(id).retired.len(), 1);
+
+        let back = &mut w.devices[1];
+        let me = back.credentials.device_id();
+        if ends_before {
+            // The cursor is stored past what was read, and then the sync's own append fails.
+            back.run("INSERT INTO books (title) VALUES ('Persuasion')", None)
+                .await;
+            server.fail_if(|r| r.method == Method::Post);
+            back.sync(&server).await.unwrap_err();
+        } else {
+            server.fail_if(|r| r.target.ends_with("/settled"));
+            let report = back.sync(&server).await.unwrap();
+            assert!(report.files.failed.is_some(), "{report:?}");
+        }
+        server.behave();
+        assert_eq!(back.cursor().await, 2);
+        assert_eq!(server.files(id).settled.get(&me), None);
+        back.sync(&server).await.unwrap();
+        let head = server.log(id).len() as u64;
+        assert_eq!(
+            server.files(id).settled.get(&me),
+            Some(&head),
+            "the lost report was not sent, ended before it: {ends_before}"
+        );
+
+        // It is sent once, and again once the position moves.
+        assert_eq!(back.sync(&server).await.unwrap().files.settled, None);
+        w.devices[2].sync(&server).await.unwrap();
+        server.advance(DAY + 1);
+        assert_eq!(server.sweep(id).len(), 1);
+        w.devices[0]
+            .run("INSERT INTO books (title) VALUES ('Middlemarch')", None)
+            .await;
+        w.devices[0].sync(&server).await.unwrap();
+        let report = w.devices[1].sync(&server).await.unwrap();
+        assert_eq!(report.files.settled, Some(server.log(id).len() as u64));
+    }
+}
+
 /// A file only a field this version does not declare names is kept as unknown data, which counts:
 /// the device reports past the envelope that names it, and past those that follow.
 #[tokio::test]
