@@ -26,6 +26,8 @@
 //! - **No redirects.** A redirect would carry the signed headers to a target they were not signed
 //!   for, perhaps on another host, so a 3xx is handed to the client as the answer.
 //! - **No retries.** The client decides what a failed request means, and its next sync tries again.
+//!   A request a server turned away over HTTP/2 without acting on it is not sent again either. Only
+//!   one that a kept connection closed on before any of it was written goes out over another.
 //!   A request that never left, because no connection was made for it, fails
 //!   [unsent](fongo_sync_client::TransportError::unsent) ([`unsent`]).
 //! - **Bounded answers.** A read of the log may be large; a file chunk is at most
@@ -180,8 +182,9 @@ impl HttpTransport {
 
 /// A reqwest client builder as this crate's transport is built: the user agent and timeouts
 /// given, rustls trusting the web PKI's root certificates alone, no redirect followed (a 3xx is the
-/// answer), and no decompression. Unlike the transport's, `read` is reqwest's own read timeout, which
-/// also runs while a request's body is being sent: a body that takes longer to send fails.
+/// answer), no request sent again, and no decompression. Unlike the transport's, `read` is reqwest's
+/// own read timeout, which also runs while a request's body is being sent: a body that takes longer
+/// to send fails.
 pub fn client_builder(
     user_agent: &str,
     connect: Duration,
@@ -206,6 +209,9 @@ fn builder(user_agent: &str, connect: Duration, request: Duration) -> reqwest::C
         .connect_timeout(connect)
         .timeout(request)
         .redirect(reqwest::redirect::Policy::none())
+        // reqwest would send a request again, twice at most, where the server refused its HTTP/2
+        // stream or was closing the connection.
+        .retry(reqwest::retry::never())
         .no_gzip()
         .no_brotli()
         .no_deflate()
