@@ -389,7 +389,8 @@ impl<'a> Soaked<'a> {
     }
 
     /// Moves the files that are due, both ways, and gives how many it moved. What the server did not
-    /// have when it was first asked for is due again an hour later: with `again` it is asked for now.
+    /// have when it was asked for is due again 15 seconds later, and later each time after that:
+    /// with `again` it is asked for now.
     async fn transfer(&mut self, again: bool) -> Result<usize, Failure> {
         let (device, now) = (self.device, || self.device.now());
         let (library, files, server) = (&device.library, &device.files, &device.server);
@@ -413,7 +414,8 @@ impl<'a> Soaked<'a> {
                 }
             )
         };
-        if waiting.iter().any(|(_, status)| !refused(status)) {
+        // The queue does not say when a refused file is due, so while one waits each round looks.
+        if waiting.iter().any(|(_, status)| !again || !refused(status)) {
             let before = self.asked();
             let report = library
                 .download(server, &credentials, files, now, FILES)

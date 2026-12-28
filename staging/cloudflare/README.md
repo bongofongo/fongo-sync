@@ -496,6 +496,16 @@ On a computer with Node 26, on 24 to 28 December 2026:
   `npm test` with 162 passing, and the suite with 79 passed, 0 failed and 16 skipped with each store, on
   workerd under `wrangler dev --local` and on both deployments on Cloudflare. Every scenario passed on
   both, and so did a soak; [below](#the-client-of-8e85c56).
+- Later on 28 December with the client and suite of `1a09685`, against the same two deployments: the suite
+  with 79 passed, 0 failed and 16 skipped on both, `sync` with the same 76 requests and bytes on both,
+  `scheduled` with 183 requests with `durable-object` and 173 with `r2` (four syncs fewer while edits
+  arrived and one fewer in the idle minute, on a busy computer), and ten minutes of `soak` with four devices
+  on each, seeds 1798471930 and 1798473041: 466 and 457 edits, 263 and 246 syncs done, 1,992 and 2,079
+  requests, and all five devices with the same rows and every file they name. Of the files, 202 and 258
+  came, and 11 and 31 requests for one found it not there yet, some perhaps for the same file. That client
+  asks again after 15 seconds, then 1, 4 and 16 minutes, and in the end none had to be asked for by hand,
+  where after half an hour of `8e85c56` 5 and 20 had. For this the soak now calls `download` after each
+  whole sync while any file waits; before, it did so only when one waited that had not been refused.
 - The conformance suite of `03f771f`, through the real client and `HttpTransport` over plain HTTP on
   loopback, against `07c1bec`: 76 passed, 0 failed, 15 skipped, with each store. The three checks more
   than in the suite of `acc8853`, which the lines below about `6f707fc` and `f61a6dc` are of, are those
@@ -749,7 +759,8 @@ Half an hour of `soak` on each deployment, one after the other, four devices eac
   `durable-object` and one with `r2` can have been sent again, by the counts of appends and envelopes; the
   device found the others in the log. Conflicts are told to the device that syncs second, whose edit is mostly the newer, so in all but two the
   local edit won.
-- **A file asked for before it is on the server is not asked for again for an hour.** The devices here sent
+- **A file asked for before it is on the server is not asked for again for an hour** by this client; that of
+  `1a09685` asks again after 15 seconds. The devices here sent
   a row first and its file after it, and another device that synced in between was refused: 41 times with
   `durable-object` and 55 with `r2`, against 690 and 562 files that came. The soak then asked for those
   still missing with `fetch`, 5 and 20 of them, and got them at once. An application that waits for the
