@@ -2022,7 +2022,8 @@ impl Replica {
         mut set: BTreeSet<(String, Gid)>,
         take: Option<usize>,
     ) -> Result<bool> {
-        rekey::remark(cx.db, self)?;
+        let unpinned = rekey::remark(cx.db, self)?;
+        self.saw_dropped_pins(cx, &unpinned)?;
         cx.collected += self.adopt_as_recorded(cx)?;
         if adopt::recorded(cx.db)? {
             // Found rows are adopted before anything written since: a step adopts the next
@@ -2467,7 +2468,7 @@ impl Replica {
         // An operation sets it back itself; were it ever left at 1, no write would be captured.
         meta_set(db, APPLYING, Value::Int(0))?;
         tables::columns(db, &self.registry)?;
-        rekey::remark(db, self)?;
+        let unpinned = rekey::remark(db, self)?;
         self.fill_pins(db, true)?;
         // Only the triggers this build lays refuse a blob in a natural key: under others, an
         // earlier build's, one may have been written. A resume looks at the tables it compares.
@@ -2503,6 +2504,7 @@ impl Replica {
         }
         let mut cx = Ctx::begin(db, &kernel)?;
         self.watch_files(&mut cx)?;
+        self.saw_dropped_pins(&mut cx, &unpinned)?;
         let mut set = BTreeSet::new();
         let mut adopted = Vec::new();
         cx.collected += self.adopt_as_recorded(&mut cx)?;

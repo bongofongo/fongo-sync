@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 
 use fongo_sync_core::Value;
 
+use crate::FileRef;
 use crate::db::{Db, as_gid, as_int, as_text, main_table, quoted};
 use crate::error::Result;
 use crate::image;
@@ -74,10 +75,14 @@ pub(crate) fn upgraded(db: &Db) -> Result<()> {
 /// written the tables meanwhile, and its triggers marked rows under that SQLite's text. A
 /// collection the registry leaves out keeps its keys to be moved by the first call whose registry
 /// holds it.
-pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
+///
+/// Returns the files that fields kept as this replica's own under a record this dropped showed,
+/// for [`Replica::saw_dropped_pins`].
+pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<Vec<FileRef>> {
     let registry = &replica.registry;
+    let mut unpinned = Vec::new();
     if !key_text::alike(db)? {
-        return Ok(());
+        return Ok(unpinned);
     }
     let (read, written) = (marks_read(db)?, written(db)?);
     let mut unmoved = BTreeSet::new();
@@ -90,13 +95,13 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
             .iter()
             .any(|c| unmoved.contains(&c.name))
     {
-        return Ok(());
+        return Ok(unpinned);
     }
     // A count below the last read was lost and begun again, so any mark may be unread.
     let since = if written < read { i64::MIN } else { read };
     for c in registry.collections() {
         if unmoved.contains(&c.name) {
-            moved(db, replica, c)?;
+            moved(db, replica, c, &mut unpinned)?;
             db.exec(
                 "DELETE FROM main.fongo_meta WHERE key = ?1",
                 &[Value::Text(format!("{UNMOVED}{}", c.name))],
@@ -105,7 +110,8 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
             marks(db, c, since)?;
         }
     }
-    read_through(db)
+    read_through(db)?;
+    Ok(unpinned)
 }
 
 /// For a natural collection whose key may hold a real ([`may_hold_real`]): moves each record and
@@ -115,14 +121,14 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<()> {
 /// gone unmarked; and marks each adopted row keyed by a real that nothing stands for. A build of
 /// an earlier layout may have kept the store under such a SQLite; none keeps it after, as each
 /// refuses every call on this layout.
-fn moved(db: &Db, replica: &Replica, c: &Collection) -> Result<()> {
+fn moved(db: &Db, replica: &Replica, c: &Collection, unpinned: &mut Vec<FileRef>) -> Result<()> {
     let Key::Natural { fields } = &c.key else {
         return Ok(());
     };
     if !may_hold_real(db, c)? {
         return Ok(());
     }
-    records(db, replica, c, fields)?;
+    records(db, replica, c, fields, unpinned)?;
     found(db, c, fields)?;
     marks(db, c, i64::MIN)?;
     lost(db, c, fields)?;
@@ -163,7 +169,13 @@ fn read_through(db: &Db) -> Result<()> {
 /// a text naming none ([`vacant`]): removing it at its text would remove that row. A record whose
 /// text is marked as a row's removal goes by its gid alone: that build may have recorded one row's
 /// gid over another's image, and the removal be its own row's.
-fn records(db: &Db, replica: &Replica, c: &Collection, fields: &[String]) -> Result<()> {
+fn records(
+    db: &Db,
+    replica: &Replica,
+    c: &Collection,
+    fields: &[String],
+    unpinned: &mut Vec<FileRef>,
+) -> Result<()> {
     let held = db.query(
         &format!(
             "SELECT key, image, gid FROM main.fongo_ids WHERE collection = ?1 AND {}",
@@ -221,7 +233,9 @@ fn records(db: &Db, replica: &Replica, c: &Collection, fields: &[String]) -> Res
                 }
                 // A record of the same entity under the kernel's text already: the other is
                 // left over.
-                Some(other) if other == row[2] => drop_record(db, c, &text)?,
+                Some(other) if other == row[2] => {
+                    unpinned.extend(drop_record(db, replica, c, &text)?)
+                }
                 Some(_) => {}
             }
         }
@@ -685,7 +699,10 @@ fn move_record(db: &Db, c: &Collection, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-fn drop_record(db: &Db, c: &Collection, key: &str) -> Result<()> {
+/// Drops the record at `key`, and returns the files the fields kept as this replica's own under it
+/// showed.
+fn drop_record(db: &Db, replica: &Replica, c: &Collection, key: &str) -> Result<Vec<FileRef>> {
+    let unpinned = replica.pinned_at(db, &c.name, key)?;
     let at = [Value::Text(c.name.clone()), Value::Text(key.into())];
     for table in ["fongo_ids", "fongo_pins"] {
         db.exec(
@@ -693,5 +710,5 @@ fn drop_record(db: &Db, c: &Collection, key: &str) -> Result<()> {
             &at,
         )?;
     }
-    Ok(())
+    Ok(unpinned)
 }

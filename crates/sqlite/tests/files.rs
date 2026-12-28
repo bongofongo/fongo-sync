@@ -871,6 +871,70 @@ async fn a_file_only_a_field_kept_as_this_replicas_own_named_is_reported_dropped
     }
 }
 
+/// A build of an earlier layout, run under a SQLite that writes fifteen digits of a real and under
+/// one that writes them all, may have recorded one row under both texts. The upgrade drops the
+/// record under the shorter one, and a file only a field kept under it as this replica's own named
+/// is reported as dropped.
+#[tokio::test]
+async fn a_file_kept_under_a_record_the_upgrade_drops_is_reported_dropped() {
+    for named_elsewhere in [false, true] {
+        let world = World::new(60 + u64::from(named_elsewhere));
+        let mut a = world.connect(0).await;
+        let text: String = sqlx::query_scalar("SELECT json_array(0.1 + 0.2)")
+            .fetch_one(&mut a)
+            .await
+            .unwrap();
+        // Only a SQLite that writes every digit moves the keys, or takes such a table at all.
+        if text != "[0.30000000000000004]" {
+            return;
+        }
+        let points = Collection::natural("points", "points", &["x"]).field("x");
+        let replica = Replica::new(Registry::new(vec![points.file("cover")]).unwrap());
+        run(
+            &mut a,
+            "CREATE TABLE points (x REAL PRIMARY KEY NOT NULL, cover BLOB)",
+        )
+        .await;
+        replica.install(&mut a).await.unwrap();
+        run(&mut a, "INSERT INTO points (x) VALUES (0.1 + 0.2)").await;
+        if named_elsewhere {
+            let insert = "INSERT INTO points VALUES (0.5, ?1)";
+            with_file(&mut a, insert, file(2)).await;
+        }
+        replica.collect(&mut a).await.unwrap();
+        sent(&replica, &mut a).await;
+        replica.suspend(&mut a).await.unwrap();
+        let set = "UPDATE points SET cover = ?1 WHERE x < 0.4";
+        with_file(&mut a, set, file(2)).await;
+        let baseline = fongo_sync_sqlite::Resume::Baseline;
+        replica.resume(&mut a, baseline).await.unwrap();
+        assert!(refers(&replica, &mut a, file(2)).await);
+        run(
+            &mut a,
+            "INSERT INTO fongo_ids (collection, key, gid, local, image, doomed)
+                 SELECT collection, '[0.3]', gid, local, image, doomed FROM fongo_ids
+                  WHERE key = '[0.30000000000000004]';
+             UPDATE fongo_pins SET key = '[0.3]';
+             UPDATE fongo_meta SET value = 6 WHERE key = 'layout'",
+        )
+        .await;
+
+        let files = replica.install_step(&mut a, 10).await.unwrap().files;
+        let pins: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_pins")
+            .fetch_one(&mut a)
+            .await
+            .unwrap();
+        assert_eq!(pins, 0);
+        let dropped = if named_elsewhere {
+            vec![]
+        } else {
+            vec![hash(2)]
+        };
+        assert_eq!(files.dropped, dropped);
+        assert_eq!(refers(&replica, &mut a, file(2)).await, named_elsewhere);
+    }
+}
+
 /// A database whose values were written before the indexes of values that may name files
 /// existed, at layout 4 or 3: the install that upgrades it indexes them all.
 #[tokio::test]

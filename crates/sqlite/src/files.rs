@@ -538,6 +538,36 @@ impl Replica {
         Ok(())
     }
 
+    /// The files the fields kept as this replica's own of the row at `key`, declared as naming
+    /// files, show.
+    pub(crate) fn pinned_at(&self, db: &Db, collection: &str, key: &str) -> Result<Vec<FileRef>> {
+        let ever = files_ever_declared(db)?;
+        let mut out = Vec::new();
+        for r in db.query(
+            "SELECT shown, field FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+            &[Value::Text(collection.into()), Value::Text(key.into())],
+        )? {
+            if let Some(file) = file_of(&r[0])
+                && self.names_files_ever(&ever, collection, as_text(&r[1])?)
+            {
+                out.push(file);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Notes files that values kept as this replica's own showed, once those are gone
+    /// ([`crate::rekey::remark`]): each was referred to until then.
+    pub(crate) fn saw_dropped_pins(&self, cx: &mut Ctx, files: &[FileRef]) -> Result<()> {
+        for file in files {
+            self.look_before(cx, file)?;
+            if let Some(seen) = cx.files.as_mut().and_then(|w| w.seen.get_mut(&file.hash)) {
+                seen.any = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Ends what is kept as this replica's own of the row at `key`, in `field` or in every field.
     pub(crate) fn unpin(
         &self,
