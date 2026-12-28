@@ -967,6 +967,39 @@ async fn rows_found_when_their_table_is_declared_are_lost_to_a_delete_of_their_o
     assert_eq!(found, of(false));
 }
 
+/// Two devices deleted one book, and the one that deleted it first had edited it before, in an
+/// earlier sync: it lost nothing. An edit by a third, which deleted nothing, is lost all the same.
+/// Where the edit and the first deletion arrive in separate applies, the first reports the edit:
+/// nothing then says that its author gave it up too.
+#[tokio::test]
+async fn work_its_author_deleted_too_is_not_reported_to_the_one_that_deleted_later() {
+    for third in [false, true] {
+        let mut hub = Vec::new();
+        let mut peers = [Peer::new().await, Peer::new().await, Peer::new().await];
+        peers[0]
+            .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        let book = peers[0].gid("books", 1).await;
+        let [a, b, c] = &mut peers;
+        let editor = if third { c } else { &mut *b };
+        editor.run("UPDATE books SET year = 1871").await;
+        editor.push(&mut hub).await;
+        later();
+        b.run("DELETE FROM books").await;
+        b.push(&mut hub).await;
+        later();
+        a.run("DELETE FROM books").await;
+        let applied = a.pull(&hub).await;
+        let expected = if third {
+            vec![("books".to_string(), book, false)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(lost(&applied), expected, "third={third}: {applied:#?}");
+    }
+}
+
 /// Looking for work a deletion may have taken costs an apply that brings no deletion nothing, also
 /// where it brings edits of rows with an owner: as many reads of
 /// the facts as when nothing looked, 9, and none of the outbox.

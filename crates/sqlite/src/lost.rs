@@ -49,8 +49,12 @@ pub(crate) struct Met {
     /// Deletions made elsewhere, new to the facts, with their clocks.
     deletions: BTreeMap<Entity, Hlc>,
     /// Entities a deletion made here removed, themselves or by an owner, that the apply brings
-    /// work on from elsewhere.
-    late: BTreeSet<Entity>,
+    /// work on from elsewhere, with the nodes that did it and the clock of the latest of each.
+    late: BTreeMap<Entity, BTreeMap<Gid, Hlc>>,
+    /// The latest deletion of an entity by each node elsewhere, new to the facts or not: one
+    /// earlier than the deletion they hold is not kept, and says all the same that its author gave
+    /// the row up.
+    given_up: BTreeMap<(Entity, Gid), Hlc>,
 }
 
 impl Replica {
@@ -60,7 +64,7 @@ impl Replica {
         let mut met = Met::default();
         let limit = cx.db.length_limit();
         // The entities with an owner that `incoming` brings work on, and the owners it gives them.
-        let mut owned: BTreeSet<Entity> = BTreeSet::new();
+        let mut owned: BTreeMap<Entity, BTreeMap<Gid, Hlc>> = BTreeMap::new();
         let mut owners: BTreeMap<(Gid, &str), &Value> = BTreeMap::new();
         // The changes to one entity mostly come together, so its entries are read once for them.
         let mut read: Option<(&str, Gid, Vec<Entry>)> = None;
@@ -96,6 +100,11 @@ impl Replica {
             if !(deletes || deleted_here || has_owner) {
                 continue;
             }
+            let entity = (change.collection.clone(), change.gid);
+            let node = change.clock.node;
+            if deletes {
+                latest(&mut met.given_up, (entity.clone(), node), change.clock);
+            }
             let mut kept: Vec<(Value, Hlc)> = entries
                 .iter()
                 .filter(|e| e.field == change.field)
@@ -105,7 +114,6 @@ impl Replica {
             if !keep(slot, &mut kept, &change.value, change.clock).0 {
                 continue;
             }
-            let entity = (change.collection.clone(), change.gid);
             if deletes {
                 met.deletions.insert(entity, change.clock);
                 continue;
@@ -114,16 +122,17 @@ impl Replica {
             if !self.works(change, entries) {
                 continue;
             }
-            if deleted_here {
-                met.late.insert(entity);
+            let works = if deleted_here {
+                met.late.entry(entity)
             } else {
-                owned.insert(entity);
-            }
+                owned.entry(entity)
+            };
+            latest(works.or_default(), node, change.clock);
         }
-        for (collection, gid) in owned {
+        for ((collection, gid), works) in owned {
             let mut seen = BTreeSet::new();
             if self.deleted_by(before, &owners, &collection, gid, &mut seen) == Some(cx.node) {
-                met.late.insert((collection, gid));
+                met.late.insert((collection, gid), works);
             }
         }
         met
@@ -199,11 +208,18 @@ impl Replica {
         let facts = Facts { db: cx.db };
         let mut session = ev.session(&facts);
         let mut lost: BTreeSet<(Entity, bool)> = BTreeSet::new();
-        for (collection, gid) in &met.late {
+        for ((collection, gid), works) in &met.late {
             let deaths = self.deaths(&facts, &mut session, collection, *gid);
-            // Whoever did the work may have deleted the row too.
+            // Whoever did the work may have deleted the row too, before this replica or after.
+            let gave_up = |(node, work): (&Gid, &Hlc)| {
+                deaths.keys().any(|e| {
+                    let deleted = met.given_up.get(&(e.clone(), *node));
+                    deleted.is_some_and(|clock| clock > work)
+                })
+            };
             if deaths.values().any(|clock| clock.node == cx.node)
                 && !deaths.keys().any(|e| met.deletions.contains_key(e))
+                && !works.iter().all(gave_up)
                 && let Ok(target) = session.target(collection, *gid)
             {
                 lost.insert(((collection.clone(), target.canonical), false));
@@ -369,6 +385,12 @@ impl Replica {
         }
         Ok(unseen)
     }
+}
+
+/// Keeps under `key` the later of `clock` and the one there.
+fn latest<K: Ord>(of: &mut BTreeMap<K, Hlc>, key: K, clock: Hlc) {
+    let held = of.entry(key).or_insert(clock);
+    *held = clock.max(*held);
 }
 
 /// The sequence of the last change in the outbox, or 0.
