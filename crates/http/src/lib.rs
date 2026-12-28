@@ -22,7 +22,11 @@
 //!   server under a further path could not verify them; [`Origin::parse`] accepts an address with
 //!   nothing after the host but an optional `/`, and no user name or password.
 //! - **`https://`, except nearby.** Plain `http://` is accepted only for this computer and private
-//!   networks ([`Origin::require_secure`]), and never through a proxy.
+//!   networks ([`Origin::require_secure`]), and never through a proxy. `https://` goes through the
+//!   HTTP proxy that `HTTPS_PROXY` names in the process's environment, or else `ALL_PROXY`, but for
+//!   the hosts in `NO_PROXY` (each also in lower case); where another crate turns on reqwest's
+//!   `system-proxy` feature, macOS's and Windows's own setting counts too. The proxy carries the
+//!   TLS connection to the server and learns the server's name and port, not what is sent.
 //! - **No redirects.** A redirect would carry the signed headers to a target they were not signed
 //!   for, perhaps on another host, so a 3xx is handed to the client as the answer.
 //! - **No retries.** The client decides what a failed request means, and its next sync tries again.
@@ -65,8 +69,11 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// tells when the last byte of it has left: a body of a megabyte or more is bounded by
 /// [`REQUEST_TIMEOUT`] alone.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// A whole request, answer included: short enough that a server trickling bytes cannot hold a sync
-/// for ever. A page at [`PAGE_LIMIT`] takes a link of some 3.6 Mbit/s to arrive within it; over a
+/// A whole request, answer included: short enough that a server trickling bytes cannot hold a
+/// request for ever. It does not bound a sync: a server that gives its log one envelope a page, each
+/// just in time, holds the sync and the library's turn for as many requests as it has envelopes to
+/// give. An application that bounds the whole drops the sync's future, which keeps what was
+/// committed. A page at [`PAGE_LIMIT`] takes a link of some 3.6 Mbit/s to arrive within it; over a
 /// slower one the sync asks for smaller pages ([`TransportError::too_slow`]). It bounds sending too:
 /// a file chunk of 4 MiB takes a link that carries some 115 kbit/s of it, and below that no chunk
 /// is ever sent; an application for slower links sets a longer one in [`Settings`].

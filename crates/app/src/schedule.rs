@@ -151,7 +151,9 @@ pub struct Backoff {
 pub enum Stop {
     /// [`Standing::DeviceRemoved`].
     DeviceRemoved,
-    /// [`Standing::NotAMember`].
+    /// [`Standing::NotAMember`]. It is not checked again: a device that waits for another to add it
+    /// ([`fongo_sync_client::add_device`]) syncs on its own once the application, told that it was
+    /// added, calls [`Scheduler::resume`], or a sync asked for by hand succeeds.
     NotAMember,
     /// [`Standing::NoSuchLibrary`].
     NoSuchLibrary,
