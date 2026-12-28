@@ -767,9 +767,23 @@ async fn a_clone_shares_its_connections_and_a_new_transport_does_not() {
     assert_eq!(after.iter().max(), Some(&3), "{after:?}");
 }
 
-/// A server on a loopback port that speaks HTTP/2 without TLS and answers every request with the
-/// frame `refusal` builds from the request's stream. Counts the requests, over all connections.
-fn refusing_http2(refusal: fn([u8; 4]) -> Vec<u8>) -> (String, Arc<Mutex<usize>>) {
+/// A connection left unused for as long as a silent server is waited for is not used again: what
+/// lies between may have dropped it without a word, as while the device slept.
+#[tokio::test]
+async fn a_connection_unused_for_the_read_timeout_is_not_used_again() {
+    let server = KeepAlive::start();
+    let t = impatient(&server.origin);
+    t.send(capabilities()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    t.send(capabilities()).await.unwrap();
+    let carried = server.per_connection();
+    assert_eq!(carried.iter().max(), Some(&1), "{carried:?}");
+}
+
+/// A server on a loopback port that speaks HTTP/2 without TLS and answers each request with the
+/// frame `answer` builds from the request's stream and how many its connection carried before it.
+/// Counts the requests, over all connections.
+fn http2(answer: fn(usize, [u8; 4]) -> Vec<u8>) -> (String, Arc<Mutex<usize>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(0));
@@ -778,7 +792,7 @@ fn refusing_http2(refusal: fn([u8; 4]) -> Vec<u8>) -> (String, Arc<Mutex<usize>>
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let count = count.clone();
-            std::thread::spawn(move || refuse_each(stream, &count, refusal));
+            std::thread::spawn(move || answer_streams(stream, &count, answer));
         }
     });
     (url, requests)
@@ -786,10 +800,10 @@ fn refusing_http2(refusal: fn([u8; 4]) -> Vec<u8>) -> (String, Arc<Mutex<usize>>
 
 /// Reads frames off `stream` until the client closes it: a length of three bytes, a kind, flags
 /// and the stream's number, then that many bytes.
-fn refuse_each(
+fn answer_streams(
     mut stream: TcpStream,
     count: &Mutex<usize>,
-    refusal: fn([u8; 4]) -> Vec<u8>,
+    answer: fn(usize, [u8; 4]) -> Vec<u8>,
 ) -> Option<()> {
     const HEADERS: u8 = 1;
     const SETTINGS: u8 = 4;
@@ -798,6 +812,7 @@ fn refuse_each(
     stream.read_exact(&mut preface).ok()?;
     assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     stream.write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0]).ok()?;
+    let mut carried = 0;
     loop {
         let mut head = [0; 9];
         stream.read_exact(&mut head).ok()?;
@@ -811,7 +826,8 @@ fn refuse_each(
         }
         if kind == HEADERS {
             *count.lock().unwrap() += 1;
-            stream.write_all(&refusal(id)).ok()?;
+            stream.write_all(&answer(carried, id)).ok()?;
+            carried += 1;
         }
     }
 }
@@ -820,11 +836,11 @@ fn refuse_each(
 #[tokio::test]
 async fn a_request_turned_away_over_http2_is_not_sent_again() {
     // RST_STREAM with REFUSED_STREAM.
-    let refused_stream = |id: [u8; 4]| [&[0, 0, 4, 3, 0], &id[..], &[0, 0, 0, 7]].concat();
+    let refused_stream = |_, id: [u8; 4]| [&[0, 0, 4, 3, 0], &id[..], &[0, 0, 0, 7]].concat();
     // GOAWAY with NO_ERROR, naming no stream as handled.
-    let go_away = |_| [&[0, 0, 8, 7, 0, 0, 0, 0, 0], &[0u8; 8][..]].concat();
-    for refusal in [refused_stream as fn([u8; 4]) -> Vec<u8>, go_away] {
-        let (url, requests) = refusing_http2(refusal);
+    let go_away = |_, _| [&[0, 0, 8, 7, 0, 0, 0, 0, 0], &[0u8; 8][..]].concat();
+    for refusal in [refused_stream as fn(usize, [u8; 4]) -> Vec<u8>, go_away] {
+        let (url, requests) = http2(refusal);
         let timeout = Duration::from_secs(5);
         let client = fongo_sync_http::client_builder("test-app/1", timeout, timeout, timeout)
             .http2_prior_knowledge()
@@ -836,4 +852,30 @@ async fn a_request_turned_away_over_http2_is_not_sent_again() {
         assert!(!fongo_sync_http::unsent(&error));
         assert_eq!(*requests.lock().unwrap(), 1);
     }
+}
+
+/// HTTP/2 keeps a connection open after a request on it went unanswered, and every later request
+/// would share it: one that has gone silent, as a connection lost while the device slept, fails
+/// the request that finds it so and no more.
+#[tokio::test]
+async fn a_request_after_an_unanswered_one_over_http2_goes_out_on_a_new_connection() {
+    // HEADERS with `:status: 200`, ending the stream and its headers, for the first request a
+    // connection carries, and nothing after.
+    let (url, requests) = http2(|carried, id| match carried {
+        0 => [&[0, 0, 1, 1, 5], &id[..], &[0x88]].concat(),
+        _ => Vec::new(),
+    });
+    let long = Duration::from_secs(20);
+    let client = fongo_sync_http::client_builder("t/1", long, Duration::from_millis(300), long)
+        .http2_prior_knowledge()
+        .no_proxy()
+        .build()
+        .unwrap();
+    let send = async || client.get(&url).send().await.map_err(|e| Failure::of(&e));
+    assert_eq!(send().await.unwrap().status().as_u16(), 200);
+    assert_eq!(send().await.unwrap_err(), Failure::Timeout);
+    // Past the timer's own rounding: a sync asks again after seconds at least.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(send().await.map(|a| a.status().as_u16()), Ok(200));
+    assert_eq!(*requests.lock().unwrap(), 3);
 }

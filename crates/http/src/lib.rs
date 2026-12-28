@@ -32,6 +32,8 @@
 //! - **No retries.** The client decides what a failed request means, and its next sync tries again.
 //!   A request a server turned away over HTTP/2 without acting on it is not sent again either. Only
 //!   one that a kept connection closed on before any of it was written goes out over another.
+//!   An unused connection is kept only as long as a silent server is waited for, so where one was
+//!   lost without a word, as while the device slept, the next try goes out over a new one.
 //!   A request that never left, because no connection was made for it, fails
 //!   [unsent](fongo_sync_client::TransportError::unsent) ([`unsent`]).
 //! - **Bounded answers.** A read of the log may be large; a file chunk is at most
@@ -94,6 +96,10 @@ pub const JSON_LIMIT: usize = 1 << 20;
 /// Bytes a second a request's body is allowed for before the server's silence counts against it. A
 /// link much slower carries no body of note within [`REQUEST_TIMEOUT`].
 const SLOWEST_SEND: u64 = 4 << 10;
+
+/// The longest an unused connection is kept, however long the server is waited for: reqwest's own
+/// default.
+const LONGEST_IDLE: Duration = Duration::from_secs(90);
 
 /// What a transport is built with. [`Settings::default`] holds the constants of this crate and
 /// a user agent naming it; an application names itself instead.
@@ -159,6 +165,7 @@ impl HttpTransport {
         let builder = builder(
             &settings.user_agent,
             settings.connect_timeout,
+            settings.read_timeout,
             settings.request_timeout,
         );
         let client = origin
@@ -190,7 +197,8 @@ impl HttpTransport {
 
 /// A reqwest client builder as this crate's transport is built: the user agent and timeouts
 /// given, rustls trusting the web PKI's root certificates alone, no redirect followed (a 3xx is the
-/// answer), no request sent again, and no decompression. Unlike the transport's, `read` is reqwest's
+/// answer), no request sent again, no decompression, and no connection used again once it was left
+/// for `read`, or 90 seconds where that is shorter. Unlike the transport's, `read` is reqwest's
 /// own read timeout, which also runs while a request's body is being sent: a body that takes longer
 /// to send fails.
 pub fn client_builder(
@@ -199,10 +207,16 @@ pub fn client_builder(
     read: Duration,
     request: Duration,
 ) -> reqwest::ClientBuilder {
-    builder(user_agent, connect, request).read_timeout(read)
+    builder(user_agent, connect, read, request).read_timeout(read)
 }
 
-fn builder(user_agent: &str, connect: Duration, request: Duration) -> reqwest::ClientBuilder {
+/// `read` bounds only how long an unused connection is kept.
+fn builder(
+    user_agent: &str,
+    connect: Duration,
+    read: Duration,
+    request: Duration,
+) -> reqwest::ClientBuilder {
     // Another crate in an application's build may turn on features of the same reqwest: its default
     // ones make the system's TLS library the backend, and `rustls-tls-native-roots` adds the
     // system's root certificates, where a user or a company may have put one that can read the
@@ -216,6 +230,12 @@ fn builder(user_agent: &str, connect: Duration, request: Duration) -> reqwest::C
         .user_agent(user_agent)
         .connect_timeout(connect)
         .timeout(request)
+        // An HTTP/2 connection stays open after a request on it went unanswered, and every later
+        // request would share it. Kept no longer than that wait, counted from the start of its
+        // last request, it is not used again. HTTP/2's own pings would find it out too, but over
+        // a slow link one waits behind the body being sent, and would end a send that is going
+        // well.
+        .pool_idle_timeout(read.min(LONGEST_IDLE))
         .redirect(reqwest::redirect::Policy::none())
         // reqwest would send a request again, twice at most, where the server refused its HTTP/2
         // stream or was closing the connection.
