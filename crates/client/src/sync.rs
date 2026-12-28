@@ -412,14 +412,16 @@ pub struct SyncReport {
 /// the same recorded bytes again before anything new, unless it finds them in the log: by its
 /// pull, or, when the pull stopped before the end of the log, among the 16 envelopes after the
 /// head it knew when it recorded them, comparing bytes only. Found, they are not sent again. They
-/// are also sent, and nothing new is, by a sync that fails because the server answers its read with
+/// are also sent, and nothing new is, by a sync that fails because the server answers its pull with
 /// [`ErrorCode::Internal`](fongo_sync_protocol::api::ErrorCode::Internal) while it still serves the
 /// envelope at the cursor: a server that numbered the envelope and lost its bytes can serve no
-/// device what follows until it has them again.
+/// device what follows until it has them again. For the same reason the look among those 16 ends
+/// at a read answered so, and the bytes are sent.
 ///
 /// A copy of an envelope can still reach the log: when the recorded envelope landed further on
 /// than that, as when other devices appended meanwhile or the pull that preceded it stopped short
-/// of the head, or from a server that stores an identical envelope twice of its own accord. Every
+/// of the head, or lies past a read that the server failed, or from a server that stores an
+/// identical envelope twice of its own accord. Every
 /// device applies the copy idempotently, and this device takes the first copy it reads as where
 /// its envelope landed, whichever copy the server named. That holds for envelopes this build
 /// appended; an append recorded by a build whose tables were of layout 1 carries no digest, so a
@@ -2200,6 +2202,12 @@ async fn read_fitting<T: Transport, N: Fn() -> u64 + Sync>(
 /// Where `envelope` is among the next [`LOOK_FOR`] envelopes in the log after `after`, comparing
 /// bytes only; `None` when it is not among them. They are read in as many pages as [`read_fitting`]
 /// needs, so that a link too slow for one page neither fails the look nor cuts it short.
+///
+/// `None` too where the server answers one of these reads `internal`. It may have lost the bytes of
+/// the envelope the read would begin with, and if that is `envelope`, only this device can give
+/// them back. If it is another, or the server failed for a moment, `envelope` may lie further on:
+/// a server that stores it again then holds a copy, which every device applies idempotently, and
+/// once the append is answered it is not looked for again.
 async fn find<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
@@ -2210,7 +2218,13 @@ async fn find<T: Transport, N: Fn() -> u64 + Sync>(
     let (mut at, last) = (after, after.saturating_add(u64::from(LOOK_FOR)));
     while at < last {
         limit = limit.min(u32::try_from(last - at).unwrap_or(LOOK_FOR));
-        let page = read_fitting(rpc, credentials, at, None, &mut limit).await?;
+        let page = match read_fitting(rpc, credentials, at, None, &mut limit).await {
+            Err(Error::Server {
+                code: ErrorCode::Internal,
+                ..
+            }) => break,
+            page => page?,
+        };
         if let Some(found) = page.batches.iter().find(|b| b.envelope == envelope) {
             return Ok(Some(found.seq));
         }
