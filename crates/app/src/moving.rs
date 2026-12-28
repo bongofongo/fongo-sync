@@ -221,7 +221,7 @@ impl<H: Hooks> Library<H> {
         {
             return Err(MembershipError::MoveUnfinished);
         }
-        self.switch(&mut conn, store, &next).await
+        self.switch(&mut conn, store, &current, next).await
     }
 
     /// [`Library::sync`] as the device's identity in `store`, whose server `transport` reaches;
@@ -589,15 +589,7 @@ impl<H: Hooks> Library<H> {
         {
             return Err(MembershipError::MoveUnfinished);
         }
-        // The site's link covers only the library it was made for: the one moved to is linked
-        // again there.
-        if identity.link.is_none()
-            && let Some(link) = &current.link
-        {
-            identity.link = Some(Link::at(&link.site));
-            keep_next(store, &identity).await?;
-        }
-        self.switch(conn, store, &identity).await
+        self.switch(conn, store, &current, identity).await
     }
 
     /// The kernel's move of the database from `from` to `to`, in a transaction of its own; the
@@ -629,25 +621,36 @@ impl<H: Hooks> Library<H> {
         moved
     }
 
-    /// Makes `next`, which the store holds for a move that committed, the device's identity.
+    /// Makes `next`, which the store holds for a move that committed, the device's identity in
+    /// place of `current`.
     async fn switch<S: CredentialStore>(
         &self,
         conn: &mut SqliteConnection,
         store: &S,
-        next: &Identity,
+        current: &Identity,
+        mut next: Identity,
     ) -> Result<Identity, MembershipError> {
+        // The site's link covers only the library it was made for: the one moved to is linked
+        // again there. `current` holds the link until the switch, so a move that stops before
+        // this is finished with it too.
+        if next.link.is_none()
+            && let Some(link) = &current.link
+        {
+            next.link = Some(Link::at(&link.site));
+            keep_next(store, &next).await?;
+        }
         store
             .switch_to_next()
             .await
             .map_err(MembershipError::Store)?;
         match store.load().await.map_err(MembershipError::Store)? {
-            Some(stored) if stored.same(next) => {}
+            Some(stored) if stored.same(&next) => {}
             _ => return Err(MembershipError::NotStored),
         }
         if store.secrets_in_file().await {
             self.tell_quietly(conn, &Told::SecretsInFile).await;
         }
-        Ok(next.clone())
+        Ok(next)
     }
 }
 
