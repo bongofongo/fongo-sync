@@ -1122,6 +1122,43 @@ async fn a_page_too_slow_to_arrive_is_asked_for_again_smaller() {
     assert_converged(&mut [a, b]).await;
 }
 
+/// The look for an unanswered append past where the pull stops asks for smaller pages too, and
+/// reads as many envelopes in all, so that one that landed is found rather than sent again.
+#[tokio::test]
+async fn an_unanswered_append_is_found_past_a_stop_over_a_link_too_slow_for_one_page() {
+    let server = Server::new();
+    let [mut a, _] = pair(&server).await;
+    let keys = a.credentials.library().clone();
+    let writer = generate_signing_key().unwrap();
+    server.register(keys.id, writer.verifying_key());
+    let later = LibraryKeys::new(keys.id, [0x77; 32]);
+    let nonce = || random_nonce().unwrap();
+    server.inject(keys.id, seal(&[], &later, 1, &writer, nonce()));
+    assert!(a.sync(&server).await.unwrap().newer.is_some());
+
+    for _ in 0..3 {
+        server.inject(keys.id, seal(&[], &keys, 0, &writer, nonce()));
+    }
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    server.lose_if(is_append);
+    a.sync(&server).await.unwrap_err();
+    server.behave();
+    server.with(|s| s.store_again = true);
+    assert_eq!(server.log(keys.id).len(), 5);
+
+    let slow = SlowLink {
+        server: &server,
+        at_most: 2,
+        asked: Mutex::default(),
+    };
+    let report = sync(&mut a.conn, &a.replica, &slow, &a.credentials, now)
+        .await
+        .unwrap();
+    assert!(report.newer.is_some() && report.sent > 0, "{report:?}");
+    assert_eq!(slow.asked.into_inner().unwrap(), [1, 4, 2, 2]);
+    assert_eq!(server.log(keys.id).len(), 5);
+}
+
 /// Answers every page read with one envelope that is not an envelope, and says more follow.
 struct EndlessJunk<'a> {
     server: &'a Server,

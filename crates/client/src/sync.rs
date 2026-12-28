@@ -2197,21 +2197,29 @@ async fn read_fitting<T: Transport, N: Fn() -> u64 + Sync>(
     }
 }
 
-/// Where `envelope` is among the next few envelopes in the log after `after`, comparing bytes
-/// only; `None` when it is not among them.
+/// Where `envelope` is among the next [`LOOK_FOR`] envelopes in the log after `after`, comparing
+/// bytes only; `None` when it is not among them. They are read in as many pages as [`read_fitting`]
+/// needs, so that a link too slow for one page neither fails the look nor cuts it short.
 async fn find<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
-    limit: u32,
+    mut limit: u32,
     after: u64,
     envelope: &[u8],
 ) -> Result<Option<u64>, Error> {
-    let page = read_page(rpc, credentials, after, None, limit.min(LOOK_FOR)).await?;
-    Ok(page
-        .batches
-        .iter()
-        .find(|b| b.envelope == envelope)
-        .map(|b| b.seq))
+    let (mut at, last) = (after, after.saturating_add(u64::from(LOOK_FOR)));
+    while at < last {
+        limit = limit.min(u32::try_from(last - at).unwrap_or(LOOK_FOR));
+        let page = read_fitting(rpc, credentials, at, None, &mut limit).await?;
+        if let Some(found) = page.batches.iter().find(|b| b.envelope == envelope) {
+            return Ok(Some(found.seq));
+        }
+        match page.batches.last() {
+            Some(read) if page.more => at = read.seq,
+            _ => break,
+        }
+    }
+    Ok(None)
 }
 
 /// Refuses a page that does not continue the log from `after` one sequence number at a time, or
