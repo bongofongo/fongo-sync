@@ -792,6 +792,85 @@ async fn a_field_kept_as_this_replicas_own_refers_to_its_file() {
     assert_eq!(replica.files_to_claim(&mut a).await.unwrap(), vec![file(2)]);
 }
 
+/// A file only a field kept as this replica's own names is reported as dropped by whatever ends
+/// that: a write to the field, the row's removal, a change or a deletion merged from another
+/// replica, or another value kept in its place. It is not while another field names it.
+#[tokio::test]
+async fn a_file_only_a_field_kept_as_this_replicas_own_named_is_reported_dropped() {
+    let baseline = fongo_sync_sqlite::Resume::Baseline;
+    for (n, end) in [
+        "cleared",
+        "replaced",
+        "removed",
+        "changed elsewhere",
+        "deleted elsewhere",
+        "kept otherwise",
+        "named elsewhere",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let world = World::new(40 + n as u64);
+        let replica = Replica::new(registry(1));
+        let mut a = database(&world, 0, &replica).await;
+        let mut b = database(&world, 1, &replica).await;
+        run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+        replica.collect(&mut a).await.unwrap();
+        let out = sent(&replica, &mut a).await;
+        replica.apply(&mut b, &out).await.unwrap();
+        replica.suspend(&mut a).await.unwrap();
+        with_file(&mut a, "UPDATE books SET cover = ?1", file(2)).await;
+        replica.resume(&mut a, baseline).await.unwrap();
+        assert!(refers(&replica, &mut a, file(2)).await);
+
+        let set = "UPDATE books SET cover = ?1";
+        let (files, added) = match end {
+            "changed elsewhere" | "deleted elsewhere" => {
+                let added = end == "changed elsewhere";
+                if added {
+                    with_file(&mut b, set, file(3)).await;
+                } else {
+                    run(&mut b, "DELETE FROM books").await;
+                }
+                replica.collect(&mut b).await.unwrap();
+                let out = sent(&replica, &mut b).await;
+                (replica.apply(&mut a, &out).await.unwrap().files, added)
+            }
+            "kept otherwise" => {
+                replica.suspend(&mut a).await.unwrap();
+                with_file(&mut a, set, file(3)).await;
+                let resumed = replica.resume_reported(&mut a, baseline).await.unwrap();
+                (resumed.files, false)
+            }
+            _ => {
+                match end {
+                    "cleared" => run(&mut a, "UPDATE books SET cover = NULL").await,
+                    "removed" => run(&mut a, "DELETE FROM books").await,
+                    _ => with_file(&mut a, set, file(3)).await,
+                }
+                if end == "named elsewhere" {
+                    let insert = "INSERT INTO books (title, cover) VALUES ('Romola', ?1)";
+                    with_file(&mut a, insert, file(2)).await;
+                }
+                let collected = replica.collect_reported(&mut a).await.unwrap();
+                (
+                    collected.files,
+                    end == "replaced" || end == "named elsewhere",
+                )
+            }
+        };
+        let kept = end == "named elsewhere";
+        let dropped = if kept { vec![] } else { vec![hash(2)] };
+        assert_eq!(files.dropped, dropped, "{end}");
+        assert_eq!(
+            files.automatic.contains(&file(3)),
+            added,
+            "{end}: {files:?}"
+        );
+        assert_eq!(refers(&replica, &mut a, file(2)).await, kept, "{end}");
+    }
+}
+
 /// A database whose values were written before the indexes of values that may name files
 /// existed, at layout 4 or 3: the install that upgrades it indexes them all.
 #[tokio::test]

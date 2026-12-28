@@ -38,9 +38,9 @@ pub struct FileChanges {
     /// was.
     pub automatic: Vec<FileRef>,
     /// Contents that the state referred to before the operation, at any size, and does not after
-    /// it: files to consider retiring. Every such content that a field declared as naming files
-    /// or a row held back named before the operation is reported; one that only data this
-    /// registry cannot interpret, or a field kept as this replica's own, named may not be.
+    /// it: files to consider retiring. Every such content that a field declared as naming files,
+    /// a field kept as this replica's own or a row held back named before the operation is
+    /// reported; one that only data this registry cannot interpret named may not be.
     ///
     /// A candidate, never a decision: a device retires one only from a settled state
     /// ([`Replica::settling`] reports nothing pending), with `through` such that it has merged
@@ -476,7 +476,18 @@ impl Replica {
             return Ok(());
         };
         let named = watch.names_files(change);
-        if !watch.seen.contains_key(&file.hash) {
+        self.look_before(cx, &file)?;
+        if named && let Some(seen) = cx.files.as_mut().and_then(|w| w.seen.get_mut(&file.hash)) {
+            seen.met.insert(file.encode());
+        }
+        Ok(())
+    }
+
+    /// Notes what refers to `file` before the operation changes it, unless it was noted already.
+    fn look_before(&self, cx: &mut Ctx, file: &FileRef) -> Result<()> {
+        if let Some(watch) = &cx.files
+            && !watch.seen.contains_key(&file.hash)
+        {
             let fields = watch.fields.iter().map(|(c, f)| (c.as_str(), f.as_str()));
             let declared = declared_holds(cx.db, fields, &file.hash)?;
             let automatic = declared
@@ -495,9 +506,56 @@ impl Replica {
                 watch.seen.insert(file.hash, seen);
             }
         }
-        if named && let Some(seen) = cx.files.as_mut().and_then(|w| w.seen.get_mut(&file.hash)) {
-            seen.met.insert(file.encode());
+        Ok(())
+    }
+
+    /// Notes, before what is kept as this replica's own of the row at `key`, in `field` or in every
+    /// field, goes or is kept anew, the files it shows: no change may ever have named them, and then
+    /// nothing else tells that the state stops referring to them.
+    pub(crate) fn saw_unpinned(
+        &self,
+        cx: &mut Ctx,
+        collection: &str,
+        key: &str,
+        field: Option<&str>,
+    ) -> Result<()> {
+        if cx.files.is_none() {
+            return Ok(());
         }
+        for r in cx.db.query(
+            "SELECT shown FROM main.fongo_pins
+              WHERE collection = ?1 AND key = ?2 AND (?3 IS NULL OR field = ?3)",
+            &[
+                Value::Text(collection.into()),
+                Value::Text(key.into()),
+                field.map_or(Value::Null, |f| Value::Text(f.into())),
+            ],
+        )? {
+            if let Some(file) = file_of(&r[0]) {
+                self.look_before(cx, &file)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends what is kept as this replica's own of the row at `key`, in `field` or in every field.
+    pub(crate) fn unpin(
+        &self,
+        cx: &mut Ctx,
+        collection: &str,
+        key: &str,
+        field: Option<&str>,
+    ) -> Result<()> {
+        self.saw_unpinned(cx, collection, key, field)?;
+        cx.db.exec(
+            "DELETE FROM main.fongo_pins
+              WHERE collection = ?1 AND key = ?2 AND (?3 IS NULL OR field = ?3)",
+            &[
+                Value::Text(collection.into()),
+                Value::Text(key.into()),
+                field.map_or(Value::Null, |f| Value::Text(f.into())),
+            ],
+        )?;
         Ok(())
     }
 

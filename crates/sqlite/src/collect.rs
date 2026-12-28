@@ -826,17 +826,11 @@ impl Replica {
                             if !same(held, row.get(&f.name).unwrap_or(&Value::Null))
                                 && any_pinned()?
                             {
-                                db.exec(
-                                    "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
-                                    &[at[0].clone(), at[1].clone(), Value::Text(f.name.clone())],
-                                )?;
+                                self.unpin(cx, &c.name, &item.key, Some(&f.name))?;
                             }
                         }
                     } else if any_pinned()? {
-                        db.exec(
-                            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-                            &at,
-                        )?;
+                        self.unpin(cx, &c.name, &item.key, None)?;
                     }
                     let local = match c.key {
                         Key::Minted { .. } => local_of(&item.key).map_or(Value::Null, Value::Int),
@@ -864,10 +858,7 @@ impl Replica {
                         &at,
                     )?;
                     if any_pinned()? {
-                        db.exec(
-                            "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-                            &at,
-                        )?;
+                        self.unpin(cx, &c.name, &item.key, None)?;
                     }
                 }
             }

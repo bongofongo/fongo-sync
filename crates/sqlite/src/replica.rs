@@ -2685,7 +2685,7 @@ impl Replica {
             // What was written while suspended is told apart from images, so every found row
             // gets one first.
             cx.collected += self.adopt(&mut cx, None)?;
-            self.resume_in(db, how, only.as_ref(), &untrusted, &fresh)?;
+            self.resume_in(&mut cx, how, only.as_ref(), &untrusted, &fresh)?;
             db.exec(
                 "DELETE FROM main.fongo_meta WHERE key = ?1",
                 &[Value::Text(SUSPENDED.into())],
@@ -3355,12 +3355,13 @@ impl Replica {
     /// collections in `untrusted` are dropped first: they may stand for writes to another table.
     fn resume_in(
         &self,
-        db: &Db,
+        cx: &mut Ctx,
         how: Resume,
         only: Option<&BTreeSet<usize>>,
         untrusted: &BTreeSet<usize>,
         fresh: &BTreeSet<usize>,
     ) -> Result<()> {
+        let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
@@ -3479,6 +3480,7 @@ impl Replica {
                                 .or_else(|| target.as_ref()?.row.as_ref()?.get(f).cloned())
                                 .unwrap_or(Value::Null);
                             let (against, kind) = stored(&against);
+                            self.saw_unpinned(cx, &c.name, &key, Some(f))?;
                             db.exec(
                                 "INSERT OR REPLACE INTO main.fongo_pins (collection, key, field, against, is_ref, shown)
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

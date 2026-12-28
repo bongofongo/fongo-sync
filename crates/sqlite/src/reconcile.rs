@@ -401,10 +401,7 @@ impl Replica {
                             target.insert(field, kept.clone());
                         }
                         _ => {
-                            db.exec(
-                                "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
-                                &[Value::Text(c.name.clone()), Value::Text(key.clone()), Value::Text(field)],
-                            )?;
+                            self.unpin(cx, &c.name, &key, Some(&field))?;
                         }
                     }
                 }
@@ -846,10 +843,7 @@ impl Replica {
             ],
         )?;
         if rows.pinning {
-            db.exec(
-                "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-                &[Value::Text(c.name.clone()), Value::Text(key.clone())],
-            )?;
+            self.unpin(cx, &c.name, &key, None)?;
         }
         let s = &mut rows.slots[i];
         s.key = Some(key.clone());
@@ -1061,10 +1055,7 @@ impl Replica {
             &at,
         )?;
         if rows.pinning {
-            db.exec(
-                "DELETE FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-                &at,
-            )?;
+            self.unpin(cx, &c.name, &key, None)?;
         }
         let s = &mut rows.slots[i];
         s.key = None;
