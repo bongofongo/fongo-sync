@@ -32,8 +32,8 @@
 //!   [unsent](fongo_sync_client::TransportError::unsent) ([`unsent`]).
 //! - **Bounded answers.** A read of the log may be large; a file chunk is at most
 //!   [`SEALED_CHUNK_LEN`]; anything else is small JSON. An answer over its bound fails with
-//!   [`Failure::TooLarge`], whatever its `Content-Length` said, rather than exhaust memory.
-//!   Answers are never decompressed.
+//!   [`Failure::TooLarge`], whatever its `Content-Length` said, rather than exhaust memory; a sync asks
+//!   again for a page of the log over it, with fewer envelopes. Answers are never decompressed.
 //! - **Nothing of a request in an error or in this crate's log lines.** A target carries the
 //!   library's id and the log position being read, and the headers a signature, so neither
 //!   appears: errors say what failed ([`Failure`]) and this crate's `debug` lines name the
@@ -75,7 +75,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// The largest answer to a read of the log. A page's size is bounded only by capabilities a
 /// server may leave out (`max_page_batches`, `max_batch_bytes`, `max_page_bytes`; absent means
 /// unlimited), so no legitimate maximum is knowable here: this is a fixed ceiling, far above what
-/// a page of a real library reaches.
+/// a page of a real library reaches. The sync asks for smaller pages where one does
+/// ([`TransportError::too_slow`]), and fails where one envelope alone is over it.
 pub const PAGE_LIMIT: usize = 128 << 20;
 /// The largest answer to a read of a file chunk: a sealed chunk, which is never longer.
 pub const CHUNK_LIMIT: usize = SEALED_CHUNK_LEN;
@@ -363,7 +364,8 @@ impl Transport for HttpTransport {
             .map_err(|failure| {
                 tracing::debug!(endpoint, status, %failure, "sync server's answer was not read");
                 match failure {
-                    Failure::Timeout => TransportError::too_slow(failure),
+                    // A page with fewer envelopes may arrive in time, or within the limit.
+                    Failure::Timeout | Failure::TooLarge => TransportError::too_slow(failure),
                     _ => TransportError::new(failure),
                 }
             })?;

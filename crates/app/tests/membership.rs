@@ -598,6 +598,86 @@ async fn two_apps_recover_a_truncated_second_page_over_http() {
     );
 }
 
+/// A page of the log longer than the transport reads, from a server that states no limit on a
+/// page's bytes, is asked for again with fewer envelopes. One envelope longer than that by itself
+/// still fails the sync, saying so.
+#[tokio::test]
+async fn a_page_larger_than_the_transport_reads_is_asked_for_again_smaller() {
+    let server = TestServer::new();
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let http = |page_limit| {
+        let settings = fongo_sync_http::Settings {
+            page_limit,
+            ..Default::default()
+        };
+        HttpTransport::with_settings(Origin::parse(&url).unwrap(), &settings).unwrap()
+    };
+    let now = || server.time();
+    let first = shelf("large-source", &[]).await;
+    let second = shelf("large-target", &[]).await;
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let whole = http(fongo_sync_http::PAGE_LIMIT);
+    let created = first
+        .library
+        .create(&whole, &url, &a, None, now)
+        .await
+        .unwrap();
+    let code = created.credentials.recovery_code();
+    second
+        .library
+        .join(&whole, &url, &b, &code, now)
+        .await
+        .unwrap();
+    let mut titles = Vec::new();
+    for n in 0..8 {
+        // Text that compresses little: some 1.5 KB of an envelope.
+        titles.push(
+            (0..200u64)
+                .map(|i| {
+                    format!(
+                        "{:016x}",
+                        (n as u64 * 200 + i + 1).wrapping_mul(0x9e3779b97f4a7c15)
+                    )
+                })
+                .collect::<String>(),
+        );
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(&titles[n])
+            .execute(&mut first.conn().await)
+            .await
+            .unwrap();
+        first
+            .library
+            .sync_stored(&whole, &a, now, &mut ())
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.log_len(), 8);
+
+    let result = second
+        .library
+        .sync_stored(&http(1000), &b, now, &mut ())
+        .await;
+    let Err(SyncError::Client(fongo_sync_client::Error::Transport(error))) = result else {
+        panic!("expected an envelope too large: {result:?}");
+    };
+    assert_eq!(
+        error
+            .into_inner()
+            .downcast_ref::<fongo_sync_http::Failure>(),
+        Some(&fongo_sync_http::Failure::TooLarge)
+    );
+    let synced = second
+        .library
+        .sync_stored(&http(6000), &b, now, &mut ())
+        .await;
+    assert!(synced.is_ok(), "{synced:?}");
+    titles.sort();
+    assert_eq!(second.titles().await, titles);
+}
+
 /// Stop the child without dropping its scheduler, database or sync lock.
 /// The second exit is after acceptance but before the client sees the reply.
 struct ExitAtAppend {

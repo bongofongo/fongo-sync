@@ -2176,8 +2176,8 @@ async fn read_page<T: Transport, N: Fn() -> u64 + Sync>(
 }
 
 /// [`read_page`], asked for again at half the `limit`, down to one envelope, while the transport
-/// runs out of time for the answer. The lower limit stays for the pages after it, so a link too
-/// slow for a server's pages pays for finding their size once a sync.
+/// runs out of time for the answer or finds it longer than it reads. The lower limit stays for the
+/// pages after it, so a link too slow for a server's pages pays for finding their size once a sync.
 async fn read_fitting<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,

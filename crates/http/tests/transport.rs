@@ -342,6 +342,8 @@ async fn an_answer_at_its_limit_is_read_and_one_past_it_is_refused() {
     let t = transport(&server.origin);
     assert_eq!(t.send(read(1)).await.unwrap().body.len(), PAGE);
     assert_eq!(failure(t.send(read(2)).await), Some(Failure::TooLarge));
+    // Fewer envelopes may fit.
+    assert!(t.send(read(2)).await.unwrap_err().is_too_slow());
     assert_eq!(t.send(chunk(1)).await.unwrap().body.len(), CHUNK);
     assert_eq!(failure(t.send(chunk(2)).await), Some(Failure::TooLarge));
     assert_eq!(

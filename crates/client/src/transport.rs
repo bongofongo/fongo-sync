@@ -117,10 +117,10 @@ impl TransportError {
     }
 
     /// A request whose answer had begun to arrive, and had not arrived whole when the transport's
-    /// time for it ran out. A sync asks again at once for a smaller page of the log where that is
-    /// what was being read; a transport that never says so has the same page asked for by every
-    /// sync. A server that did not begin to answer is [`TransportError::new`]: a smaller page would
-    /// only be waited for again.
+    /// time for it ran out, or is longer than the transport reads of one. A sync asks again at once
+    /// for a smaller page of the log where that is what was being read; a transport that never says
+    /// so has the same page asked for by every sync. A server that did not begin to answer is
+    /// [`TransportError::new`]: a smaller page would only be waited for again.
     pub fn too_slow(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> TransportError {
         TransportError {
             error: error.into(),
@@ -129,8 +129,8 @@ impl TransportError {
         }
     }
 
-    /// Whether the transport ran out of time for an answer that was arriving
-    /// ([`TransportError::too_slow`]).
+    /// Whether the transport ran out of time for an answer that was arriving, or gave up on one
+    /// longer than it reads ([`TransportError::too_slow`]).
     pub fn is_too_slow(&self) -> bool {
         self.too_slow
     }
@@ -182,8 +182,8 @@ impl std::error::Error for TransportError {
 /// Implement it with `async fn send(&self, request: Request) -> Result<Response, TransportError>`;
 /// the future must be `Send`. Any status is a response, not an error: a transport returns
 /// `TransportError` only when it has no response to give, [`TransportError::unsent`] only when it
-/// knows no byte of the request was written, and [`TransportError::too_slow`] where a timeout of
-/// its own cut an answer short.
+/// knows no byte of the request was written, and [`TransportError::too_slow`] where a timeout or
+/// a size limit of its own cut an answer short.
 pub trait Transport: Send + Sync {
     fn send(
         &self,
