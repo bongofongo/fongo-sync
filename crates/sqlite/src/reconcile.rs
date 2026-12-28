@@ -578,8 +578,9 @@ impl Replica {
                 cycle(cx, &rows.slots[i]);
                 failed.insert(i);
             }
-            // Fields of rows found to refuse NULL. The plan being carried out does not know of them.
-            let mut refusing: Vec<(&String, Gid, &String)> = Vec::new();
+            // Fields of rows found to refuse NULL. The plan being carried out does not know of
+            // them. With each, the collection whose indexes may explain the refusal instead.
+            let mut refusing: Vec<(&String, Gid, &String, Option<usize>)> = Vec::new();
             let mut ask: BTreeSet<usize> = BTreeSet::new();
             let mut around: Option<Around> = None;
             let mut last: HashMap<Gid, usize> = HashMap::new();
@@ -618,9 +619,9 @@ impl Replica {
                         failed.insert(i);
                         let s = &rows.slots[i];
                         let reason = s.owner.and_then(|o| cx.hold_reasons.get(&(s.idx, o)));
-                        if taken(reason) && !told.contains(&s.idx) {
-                            ask.insert(s.idx);
-                        }
+                        let unasked = taken(reason) && !told.contains(&s.idx);
+                        let unasked = unasked.then_some(s.idx);
+                        ask.extend(unasked);
                         // The plan knows the columns that refuse NULL by themselves, not a CHECK
                         // or a trigger that refuses it for some rows. A row refused with NULLs
                         // the plan put in it may go in whole after the rows it waited on, one of
@@ -635,7 +636,7 @@ impl Replica {
                                     && *whole != Value::Null
                                     && columns.row_accepts_null(&step.collection, step.gid, f)
                                 {
-                                    refusing.push((&step.collection, step.gid, f));
+                                    refusing.push((&step.collection, step.gid, f, unasked));
                                 }
                             }
                         }
@@ -653,8 +654,26 @@ impl Replica {
                     }
                 }
             }
-            let mut closed = !refusing.is_empty();
-            for (collection, gid, field) in refusing {
+            let mut closed = false;
+            // The indexes are read only once a write was refused for a value another row holds:
+            // most tables have none the plan does not know, and an apply where nothing is refused
+            // asks nothing.
+            let mut explained: BTreeSet<usize> = BTreeSet::new();
+            for idx in ask {
+                told.insert(idx);
+                let more = tables::uniques(db, self.collection(idx), columns.clone())?;
+                if more != columns {
+                    explained.insert(idx);
+                    closed = true;
+                }
+                columns = more;
+            }
+            for (collection, gid, field, unasked) in refusing {
+                // Refused for a value the next plan makes room for, the row may take the NULL.
+                if unasked.is_some_and(|idx| explained.contains(&idx)) {
+                    continue;
+                }
+                closed = true;
                 columns = if round < RETRY_ROUNDS {
                     columns.row_not_null(collection, gid, field)
                 } else {
@@ -662,15 +681,6 @@ impl Replica {
                 };
             }
             round += 1;
-            // The indexes are read only once a write was refused for a value another row holds:
-            // most tables have none the plan does not know, and an apply where nothing is refused
-            // asks nothing.
-            for idx in ask {
-                told.insert(idx);
-                let more = tables::uniques(db, self.collection(idx), columns.clone())?;
-                closed |= more != columns;
-                columns = more;
-            }
             // Past the first few, each round but the last closes a column or reads a table's
             // indexes, each once, so the columns and tables bound the rounds, however many rows
             // wait.

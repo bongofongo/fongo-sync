@@ -4776,6 +4776,57 @@ async fn a_row_outside_a_partial_index_that_keeps_a_shared_value_is_written() {
     );
 }
 
+/// A new folder goes in with its cover NULL, the cover being a note in it, and is refused for its
+/// name, which the folder that moves into it has yet to give up. That says nothing of the NULL.
+#[tokio::test]
+async fn a_folder_refused_for_its_name_goes_in_later_with_its_cover_null_at_first() {
+    let schema = [
+        "CREATE TABLE folders (id INTEGER PRIMARY KEY, name TEXT UNIQUE,
+                               parent_id INTEGER REFERENCES folders(id),
+                               cover_id INTEGER REFERENCES notes(id))",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT,
+                             folder_id INTEGER NOT NULL REFERENCES folders(id))",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("folders", "folders", "id")
+                .field("name")
+                .reference("parent_id", "folders")
+                .reference("cover_id", "notes"),
+            Collection::minted("notes", "notes", "id")
+                .field("body")
+                .reference("folder_id", "folders"),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run("INSERT INTO folders VALUES (1, 'Inbox', NULL, NULL)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    for sql in [
+        "UPDATE folders SET name = 'Old' WHERE id = 1",
+        "INSERT INTO folders VALUES (2, 'Inbox', NULL, NULL)",
+        "INSERT INTO notes VALUES (1, 'cover', 2)",
+        "UPDATE folders SET cover_id = 1 WHERE id = 2",
+        "UPDATE folders SET parent_id = 2 WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert!(applied.held.is_empty(), "{:#?}", applied.held);
+    let shown = "SELECT f.name || ' in ' || COALESCE(p.name, 'none') || ' ' || COALESCE(n.body, '')
+                   FROM folders f LEFT JOIN folders p ON p.id = f.parent_id
+                   LEFT JOIN notes n ON n.id = f.cover_id ORDER BY f.name";
+    assert_eq!(
+        same_everywhere(&mut peers, shown).await,
+        ["Inbox in none cover", "Old in Inbox "]
+    );
+}
+
 /// The new shelf needs the old one's name, the book the new shelf, and the old shelf cannot go
 /// before the book has moved, so the new shelf goes in under a name of the kernel's own.
 #[tokio::test]
