@@ -7,6 +7,14 @@ on each other through NOT NULL columns, what an application's own trigger writes
 applies a change, and stale references left by older builds with foreign keys off. The kernel knows
 nothing about any particular application.
 
+For an app, start with:
+
+- [Use it in your app](#use-it-in-your-app), once [two devices](#try-two-devices-locally) sync here.
+- [Automatic sync](#automatic-sync): when a sync is due, and what the scheduler leaves to the app.
+- [Files](#files), and [what the app does for them](#file-lifecycle).
+- [Merge rules](#merge-rules): which edit wins, and what a deletion does.
+- [Limits](#limits): what happens to a row too large to send.
+
 [docs/security.md](docs/security.md) says what the design prevents, what a device detects and what
 is left unprotected, against the server operator, a network observer, a member device, a lost device
 and someone with the device's disk. To report a vulnerability, see [SECURITY.md](SECURITY.md).
@@ -295,6 +303,21 @@ loop {
     tokio::time::sleep(Duration::from_secs(5)).await;
 }
 ```
+
+By default a sync is due at the first ask, then 30 seconds after the last local write
+(`SchedulePolicy::settle`) but at most 5 minutes after the first one while writes go on
+(`max_wait`), and otherwise 15 minutes after the last sync (`interval`). After a failure the wait
+is 30 seconds, doubled with each further one up to 30 minutes. `Scheduler::with_policy` takes
+other times.
+
+So an edit made on another device can take up to 15 minutes from when that device sent it to
+show on one that is not writing. The app crate has no push channel. An app that learns of a
+change by its own means calls `Scheduler::notified`, and the next ask syncs unless automatic sync
+is off, stopped or waiting to retry.
+
+The scheduler syncs rows and never moves files. The app calls `upload` and `download` itself, and
+`download` again 15 seconds after a run that reports files `parked`, as
+[what the app does for files](#file-lifecycle) says.
 
 ## Requirements
 
@@ -880,9 +903,12 @@ row that comes back to its key after one is sent as a new record. A collection c
   refused when it is made, since a value a row gave up would come back as its record's greatest
   and join the row to whichever row took the value next.
 - fields that change together, which merge as one write.
-- fields that report conflicts, so an application can combine concurrent edits to text. Through
-  `fongo-sync-client`, of two concurrent edits only the device whose envelope lands later in the
-  log is told; the other takes the winning value without a report. The remote value reported is
+- fields that report conflicts (`Collection::field_reporting_conflicts`), so an application can
+  combine concurrent edits to text. Through `fongo-sync-client`, of two concurrent edits only the
+  device whose envelope lands later in the log is told; the other takes the winning value without a
+  report, even where its own edit lost. The notice `fongo-sync-app` stores (`Told::Conflict`) names
+  the row and the field and says which side won, and holds neither value. One sync reports the
+  values, once, in `SyncReport::applied.conflicts`. The remote value reported is
   the latest made elsewhere, whatever it is: a remote edit that sets the field back to the base
   is reported with the base as its remote value, and so is a write that leaves the field as it
   was, such as an upgrade recording a redrawn set again. A three-way merge then gives the local
@@ -1053,7 +1079,8 @@ already one record, or one key given twice, succeed and record nothing; so do tw
 collect it makes first finds to be one by an identity, and then the row kept is the one that
 collect keeps, which may be `fold`'s.
 
-The merge rules are a function of the set of changes seen, with no condition on clocks, and so
+<a id="merge-rules"></a>The merge rules are a function of the set of changes seen, with no condition
+on clocks, and so
 are `model::view` and a replica whose registry had a collection when that collection's changes
 arrived. A field merged by clock takes the change with the later clock and, of two at exactly one
 clock, the greater value; a field merged by greatest value takes the greater value and, of two
@@ -1062,6 +1089,15 @@ later versions keep it. Values have one total order: NULL, then numbers, then te
 references, each by bytes. Numbers compare exactly as numbers, an integer just below a real of
 equal value, and two values are equal only when identical, so the integer 1 and the real 1.0 stay
 different values.
+
+Deleting a row beats any edit of it made elsewhere, even a later one. An edit writes only the
+fields it changed, never the mark that says the row is deleted, so the row goes from the device
+that edited it too. That device is not told: no conflict or notice says so, and only
+`Applied::touched` lists the row, with `deleted` set. Making the row again is not an edit. In a
+natural collection an insert at the same key, dated after the deletion, brings the record back. In
+a minted one it makes a new record. Where an identity or `declare_same` made several entities one
+record, the record stays while any of them lives, so a deletion made before its device had heard
+of one of them leaves that one shown.
 
 A field declared with `Collection::field_stamped` is dated by a stamp the application writes beside
 it: another field of its collection, merged by greatest value, holding milliseconds since the Unix
@@ -1288,7 +1324,9 @@ device, of its version or an older one later upgraded to it, shows its rows, but
 device holds back for a clash and values it kept as its own on resuming; applying a change twice
 changes nothing. Near the library's storage limit the server refuses part of it, and each sync
 fails with that refusal, losing nothing, until it has room. The device can instead be rebuilt from
-the server, or left stopped. A row whose pending write holds a change that alone
+the server, or left stopped.
+
+<a id="limits"></a>A row whose pending write holds a change that alone
 seals to an envelope larger than the server's largest, such as a very long text value, is held
 back whole by every collect: none of that row's write is put in the outbox, so other devices see
 none of it, rows naming a new row held so wait with it, keeping what the application wrote to
@@ -1486,6 +1524,16 @@ the sync tables and tries to restore the loaded identity when a fresh read
 confirms it is missing. With a locked keychain, `IdentityFile` can restore
 a missing reference file without reading the secrets. Restoration can itself
 fail if the storage problem persists.
+
+Without a keychain, `IdentityFile` keeps the device's secrets in its file,
+behind the file's permissions alone. A create, join or move that stores them
+there leaves an unread `Told::SecretsInFile` notice, also where the app gave
+no keychain and nothing failed. An app that chose the file marks the notice
+seen, and it stays seen until the device leaves the library. In an app that
+gave a keychain, the notice means that the keychain refused the secrets, was
+not there or did not answer in time. Tell the user, and call
+`IdentityFile::move_to_keychain` at each start. The notice stays once the
+secrets have moved. `IdentityFile::secrets_in_file` says where they are now.
 
 If a build without a keychain saves the same identity in the file, the
 previous keychain item stays tracked. After removal or replacement, a
@@ -2318,6 +2366,14 @@ and clears the entry without requesting its chunks. The three methods return
 `SyncError::Off` before network access if the database lacks sync state for
 the supplied library.
 
+The counts `parked` and `waiting` are of one run: the files it set aside, and
+those due as it ended. A file set aside by an earlier run is in neither until
+its retry is due, so a later run can report 0 for both while a file is still
+missing. `Library::queued_downloads_page` lists every download still queued,
+and `queued_uploads_page` every upload. A run that dies while it moves a file
+leaves its hold on it, and other runs wait up to ten minutes for the hold to
+end before one takes the file.
+
 At the start of an app transfer, removal check, eviction or download cleanup,
 the library checks the installed registry, client layout, membership and
 `Hooks::check_schema` in a single read transaction. Offline recovery checks
@@ -2406,7 +2462,7 @@ For a custom store, `fongo_sync_client::queued_partials` lists every
 the query until deletion finishes. The recovery page alone skips files with
 live leases or no recorded progress that the queue can still need.
 
-The application manages the file lifecycle as follows.
+<a id="file-lifecycle"></a>The application manages the file lifecycle as follows.
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);

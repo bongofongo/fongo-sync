@@ -247,8 +247,10 @@ The move does not undo any of the following:
 
 **Detected**
 
-- Where a keychain was given but the secrets are in the file, `IdentityFile::secrets_in_file` says
-  so ([identity.rs][identity]).
+- Where the secrets are in the file, with a keychain given or without,
+  `IdentityFile::secrets_in_file` says so ([identity.rs][identity]), and a create, join or move that
+  stores them there leaves a `Told::SecretsInFile` notice ([membership.rs][membership],
+  [moving.rs][moving]).
 - A copied or restored database that syncs as the same device is reported in `applied.shared` when a
   sync meets evidence of it. Not every copy leaves any ([replica.rs][replica], `SharedNode`).
 

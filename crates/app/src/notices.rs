@@ -29,6 +29,11 @@ pub enum Told {
     /// A field edited here and elsewhere at once, as the kernel's `Conflict` reports it: the
     /// field's strategy chose between the two, and `remote_won` says which it kept. Told again
     /// whenever an apply reports it again.
+    ///
+    /// Of two devices that edited the field at once, only the one whose edit the server took later
+    /// is told. The other takes the winning value without a notice, even where its own edit lost.
+    /// The notice holds neither value: they are in the `applied.conflicts` of the [`SyncReport`]
+    /// of the sync that found the conflict.
     Conflict {
         collection: String,
         key: Option<String>,
@@ -99,6 +104,11 @@ pub enum Told {
     FilesFailed { message: String },
     /// The device's secrets are kept where its credential store would rather not keep them, as
     /// in a file because the keychain refused them ([`crate::CredentialStore::secrets_in_file`]).
+    /// A create, join or move tells it. An [`IdentityFile`](crate::IdentityFile) given no keychain
+    /// always has it told, and nothing failed: mark it seen, and it stays seen until the device
+    /// leaves the library. Where a keychain was given, tell the user, and try again with
+    /// [`IdentityFile::move_to_keychain`](crate::IdentityFile::move_to_keychain), which leaves this
+    /// notice as it is.
     SecretsInFile,
     /// One of the application's own, from [`Library::tell`].
     Application {
