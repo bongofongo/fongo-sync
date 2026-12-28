@@ -332,7 +332,7 @@ pub enum HeldReason {
     VariableLimit { needed: usize, allowed: usize },
     /// This entity has a row in, or waiting on, a cycle of writes that cannot be
     /// ordered even by temporarily setting nullable fields to NULL. For example,
-    /// two rows may need to exchange unique values in a required column. Give one
+    /// two rows may need to exchange values in a required identity column. Give one
     /// a distinct value and sync it to the other replicas before restoring the
     /// desired value.
     ConstraintCycle,
@@ -1267,6 +1267,11 @@ struct Upgrade {
 type Kept = BTreeMap<(String, Gid), BTreeMap<String, Vec<(Value, Hlc)>>>;
 
 /// State of one operation.
+/// A row [`Ctx::touched`] names: its collection's index, its key and its entity.
+type TouchedKey = (usize, String, Gid);
+/// What [`Ctx::touched`] held for each row before it was touched, in order.
+type Untouch = Vec<(TouchedKey, Option<(usize, bool)>)>;
+
 pub(crate) struct Ctx<'d> {
     pub db: &'d Db,
     replacing: &'d BTreeSet<String>,
@@ -1277,7 +1282,9 @@ pub(crate) struct Ctx<'d> {
     pub accepted: usize,
     /// Rows written or removed, by collection, key and entity: when first reported, and whether
     /// last removed.
-    pub touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
+    pub touched: BTreeMap<TouchedKey, (usize, bool)>,
+    /// While writes that may be undone are made, what [`Ctx::touch`] replaced, in order.
+    pub untouch: Option<Untouch>,
     /// Known reasons from the last plan, by collection index and member id as in fongo_held.
     pub hold_reasons: BTreeMap<(usize, Gid), HeldReason>,
     /// What local edits to fields that report conflicts replaced.
@@ -1385,6 +1392,7 @@ impl<'d> Ctx<'d> {
             produced: 0,
             accepted: 0,
             touched: BTreeMap::new(),
+            untouch: None,
             hold_reasons: BTreeMap::new(),
             bases: Vec::new(),
             collected: 0,
@@ -1586,10 +1594,11 @@ impl<'d> Ctx<'d> {
 
     pub(crate) fn touch(&mut self, idx: usize, key: &str, gid: Gid, deleted: bool) {
         let first = self.touched.len();
-        self.touched
-            .entry((idx, key.to_string(), gid))
-            .or_insert((first, deleted))
-            .1 = deleted;
+        let row = (idx, key.to_string(), gid);
+        if let Some(untouch) = &mut self.untouch {
+            untouch.push((row.clone(), self.touched.get(&row).copied()));
+        }
+        self.touched.entry(row).or_insert((first, deleted)).1 = deleted;
     }
 }
 
@@ -2199,7 +2208,7 @@ impl Replica {
     /// Brings every row of `set`'s entities to its target.
     pub(crate) fn settle(&self, cx: &mut Ctx, set: BTreeSet<(String, Gid)>) -> Result<()> {
         // A write a table refuses for a constraint the plan does not know of, such as a unique
-        // column outside any identity, may succeed once others are written: what waits is tried
+        // index on an expression, may succeed once others are written: what waits is tried
         // again while a round writes anything, up to a bound. What still waits then is tried by
         // the next operation.
         let mut wrote = self.reconcile(cx, set)?;

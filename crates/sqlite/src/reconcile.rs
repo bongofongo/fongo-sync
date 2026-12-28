@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fongo_sync_core::model::Row;
-use fongo_sync_core::plan::{self, Planned, RowAction};
+use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
@@ -84,6 +84,91 @@ struct Rows {
     pinning: bool,
 }
 
+/// Writes made around a value of the kernel's own, a stand-in, in a column that refuses NULL. No
+/// row may keep one, so unless every row given one also gets its final values, all of it is
+/// undone.
+struct Around {
+    /// The step that ends it: the last to a row given a stand-in.
+    until: usize,
+    given: BTreeSet<usize>,
+    /// The rows written, each with its key and image before, in order.
+    before: Vec<(usize, Option<String>, Option<Row>)>,
+    wrote: usize,
+}
+
+impl Around {
+    fn begin(cx: &mut Ctx, until: usize, wrote: usize) -> Result<Around> {
+        // Undone, the pause would be too, while the kernel takes it to stand.
+        cx.db.pause_capture()?;
+        cx.db.exec("SAVEPOINT fongo_around", &[])?;
+        cx.untouch = Some(Vec::new());
+        Ok(Around {
+            until,
+            given: BTreeSet::new(),
+            before: Vec::new(),
+            wrote,
+        })
+    }
+
+    /// Ends it, keeping the writes, or undoing them and returning the rows they were made to.
+    fn end(self, cx: &mut Ctx, rows: &mut Rows, keep: bool) -> Result<BTreeSet<usize>> {
+        let untouch = cx.untouch.take().unwrap_or_default();
+        let mut undone = BTreeSet::new();
+        if !keep {
+            cx.db.exec("ROLLBACK TO fongo_around", &[])?;
+            for (row, was) in untouch.into_iter().rev() {
+                match was {
+                    Some(was) => cx.touched.insert(row, was),
+                    None => cx.touched.remove(&row),
+                };
+            }
+            for (i, key, image) in self.before.into_iter().rev() {
+                let s = &mut rows.slots[i];
+                if s.key != key
+                    && let Some(now) = &s.key
+                {
+                    rows.existing.remove(&(s.idx, now.clone()));
+                }
+                s.key = key;
+                s.image = image;
+                undone.insert(i);
+            }
+        }
+        cx.db.exec("RELEASE fongo_around", &[])?;
+        Ok(undone)
+    }
+}
+
+/// A value for row `i` to hold for a while, of the type of `like`, that no other row is given.
+/// One the application wrote is refused by the unique index. Numbers are positive, which most
+/// checks ask, and small enough for a real to hold each exactly.
+fn stand_in(i: usize, like: &Value) -> Value {
+    let number = (1i64 << 52) + i as i64;
+    let text = || format!("fongo:{i}");
+    match like {
+        Value::Text(_) => Value::Text(text()),
+        Value::Blob(_) => Value::Blob(text().into_bytes()),
+        Value::Real(_) => Value::Real(number as f64),
+        _ => Value::Int(number),
+    }
+}
+
+/// Whether a write was refused for a value another row holds, as far as `reason` says.
+fn taken(reason: Option<&HeldReason>) -> bool {
+    use libsqlite3_sys as ffi;
+    match reason {
+        Some(HeldReason::Sqlite { code }) => [
+            ffi::SQLITE_CONSTRAINT_UNIQUE,
+            ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
+            ffi::SQLITE_CONSTRAINT_ROWID,
+        ]
+        .contains(code),
+        // ON CONFLICT IGNORE on a unique constraint skips the write.
+        Some(HeldReason::NoRowsChanged) => true,
+        _ => false,
+    }
+}
+
 const MARK: [u8; 8] = [0xA5; 8];
 /// A reference to an entity that has no row here.
 const MISSING: Gid = Gid([0xA6; 16]);
@@ -141,6 +226,41 @@ impl Rows {
         });
         self.fresh.insert((idx, gid), i);
         i
+    }
+
+    /// The write a parked `step` makes to row `i`, bound for `target`, where the plan sets to
+    /// NULL a column that refuses it: with a stand-in there. None for any other step.
+    fn standing(
+        &self,
+        columns: &Columns,
+        step: &Step,
+        i: usize,
+        target: Option<&Row>,
+    ) -> Option<RowAction> {
+        let (RowAction::Insert(row) | RowAction::Update(row)) = &step.action else {
+            return None;
+        };
+        let given: Vec<(&String, Value)> = row
+            .iter()
+            .filter(|(f, v)| {
+                step.parked && **v == Value::Null && !columns.accepts_null(&step.collection, f)
+            })
+            .filter_map(|(f, _)| {
+                // A NULL the row is to hold is not the plan's, and the table may refuse it.
+                let image = self.slots[i].image.as_ref();
+                let own = target.and_then(|t| t.get(f));
+                let own = own.or_else(|| image.and_then(|image| image.get(f)))?;
+                (*own != Value::Null).then(|| (f, stand_in(i, own)))
+            })
+            .collect();
+        if given.is_empty() {
+            return None;
+        }
+        let mut action = step.action.clone();
+        if let RowAction::Insert(row) | RowAction::Update(row) = &mut action {
+            row.extend(given.into_iter().map(|(f, v)| (f.clone(), v)));
+        }
+        Some(action)
     }
 }
 
@@ -438,56 +558,111 @@ impl Replica {
         cx.hold_reasons.clear();
         let mut said = BTreeMap::new();
         let mut wrote = 0;
+        // The collections whose tables' unique indexes the plan has been told of.
+        let mut told: BTreeSet<usize> = BTreeSet::new();
         let failed = loop {
             let plan = plan::order(&self.schema, &columns, &planned);
             let mut failed: BTreeSet<usize> = BTreeSet::new();
             said.append(&mut cx.hold_reasons);
-            for (_, g) in &plan.stuck {
-                let Some(i) = slot_of(*g) else { continue };
-                // What SQLite said of the row in an earlier round says more than the cycle does.
-                let s = &rows.slots[i];
+            // What SQLite said of the row in an earlier round says more than the cycle does.
+            let cycle = |cx: &mut Ctx, s: &Slot| {
                 let reason = s.owner.and_then(|owner| said.get(&(s.idx, owner)));
                 s.note_hold(cx, reason.copied().unwrap_or(HeldReason::ConstraintCycle));
+            };
+            for (_, g) in &plan.stuck {
+                let Some(i) = slot_of(*g) else { continue };
+                cycle(cx, &rows.slots[i]);
                 failed.insert(i);
             }
-            let mut closed = false;
-            for step in &plan.steps {
+            // Columns found to refuse NULL. The plan being carried out does not know of them.
+            let mut refusing: Vec<(&String, &String)> = Vec::new();
+            let mut ask: BTreeSet<usize> = BTreeSet::new();
+            let mut around: Option<Around> = None;
+            let mut last: HashMap<Gid, usize> = HashMap::new();
+            for (n, step) in plan.steps.iter().enumerate() {
                 let Some(i) = slot_of(step.gid) else { continue };
-                if failed.contains(&i) {
-                    continue;
+                let standing = rows.standing(&columns, step, i, targets.get(&i));
+                if standing.is_some() {
+                    if last.is_empty() {
+                        last.extend(plan.steps.iter().enumerate().map(|(n, s)| (s.gid, n)));
+                    }
+                    let until = last[&step.gid];
+                    let mut now = match around.take() {
+                        Some(now) => now,
+                        None => Around::begin(cx, until, wrote)?,
+                    };
+                    now.until = now.until.max(until);
+                    now.given.insert(i);
+                    around = Some(now);
                 }
-                let ok = match &step.action {
-                    RowAction::Nothing => true,
-                    RowAction::Insert(row) => self.insert(cx, &mut rows, i, row)?,
-                    RowAction::Update(fields) => self.update(cx, &mut rows, i, fields)?,
-                    RowAction::Delete => self.delete(cx, &mut rows, &row_for, i)?,
-                };
-                if ok {
-                    wrote += usize::from(step.action != RowAction::Nothing);
-                    continue;
-                }
-                failed.insert(i);
-                // The plan knows the columns that refuse NULL by themselves, not a CHECK or a
-                // trigger that refuses it for some rows. A row refused with NULLs the plan put
-                // in it may go in whole after the rows it waited on, one of them parked instead.
-                if step.parked
-                    && let RowAction::Insert(row) | RowAction::Update(row) = &step.action
-                    && let Some(target) = targets.get(&i)
-                {
-                    for (f, v) in row {
-                        let whole = target.get(f).unwrap_or(&Value::Null);
-                        if *v == Value::Null
-                            && *whole != Value::Null
-                            && columns.accepts_null(&step.collection, f)
+                let action = standing.as_ref().unwrap_or(&step.action);
+                if !failed.contains(&i) {
+                    if let Some(around) = &mut around {
+                        let s = &rows.slots[i];
+                        around.before.push((i, s.key.clone(), s.image.clone()));
+                    }
+                    let ok = match action {
+                        RowAction::Nothing => true,
+                        RowAction::Insert(row) => self.insert(cx, &mut rows, i, row)?,
+                        RowAction::Update(fields) => self.update(cx, &mut rows, i, fields)?,
+                        RowAction::Delete => self.delete(cx, &mut rows, &row_for, i)?,
+                    };
+                    if ok {
+                        wrote += usize::from(*action != RowAction::Nothing);
+                    } else {
+                        failed.insert(i);
+                        let s = &rows.slots[i];
+                        let reason = s.owner.and_then(|o| cx.hold_reasons.get(&(s.idx, o)));
+                        if taken(reason) && !told.contains(&s.idx) {
+                            ask.insert(s.idx);
+                        }
+                        // The plan knows the columns that refuse NULL by themselves, not a CHECK
+                        // or a trigger that refuses it for some rows. A row refused with NULLs
+                        // the plan put in it may go in whole after the rows it waited on, one of
+                        // them parked instead.
+                        if step.parked
+                            && let RowAction::Insert(row) | RowAction::Update(row) = &step.action
+                            && let Some(target) = targets.get(&i)
                         {
-                            columns = columns.not_null(&step.collection, f);
-                            closed = true;
+                            for (f, v) in row {
+                                let whole = target.get(f).unwrap_or(&Value::Null);
+                                if *v == Value::Null
+                                    && *whole != Value::Null
+                                    && columns.accepts_null(&step.collection, f)
+                                {
+                                    refusing.push((&step.collection, f));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(now) = around.take_if(|a| a.until == n) {
+                    let keep = now.given.is_disjoint(&failed);
+                    if !keep {
+                        wrote = now.wrote;
+                    }
+                    for i in now.end(cx, &mut rows, keep)? {
+                        if failed.insert(i) {
+                            cycle(cx, &rows.slots[i]);
                         }
                     }
                 }
             }
-            // Each round but the last closes a column, so the columns bound the rounds, however
-            // many rows wait.
+            let mut closed = !refusing.is_empty();
+            for (collection, field) in refusing {
+                columns = columns.not_null(collection, field);
+            }
+            // The indexes are read only once a write was refused for a value another row holds:
+            // most tables have none the plan does not know, and an apply where nothing is refused
+            // asks nothing.
+            for idx in ask {
+                told.insert(idx);
+                let more = tables::uniques(db, self.collection(idx), columns.clone())?;
+                closed |= more != columns;
+                columns = more;
+            }
+            // Each round but the last closes a column or reads a table's indexes, each once, so
+            // the columns and tables bound the rounds, however many rows wait.
             if !closed {
                 break failed;
             }

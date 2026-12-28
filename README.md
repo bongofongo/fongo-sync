@@ -532,9 +532,19 @@ Rows that name each other go in with one of the references NULL at first. Where 
 trigger refuses that NULL in one of them, the other is tried so instead; rows no side of which
 can go in first wait, with the refusal's code as the reason where SQLite gave one.
 
+Rows that swap values a unique index holds apart, or pass them round, are written the same way:
+one of them holds NULL in an indexed column while the others are written. The index need not be
+declared to the registry. If it is over synced columns and is not an identity's, a column that
+refuses NULL is given a value of the kernel's own instead (`fongo:` and a number in a text column,
+an integer above 2^52 in a numeric one). The application's triggers see it, but no apply leaves it
+in a row: if a `CHECK` or a trigger refuses it, or a row's final values, that swap is undone and its
+rows wait as they were. A partial index is treated as if it covered every row. Rows that swap
+values in an index on an expression or on a column that is not synced wait, with
+`SQLITE_CONSTRAINT_UNIQUE`.
+
 Even with foreign keys on, a move can wait if every possible first step would
 break a constraint. Suppose a book must have a shelf and each shelf must have a
-unique, non-NULL name. One device moves the book to a new shelf, deletes the
+unique, non-NULL name, its identity. One device moves the book to a new shelf, deletes the
 old shelf and gives the new shelf the old name before syncing. The receiver
 cannot create the new shelf while the old one holds the name, move the book
 before the new shelf exists, or delete the old shelf without losing the book.
@@ -543,8 +553,8 @@ in `Applied::held` with `reason: Some(HeldReason::ConstraintCycle)`. On the
 device that made the move, give the new shelf an unused name and sync both
 devices. Once the move has reached them, the name can be changed back.
 
-The same reason covers rows waiting on a cycle and swaps of required unique
-values. For a swap, sync the intermediate value to every affected device
+The same reason covers rows waiting on a cycle and swaps of required values
+of an identity. For a swap, sync the intermediate value to every affected device
 before restoring the desired value. A single sync after all the edits can
 leave the other devices waiting again. After a sync, use
 `synced.last().and_then(|report| notice.held_in(report))` with a notice

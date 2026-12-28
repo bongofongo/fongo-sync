@@ -1482,6 +1482,47 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     Ok(columns)
 }
 
+/// `columns`, with the sets of fields that collection `c`'s table holds unique besides its
+/// identities and natural key, and the fields of those that take a stand-in: plain ones outside
+/// the key. A partial index counts as if it held every row; an index on a
+/// column that is not synced, or on an expression, is left out, as the plan knows no values for
+/// it. One statement.
+pub(crate) fn uniques(db: &Db, c: &Collection, mut columns: Columns) -> Result<Columns> {
+    let parts = db.query(
+        r#"SELECT i.name, l.name FROM main.pragma_index_list(?1, 'main') AS l
+             CROSS JOIN main.pragma_index_info(l.name, 'main') AS i
+            WHERE l."unique" ORDER BY l.seq, i.seqno"#,
+        &[Value::Text(c.table.clone())],
+    )?;
+    let key: &[String] = match &c.key {
+        Key::Natural { fields } => fields,
+        Key::Minted { .. } => &[],
+    };
+    let known = |set: &[&Field]| {
+        let same = |k: &[String]| k.len() == set.len() && set.iter().all(|f| k.contains(&f.name));
+        same(key) || c.identity.iter().any(|k| same(k))
+    };
+    for index in parts.chunk_by(|a, b| a[1] == b[1]) {
+        let field = |part: &Vec<Value>| match &part[0] {
+            Value::Text(name) => c.fields.iter().find(|f| f.name == *name),
+            _ => None,
+        };
+        let Some(set) = index.iter().map(field).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        if known(&set) {
+            continue;
+        }
+        for f in &set {
+            if matches!(f.kind, Kind::Plain) && !key.contains(&f.name) {
+                columns = columns.stand_in(&c.name, &f.name);
+            }
+        }
+        columns = columns.unique(&c.name, set.iter().map(|f| f.name.clone()).collect());
+    }
+    Ok(columns)
+}
+
 /// Whether SQLite keeps an index for the table's primary key. Of rowid tables, only one whose key
 /// is the rowid itself has none; that covers `INTEGER PRIMARY KEY DESC` (an index, not an alias)
 /// and WITHOUT ROWID tables (always an index).

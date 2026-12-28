@@ -599,21 +599,60 @@ fn uniques(c: &Collection) -> Vec<Vec<String>> {
     sets
 }
 
+/// What tables hold besides what the schema says: columns that refuse NULL, those of them that
+/// take a stand-in for a while, and sets of columns that are unique.
+#[derive(Debug, Clone, Default)]
+struct Declared {
+    not_null: BTreeSet<(String, String)>,
+    stand_ins: BTreeSet<(String, String)>,
+    unique: BTreeSet<(String, Vec<String>)>,
+}
+
+impl Declared {
+    fn columns(&self) -> Columns {
+        let mut columns = Columns::new();
+        for (c, f) in &self.not_null {
+            columns = columns.not_null(c, f);
+        }
+        for (c, f) in &self.stand_ins {
+            columns = columns.stand_in(c, f);
+        }
+        for (c, set) in &self.unique {
+            columns = columns.unique(c, set.clone());
+        }
+        columns
+    }
+}
+
 /// A small table store that enforces what a database would: NOT NULL, foreign keys and unique
-/// sets.
+/// sets. A stand-in is a NULL in a column that refuses it, which `standing` allows.
 struct Tables<'a> {
     schema: &'a Schema,
-    columns: &'a Columns,
+    declared: &'a Declared,
+    standing: bool,
 }
 
 impl Tables<'_> {
+    fn accepts_null(&self, c: &str, f: &str) -> bool {
+        let column = (c.to_string(), f.to_string());
+        !self.declared.not_null.contains(&column)
+            || self.standing && self.declared.stand_ins.contains(&column)
+    }
+
+    fn uniques(&self, c: &Collection) -> Vec<Vec<String>> {
+        let mut sets = uniques(c);
+        let more = self.declared.unique.iter();
+        sets.extend(more.filter(|(of, _)| *of == c.name).map(|(_, s)| s.clone()));
+        sets
+    }
+
     /// The first constraint `table` breaks, if any.
     fn broken(&self, table: &Table) -> Option<String> {
         for ((c, g), r) in table {
             let coll = self.schema.collection(c).unwrap();
             for f in &coll.fields {
                 let v = r.get(&f.name).unwrap_or(&Value::Null);
-                if *v == Value::Null && !self.columns.accepts_null(c, &f.name) {
+                if *v == Value::Null && !self.accepts_null(c, &f.name) {
                     return Some(format!("{c} {g:?}.{} is NULL", f.name));
                 }
                 if let FieldKind::Reference(t) | FieldKind::Owner(t) = &f.kind {
@@ -624,7 +663,7 @@ impl Tables<'_> {
                     }
                 }
             }
-            for set in uniques(coll) {
+            for set in self.uniques(coll) {
                 if let Some(other) = self.clash(table, c, *g, r, &set) {
                     return Some(format!("{c} {g:?} and {other:?} share {set:?}"));
                 }
@@ -661,7 +700,7 @@ impl Tables<'_> {
             let coll = self.schema.collection(&at.0).unwrap();
             let dangling = coll.fields.iter().find(|f| {
                 matches!(f.kind, FieldKind::Reference(_))
-                    && self.columns.accepts_null(&at.0, &f.name)
+                    && self.accepts_null(&at.0, &f.name)
                     && problem.contains(&format!(".{} names missing", f.name))
             });
             match dangling {
@@ -750,7 +789,7 @@ impl Tables<'_> {
                             }
                         }
                     }
-                    for set in uniques(coll) {
+                    for set in self.uniques(coll) {
                         if let Some(other) = self.clash(table, &x.0, x.1, row, &set) {
                             let y = (x.0.clone(), other);
                             if pending.contains(&y) {
@@ -862,24 +901,35 @@ fn arb_table(schema: &Schema) -> impl Strategy<Value = Table> + use<> {
     })
 }
 
-fn arb_columns(schema: &Schema) -> impl Strategy<Value = Columns> + use<> {
-    let fields: Vec<(String, String)> = schema
-        .collections
-        .iter()
-        .flat_map(|c| {
-            c.fields
-                .iter()
-                .map(move |f| (c.name.clone(), f.name.clone()))
-        })
-        .collect();
-    proptest::collection::vec(0u8..4, fields.len()).prop_map(move |picks| {
-        let mut columns = Columns::new();
-        for ((c, f), pick) in fields.iter().zip(picks) {
-            if pick == 0 {
-                columns = columns.not_null(c, f);
+fn arb_declared(schema: &Schema) -> impl Strategy<Value = Declared> + use<> {
+    let schema = schema.clone();
+    let fields: usize = schema.collections.iter().map(|c| c.fields.len()).sum();
+    let picks = proptest::collection::vec(0u8..8, fields);
+    let sets = proptest::collection::vec((0usize..8, 0usize..8, 0usize..8), 0..3);
+    (picks, sets).prop_map(move |(picks, sets)| {
+        let mut declared = Declared::default();
+        let mut picks = picks.into_iter();
+        for c in &schema.collections {
+            for f in &c.fields {
+                let pick = picks.next().unwrap();
+                let column = (c.name.clone(), f.name.clone());
+                if pick < 2 {
+                    declared.not_null.insert(column.clone());
+                }
+                if pick % 2 == 0 && f.kind == FieldKind::Plain {
+                    declared.stand_ins.insert(column);
+                }
             }
         }
-        columns
+        for (c, f, g) in sets {
+            let c = &schema.collections[c % schema.collections.len()];
+            let name = |i: usize| c.fields[i % c.fields.len()].name.clone();
+            let set = BTreeSet::from([name(f), name(g)]);
+            declared
+                .unique
+                .insert((c.name.clone(), set.into_iter().collect()));
+        }
+        declared
     })
 }
 
@@ -922,16 +972,23 @@ fn tangled() -> Schema {
 /// From any table that keeps its constraints to any other: every step of the plan keeps them;
 /// every row the plan does not report stuck ends as it should; a stuck row gets no step at all,
 /// so it is left as it was. Where the actions can be done whole in some order, nothing is parked
-/// and nothing is stuck. The plan does not depend on the order the actions arrive in.
+/// and nothing is stuck. The plan does not depend on the order the actions arrive in. Only a
+/// parked write sets to NULL a column that refuses it, one that takes a stand-in.
 fn plan_law(
     schema: &Schema,
-    columns: &Columns,
+    declared: &Declared,
     before: Table,
     after: Table,
     shuffle: u64,
 ) -> Result<(), TestCaseError> {
-    let tables = Tables { schema, columns };
+    let columns = &declared.columns();
+    let mut tables = Tables {
+        schema,
+        declared,
+        standing: false,
+    };
     let (before, after) = (tables.repair(before), tables.repair(after));
+    tables.standing = true;
     let mut planned = plan_between(&before, &after);
     for (k, row) in &before {
         if shuffle.rotate_left(k.1.0[15] as u32).is_multiple_of(3) && after.get(k) == Some(row) {
@@ -967,6 +1024,14 @@ fn plan_law(
             );
         } else {
             pending.remove(&at);
+            if let RowAction::Insert(row) | RowAction::Update(row) = &step.action {
+                for (f, v) in row {
+                    prop_assert!(
+                        *v != Value::Null || columns.accepts_null(&step.collection, f),
+                        "a stand-in in a final write: {plan:#?}"
+                    );
+                }
+            }
         }
         if let Err(e) = tables.apply(&mut table, step) {
             prop_assert!(false, "{e}\nplan: {plan:#?}");
@@ -999,21 +1064,21 @@ proptest! {
 
     #[test]
     fn an_ordered_plan_keeps_every_constraint_at_every_step(
-        (schema, columns, before, after, shuffle) in arb_family().prop_flat_map(|f| {
+        (schema, declared, before, after, shuffle) in arb_family().prop_flat_map(|f| {
             let schema = f.schema();
-            (Just(schema.clone()), arb_columns(&schema), arb_table(&schema), arb_table(&schema), any::<u64>())
+            (Just(schema.clone()), arb_declared(&schema), arb_table(&schema), arb_table(&schema), any::<u64>())
         })
     ) {
-        plan_law(&schema, &columns, before, after, shuffle)?;
+        plan_law(&schema, &declared, before, after, shuffle)?;
     }
 
     #[test]
     fn an_ordered_plan_keeps_every_constraint_over_tangled_tables(
-        (columns, before, after, shuffle) in (
-            arb_columns(&tangled()), arb_table(&tangled()), arb_table(&tangled()), any::<u64>()
+        (declared, before, after, shuffle) in (
+            arb_declared(&tangled()), arb_table(&tangled()), arb_table(&tangled()), any::<u64>()
         )
     ) {
-        plan_law(&tangled(), &columns, before, after, shuffle)?;
+        plan_law(&tangled(), &declared, before, after, shuffle)?;
     }
 }
 
@@ -1120,11 +1185,10 @@ fn a_swap_no_field_of_which_accepts_null_is_reported_stuck_and_not_written() {
     );
 }
 
-/// What a storage adapter needs to write two rows that swap values of a unique set none of
-/// whose columns accepts NULL, such as an identity column declared NOT NULL UNIQUE: `order` parks
-/// only by writing NULL, so it reports such a swap stuck, and an adapter can only hold it.
+/// Two rows that swap values of a unique set none of whose columns accepts NULL, such as an
+/// identity column declared NOT NULL UNIQUE, are written where the adapter says the column takes
+/// a value of its own for a while.
 #[test]
-#[ignore = "order cannot write a swap of NOT NULL unique values"]
 fn a_swap_of_not_null_unique_values_can_be_written() {
     let schema = Schema::new(vec![
         Collection::minted("sites")
@@ -1145,8 +1209,80 @@ fn a_swap_of_not_null_unique_values_can_be_written() {
             row(&[("code", text("x"))]),
         ),
     ];
-    let plan = order(&schema, &Columns::new().not_null("sites", "code"), &planned);
+    let columns = Columns::new().not_null("sites", "code");
+    assert_eq!(order(&schema, &columns, &planned).stuck.len(), 2);
+    let plan = order(&schema, &columns.stand_in("sites", "code"), &planned);
     assert!(plan.stuck.is_empty(), "{plan:?}");
+    assert_eq!(
+        plan.steps[0],
+        step("sites", 1, &[("code", Value::Null)], true)
+    );
+    assert_eq!(plan.steps.len(), 3);
+}
+
+/// A stand-in would stay in a row whose final value for the field is NULL: once parked, the row
+/// seems to hold that already.
+#[test]
+fn no_stand_in_is_put_where_the_final_value_is_null() {
+    let schema = Schema::new(vec![
+        Collection::minted("sites")
+            .plain("code", Merge::Lww)
+            .plain("tag", Merge::Lww)
+            .identity_key(&["code"])
+            .identity_key(&["tag"]),
+    ]);
+    let site = |code: Value, tag: &str| row(&[("code", code), ("tag", text(tag))]);
+    let columns = Columns::new()
+        .not_null("sites", "code")
+        .not_null("sites", "tag")
+        .stand_in("sites", "code");
+    let to = |code: Value| {
+        [
+            update("sites", 1, site(text("a"), "p"), site(code, "q")),
+            update("sites", 2, site(text("b"), "q"), site(text("a"), "r")),
+        ]
+    };
+    assert!(order(&schema, &columns, &to(text("c"))).stuck.is_empty());
+    let plan = order(&schema, &columns, &to(Value::Null));
+    assert_eq!(plan.steps, []);
+    assert_eq!(plan.stuck.len(), 2);
+}
+
+/// Three rows in turn take each other's place in a set the schema does not name.
+#[test]
+fn a_rotation_in_a_set_only_the_table_holds_unique_parks_one_row() {
+    let schema = Schema::new(vec![
+        Collection::minted("books").plain("name", Merge::Lww),
+        Collection::minted("chapters")
+            .owner("book", "books")
+            .plain("n", Merge::Lww),
+    ]);
+    let at = |n: i64| row(&[("book", Value::Ref(gid(9))), ("n", Value::Int(n))]);
+    let planned = [
+        update("chapters", 1, at(1), at(2)),
+        update("chapters", 2, at(2), at(3)),
+        update("chapters", 3, at(3), at(1)),
+    ];
+    let columns = Columns::new()
+        .not_null("chapters", "book")
+        .unique("chapters", vec!["book".into(), "n".into()]);
+    let whole = |n: u8, to: i64| step("chapters", n, &[("n", Value::Int(to))], false);
+    for columns in [
+        columns.clone(),
+        columns.not_null("chapters", "n").stand_in("chapters", "n"),
+    ] {
+        let plan = order(&schema, &columns, &planned);
+        assert!(plan.stuck.is_empty(), "{plan:?}");
+        assert_eq!(
+            plan.steps,
+            [
+                step("chapters", 1, &[("n", Value::Null)], true),
+                whole(3, 1),
+                whole(2, 3),
+                whole(1, 2),
+            ]
+        );
+    }
 }
 
 #[test]
@@ -1673,14 +1809,15 @@ fn a_row_that_could_not_be_parked_is_tried_again_once_what_it_waited_on_is_parke
 fn large_plan_law(seed: u64, n: u8, x_not_null: bool) -> Result<(), String> {
     let mut rng = common::Rng(seed | 1);
     let schema = linked().0;
-    let columns = if x_not_null {
-        Columns::new().not_null("a", "x")
-    } else {
-        Columns::new()
-    };
+    let mut declared = Declared::default();
+    if x_not_null {
+        declared.not_null.insert(("a".into(), "x".into()));
+    }
+    let columns = declared.columns();
     let tables = Tables {
         schema: &schema,
-        columns: &columns,
+        declared: &declared,
+        standing: false,
     };
     let random = |rng: &mut common::Rng| -> Table {
         let mut table = Table::new();
@@ -1756,7 +1893,8 @@ fn a_long_doubly_linked_list_inserted_at_once_is_written() {
     assert!(plan.stuck.is_empty());
     let tables = Tables {
         schema: &schema,
-        columns: &columns,
+        declared: &Declared::default(),
+        standing: false,
     };
     let mut table = Table::new();
     for step in &plan.steps {
