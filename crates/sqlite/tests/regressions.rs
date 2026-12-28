@@ -4643,6 +4643,80 @@ async fn a_swap_of_values_other_rows_hold_in_place_waits() {
     }
 }
 
+/// A row that holds NULL for a while has its own value again if it cannot take the one it was
+/// to have: a third row holds, on this device alone, a value one of the two needs.
+#[tokio::test]
+async fn a_swap_one_of_whose_rows_is_refused_leaves_no_row_without_its_value() {
+    let registry = |identity: &[&str]| {
+        let notes = Collection::minted("notes", "notes", "id")
+            .field("place")
+            .field("code");
+        let notes = match identity {
+            [] => notes,
+            fields => notes.identity(fields),
+        };
+        Registry::new(vec![notes]).unwrap()
+    };
+    let shown = "SELECT place || ' ' || code FROM notes ORDER BY id";
+    let schema =
+        ["CREATE TABLE notes (id INTEGER PRIMARY KEY, place INTEGER UNIQUE, code TEXT UNIQUE)"];
+    for identity in [&[][..], &["place"]] {
+        // Which of the two is written first is chance.
+        for refused in [1, 2] {
+            let case = format!("{identity:?} {refused}");
+            let mut hub = Vec::new();
+            let mut peers = make(2, &schema, || registry(identity)).await;
+            peers[0]
+                .run("INSERT INTO notes VALUES (1, 1, 'a'), (2, 2, 'b')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            let before = peers[1].lines(shown).await;
+            peers[1].run("INSERT INTO notes VALUES (3, 3, 'q')").await;
+            later();
+            for sql in [
+                "UPDATE notes SET place = 9 WHERE id = 1",
+                "UPDATE notes SET place = 1 WHERE id = 2",
+                "UPDATE notes SET place = 2 WHERE id = 1",
+                &format!("UPDATE notes SET code = 'q' WHERE id = {refused}"),
+            ] {
+                peers[0].run(sql).await;
+            }
+            peers[0].push(&mut hub).await;
+            let applied = peers[1].pull(&hub).await;
+            assert_eq!(peers[1].lines(shown).await[..2], before[..], "{case}");
+            assert_eq!(applied.waiting, 2, "{case}: {applied:?}");
+            assert!(applied.touched.is_empty(), "{case}: {applied:?}");
+            peers[1]
+                .run("UPDATE notes SET code = 'r' WHERE id = 3")
+                .await;
+            let applied = peers[1].apply(&[]).await;
+            assert_eq!(applied.waiting, 0, "{case}: {applied:?}");
+            settle(&mut peers, &mut hub).await;
+            let shown = "SELECT place || ' ' || code FROM notes ORDER BY place";
+            let wanted = match refused {
+                1 => ["1 b", "2 q", "3 r"],
+                _ => ["1 q", "2 a", "3 r"],
+            };
+            assert_eq!(same_everywhere(&mut peers, shown).await, wanted, "{case}");
+        }
+    }
+}
+
+/// One of the shelves could hold NULL for a while, but the other cannot leave the code its label
+/// names.
+#[tokio::test]
+async fn a_swap_of_values_one_of_which_other_rows_hold_in_place_waits() {
+    for action in ["", "ON UPDATE RESTRICT"] {
+        for named in ["x", "y"] {
+            for registered in [false, true] {
+                let case = format!("{action} {named} {registered}");
+                let swapped = codes_swapped("", action, registered, &[named]).await;
+                codes_as_they_were(swapped, &case).await;
+            }
+        }
+    }
+}
+
 /// The new shelf needs the old one's name, the book the new shelf, and the old shelf cannot go
 /// before the book has moved, so the new shelf goes in under a name of the kernel's own.
 #[tokio::test]

@@ -84,12 +84,13 @@ struct Rows {
     pinning: bool,
 }
 
-/// Writes made around a value of the kernel's own, a stand-in, in a column that refuses NULL. No
-/// row may keep one, so unless every row given one also gets its final values, all of it is
-/// undone.
+/// Writes made around a row that let go of a unique value for a while, for NULL or, in a column
+/// that refuses NULL, for a value of the kernel's own, a stand-in. No row may be left so, so
+/// unless every such row also gets its final values, all of it is undone.
 struct Around {
-    /// The step that ends it: the last to a row given a stand-in.
+    /// The step that ends it: the last to a row that let go.
     until: usize,
+    /// The rows that let go.
     given: BTreeSet<usize>,
     /// The rows written, each with its key and image before, in order.
     before: Vec<(usize, Option<String>, Option<Row>)>,
@@ -585,7 +586,8 @@ impl Replica {
             for (n, step) in plan.steps.iter().enumerate() {
                 let Some(i) = slot_of(step.gid) else { continue };
                 let standing = rows.standing(&columns, step, i, targets.get(&i));
-                if standing.is_some() {
+                let idx = rows.slots[i].idx;
+                if self.lets_go(idx, step, targets.get(&i), told.contains(&idx)) {
                     if last.is_empty() {
                         last.extend(plan.steps.iter().enumerate().map(|(n, s)| (s.gid, n)));
                     }
@@ -698,6 +700,23 @@ impl Replica {
         }
         db.check()?;
         Ok(wrote)
+    }
+
+    /// Whether `step`, to a row of collection `idx` bound for `target`, makes the row let go of a
+    /// unique value for a while. The plan sets a plain field to NULL for nothing else. It sets a
+    /// reference so for a row that is not there yet too, and a row in the table without that one
+    /// stands; so once the plan was `told` of the table's indexes, either counts.
+    fn lets_go(&self, idx: usize, step: &Step, target: Option<&Row>, told: bool) -> bool {
+        let (RowAction::Insert(row) | RowAction::Update(row)) = &step.action else {
+            return false;
+        };
+        let c = self.collection(idx);
+        step.parked
+            && row.iter().any(|(f, v)| {
+                // A NULL the row is to hold is not the plan's.
+                let own = target.and_then(|t| t.get(f)) == Some(&Value::Null);
+                *v == Value::Null && !own && (told || self.target_of(c, f).is_none())
+            })
     }
 
     /// Notes, for a bounded step, the rows named before and after a write. A later mark may
