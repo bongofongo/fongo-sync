@@ -154,17 +154,20 @@ impl Credentials {
         self.wrap.as_ref().map(WrapSecret::wrap_key)
     }
 
-    /// The key of `device`, if the device list last fetched with these credentials holds it.
+    /// The key of `device`, if a device list fetched with these credentials held it.
     pub(crate) fn listed(&self, device: DeviceId) -> Option<VerifyingKey> {
-        self.last_list().get(&device).copied()
+        self.known().get(&device).copied()
     }
 
-    /// Keeps the keys of a device list the server answered, in place of the last one's.
+    /// Keeps the keys of a device list the server answered, beside those of earlier ones: another
+    /// sync with a clone may have kept a later list meanwhile. An id is a hash of its key, so none
+    /// kept goes wrong.
     pub(crate) fn keep_listed(&self, keys: impl Iterator<Item = VerifyingKey>) {
-        *self.last_list() = keys.map(|key| (DeviceId::of(&key), key)).collect();
+        self.known()
+            .extend(keys.map(|key| (DeviceId::of(&key), key)));
     }
 
-    fn last_list(&self) -> MutexGuard<'_, HashMap<DeviceId, VerifyingKey>> {
+    fn known(&self) -> MutexGuard<'_, HashMap<DeviceId, VerifyingKey>> {
         self.listed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -266,6 +269,19 @@ mod tests {
 
     fn wrapped() -> Credentials {
         credentials().with_wrap_secret(WrapSecret::from_bytes(&[0x7c; 32]))
+    }
+
+    /// Two syncs with clones may each fetch the list, and the one read first be kept last.
+    #[test]
+    fn a_device_listed_once_stays_known_when_an_older_list_is_kept_after() {
+        let key = |n| SigningKey::from_bytes(&[n; 32]).verifying_key();
+        let (first, second) = (key(1), key(2));
+        let credentials = credentials();
+        credentials.clone().keep_listed([first, second].into_iter());
+        credentials.keep_listed([first].into_iter());
+        for key in [first, second] {
+            assert_eq!(credentials.listed(DeviceId::of(&key)), Some(key));
+        }
     }
 
     #[test]
