@@ -1189,6 +1189,7 @@ async fn run<T: Transport, A: Apply>(
         let (sending, count) = match claimed {
             Claim::Sealed(sending, count) => (sending, count),
             Claim::Empty => break,
+            Claim::GaveWay => continue,
             Claim::Elsewhere => {
                 report.sending_elsewhere = true;
                 break;
@@ -1335,6 +1336,8 @@ enum Claim {
     Empty,
     /// Another envelope was recorded as being sent.
     Elsewhere,
+    /// The front of the outbox, too large to send, was taken out of it, as nothing shows it.
+    GaveWay,
 }
 
 /// What the outbox is sealed with.
@@ -1385,6 +1388,9 @@ impl Sealing<'_> {
             let internal = first.field == DELETED || first.field == ALIAS;
             if internal || max < envelope_len(SMALLEST_BATCH) as u64 {
                 return Err(Error::MaxBatchTooSmall { max });
+            }
+            if self.replica.give_way(conn).await? {
+                return Ok(Claim::GaveWay);
             }
             let key = self
                 .replica

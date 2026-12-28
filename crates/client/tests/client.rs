@@ -1890,6 +1890,15 @@ async fn a_change_too_large_for_any_envelope_is_an_error_naming_it() {
     }
     b.sync(&server).await.unwrap();
     assert_eq!(b.lines("SELECT title FROM books").await, ["Middlemarch"]);
+
+    // Shortened, it is sent as it is now, with what waited behind it.
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    a.run("UPDATE notes SET body = 'short'").await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.lines("SELECT body FROM notes").await, ["short"]);
+    assert_eq!(b.settings().await, ["theme=dark"]);
+    assert_converged(&mut [a, b]).await;
 }
 
 /// Requires `report` to name the one row held back for its size: note 1's body.

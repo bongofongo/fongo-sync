@@ -56,8 +56,14 @@ impl<H: Hooks> Library<H> {
     /// library's [`Credentials::recovery_code`], with which each other device follows it
     /// ([`Library::follow`]). Leaving and joining would give every row a new identity on each
     /// device, and so a copy of each row from every device that held it; moved so, the devices
-    /// keep one copy of each. Everything here is sent to the new library by its first sync, what
+    /// keep one copy of each. Everything here is sent to the new library by its first syncs, what
     /// the old library took and what it never did.
+    ///
+    /// The new library's server may accept less in one change than the old one did. The move goes
+    /// ahead all the same, and where the device holds a longer value, each sync after it receives
+    /// but fails with [`ClientError::ChangeTooLarge`], naming the row and the field, and what
+    /// waits behind that value is not sent until the user shortens it, here or on another device
+    /// whose write arrives. That error says what else clears it, and what does not.
     ///
     /// Unless `asked.force`, the library this one syncs with is asked for its devices first,
     /// through `from`, which reaches its server: the move goes ahead only where the server says
@@ -134,8 +140,9 @@ impl<H: Hooks> Library<H> {
     /// Moves this library to the one `recovery_code` names, on the server `transport` reaches,
     /// called `server` in the store, which another device made from the library both synced with
     /// ([`Library::remake`]): every row keeps its identity, so the devices keep one copy of each.
-    /// Everything here is sent to the new library by its first sync, what the old library took
-    /// and what it never did. `seen` is the library the caller saw this one sync with, as
+    /// Everything here is sent to the new library by its first syncs, what the old library took
+    /// and what it never did, but for a value its server finds too long, as after
+    /// [`Library::remake`]. `seen` is the library the caller saw this one sync with, as
     /// [`Remake::seen`]; [`MembershipError::AlreadyOn`] where it syncs with the one the code names.
     ///
     /// As [`Library::remake`]: the credentials are stored beside the device's own before the

@@ -1635,7 +1635,8 @@ impl Replica {
     /// nothing, unless the kernel is installed, of this build's layout.
     ///
     /// A change collected before the limit was recorded, or before it was lowered, is already in
-    /// the outbox and stays there; see `fongo-sync-client`'s `ChangeTooLarge`.
+    /// the outbox and stays there until it gives way ([`Replica::give_way`]); see
+    /// `fongo-sync-client`'s `ChangeTooLarge`.
     pub async fn record_max_envelope(
         &self,
         conn: &mut SqliteConnection,
@@ -3879,6 +3880,96 @@ impl Replica {
             })
         })
         .await
+    }
+
+    /// Takes the first change in the outbox out of it where no replica can come to show it, and
+    /// with it those of the same write no replica can, so that a set written whole gives way
+    /// whole. Returns whether it did; the others stay in their order. `fongo-sync-client` calls it
+    /// for a change too large for the server, which would otherwise keep every change behind it
+    /// from being sent. Such a change is one that:
+    ///
+    /// - this replica no longer keeps, holding other writes of its field, as [`Replica::resend`]
+    ///   sends none. What it keeps instead is in the outbox too, or came from the shared log, and
+    ///   passes this change wherever the two meet;
+    /// - writes a field of a deleted entity of a minted collection. Only making a row restores an
+    ///   entity, and a row made in such a collection is always a new one.
+    ///
+    /// A deletion and an alias always stay.
+    pub async fn give_way(&self, conn: &mut SqliteConnection) -> Result<bool> {
+        with_db(conn, |db| {
+            db.atomically_writing(|db| {
+                state(db)?.current()?;
+                let mut after = Value::Int(i64::MIN);
+                let mut first: Option<Change> = None;
+                loop {
+                    let rows = db.query(
+                        "SELECT seq, collection, gid, field, value, is_ref, clock
+                         FROM main.fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT 1",
+                        std::slice::from_ref(&after),
+                    )?;
+                    let Some(row) = rows.first() else {
+                        break;
+                    };
+                    let change = outboxed(&row[1..])?;
+                    if first
+                        .as_ref()
+                        .is_some_and(|first| !one_write(first, &change))
+                    {
+                        break;
+                    }
+                    after = row[0].clone();
+                    if self.passed(db, &change)? {
+                        db.exec(
+                            "DELETE FROM main.fongo_outbox WHERE seq = ?1",
+                            std::slice::from_ref(&after),
+                        )?;
+                    } else if first.is_none() {
+                        return Ok(false);
+                    }
+                    first.get_or_insert(change);
+                }
+                Ok(first.is_some())
+            })
+        })
+        .await
+    }
+
+    /// Whether no replica can come to show `change`, which this one made or resends; see
+    /// [`Replica::give_way`].
+    fn passed(&self, db: &Db, change: &Change) -> Result<bool> {
+        use fongo_sync_core::DELETED;
+        if change.field == DELETED || change.field == ALIAS {
+            return Ok(false);
+        }
+        let kept = |field: &str| {
+            db.query(
+                "SELECT value, is_ref, clock FROM main.fongo_shadow
+                  WHERE collection = ?1 AND gid = ?2 AND field = ?3
+                 UNION ALL
+                 SELECT value, is_ref, clock FROM main.fongo_foreign
+                  WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                &[
+                    Value::Text(change.collection.clone()),
+                    Value::Ref(change.gid),
+                    Value::Text(field.into()),
+                ],
+            )?
+            .iter()
+            .map(|r| Ok((loaded(&r[0], &r[1])?, as_clock(&r[2])?)))
+            .collect::<Result<Vec<_>>>()
+        };
+        let minted = self
+            .registry
+            .index(&change.collection)
+            .is_some_and(|i| matches!(self.collection(i).key, Key::Minted { .. }));
+        if minted && kept(DELETED)?.iter().any(|(v, _)| *v == Value::Int(1)) {
+            return Ok(true);
+        }
+        let kept = kept(&change.field)?;
+        Ok(!kept.is_empty()
+            && !kept
+                .iter()
+                .any(|(v, k)| *k == change.clock && same(v, &change.value)))
     }
 
     /// Merges changes from other replicas and brings the application's tables in line. Local

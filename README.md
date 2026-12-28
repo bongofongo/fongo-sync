@@ -1202,15 +1202,22 @@ Before any sync has recorded a limit, a collect knows only the replica's own, no
 a first install over rows already in the tables, or any collect made before the first sync,
 collects a long value into the outbox. Such a change, one an earlier build adopted during a
 registry upgrade, one collected before the server lowered its limit, and one put in the outbox
-again by `resend_all` after the server lowered it (a value
+again by `resend_all` after the server lowered it, or by a move to a library on a server that
+takes shorter envelopes (a value
 of this device's or one it received, sent while the limit was higher), stops the device from
 sending: every sync fails with `ChangeTooLarge`, naming the
 collection, field, entity and local row, and goes on applying what it receives. It cannot be
 taken back to wait in its row, because collecting made it this replica's own: merged into what
 the replica holds and shows, and named by rows collected after it, so the replica would hold a
-change nobody else is sent, which a resend would send again. Only uninstalling the kernel from the
-database and installing again, which takes the rows as found rather than as edits, clears it. To
-avoid it, an application reads the limit the server states before it first installs
+change nobody else is sent, which a resend would send again. It gives way once a later write of
+its field replaces it, made here or on a device that can send, so the application asks the user
+to shorten the value. In a minted collection it also gives way once its row is deleted, so a long
+value of a row deleted long ago stops nothing; in a natural one, once the deleted row is made
+again with a value that fits. A natural key that is itself too long, the value of a `Max` field,
+which a smaller one never replaces, and a value of a row hidden only because its owner was
+deleted do not give way: only uninstalling the kernel from the database and installing again,
+which takes the rows as found rather than as edits, clears those. To avoid it at a first
+install, an application reads the limit the server states before it first installs
 (`fongo_sync_client::max_envelope`, which needs no sign-in) and gives it to the replica it first
 installs with (`Replica::with_max_envelope`). That install records the limit in the database
 where none is recorded yet, so the application's later opens, with replicas given no limit,

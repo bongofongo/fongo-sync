@@ -880,3 +880,92 @@ async fn a_value_is_held_from_the_first_byte_past_the_limit() {
     assert_eq!(collected.too_large[0].bytes as u64, MAX + 1);
     assert!(sent(&replica, c).await.is_empty());
 }
+
+/// The fields of the changes in the outbox, in order.
+async fn waiting(replica: &Replica, conn: &mut SqliteConnection) -> Vec<String> {
+    let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
+    outbox.changes.into_iter().map(|c| c.field).collect()
+}
+
+/// Acknowledges the changes before the first to `field`, as a sync sends those before one too
+/// large.
+async fn sent_up_to(replica: &Replica, conn: &mut SqliteConnection, field: &str) {
+    while waiting(replica, conn).await[0] != field {
+        let first = replica.outbox(conn, 1).await.unwrap().through;
+        replica.acknowledge(conn, first).await.unwrap();
+    }
+}
+
+/// The front of the outbox gives way once a later write replaced it, with the rest of its write
+/// that was replaced, so a set goes whole; and once its row is deleted, where no row made later
+/// is that entity. A value still kept stays, and so does one of a deleted row of a natural
+/// collection, which making the row again brings back.
+#[tokio::test]
+async fn the_front_of_the_outbox_gives_way_only_where_no_replica_can_show_it() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id")
+                .field("a")
+                .field("b")
+                .field("c")
+                .together(&["a", "c"]),
+            Collection::natural("settings", "settings", &["key"])
+                .field("key")
+                .field("value"),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)",
+        "CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT)",
+    ];
+    let mut p = Peer::new(&schema, registry()).await;
+    p.checking = false;
+    let replica = Replica::new(registry());
+    let long = long();
+    async fn after(p: &mut Peer, replica: &Replica, sql: &str) {
+        p.run(sql).await;
+        replica.collect(&mut p.conn).await.unwrap();
+    }
+
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+    after(
+        &mut p,
+        &replica,
+        &format!("INSERT INTO t VALUES (1, '{long}', 'b', 'c')"),
+    )
+    .await;
+    sent_up_to(&replica, &mut p.conn, "a").await;
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(waiting(&replica, &mut p.conn).await, ["a", "b", "c"]);
+    after(&mut p, &replica, "UPDATE t SET a = 'short'").await;
+    assert!(replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(waiting(&replica, &mut p.conn).await, ["b", "a", "c"]);
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+
+    sent(&replica, &mut p.conn).await;
+    after(&mut p, &replica, &format!("UPDATE t SET b = '{long}'")).await;
+    after(&mut p, &replica, "DELETE FROM t").await;
+    assert!(replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(waiting(&replica, &mut p.conn).await, [DELETED]);
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+
+    sent(&replica, &mut p.conn).await;
+    let theme = format!("INSERT INTO settings VALUES ('theme', '{long}')");
+    after(&mut p, &replica, &theme).await;
+    sent_up_to(&replica, &mut p.conn, "value").await;
+    after(&mut p, &replica, "DELETE FROM settings").await;
+    assert!(!replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(waiting(&replica, &mut p.conn).await, ["value", DELETED]);
+    after(
+        &mut p,
+        &replica,
+        "INSERT INTO settings VALUES ('theme', 'dark')",
+    )
+    .await;
+    assert!(replica.give_way(&mut p.conn).await.unwrap());
+    assert_eq!(
+        waiting(&replica, &mut p.conn).await,
+        [DELETED, DELETED, "key", "value"]
+    );
+}
