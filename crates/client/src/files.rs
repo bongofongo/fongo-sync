@@ -24,7 +24,8 @@
 //!   stored or resolved fault in the log stops every request of this phase.
 //! - A settled report only ever lets the server delete a file, so a device leaves it out while
 //!   nothing it read or holds ever named one in the library ([`owes_a_report`]), and reports only
-//!   once the log has grown by [`UNREPORTED`] since it last did. That none was named is recorded
+//!   once the log has grown by [`UNREPORTED`] since it last did, or [`UNREPORTED_DAYS`] after it
+//!   first left a report out since. That none was named is recorded
 //!   with the row, and the transaction that takes in the first file, or moves the cursor past an
 //!   envelope naming it, ends it for good: from then on a report is owed whenever the cursor is
 //!   past the last one the server acknowledged, however many were lost in between.
@@ -67,10 +68,13 @@ const MAX_IDS: usize = 1_000;
 /// Lists of candidates one sync looks at.
 const DUE_LISTS: usize = 4;
 /// How far the log grows before a device that knows of no file in the library reports all the
-/// same. The server may wait for it over a file it cannot know of, one uploaded and given up
-/// before any envelope named it: waiting keeps such a file longer, and never deletes one too
-/// early.
+/// same. The server may wait for it over a file it cannot know of, one uploaded for a value another
+/// device kept as its own and gave up, which no envelope named: waiting keeps such a file longer,
+/// and never deletes one too early.
 const UNREPORTED: u64 = 100;
+/// Days after such a device first left a report out until it reports however little the log grew,
+/// so that a library nobody writes to does not keep such a file for good.
+const UNREPORTED_DAYS: i64 = 7;
 /// Values and rows held back that one look for a file in the state reads at a time, and how many
 /// times it reads on past values that only look like references before it takes one for a file.
 const FILES_LOOK: (usize, usize) = (16, 4);
@@ -274,7 +278,7 @@ pub(crate) async fn record_file(
     library: LibraryId,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE main.fongo_client_state SET blobs_seen = nullif(blobs_seen - ?2, 0)
+        "UPDATE main.fongo_client_state SET blobs_seen = nullif(blobs_seen & 1, 0)
           WHERE library = ?1 AND blobs_seen >= ?2",
     )
     .bind(&library.0[..])
@@ -469,6 +473,8 @@ struct Snapshot {
     due: Vec<Due>,
     /// No file was ever named in the library, as far as the client recorded.
     none_named: bool,
+    /// The day such a device first left a report out since its last, or 0.
+    unreported_since: i64,
     /// The client keeps a record of some file of this library: a candidate, a content the state
     /// refers to, or one to upload or download.
     recorded: bool,
@@ -530,7 +536,7 @@ async fn snapshot(
                     OR EXISTS (SELECT 1 FROM main.fongo_client_retiring r WHERE r.library = s.library)
                     OR EXISTS (SELECT 1 FROM main.fongo_client_uploads u WHERE u.library = s.library)
                     OR EXISTS (SELECT 1 FROM main.fongo_client_downloads d WHERE d.library = s.library),
-                    coalesce(s.blobs_seen >= ?, 0)
+                    coalesce(s.blobs_seen >= ?, 0), coalesce(s.blobs_seen >> 2, 0)
                FROM main.fongo_client_state s WHERE s.library = ?",
         )
         .bind(resets)
@@ -593,6 +599,7 @@ async fn snapshot(
             fault: row.try_get(6)?,
             recorded: row.try_get(7)?,
             none_named: row.try_get(8)?,
+            unreported_since: row.try_get(9)?,
             version,
             pending: settling.pending,
             claim: settling.claim,
@@ -607,12 +614,13 @@ async fn snapshot(
 /// Whether the server may need to hear that the device settled at the snapshot's cursor, which
 /// is past the last position it acknowledged. The report's one use is to let the server delete a
 /// retired file, so none is owed while no file was ever named in the library as far as this
-/// device can tell; the log's growth alone then makes it due.
+/// device can tell; the log's growth, or the time since one was first left out, then makes it due.
 async fn owes_a_report<A: Apply>(
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     snap: &Snapshot,
     read_from: u64,
+    now: u64,
 ) -> Result<bool, Error> {
     if snap.cursor <= snap.settled_sent {
         return Ok(false);
@@ -620,16 +628,37 @@ async fn owes_a_report<A: Apply>(
     if !snap.none_named {
         return Ok(true);
     }
+    let library = steps.library;
     if knows_of_a_file(conn, steps, snap, read_from).await? {
         // Kept before the report is sent, so that a lost one is owed still.
-        let library = steps.library;
         write(conn, steps, async |tx: &mut SqliteConnection| {
             record_file(tx, library).await
         })
         .await?;
         return Ok(true);
     }
-    Ok(snap.cursor - snap.settled_sent >= UNREPORTED)
+    if snap.cursor - snap.settled_sent >= UNREPORTED {
+        return Ok(true);
+    }
+    let (today, since) = (queue::at(now / DAY), snap.unreported_since);
+    // A day to come was read from a fast clock: counted from today instead.
+    if (1..=today).contains(&since) {
+        return Ok(today - since >= UNREPORTED_DAYS);
+    }
+    write(conn, steps, async |tx: &mut SqliteConnection| {
+        sqlx::query(
+            "UPDATE main.fongo_client_state SET blobs_seen = (blobs_seen & 3) | (?1 << 2)
+              WHERE library = ?2 AND blobs_seen >= ?3",
+        )
+        .bind(today)
+        .bind(&library.0[..])
+        .bind(state::NONE_NAMED)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(false)
 }
 
 /// Whether a file is in this device's state, its queues or its candidates, for one no envelope or
@@ -718,8 +747,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
             .ok_or(Error::MovedMeanwhile)?;
     let offered = i64::from(caps.blobs);
     let seen = match seen {
-        Some(state::NONE_NAMED) => None,
-        Some(seen) if seen > state::NONE_NAMED => Some(seen - state::NONE_NAMED),
+        Some(seen) if seen >= state::NONE_NAMED => (seen & 1 == 1).then_some(1),
         seen => seen,
     };
     // A server never seen offering files needs no record that it does not.
@@ -737,7 +765,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
             // Beside a server that offers files, what is stored now of whether one was named stays.
             sqlx::query(
                 "UPDATE main.fongo_client_state SET blobs_seen =
-                    CASE WHEN ?1 = 1 AND blobs_seen >= ?2 THEN ?1 + ?2 ELSE ?1 END
+                    CASE WHEN ?1 = 1 AND blobs_seen >= ?2 THEN blobs_seen | 1 ELSE ?1 END
                   WHERE library = ?3",
             )
             .bind(offered)
@@ -770,7 +798,11 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     if quiet && !snap.skipped && !snap.past && snap.cursor > 0 && !snap.due.is_empty() {
         retire(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
-    if claimed && quiet && !snap.unclaimed && owes_a_report(conn, steps, &snap, read_from).await? {
+    if claimed
+        && quiet
+        && !snap.unclaimed
+        && owes_a_report(conn, steps, &snap, read_from, now).await?
+    {
         settle(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
     Ok(())
@@ -976,7 +1008,9 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     report.settled = Some(seq);
     write(conn, steps, async |tx: &mut SqliteConnection| {
         sqlx::query(
-            "UPDATE main.fongo_client_state SET settled_sent = max(settled_sent, ?) WHERE library = ?",
+            "UPDATE main.fongo_client_state
+                SET settled_sent = max(settled_sent, ?), blobs_seen = blobs_seen & 3
+              WHERE library = ?",
         )
         .bind(as_i64(seq)?)
         .bind(&library.0[..])

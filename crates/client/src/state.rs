@@ -70,8 +70,11 @@ pub(crate) const LAYOUT: i64 = 8;
 /// sync that gets through sending. Should such a build move the cursor past an envelope naming a
 /// file and complete no sync from then on, this stays, and is false. The files that build kept a
 /// record of are found all the same; for any other, the device reports where it settled only once
-/// the log has grown enough, and the server meanwhile keeps a retired file, never deleting one
-/// early.
+/// the log has grown enough or a week has passed, and the server meanwhile keeps a retired file,
+/// never deleting one early.
+///
+/// Beside it, from its third bit on, stands the day since the epoch on which the device first left
+/// a settled report out since its last, or 0: `blobs_seen >> 2`.
 pub(crate) const NONE_NAMED: i64 = 2;
 
 pub(crate) const META: &str =
