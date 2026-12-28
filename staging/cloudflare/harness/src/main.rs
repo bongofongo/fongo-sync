@@ -8,6 +8,8 @@
 //! fongo-sync-staging-check cut              break transfers off, and go on with them
 //! fongo-sync-staging-check writers          five devices that write at once for three minutes
 //! fongo-sync-staging-check scheduled        three devices that sync when the scheduler says so
+//! fongo-sync-staging-check soak [<minutes> [<devices> [<seed>]]]
+//!                                           devices that edit at random, files too, and then agree
 //! fongo-sync-staging-check lost <program>   what is left once R2 has lost an object
 //! fongo-sync-staging-check expiry           tokens that have run out
 //! fongo-sync-staging-check ended <library>  whether that library's time is up
@@ -30,6 +32,7 @@ mod pages;
 mod phases;
 mod relay;
 mod scheduled;
+mod soak;
 mod sync;
 mod writers;
 
@@ -213,6 +216,13 @@ async fn run() -> Result<bool, Failure> {
         }
         ["scheduled"] => scenario(scheduled::scenario).await,
         ["writers"] => scenario(writers::scenario).await,
+        ["soak", ref plan @ ..] => {
+            let plan = soak::Plan::read(plan)?;
+            let soak = async |phases: &mut Phases, place: &Place| {
+                soak::scenario(phases, place, &plan).await
+            };
+            scenario(soak).await
+        }
         ["lost", program] => {
             let lost = async |phases: &mut Phases, place: &Place| {
                 lost::scenario(phases, place, program).await
@@ -234,7 +244,7 @@ async fn run() -> Result<bool, Failure> {
         }
         _ => Err(
             "usage: fongo-sync-staging-check [sync | pages | cut | writers | scheduled | \
-                  lost <program> | expiry | ended <library id> | token <library id>]"
+                  soak [<minutes> [<devices> [<seed>]]] | lost <program> | expiry | ended <library id> | token <library id>]"
                 .into(),
         ),
     }

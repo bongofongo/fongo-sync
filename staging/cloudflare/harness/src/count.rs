@@ -14,6 +14,7 @@ const BODY_KEPT: usize = 500;
 
 pub const READ_LOG: &str = "GET /v1/libraries/{library}/batches";
 pub const APPEND: &str = "POST /v1/libraries/{library}/batches";
+pub const APPEND_CLAIMING: &str = "POST /v1/libraries/{library}/batches/claiming";
 pub const SEND_CHUNK: &str = "POST /v1/libraries/{library}/blobs/{blob}/chunks/{n}";
 pub const READ_CHUNK: &str = "GET /v1/libraries/{library}/blobs/{blob}/chunks/{n}";
 
@@ -25,7 +26,7 @@ pub struct Tally {
     pub up: u64,
     /// Bytes of the answers' bodies, headers left out.
     pub down: u64,
-    /// By `2xx`, `4xx` and so on, or `no answer`.
+    /// By `2xx`, `4xx` and so on, `no answer`, or `given up` where the sync was dropped meanwhile.
     pub statuses: BTreeMap<String, u64>,
     /// The sum of the time each request took.
     pub waited: Duration,
@@ -51,6 +52,8 @@ pub struct Log {
     last: VecDeque<String>,
     /// Requests that were not reads, since the start.
     writes: u64,
+    /// Requests of each device, since the start.
+    devices: BTreeMap<&'static str, u64>,
 }
 
 pub type SharedLog = Arc<Mutex<Log>>;
@@ -84,6 +87,11 @@ impl Log {
     pub fn writes(&self) -> u64 {
         self.writes
     }
+
+    /// What `device` asked for since the start.
+    pub fn asked_by(&self, device: &str) -> u64 {
+        self.devices.get(device).copied().unwrap_or(0)
+    }
 }
 
 /// `target` without its query and with a word for each id and index, so that requests to one route
@@ -109,21 +117,61 @@ pub struct Counted<T> {
     pub log: SharedLog,
 }
 
+/// A request on its way, which is counted when it is answered, and also when it is given up.
+struct Underway<'a> {
+    log: &'a SharedLog,
+    device: &'static str,
+    route: String,
+    asked: String,
+    write: bool,
+    up: u64,
+    begun: Instant,
+    /// The class of its answer, the length of that, and what is told of it.
+    answer: (String, u64, String),
+}
+
+impl Drop for Underway<'_> {
+    fn drop(&mut self) {
+        let (class, down, told) = std::mem::take(&mut self.answer);
+        let mut log = locked(self.log);
+        log.writes += u64::from(self.write);
+        *log.devices.entry(self.device).or_default() += 1;
+        let route = std::mem::take(&mut self.route);
+        log.routes.entry(route).or_default().add(&Tally {
+            requests: 1,
+            up: self.up,
+            down,
+            statuses: BTreeMap::from([(class, 1)]),
+            waited: self.begun.elapsed(),
+        });
+        if log.last.len() == KEPT {
+            log.last.pop_front();
+        }
+        log.last.push_back(format!("{} -> {told}", self.asked));
+    }
+}
+
 impl<T: Transport> Transport for Counted<T> {
     async fn send(&self, request: Request) -> Result<Response, TransportError> {
-        let route = format!("{} {}", request.method.as_str(), shape(&request.target));
-        let asked = format!(
-            "{}: {} {} ({} bytes)",
-            self.device,
-            request.method.as_str(),
-            request.target,
-            request.body.len()
-        );
-        let write = request.method != Method::Get;
-        let up = request.body.len() as u64;
-        let begun = Instant::now();
+        let given_up = "given up before it was answered".to_owned();
+        let mut underway = Underway {
+            log: &self.log,
+            device: self.device,
+            route: format!("{} {}", request.method.as_str(), shape(&request.target)),
+            asked: format!(
+                "{}: {} {} ({} bytes)",
+                self.device,
+                request.method.as_str(),
+                request.target,
+                request.body.len()
+            ),
+            write: request.method != Method::Get,
+            up: request.body.len() as u64,
+            begun: Instant::now(),
+            answer: ("given up".to_owned(), 0, given_up),
+        };
         let answer = self.inner.send(request).await;
-        let (class, down, answered) = match &answer {
+        underway.answer = match &answer {
             Ok(answer) => {
                 let mut told = format!("{} ({} bytes)", answer.status, answer.body.len());
                 if answer.status >= 300 {
@@ -135,19 +183,6 @@ impl<T: Transport> Transport for Counted<T> {
             }
             Err(error) => ("no answer".to_owned(), 0, format!("no answer: {error:?}")),
         };
-        let mut log = locked(&self.log);
-        log.writes += u64::from(write);
-        log.routes.entry(route).or_default().add(&Tally {
-            requests: 1,
-            up,
-            down,
-            statuses: BTreeMap::from([(class, 1)]),
-            waited: begun.elapsed(),
-        });
-        if log.last.len() == KEPT {
-            log.last.pop_front();
-        }
-        log.last.push_back(format!("{asked} -> {answered}"));
         answer
     }
 }

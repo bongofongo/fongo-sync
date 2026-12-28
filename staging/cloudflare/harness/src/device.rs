@@ -184,9 +184,13 @@ impl Device {
     }
 
     pub async fn sync(&self) -> Result<Synced, SyncError> {
+        self.sync_over(&self.server).await
+    }
+
+    pub async fn sync_over(&self, server: &impl Transport) -> Result<Synced, SyncError> {
         let now = || self.clock.now();
         self.library
-            .sync_stored(&self.server, &self.identity, now, &mut ())
+            .sync_stored(server, &self.identity, now, &mut ())
             .await
     }
 
@@ -290,17 +294,24 @@ impl Device {
         Ok(report)
     }
 
-    /// Fails unless this device holds `file` with these bytes.
-    pub async fn holds(&self, file: &FileRef, content: &[u8]) -> Result<(), Failure> {
-        let mut reader = self.files.open(file).await?.ok_or("the file is not held")?;
+    /// The bytes this device holds of `file`, if it does.
+    pub async fn held(&self, file: &FileRef) -> Result<Option<Vec<u8>>, Failure> {
+        let Some(mut reader) = self.files.open(file).await? else {
+            return Ok(None);
+        };
         let (mut held, mut buffer) = (Vec::new(), vec![0; 1 << 16]);
         loop {
             let n = reader.read(&mut buffer).await?;
             if n == 0 {
-                break;
+                return Ok(Some(held));
             }
             held.extend_from_slice(&buffer[..n]);
         }
+    }
+
+    /// Fails unless this device holds `file` with these bytes.
+    pub async fn holds(&self, file: &FileRef, content: &[u8]) -> Result<(), Failure> {
+        let held = self.held(file).await?.ok_or("the file is not held")?;
         ensure!(
             held == content,
             "{}: the {} bytes held are not those uploaded",
