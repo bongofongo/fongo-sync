@@ -4487,6 +4487,162 @@ async fn a_swap_of_required_values_that_a_table_refuses_leaves_the_rows_as_they_
     assert_eq!(shown, ["a 2", "b 3", "c 1"]);
 }
 
+/// Shelves at codes x and y, a label naming each, synced to a second device, which then pulls a
+/// swap of the codes. The labels are of a registered table or in the second device's alone, and
+/// name codes by a foreign key with `action`.
+async fn codes_swapped(
+    code: &str,
+    action: &str,
+    registered: bool,
+    named: &[&str],
+) -> (Vec<Peer>, Applied) {
+    let schema = [
+        &format!("CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT {code} UNIQUE)"),
+        &format!(
+            "CREATE TABLE labels (id INTEGER PRIMARY KEY, body TEXT,
+                                  code TEXT REFERENCES Shelves(code) {action})"
+        ),
+    ];
+    let registry = || {
+        let labels = Collection::minted("labels", "labels", "id")
+            .field("body")
+            .field("code");
+        let mut all = vec![Collection::minted("shelves", "shelves", "id").field("code")];
+        all.extend(registered.then_some(labels));
+        Registry::new(all).unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema.map(|s| s.as_str()), registry).await;
+    peers[0]
+        .run("INSERT INTO shelves VALUES (1, 'x'), (2, 'y')")
+        .await;
+    if registered {
+        for code in named {
+            let label = format!("INSERT INTO labels (body, code) VALUES ('on {code}', '{code}')");
+            peers[0].run(&label).await;
+        }
+    }
+    settle(&mut peers, &mut hub).await;
+    if !registered {
+        for code in named {
+            let label = format!("INSERT INTO labels (body, code) VALUES ('on {code}', '{code}')");
+            peers[1].run(&label).await;
+        }
+    }
+    later();
+    // The labels keep the codes they name, so nothing of them is sent.
+    peers[0].run("PRAGMA foreign_keys = OFF").await;
+    for sql in [
+        "UPDATE shelves SET code = 'z' WHERE code = 'x'",
+        "UPDATE shelves SET code = 'x' WHERE code = 'y'",
+        "UPDATE shelves SET code = 'y' WHERE code = 'z'",
+    ] {
+        peers[0].run(sql).await;
+    }
+    assert_eq!(peers[0].push(&mut hub).await.len(), 2);
+    let applied = peers[1].pull(&hub).await;
+    (peers, applied)
+}
+
+const LABELS: &str = "SELECT body || ' ' || COALESCE(code, 'none') FROM labels ORDER BY body";
+
+/// Checks that the swap waits, with the shelves and the labels as they were and nothing to send.
+async fn codes_as_they_were((mut peers, applied): (Vec<Peer>, Applied), case: &str) -> Vec<Peer> {
+    let labels = peers[1].lines(LABELS).await;
+    assert!(
+        labels.iter().all(|l| l[3..4] == l[5..]),
+        "{case}: {labels:?}"
+    );
+    assert_eq!(applied.waiting, 2, "{case}: {applied:?}");
+    assert!(applied.held.iter().all(|h| h.reason.is_some()), "{case}");
+    assert!(applied.touched.is_empty(), "{case}: {applied:?}");
+    let codes = "SELECT code FROM shelves ORDER BY code";
+    assert_eq!(peers[1].lines(codes).await, ["x", "y"], "{case}");
+    assert!(peers[1].push(&mut Vec::new()).await.is_empty(), "{case}");
+    peers
+}
+
+/// A row given a value for a while takes along the rows that name its own by a foreign key with
+/// an ON UPDATE action, and those do not all come back: such a swap waits.
+#[tokio::test]
+async fn a_swap_of_values_other_rows_follow_waits_and_leaves_them_as_they_were() {
+    for code in ["", "NOT NULL"] {
+        for action in ["CASCADE", "SET NULL", "SET DEFAULT"] {
+            for registered in [false, true] {
+                let case = format!("{code} {action} {registered}");
+                let action = format!("ON UPDATE {action}");
+                let swapped = codes_swapped(code, &action, registered, &["x", "y"]).await;
+                let mut peers = codes_as_they_were(swapped, &case).await;
+                if registered {
+                    later();
+                    peers[1]
+                        .run("UPDATE labels SET body = 'by x' WHERE code = 'x'")
+                        .await;
+                    let sent = peers[1].push(&mut Vec::new()).await;
+                    assert_eq!(sent.len(), 1, "{case}: {sent:#?}");
+                    assert_eq!(sent[0].field, "body", "{case}");
+                }
+                // With foreign keys off nothing follows.
+                peers[1].run("PRAGMA foreign_keys = OFF").await;
+                let labels = peers[1].lines(LABELS).await;
+                let applied = peers[1].apply(&[]).await;
+                assert_eq!(applied.waiting, 0, "{case}: {applied:?}");
+                assert_eq!(peers[1].lines(LABELS).await, labels, "{case}");
+            }
+        }
+    }
+}
+
+/// Where nothing need hold a value for a while, the rows are written in turn, and those that
+/// name them follow.
+#[tokio::test]
+async fn a_value_other_rows_follow_moves_down_a_chain() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code INTEGER UNIQUE)",
+        "CREATE TABLE labels (body TEXT, code INTEGER REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("code"),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    for code in 1..=20 {
+        let shelf = format!("INSERT INTO shelves VALUES ({code}, {code})");
+        peers[0].run(&shelf).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("INSERT INTO labels SELECT 'at ' || code, code FROM shelves")
+        .await;
+    later();
+    for code in (1..=20).rev() {
+        let shelf = format!("UPDATE shelves SET code = code + 1 WHERE id = {code}");
+        peers[0].run(&shelf).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.waiting, 0, "{:?}", applied.held.first());
+    let moved = "SELECT count(*) FROM labels WHERE body = 'at ' || (code - 1)";
+    assert_eq!(peers[1].int(moved).await, 20);
+}
+
+/// A foreign key that lets no named value change refuses the kernel's too: the swap waits.
+#[tokio::test]
+async fn a_swap_of_values_other_rows_hold_in_place_waits() {
+    for code in ["", "NOT NULL"] {
+        for action in ["", "ON UPDATE RESTRICT"] {
+            for registered in [false, true] {
+                let case = format!("{code} {action} {registered}");
+                let swapped = codes_swapped(code, action, registered, &["x", "y"]).await;
+                codes_as_they_were(swapped, &case).await;
+            }
+        }
+    }
+}
+
 /// The new shelf needs the old one's name, the book the new shelf, and the old shelf cannot go
 /// before the book has moved, so the new shelf goes in under a name of the kernel's own.
 #[tokio::test]

@@ -540,7 +540,9 @@ an integer above 2^52 in a numeric one). The application's triggers see it, but 
 in a row: if a `CHECK` or a trigger refuses it, or a row's final values, that swap is undone and its
 rows wait as they were. A partial index is treated as if it covered every row. Rows that swap
 values in an index on an expression or on a column that is not synced wait, with
-`SQLITE_CONSTRAINT_UNIQUE`.
+`SQLITE_CONSTRAINT_UNIQUE`. So do rows that swap values of a column which a foreign key, of any
+table, names with `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`: SQLite would change the rows
+that name them for each value held on the way.
 
 Even with foreign keys on, a move can wait if every possible first step would
 break a constraint. Suppose a book must have a shelf and each shelf must have a

@@ -1486,10 +1486,26 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
 /// identities and natural key, and the fields of those that take a stand-in: plain ones outside
 /// the key. A partial index counts as if it held every row; an index on a
 /// column that is not synced, or on an expression, is left out, as the plan knows no values for
-/// it. One statement.
+/// it.
+///
+/// A column that a foreign key of any table names with an ON UPDATE action counts as refusing
+/// NULL, and takes no stand-in: SQLite would carry what the column holds for a while into the
+/// rows that name it, and a NULL there names nothing that would bring them back. Rows that move
+/// such values are still written in turn, and wait where only that would let them be written. One
+/// statement.
 pub(crate) fn uniques(db: &Db, c: &Collection, mut columns: Columns) -> Result<Columns> {
     let parts = db.query(
-        r#"SELECT i.name, l.name FROM main.pragma_index_list(?1, 'main') AS l
+        r#"WITH followed (name) AS (
+             SELECT COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(?1, 'main') AS p
+                                       WHERE p.pk = k.seq + 1))
+               FROM main.sqlite_master AS m
+               CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+              WHERE m.type = 'table' AND k."table" = ?1 COLLATE NOCASE
+                AND k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                AND (SELECT foreign_keys FROM main.pragma_foreign_keys))
+           SELECT i.name, l.name,
+                  EXISTS (SELECT 1 FROM followed AS f WHERE f.name = i.name COLLATE NOCASE)
+             FROM main.pragma_index_list(?1, 'main') AS l
              CROSS JOIN main.pragma_index_info(l.name, 'main') AS i
             WHERE l."unique" ORDER BY l.seq, i.seqno"#,
         &[Value::Text(c.table.clone())],
@@ -1513,8 +1529,10 @@ pub(crate) fn uniques(db: &Db, c: &Collection, mut columns: Columns) -> Result<C
         if known(&set) {
             continue;
         }
-        for f in &set {
-            if matches!(f.kind, Kind::Plain) && !key.contains(&f.name) {
+        for (f, part) in set.iter().zip(index) {
+            if part[2] == Value::Int(1) {
+                columns = columns.not_null(&c.name, &f.name);
+            } else if matches!(f.kind, Kind::Plain) && !key.contains(&f.name) {
                 columns = columns.stand_in(&c.name, &f.name);
             }
         }
