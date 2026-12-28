@@ -932,8 +932,10 @@ row that comes back to its key after one is sent as a new record. A collection c
   is reported with the base as its remote value, and so is a write that leaves the field as it
   was, such as an upgrade recording a redrawn set again. A three-way merge then gives the local
   value back, so an application must not treat a remote value equal to the base as an error.
-  A conflict whose field is `$deleted` is of another kind, reported whatever the fields declare: a
-  deletion took work done elsewhere at once; see [Merge rules](#merge-rules).
+  A conflict whose field is `$deleted` is of another kind: a deletion took work done elsewhere at
+  once; see [Merge rules](#merge-rules). It arrives also where no field is declared with
+  `field_reporting_conflicts`, so an application branches on `field == "$deleted"` first, before it
+  takes `field` for the name of a column.
 - columns it fills when inserting a row, and tables outside the registry whose rows follow a
   merged row.
 - fields that name files (`Collection::file`), holding a `FileRef` from `fongo-sync-protocol` or
