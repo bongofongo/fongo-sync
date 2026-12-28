@@ -1,6 +1,7 @@
 //! [`HttpTransport`]: the client's [`Transport`] over HTTP, for an application that has no HTTP
 //! client of its own to carry the requests. It uses reqwest with rustls and the web PKI's root
-//! certificates, so it needs no system TLS library.
+//! certificates alone, whatever features of reqwest another crate turns on, so it needs no system
+//! TLS library and trusts no certificate added to the system's.
 //!
 //! ```
 //! use fongo_sync_http::{HttpTransport, Origin, Settings};
@@ -178,9 +179,9 @@ impl HttpTransport {
 }
 
 /// A reqwest client builder as this crate's transport is built: the user agent and timeouts
-/// given, no redirect followed (a 3xx is the answer), and no decompression. Unlike the transport's,
-/// `read` is reqwest's own read timeout, which also runs while a request's body is being sent: a
-/// body that takes longer to send fails.
+/// given, rustls trusting the web PKI's root certificates alone, no redirect followed (a 3xx is the
+/// answer), and no decompression. Unlike the transport's, `read` is reqwest's own read timeout, which
+/// also runs while a request's body is being sent: a body that takes longer to send fails.
 pub fn client_builder(
     user_agent: &str,
     connect: Duration,
@@ -191,7 +192,16 @@ pub fn client_builder(
 }
 
 fn builder(user_agent: &str, connect: Duration, request: Duration) -> reqwest::ClientBuilder {
+    // Another crate in an application's build may turn on features of the same reqwest: its default
+    // ones make the system's TLS library the backend, and `rustls-tls-native-roots` adds the
+    // system's root certificates, where a user or a company may have put one that can read the
+    // traffic. So the backend and its roots are named, not left to the defaults. The second call
+    // turns off every built-in root, the web PKI's among them, as no call for the system's alone
+    // exists without that feature; the third turns the web PKI's on again.
     reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .tls_built_in_webpki_certs(true)
         .user_agent(user_agent)
         .connect_timeout(connect)
         .timeout(request)
