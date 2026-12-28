@@ -619,16 +619,18 @@ async fn accepted(
 /// and handed to [`FileStore::accept`] only if it matches and the file is still wanted; no
 /// unverified byte is ever accepted, whatever other runs on the same tables do meanwhile.
 ///
-/// A file the server does not hold complete is set aside as [`FileRefusal::NotOnServer`]; one
-/// whose bytes or shape fail verification, as [`FileRefusal::Damaged`], tried again after a
-/// backoff that grows to a week, since a complete blob never changes: one completed with other
-/// content under its reference stays damaged for as long as anything refers to it, a limit of
-/// this version of the protocol. A library that is not entitled still downloads. A store failure,
-/// or an answer this build does not expect, about one file sets that file aside, and the run goes
-/// on with the next; a file the store cannot serve now ([`crate::StoreError::not_now`]) is left
-/// due with its progress, and the run takes the next in its place. A partial file no row names
-/// any more is discarded; one the store cannot discard, now or at all, is left behind, and what
-/// became of its file stands.
+/// A file the server does not hold complete is set aside as [`FileRefusal::NotOnServer`], for 15
+/// seconds, then 1, 4 and 16 minutes, then an hour, doubling up to a day: the row that names a file
+/// reaches the server before the file does, so run again 15 seconds after a run that set files
+/// aside ([`TransferReport::parked`]). One whose bytes or shape fail verification, as
+/// [`FileRefusal::Damaged`], tried again after a backoff that grows to a week, since a complete
+/// blob never changes: one completed with other content under its reference stays damaged for as
+/// long as anything refers to it, a limit of this version of the protocol. A library that is not
+/// entitled still downloads. A store failure, or an answer this build does not expect, about one
+/// file sets that file aside, and the run goes on with the next; a file the store cannot serve now
+/// ([`crate::StoreError::not_now`]) is left due with its progress, and the run takes the next in
+/// its place. A partial file no row names any more is discarded; one the store cannot discard, now
+/// or at all, is left behind, and what became of its file stands.
 ///
 /// If another transfer changes fetch modes, this run may finish its current file
 /// but leaves further claims to a run with the new modes.

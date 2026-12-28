@@ -640,9 +640,17 @@ pub(crate) async fn server_failed(
 const FIRST_RETRY: u64 = 3_600;
 const MAX_DOUBLINGS: i64 = 30;
 const DAMAGED_WAIT: u64 = 7 * crate::transfer::DAY;
+/// The first wait for a file that is not on the server. The envelope naming a file is appended
+/// before the file is uploaded, so a device that reads it at once asks too early, most often by
+/// seconds.
+const FIRST_ABSENT_RETRY: u64 = 15;
+/// How many waits for such a file, each four times the last, come before those from one hour on:
+/// 15 seconds, 1, 4 and 16 minutes. A file that never comes costs these few requests once.
+const ABSENT_RETRIES: i64 = 4;
 
 /// An ordinary failure doubles the wait from one hour up to the cap for
-/// its refusal. Some outcomes specify a fixed delay instead.
+/// its refusal, after a few short waits for a file that is not on the
+/// server. Some outcomes specify a fixed delay instead.
 pub(crate) enum Retry {
     Backoff,
     After(u64),
@@ -654,10 +662,28 @@ fn wait_sql(refusal: &str, previous: &str) -> String {
     use crate::transfer::DAY;
     format!(
         "CASE WHEN {refusal} = {large} THEN {DAY}
+              WHEN {refusal} = {absent} THEN
+                  CASE WHEN {previous} < {ABSENT_RETRIES}
+                       THEN {FIRST_ABSENT_RETRY} << (2 * max(0, {previous}))
+                       ELSE min({FIRST_RETRY} << min({MAX_DOUBLINGS}, {previous} - {ABSENT_RETRIES}),
+                                {DAY}) END
               ELSE min({FIRST_RETRY} << min({MAX_DOUBLINGS}, max(0, {previous})),
                        CASE WHEN {refusal} = {damaged} THEN {DAMAGED_WAIT} ELSE {DAY} END) END",
         large = FileRefusal::TooLarge.code().expect("stored refusal"),
+        absent = FileRefusal::NotOnServer.code().expect("stored refusal"),
         damaged = FileRefusal::Damaged.code().expect("stored refusal"),
+    )
+}
+
+/// The failures before this one, which ends with refusal `?1`, as its wait counts them. The short
+/// waits for a file that is not on the server count towards no other failure's wait, and no other
+/// failure brings them back.
+fn previous_sql() -> String {
+    let absent = FileRefusal::NotOnServer.code().expect("stored refusal");
+    format!(
+        "(CASE WHEN tries = 0 OR (refusal IS {absent}) = (?1 IS {absent}) THEN tries
+               WHEN ?1 IS {absent} THEN tries + {ABSENT_RETRIES}
+               ELSE max(0, tries - {ABSENT_RETRIES}) END)"
     )
 }
 
@@ -674,8 +700,12 @@ async fn correct_download_retries(
     now: u64,
 ) -> Result<(), Error> {
     let wait = download_wait_sql();
+    // Earlier builds computed other waits, in an index of another name, which they make again.
+    sqlx::query("DROP INDEX IF EXISTS main.fongo_client_downloads_retry_start")
+        .execute(&mut *conn)
+        .await?;
     sqlx::query(AssertSqlSafe(format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_retry_start
+        "CREATE INDEX IF NOT EXISTS main.fongo_client_downloads_retry_began
             ON fongo_client_downloads (library, retry_at - ({wait})) WHERE retry_at > 0"
     )))
     .execute(&mut *conn)
@@ -683,7 +713,7 @@ async fn correct_download_retries(
     // A cancelled offline check may still own the partial. Adjust its
     // retry only after expiry, without taking its token or its lease.
     sqlx::query(AssertSqlSafe(format!(
-        "UPDATE main.fongo_client_downloads INDEXED BY fongo_client_downloads_retry_start
+        "UPDATE main.fongo_client_downloads INDEXED BY fongo_client_downloads_retry_began
             SET retry_at = ?2 + ({wait}),
                 lease_until = CASE WHEN lease_owner IS NULL THEN ?3 ELSE lease_until END
           WHERE library = ?1 AND retry_at > 0 AND retry_at - ({wait}) > ?2
@@ -759,9 +789,10 @@ pub(crate) async fn park(
         Retry::Backoff => None,
         Retry::After(seconds) => Some(at(seconds)),
     };
-    let wait = wait_sql("?1", "tries");
+    let previous = previous_sql();
+    let wait = wait_sql("?1", &previous);
     sqlx::query(AssertSqlSafe(format!(
-        "UPDATE main.{} SET refusal = ?1, tries = tries + 1,
+        "UPDATE main.{} SET refusal = ?1, tries = {previous} + 1,
             retry_at = CASE WHEN added != ?2 THEN retry_at
                             WHEN ?3 = 0 THEN 0
                             ELSE ?4 + min(?5, coalesce(?3, {wait})) END,

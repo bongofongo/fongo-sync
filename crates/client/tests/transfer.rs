@@ -1567,6 +1567,108 @@ async fn a_request_for_a_file_not_on_the_server_is_finished_by_a_later_run() {
     assert_eq!(b.store.get(&text), Some(large));
 }
 
+/// The times `dev` asks the server for a file, with a run at each time one is due, for `days` after
+/// the first, in seconds after it: each asks for the file once.
+async fn asks_until_given_up(
+    server: &Server,
+    dev: &mut Dev,
+    file: &FileRef,
+    days: u64,
+) -> Vec<u64> {
+    let (start, id) = (server.time(), id_of(dev, file).to_hex());
+    let mut asks = Vec::new();
+    while server.time() < start + days * DAY {
+        let before = server.with(|s| s.requests.len());
+        assert_eq!(dev.download(server).await.unwrap().parked, 1);
+        let asked = server.with(|s| {
+            let sent = &s.requests[before..];
+            sent.iter().filter(|(_, t)| t.contains(&id)).count()
+        });
+        assert_eq!(asked, 1);
+        asks.push(server.time() - start);
+        let due = dev.queue("fongo_client_downloads").await[0].retry_at;
+        server.with(|s| s.now = due as u64);
+    }
+    asks
+}
+
+/// A device that reads an envelope before the device that sent it has uploaded the file it names
+/// has the file a quarter of a minute later, having asked for it once in vain.
+#[tokio::test]
+async fn a_file_asked_for_just_before_its_upload_comes_within_seconds() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(26, 900);
+    let cover = a.write("Middlemarch", "cover", &data).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let before = server.with(|s| s.requests.len());
+    assert_eq!(b.download(&server).await.unwrap().parked, 1);
+    let id = id_of(&b, &cover).to_hex();
+    let asked = move |s: &Server| {
+        s.with(|s| {
+            let sent = &s.requests[before..];
+            sent.iter()
+                .filter(|(m, t)| *m == Method::Get && t.contains(&id))
+                .count()
+        })
+    };
+    assert_eq!(asked(&server), 1);
+    a.upload(&server).await.unwrap();
+    server.advance(14);
+    assert_eq!(b.download(&server).await.unwrap().done, 0, "not due yet");
+    assert_eq!(asked(&server), 1);
+    server.advance(1);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert_eq!(asked(&server), 3, "its description again, and its chunk");
+    assert_eq!(b.store.get(&cover), Some(data));
+}
+
+/// A file whose uploader never comes back is asked for nine times on the first day, five of them
+/// in the first half hour, and soon once a day.
+#[tokio::test]
+async fn a_file_that_never_comes_is_soon_asked_for_once_a_day() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(27, 900)).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let asks = asks_until_given_up(&server, &mut b, &cover, 5).await;
+    let waits: Vec<u64> = asks.windows(2).map(|w| w[1] - w[0]).collect();
+    let hours = [1, 2, 4, 8, 16, 24, 24, 24].map(|h| h * 3_600);
+    assert_eq!(waits, [&[15, 60, 240, 960][..], &hours].concat());
+    assert_eq!(asks.iter().filter(|&&at| at < DAY).count(), 9);
+}
+
+/// The short waits for a file that is not there yet do not count towards the wait after a failure
+/// of another kind, nor does such a failure bring them back.
+#[tokio::test]
+async fn short_waits_for_a_file_not_there_yet_lengthen_no_other_wait() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let cover = a.write("Middlemarch", "cover", &bytes(28, 900)).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let wait = async |b: &mut Dev| {
+        assert_eq!(b.download(&server).await.unwrap().parked, 1);
+        let wait = b.queue("fongo_client_downloads").await[0].retry_at as u64 - server.time();
+        server.advance(wait);
+        wait
+    };
+    for expected in [15, 60, 240, 960] {
+        assert_eq!(wait(&mut b).await, expected);
+    }
+    b.store.fail_at(Some(1));
+    assert_eq!(wait(&mut b).await, 3_600, "the store's first failure");
+    b.store.fail_at(None);
+    for expected in [2, 4] {
+        assert_eq!(wait(&mut b).await, expected * 3_600);
+    }
+    b.store.fail_at(Some(1));
+    assert_eq!(wait(&mut b).await, 8 * 3_600);
+    b.store.fail_at(None);
+    a.upload(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.store.holds(&cover));
+}
+
 /// A download that stops after a chunk resumes after the last chunk made durable; one whose
 /// unsynced writes a crash lost, or turned to zeros, is still never accepted wrongly.
 #[tokio::test]
@@ -2944,7 +3046,7 @@ async fn a_clock_correction_preserves_a_requested_download_retry() {
     server.with(|s| s.now = now);
     a.upload(&server).await.unwrap();
     assert_eq!(b.download(&server).await.unwrap().done, 0);
-    server.advance(3_599);
+    server.advance(14);
     assert_eq!(b.download(&server).await.unwrap().done, 0);
     assert_eq!(b.status(&[file]).await, [waiting]);
     server.advance(1);
@@ -2970,10 +3072,10 @@ async fn a_cancelled_download_retry_stays_due_after_reopen_and_clock_correction(
     assert_eq!(b.download(&server).await.unwrap().parked, 1);
     assert_eq!(
         b.queue("fongo_client_downloads").await[0].retry_at,
-        (server.time() + 3600) as i64
+        (server.time() + 15) as i64
     );
     a.upload(&server).await.unwrap();
-    server.advance(3600);
+    server.advance(15);
     let due = b.queue("fongo_client_downloads").await;
     b.store.set_away(&file, true);
     assert_eq!(b.download(&server).await.unwrap().away, 1);
@@ -3089,7 +3191,8 @@ async fn checking_a_partial_does_not_shift_the_start_of_its_retry() {
 }
 
 /// Clock correction must match each download wait, including the two
-/// different exponential caps and the fixed delay for files too large.
+/// different exponential caps, the short waits for a file not on the
+/// server and the fixed delay for files too large.
 #[tokio::test]
 async fn download_retry_clock_uses_the_failure_and_attempt_count() {
     let (server, [mut a, _]) = blob_server().await;
@@ -3100,9 +3203,11 @@ async fn download_retry_clock_uses_the_failure_and_attempt_count() {
     let mut expected = Vec::new();
     for (tries, refusal, wait) in [
         (1, None, 3600),
-        (2, Some(5), 7200),
+        (2, Some(5), 60),
+        (4, Some(5), 960),
+        (5, Some(5), 3600),
         (1, Some(4), day),
-        (9, Some(5), day),
+        (10, Some(5), day),
         (7, Some(6), 64 * 3600),
         (100, Some(6), 7 * day),
     ] {
@@ -3133,6 +3238,38 @@ async fn download_retry_clock_uses_the_failure_and_attempt_count() {
         assert_eq!(deadlines, expected);
         server.advance(10);
     }
+}
+
+/// An earlier build waited an hour for a file that was not on the server yet, and kept an index
+/// of waits so computed. The first run of this build asks for the file as soon as it would have,
+/// and keeps no more than its own index.
+#[tokio::test]
+async fn an_hour_an_earlier_build_set_a_file_not_there_yet_aside_for_is_cut_short() {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let file = a.write("Middlemarch", "cover", &bytes(29, 400)).await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.download(&server).await.unwrap().parked, 1);
+    a.upload(&server).await.unwrap();
+    for sql in [
+        "UPDATE fongo_client_downloads SET retry_at = retry_at - 15 + 3600",
+        "CREATE INDEX fongo_client_downloads_retry_start
+            ON fongo_client_downloads (library, retry_at - (3600 << (tries - 1)))
+            WHERE retry_at > 0",
+    ] {
+        sqlx::query(sql).execute(&mut b.conn).await.unwrap();
+    }
+    assert_eq!(b.download(&server).await.unwrap().done, 0);
+    server.advance(15);
+    assert_eq!(b.download(&server).await.unwrap().done, 1);
+    assert!(b.store.holds(&file));
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE name LIKE 'fongo_client_downloads_retry%'",
+    )
+    .fetch_all(&mut b.conn)
+    .await
+    .unwrap();
+    assert_eq!(indexes, ["fongo_client_downloads_retry_began"]);
 }
 
 /// The retry index can be installed on an already populated queue. A
@@ -4616,9 +4753,11 @@ async fn a_retry_after_an_overlapping_failure_uses_the_current_attempt_count() {
         let parked = other.queue(table).await;
         assert_eq!(parked[1].file, rows[1].file);
         assert_eq!(parked[1].tries, 2);
+        // The upload's bytes are not held, and the download's file is not on the server yet.
+        let second = if uploading { 7_200 } else { 60 };
         assert_eq!(
             parked[1].retry_at,
-            (server.time() + 7_200) as i64,
+            (server.time() + second) as i64,
             "{table}"
         );
     }

@@ -2285,8 +2285,9 @@ The application manages the file lifecycle as follows.
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
 2. calls `upload` after each sync, or on a timer, on a connection of its own;
-3. calls `download` on a timer and after a sync that reports automatic files, and `fetch` when
-   the reader wants a file fetched on demand, or an automatic one before its turn;
+3. calls `download` on a timer and after a sync that reports automatic files, again 15 seconds
+   after a run whose report counts files `parked`, which their sender may be uploading still, and
+   `fetch` when the reader wants a file fetched on demand, or an automatic one before its turn;
 4. deletes a local copy only where `may_drop` says it may, which is the one way it can lose a
    file for every device; to make room it may let go of on-demand files the state still names
    where `may_drop` says so, and `fetch` them again later. One race remains: a change naming the
@@ -2561,7 +2562,11 @@ result cannot remove the replacement's queue entry or release its lease.
 The client records each transfer failure and schedules its retry in one
 transaction. For failures with exponential backoff, the first wait is one
 hour. Each further failure doubles the wait up to a day, or a week for a
-damaged download. Overlapping runs use the attempt count at the time the
+damaged download. A file that is not on the server yet is asked for again
+after 15 seconds, 1, 4 and 16 minutes first, since the row naming it arrives
+before its sender has uploaded it: nine requests on the first day for a file
+that never comes, and soon one a day. Those short waits do not lengthen the
+wait after another kind of failure. Overlapping runs use the attempt count at the time the
 failure is recorded, even if another run has retried the file since the
 queue was read.
 
