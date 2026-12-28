@@ -289,7 +289,8 @@ mod tests {
 
     #[test]
     fn sealed_len_is_the_length_seal_gives() {
-        for len in [0usize, 1, 90, 100, 20_000] {
+        // The ciphertext's length takes a second byte in the first range and a third in the second.
+        for len in (0usize..150).chain(16_250..16_400).chain([20_000]) {
             let mut changes = changes();
             changes[0].value = Value::Text("x".repeat(len));
             let batch = crate::batch::encode_batch(&changes).len();
@@ -397,6 +398,33 @@ mod tests {
             open(&envelope.encode(), &library(), known),
             Err(EnvelopeError::Decrypt)
         );
+    }
+
+    #[test]
+    fn an_envelope_whose_batch_does_not_decode_is_refused_and_says_why() {
+        for (plaintext, why) in [
+            (&[2, 0, 0][..], DecodeError::UnsupportedVersion(2)),
+            (&[1, 1, 0], DecodeError::UnsupportedFlags(1)),
+            (&[1, 0, 0, 0], DecodeError::TrailingBytes),
+            (&[], DecodeError::Truncated),
+        ] {
+            let mut envelope = Envelope::decode(&sealed()).unwrap();
+            let aad = associated_data(envelope.library, envelope.device, envelope.epoch);
+            envelope.ciphertext = cipher(&library(), envelope.epoch)
+                .encrypt(
+                    XNonce::from_slice(&envelope.nonce),
+                    Payload {
+                        msg: plaintext,
+                        aad: &aad,
+                    },
+                )
+                .unwrap();
+            envelope.signature = device().sign(&signed_message(&envelope.unsigned_bytes()));
+            assert_eq!(
+                open(&envelope.encode(), &library(), known),
+                Err(EnvelopeError::Batch(why))
+            );
+        }
     }
 
     #[test]

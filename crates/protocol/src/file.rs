@@ -955,6 +955,38 @@ mod tests {
         assert_eq!(sealer.finish(), Err(FileError::Incomplete));
     }
 
+    #[test]
+    fn a_hasher_verifies_only_the_bytes_and_size_the_reference_names() {
+        let bytes = content(100, 0);
+        let file = FileRef::of(&bytes);
+        let verify = |bytes: &[u8], expected: &FileRef| {
+            let mut hasher = FileHasher::new();
+            for piece in bytes.chunks(33) {
+                hasher.update(piece);
+            }
+            hasher.verify(expected)
+        };
+        assert_eq!(verify(&bytes, &file), Ok(()));
+        for at in [0, 50, 99] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert_eq!(verify(&changed, &file), Err(FileError::HashMismatch));
+        }
+        assert_eq!(verify(&bytes[..99], &file), Err(FileError::SizeMismatch));
+        let misstated = FileRef { size: 101, ..file };
+        assert_eq!(verify(&bytes, &misstated), Err(FileError::SizeMismatch));
+    }
+
+    #[test]
+    fn a_sealer_that_failed_gives_no_more_chunks() {
+        let bytes = content(100, 0);
+        let mut sealer = FileSealer::with_chunk(&keys(), FileRef::of(&bytes), 64).unwrap();
+        assert_eq!(sealer.feed(&[0; 101]), Err(FileError::SizeMismatch));
+        assert_eq!(sealer.feed(&bytes), Err(FileError::SizeMismatch));
+        assert_eq!(sealer.next_chunk(), Err(FileError::SizeMismatch));
+        assert_eq!(sealer.finish(), Err(FileError::SizeMismatch));
+    }
+
     fn small() -> (Vec<u8>, FileRef, Vec<Vec<u8>>) {
         let bytes = content(150, 9);
         let chunks = seal_with(&keys(), &bytes, 64, &[usize::MAX]);

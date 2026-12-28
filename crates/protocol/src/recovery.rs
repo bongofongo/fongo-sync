@@ -193,6 +193,59 @@ mod tests {
         }
     }
 
+    /// The code of `payload` with its true checksum, whatever its version.
+    fn code_of(payload: [u8; PAYLOAD]) -> String {
+        let mut bytes = [0u8; BYTES];
+        bytes[..PAYLOAD].copy_from_slice(&payload);
+        bytes[PAYLOAD..].copy_from_slice(&checksum(&payload));
+        (0..SYMBOLS)
+            .map(|i| char::from(ALPHABET[usize::from(symbol_at(&bytes, i))]))
+            .collect()
+    }
+
+    #[test]
+    fn a_code_of_another_version_is_refused_by_its_version() {
+        let mut payload = [7u8; PAYLOAD];
+        for version in 0..=u8::MAX {
+            payload[0] = version;
+            let expected =
+                (version != VERSION).then_some(RecoveryError::UnsupportedVersion(version));
+            assert_eq!(
+                LibraryKeys::from_recovery_code(&code_of(payload)).err(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_code_that_differs_only_in_its_spare_bit_is_refused() {
+        let mut payload = [7u8; PAYLOAD];
+        payload[0] = VERSION;
+        let mut code = code_of(payload);
+        assert!(LibraryKeys::from_recovery_code(&code).is_ok());
+        let last = value_of(code.pop().unwrap()).unwrap();
+        assert_eq!(last & 1, 0);
+        code.push(char::from(ALPHABET[usize::from(last | 1)]));
+        assert_eq!(
+            LibraryKeys::from_recovery_code(&code).err(),
+            Some(RecoveryError::Checksum)
+        );
+    }
+
+    #[test]
+    fn letters_that_look_like_digits_read_as_them_in_either_case() {
+        let keys = LibraryKeys::new(LibraryId([1; 16]), [2; 32]);
+        let code = keys.recovery_code();
+        assert!(code.contains('0') && code.contains('1'));
+        for zero in ["O", "o"] {
+            for one in ["I", "i", "L", "l"] {
+                let written = code.replace('0', zero).replace('1', one);
+                let read = LibraryKeys::from_recovery_code(&written).unwrap();
+                assert!(same(&read, &keys), "{zero} {one}");
+            }
+        }
+    }
+
     #[test]
     fn wrong_lengths_and_characters_are_named() {
         let code = LibraryKeys::new(LibraryId([1; 16]), [2; 32]).recovery_code();
