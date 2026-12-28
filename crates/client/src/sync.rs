@@ -284,7 +284,9 @@ pub struct Blocked {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct SyncReport {
-    /// Changes received from other devices and applied, whether or not they won.
+    /// Changes received from other devices and applied, whether or not they won. Those this
+    /// database sent and read back are not counted; those sent from another database with this
+    /// device's credentials, or from this one before a backup of it was restored, are.
     pub received: usize,
     /// Changes this device sent.
     pub sent: usize,
@@ -960,6 +962,7 @@ async fn run<T: Transport, A: Apply>(
         rehash: (chain_seq < cursor).then_some(saved.chain),
         recorded: saved.appended.iter().copied().collect(),
         held: Vec::new(),
+        ours: 0,
         applied: false,
         appended: saved.appended.iter().map(|&(seq, _)| seq).collect(),
         own,
@@ -1687,6 +1690,8 @@ struct Pull {
     /// The digest each append the sync loaded was recorded with, by position.
     recorded: HashMap<u64, Option<Digest32>>,
     held: Vec<Change>,
+    /// How many of `held` this database sent itself, which the report does not count as received.
+    ours: usize,
     applied: bool,
     appended: BTreeSet<u64>,
     /// The appends past `read` by the digest of the envelope, where it was recorded.
@@ -1815,10 +1820,11 @@ impl Pull {
         }
         if let Some(applied) = applied {
             self.applied = true;
-            report.received += self.held.len();
+            report.received += self.held.len() - self.ours;
             steps.record_apply(&mut report.applied, batch, applied);
         }
         self.held.clear();
+        self.ours = 0;
         Ok(())
     }
 }
@@ -2014,6 +2020,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             // A change after this device's own envelope may have been made knowing its edits,
             // so what came before is compared with their bases, and then the bases released.
             if pull.appended.remove(&batch.seq) {
+                pull.ours = pull.held.len() - before;
                 pull.commit(conn, steps, library, report, false).await?;
             }
         }

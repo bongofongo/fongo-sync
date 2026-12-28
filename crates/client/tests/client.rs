@@ -2485,6 +2485,42 @@ async fn an_append_whose_answer_never_came_is_found_and_its_edits_released() {
     }
 }
 
+/// The device's own changes, read back where an append was never answered, count as sent and not as
+/// received, and tell the application nothing; another device's read with them count as received.
+#[tokio::test]
+async fn changes_whose_append_was_never_answered_are_not_counted_as_received() {
+    for theirs in [false, true] {
+        let server = Server::new();
+        let [mut a, mut b] = pair(&server).await;
+        a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+            .await;
+        a.run("INSERT INTO notes (book_id, body) VALUES (1, 'base')")
+            .await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+
+        a.run("UPDATE notes SET body = 'one'").await;
+        server.lose_if(is_append);
+        a.sync(&server).await.unwrap_err();
+        server.behave();
+        let mut received = 0;
+        if theirs {
+            b.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+            received = b.sync(&server).await.unwrap().sent;
+            assert!(received > 0);
+        }
+
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.sent, report.received), (1, received), "{report:#?}");
+        assert_eq!(report.applied.conflicts, [], "{report:#?}");
+        assert_eq!(report.applied.accepted, received, "{report:#?}");
+        let touched = report.applied.touched.iter();
+        let touched: Vec<_> = touched.map(|t| t.collection.as_str()).collect();
+        let expected: &[&str] = if theirs { &["settings"] } else { &[] };
+        assert_eq!(touched, expected, "{report:#?}");
+    }
+}
+
 #[tokio::test]
 async fn a_sync_dropped_at_any_request_loses_and_repeats_nothing() {
     for handled in [false, true] {
@@ -2599,7 +2635,8 @@ async fn edits_before_this_devices_envelope_in_the_log_conflict_and_edits_after_
     let report = a.sync(&server).await.unwrap();
     let remote: Vec<&Value> = report.applied.conflicts.iter().map(|c| &c.remote).collect();
     assert_eq!(remote, [&Value::Text("stranger".into())], "{report:#?}");
-    assert_eq!(report.received, 3);
+    // Its own is not counted.
+    assert_eq!(report.received, 2);
     let mut peers = [a, b];
     settle(&mut peers, &server).await;
     assert_converged(&mut peers).await;
