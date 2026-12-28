@@ -97,7 +97,7 @@ pub const JSON_LIMIT: usize = 1 << 20;
 /// link much slower carries no body of note within [`REQUEST_TIMEOUT`].
 const SLOWEST_SEND: u64 = 4 << 10;
 
-/// The longest an unused connection is kept, however long the server is waited for: reqwest's own
+/// The longest an unused connection is kept, however long a request may take: reqwest's own
 /// default.
 const LONGEST_IDLE: Duration = Duration::from_secs(90);
 
@@ -198,9 +198,9 @@ impl HttpTransport {
 /// A reqwest client builder as this crate's transport is built: the user agent and timeouts
 /// given, rustls trusting the web PKI's root certificates alone, no redirect followed (a 3xx is the
 /// answer), no request sent again, no decompression, and no connection used again once it was left
-/// for `read`, or 90 seconds where that is shorter. Unlike the transport's, `read` is reqwest's
-/// own read timeout, which also runs while a request's body is being sent: a body that takes longer
-/// to send fails.
+/// for `read`, `request` or 90 seconds, whichever is shortest. Unlike the transport's, `read` is
+/// reqwest's own read timeout, which also runs while a request's body is being sent: a body that
+/// takes longer to send fails.
 pub fn client_builder(
     user_agent: &str,
     connect: Duration,
@@ -235,7 +235,7 @@ fn builder(
         // last request, it is not used again. HTTP/2's own pings would find it out too, but over
         // a slow link one waits behind the body being sent, and would end a send that is going
         // well.
-        .pool_idle_timeout(read.min(LONGEST_IDLE))
+        .pool_idle_timeout(read.min(request).min(LONGEST_IDLE))
         .redirect(reqwest::redirect::Policy::none())
         // reqwest would send a request again, twice at most, where the server refused its HTTP/2
         // stream or was closing the connection.

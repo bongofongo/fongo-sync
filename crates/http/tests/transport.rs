@@ -772,9 +772,15 @@ async fn a_clone_shares_its_connections_and_a_new_transport_does_not() {
 #[tokio::test]
 async fn a_connection_unused_for_the_read_timeout_is_not_used_again() {
     let server = KeepAlive::start();
-    let t = impatient(&server.origin);
+    // Room for a loaded machine: each request must be answered within it.
+    let read_timeout = Duration::from_secs(1);
+    let settings = Settings {
+        read_timeout,
+        ..settings(Duration::from_secs(20))
+    };
+    let t = HttpTransport::with_settings(server.origin.clone(), &settings).unwrap();
     t.send(capabilities()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(read_timeout + Duration::from_millis(200)).await;
     t.send(capabilities()).await.unwrap();
     let carried = server.per_connection();
     assert_eq!(carried.iter().max(), Some(&1), "{carried:?}");
@@ -856,26 +862,31 @@ async fn a_request_turned_away_over_http2_is_not_sent_again() {
 
 /// HTTP/2 keeps a connection open after a request on it went unanswered, and every later request
 /// would share it: one that has gone silent, as a connection lost while the device slept, fails
-/// the request that finds it so and no more.
+/// the request that finds it so and no more, whichever of the two timeouts that request ran into.
 #[tokio::test]
 async fn a_request_after_an_unanswered_one_over_http2_goes_out_on_a_new_connection() {
-    // HEADERS with `:status: 200`, ending the stream and its headers, for the first request a
-    // connection carries, and nothing after.
-    let (url, requests) = http2(|carried, id| match carried {
-        0 => [&[0, 0, 1, 1, 5], &id[..], &[0x88]].concat(),
-        _ => Vec::new(),
-    });
     let long = Duration::from_secs(20);
-    let client = fongo_sync_http::client_builder("t/1", long, Duration::from_millis(300), long)
-        .http2_prior_knowledge()
-        .no_proxy()
-        .build()
-        .unwrap();
-    let send = async || client.get(&url).send().await.map_err(|e| Failure::of(&e));
-    assert_eq!(send().await.unwrap().status().as_u16(), 200);
-    assert_eq!(send().await.unwrap_err(), Failure::Timeout);
-    // Past the timer's own rounding: a sync asks again after seconds at least.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(send().await.map(|a| a.status().as_u16()), Ok(200));
-    assert_eq!(*requests.lock().unwrap(), 3);
+    // Room for a loaded machine: the first and third requests must be answered within it.
+    let short = Duration::from_secs(1);
+    for (read, request) in [(short, long), (long, short)] {
+        // HEADERS with `:status: 200`, ending the stream and its headers, for the first request a
+        // connection carries, and nothing after.
+        let (url, requests) = http2(|carried, id| match carried {
+            0 => [&[0, 0, 1, 1, 5], &id[..], &[0x88]].concat(),
+            _ => Vec::new(),
+        });
+        let client = fongo_sync_http::client_builder("t/1", long, read, request)
+            .http2_prior_knowledge()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let send = async || client.get(&url).send().await.map_err(|e| Failure::of(&e));
+        let at = format!("read {read:?}, request {request:?}");
+        assert_eq!(send().await.unwrap().status().as_u16(), 200, "{at}");
+        assert_eq!(send().await.unwrap_err(), Failure::Timeout, "{at}");
+        // Past the timer's own rounding: a sync asks again after seconds at least.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(send().await.map(|a| a.status().as_u16()), Ok(200), "{at}");
+        assert_eq!(*requests.lock().unwrap(), 3, "{at}");
+    }
 }
