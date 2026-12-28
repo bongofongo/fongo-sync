@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -147,22 +148,34 @@ impl Evaluator<'_> {
 /// The writes moved, each to a member once.
 #[derive(Default)]
 struct Moves {
-    sent: BTreeSet<(Gid, String, Hlc)>,
+    /// Where in `moved` each write to a member at a clock is.
+    sent: BTreeMap<(Gid, String, Hlc), usize>,
     moved: Vec<Change>,
 }
 
 impl Moves {
-    /// Adds each of `due`, a write and the member it goes to, not added before.
+    /// Adds each of `due`, a write and the member it goes to, not added before. Of two values at
+    /// one clock, which only databases sharing a node make, the greater is moved, as it wins
+    /// under every strategy.
     fn add(&mut self, collection: &str, due: Vec<(Gid, String, Value, Hlc)>) {
         for (gid, field, value, clock) in due {
-            if self.sent.insert((gid, field.clone(), clock)) {
-                self.moved.push(Change {
-                    collection: collection.to_owned(),
-                    gid,
-                    field,
-                    value,
-                    clock,
-                });
+            match self.sent.entry((gid, field.clone(), clock)) {
+                Entry::Vacant(at) => {
+                    at.insert(self.moved.len());
+                    self.moved.push(Change {
+                        collection: collection.to_owned(),
+                        gid,
+                        field,
+                        value,
+                        clock,
+                    });
+                }
+                Entry::Occupied(at) => {
+                    let moved = &mut self.moved[*at.get()].value;
+                    if value.total_cmp(moved).is_gt() {
+                        *moved = value;
+                    }
+                }
             }
         }
     }

@@ -276,6 +276,65 @@ fn a_late_write_moves_once_only_from_a_member_dead_through_its_owner() {
     assert!(ev.rehomed(&before, &incoming).moved.is_empty());
 }
 
+/// Two databases writing as one node, as a copied file does, give two values one clock. A batch
+/// that brings the greater to a member as it loses its owner moves that one, whether or not the
+/// lesser was there to move before it.
+#[test]
+fn of_two_values_at_one_clock_a_dying_member_moves_the_greater() {
+    let schema = Schema::new(vec![
+        Collection::minted("things").plain("name", Merge::Lww),
+        Collection::minted("bits")
+            .owner("thing", "things")
+            .plain("name", Merge::Lww)
+            .plain("x", Merge::Lww)
+            .plain("y", Merge::Lww)
+            .together(&["x", "y"]),
+    ]);
+    let ev = Evaluator::new(&schema).unwrap();
+    let (owner, lost, kept) = (wide(1), wide(2), wide(3));
+    let name = |gid, value| change("bits", gid, "name", Value::Int(value), 5);
+    let set = |gid, value| {
+        [
+            change("bits", gid, "x", Value::Int(value), 5),
+            change("bits", gid, "y", Value::Int(-value), 5),
+        ]
+    };
+    for (held, brought) in [(1, 2), (2, 1)] {
+        let mut before = store(
+            &schema,
+            &[
+                change("things", owner, DELETED, Value::Int(0), 1),
+                change("bits", lost, "thing", Value::Ref(owner), 1),
+                change("bits", lost, ALIAS, Value::Ref(kept), 2),
+                change("bits", kept, DELETED, Value::Int(0), 1),
+                name(lost, held),
+            ],
+        );
+        for c in set(lost, held) {
+            before.merge(&schema, &c);
+        }
+        let mut batch = vec![
+            name(lost, brought),
+            change("things", owner, DELETED, Value::Int(1), 6),
+        ];
+        batch.extend(set(lost, brought));
+        let moved = ev.rehomed(&before, &batch).moved;
+        for c in batch.iter().chain(&moved) {
+            before.merge(&schema, c);
+        }
+        let entries = before.entries("bits", kept);
+        for (field, greater) in [("name", 2), ("x", 2), ("y", -1)] {
+            let entry = entries.iter().find(|e| e.field == field).unwrap();
+            assert_eq!(
+                entry.value,
+                Value::Int(greater),
+                "{field}, {held} then {brought}: {moved:?}"
+            );
+        }
+        assert!(ev.rehomed(&before, &batch).moved.is_empty());
+    }
+}
+
 fn grouped_bits() -> Schema {
     Schema::new(vec![
         Collection::minted("things").plain("name", Merge::Lww),
