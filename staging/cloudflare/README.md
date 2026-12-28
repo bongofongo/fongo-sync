@@ -138,18 +138,39 @@ fail as it does:
 
 | Command | What it does | Requests | Takes |
 |---|---|---:|---:|
-| `pages` | A sends 99 envelopes while B is away; B comes back and C joins, 32 envelopes to a page; then six envelopes of 0.9 MB, of which 4 MiB make a page | 486 | 1 min |
-| `cut` | a file of four chunks, whose upload is broken off five times and its download four, each time at another point | 49 | 1 min |
-| `writers` | five devices edit the same rows and sync, all at once, for three minutes | 2,300 to 3,300 | 3 min |
-| `scheduled` | the scheduler of `fongo-sync-app` decides when three devices sync, while edits arrive for two minutes, until they agree, and for a minute after | 215 | 4½ min |
-| `lost <program>` | R2 loses an envelope between two others, which is then sent again by hand, and a file's chunk; needs `r2` and a way to delete objects, [below](#an-object-that-r2-lost) | 69 | 13 s |
-| `expiry` | creates with tokens that have run out, run out meanwhile, or are good for too long | 30 | 20 s |
+| `pages` | A sends 99 envelopes while B is away; B comes back and C joins, 32 envelopes to a page; then six envelopes of 0.9 MB, of which 4 MiB make a page | 374 | 1 min |
+| `cut` | a file of four chunks, whose upload is broken off five times and its download four, each time at another point | 48 | 1½ min |
+| `writers` | five devices edit the same rows and sync, all at once, for three minutes | 1,500 to 1,900 | 3 min |
+| `scheduled` | the scheduler of `fongo-sync-app` decides when three devices sync, while edits arrive for two minutes, until they agree, and for a minute after | 185 | 4½ min |
+| `soak [<minutes> [<devices> [<seed>]]]` | devices, 4 for 30 minutes unless told otherwise, that edit at random, files too, with some syncs broken off; then all of them have to agree, [below](#a-soak) | 6,200 | 31 min |
+| `lost <program>` | R2 loses an envelope between two others, which is then sent again by hand, and a file's chunk; needs `r2` and a way to delete objects, [below](#an-object-that-r2-lost) | 68 | 13 s |
+| `expiry` | creates with tokens that have run out, run out meanwhile, or are good for too long | 28 | 20 s |
 | `ended <library id>` | asks whether a library's time is up; exits with 0 if it is and 1 if not | 3 | |
 
 `cut` sends everything through a relay it opens on this computer, which counts the bytes on the wire
 and breaks the connection after as many as it is told to. For `https://` the relay is a proxy, so
 TLS stays between client and server. The tables count a request that was cut with its whole body;
 the line of each phase says what really passed.
+
+### A soak
+
+`soak` prints its seed. The same seed gives each device the same choices, but not the same run, since
+what a device finds to edit depends on what has reached it. Every 2 to 12 seconds a device makes up to
+three edits and syncs: it adds, changes, moves and deletes notes, half of them among the first four by
+title, so that devices meet in the same rows; it adds, renames and deletes folders that notes elsewhere
+may just have been moved to; and it sets, replaces and clears files of 2 to 200 KB. Of the syncs 12 in 100
+are dropped at a random moment, and 8 in 100 lose the answer to their append. A sync that ends well is
+followed by the transfers that are due.
+
+Then the devices sync until a pass over them moves nothing and only reads, within eight passes, and one
+more device joins. It fails unless all of them hold the same rows, every file these name with its hash,
+no row waiting for another and no transfer due for those files; and at any sync that reports an envelope
+refused, blocked or from a newer version, a row that cannot be sent, a node that two databases share, or a
+stop. It then names the rows that differ. With `FONGO_SOAK_KEEP` set to a directory it copies the
+databases of a failed run there; the server keeps the library until it expires.
+
+The pace is set by the free plan: four devices make some 200 requests a minute, 6,000 in half an hour.
+They stop editing early at 6,800, so that a run with its end stays under 8,000.
 
 ## Testing on Cloudflare's runtime locally
 
@@ -306,7 +327,7 @@ deploying; everything here is from Cloudflare's documentation as read on 24 Dece
 One run of the suite, counted on the local stand-ins, makes about 590 requests, 74 R2 writes and 970
 R2 reads, changes about 760 rows (Cloudflare counts index entries on top) and leaves 16 MB for seven
 days. Without R2 it changes about 840 rows and the 16 MB are in the Durable Objects. One run of `sync`
-makes 81 requests (86 with the client before `84df51f`), 7 R2 writes and 14 R2 reads (29 before the
+makes 78 requests (86 with the client before `84df51f`), 7 R2 writes and 14 R2 reads (29 before the
 conditional read), changes about 100 rows
 and leaves 6.4 MB. That is far inside every free allowance. The risk is not the tests but strangers,
 mistakes and a leaked key.
@@ -381,6 +402,55 @@ Controls against strangers, the most useful first:
 6. **On a paid plan**, spending limits on both Workers and Durable Objects, a budget alert, and
    `limits.cpu_ms` in the configuration. None of them is a cap, as above.
 
+### What a device costs per day
+
+An estimate for Workers Free, from what was measured on 28 December 2026 with the client of `8e85c56`.
+Requests are those of the runs on Cloudflare. Rows written were counted by workerd on this computer, index
+entries included, in a copy of the server that logged them, and one is added for each signed request,
+since its nonce is deleted later and Cloudflare counts deletions too. That addition is *derived*. Without
+it the count here was 2.33 rows a request to the object with `durable-object` and 1.91 with `r2`, and
+Cloudflare's own count that day 2.43 and 1.90.
+
+| | Requests | Rows written, `durable-object` | Rows written, `r2` |
+|---|---:|---:|---:|
+| a sync with nothing to do, or that receives where the library has no file | 2 | 2 | 2 |
+| a sync that sends, the library without files | 3 | 9 | 7 |
+| a sync that receives, in a library with files | 3.65 | 6 | 6 |
+| a sync that sends, in a library with files | 4.8 | 15 | 13 |
+| a file of up to 1 MiB sent | 2.8 | 9, and 2 more for each further MiB | 7 |
+| a file of up to 4 MiB received | 2.2 | 4 | 4 |
+
+The figures with files are the means of the soak, whose devices replace and delete files all the time,
+so they are on the high side.
+
+| A device | Requests a day | Rows written a day, `durable-object` | `r2` | Devices that fit, by requests | by rows, `durable-object` | by rows, `r2` |
+|---|---:|---:|---:|---:|---:|---:|
+| light, open 8 hours | 79 | 117 | 107 | 1,260 | 850 | 930 |
+| light, open all day | 207 | 261 | 251 | 480 | 380 | 390 |
+| typical | 310 | 690 | 640 | 320 | 140 | 150 |
+| heavy | 1,000 | 2,560 | 2,130 | 100 | 39 | 46 |
+
+What is assumed:
+
+- All: one application, its scheduler's default policy: a sync 30 s after the last edit of a burst, and one
+  every 15 minutes while the application is open. Nothing else uses the account.
+- Light: 20 edits in five bursts, in a library without files.
+- Typical: open 12 hours; 100 edits in 20 bursts, five files of up to 1 MiB sent and ten received, and
+  every 15 minutes something from the library's two other devices.
+- Heavy: open all day; 60 bursts, 50 photos of 3 MB sent and 100 received, and always something to receive.
+
+**The rows written run out first, not the requests**, at 100,000 a day each: every signed request, a read
+as well, writes a row for its nonce and deletes it later. **Storage runs out before either with files**: the
+5 GB that Workers Free gives all Durable Objects hold the photos of 33 heavy days of one device, and R2's
+free 10 GB those of 66.
+
+R2's free million writes (Class A) a month are enough for 300 heavy devices, which make 3,300 each, one for
+each envelope and chunk; the ten million reads (Class B) for 1,190, at 8,400 each. Deleting is free. Neither
+is reached before the rows are. The 5 million rows read a day and the 13,000 GB-s are not either: today's
+runs read some 15 rows and took 0.003 GB-s a request with `durable-object`, and 12 rows and 0.012 GB-s
+with `r2`, by Cloudflare's own count. The limits are those of Cloudflare's pages on Durable Objects pricing and
+limits, R2 pricing and Workers limits, as read on 28 December 2026.
+
 ### The two stores compared
 
 - **Cost.** `durable-object` needs no R2 subscription, and on Workers Free going over a limit makes
@@ -399,7 +469,7 @@ Controls against strangers, the most useful first:
 
 ## What has been checked
 
-On a computer with Node 26, on 24 to 27 December 2026:
+On a computer with Node 26, on 24 to 28 December 2026:
 
 - `npm test`: 162 tests, all passing, most of them once for each store. They cover the pinned byte
   layouts and what the suite cannot see from outside: the clock, stops between two writes, races,
@@ -422,6 +492,10 @@ On a computer with Node 26, on 24 to 27 December 2026:
 - The same suite against `f4f0cbf`, on 27 December: 79 passed, 0 failed, 16 skipped with each store, on
   the stand-ins, on workerd and on both deployments on Cloudflare. So it was with `sync` and the client
   of `84df51f`: every phase passed in all six, with the same requests and bytes.
+- The same on 28 December with the client and suite of `8e85c56`, the server still that of `f4f0cbf`:
+  `npm test` with 162 passing, and the suite with 79 passed, 0 failed and 16 skipped with each store, on
+  workerd under `wrangler dev --local` and on both deployments on Cloudflare. Every scenario passed on
+  both, and so did a soak; [below](#the-client-of-8e85c56).
 - The conformance suite of `03f771f`, through the real client and `HttpTransport` over plain HTTP on
   loopback, against `07c1bec`: 76 passed, 0 failed, 15 skipped, with each store. The three checks more
   than in the suite of `acc8853`, which the lines below about `6f707fc` and `f61a6dc` are of, are those
@@ -615,6 +689,78 @@ not meant to be, and none failed that was not cut. Seconds are of one run. Each 
   themselves as the server started. They left of each library only the note that it was deleted, and
   no object in R2; every library then answered `library_deleted`. In a Durable Object the file that
   SQLite keeps did not shrink, its pages were only free.
+
+### The client of `8e85c56`
+
+On 28 December 2026, on Cloudflare, against `f4f0cbf`. All passed at the first run. `pages`,
+`cut`, `writers`, `lost` and `expiry` had not been run with `a75e6d0`.
+
+| Scenario | Store | Requests, before | Requests | Bytes up | Bytes down | Seconds | of them waiting |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `sync` | `durable-object` | 76 | 76 | 6,381,655 | 12,776,460 | 26 | 5 |
+| | `r2` | 76 | 76 | 6,381,655 | 12,776,460 | 27 | 8 |
+| `pages` | `durable-object` | 486 | 374 | 5,455,153 | 10,955,796 | 48 | 16 |
+| | `r2` | 486 | 374 | 5,455,153 | 10,955,796 | 71 | 39 |
+| `cut` | `durable-object` | 49 | 48 | 27,264,981 | 14,687,762 | 80 | 8 |
+| | `r2` | 49 | 48 | 27,264,981 | 14,687,762 | 89 | 11 |
+| `writers` | `durable-object` | 2,814 | 1,851 | 354,410 | 1,745,341 | 185 | 75 |
+| | `r2` | 2,356 | 1,525 | 290,514 | 1,554,607 | 186 | 195 |
+| `scheduled` | `durable-object` | 183 | 183 | 16,760 | 60,725 | 269 | 8 |
+| | `r2` | 178 | 185 | 16,826 | 62,088 | 269 | 17 |
+| `lost` | `r2` | 69 | 68 | 307,659 | 17,105 | 12 | 6 |
+| `expiry` | `durable-object` | 30 | 28 | 3,876 | 7,574 | 18 | 1 |
+| | `r2` | 30 | 28 | 3,876 | 7,574 | 18 | 2 |
+
+"Before" is `a75e6d0` for `sync` and `scheduled`, and the tables above for the rest.
+
+- `sync` asked for the same requests and bytes as with `a75e6d0`. In `scheduled` with `r2` the devices made
+  three syncs more within the same time, one of them in the idle minute.
+- Where a library has no file, what is saved is the `settled` reports and the device list, which each
+  device now fetches once. A sync that sends and receives takes three requests where it took five: 596 syncs
+  of `writers` made 1,814 requests. Of these 25 were `settled` after all, and 20 of 1,488 with `r2`: a
+  device that knows of no file reports each time the log has grown by a hundred, and five devices saw it
+  grow by 592 and by 485.
+- In `writers` again no append was refused or sent twice: 592 made a log of 592 envelopes, and 485 one of
+  485.
+- The end of a library was seen on workerd only, with the clock eight days ahead: both libraries asked
+  after had left no object in the bucket and answered `library_deleted`. On Cloudflare no library is that
+  old yet; there `ended` said of two of the same day that they live.
+
+### What the soak showed
+
+Half an hour of `soak` on each deployment, one after the other, four devices each:
+
+| | `durable-object` | `r2` |
+|---|---:|---:|
+| seed | 1798450807 | 1798452692 |
+| edits | 1,466 | 1,366 |
+| syncs done, dropped, and with an append's answer lost | 778, 95, 59 | 754, 89, 66 |
+| conflicts told | 31 | 26 |
+| envelopes in the log | 686 | 660 |
+| files sent, and received, by the four | 188, 690 | 159, 562 |
+| requests | 6,158 | 5,720 |
+| bytes up | 7,422,949 | 6,188,582 |
+| bytes down | 22,259,648 | 20,590,682 |
+| requests of a sync: median, mean and most | 4, 4.5, 7 | 4, 4.4, 7 |
+| rows and files on all five in the end | 215, 31 | 233, 29 |
+
+- **All five devices held the same rows and every file they name**, on both. No sync failed by itself, none
+  reported a fault, a stop or a row left waiting. Of the appends whose answer was lost, at most two with
+  `durable-object` and one with `r2` can have been sent again, by the counts of appends and envelopes; the
+  device found the others in the log. Conflicts are told to the device that syncs second, whose edit is mostly the newer, so in all but two the
+  local edit won.
+- **A file asked for before it is on the server is not asked for again for an hour.** The devices here sent
+  a row first and its file after it, and another device that synced in between was refused: 41 times with
+  `durable-object` and 55 with `r2`, against 690 and 562 files that came. The soak then asked for those
+  still missing with `fetch`, 5 and 20 of them, and got them at once. An application that waits for the
+  scheduler alone shows such a file an hour late.
+- **A device that joins also fetches the files of deleted rows**: 78 files where the rows name 31, and 69
+  where they name 29. That is as documented, since a deleted row names its file until `Library::purge`,
+  which the soak never calls. In a run on workerd the 12 files such a device held were the 5 of its rows and
+  7 of deleted ones.
+- Cloudflare's own count for both deployments on that day until then: 19,643 requests and no error but the
+  requests that the soak itself gave up; 18,373 rows written in 7,571 requests to the objects with
+  `durable-object` and 13,303 in 7,008 with `r2`.
 
 A reviewer that had not written the server, another instance of the same kind of AI model, read it
 against the contract and Cloudflare's documentation and tried to break it. It found a way to replay
