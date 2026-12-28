@@ -3,7 +3,7 @@
 
 mod support;
 
-use fongo_sync_sqlite::core::{Change, DELETED, Value};
+use fongo_sync_sqlite::core::{Change, DELETED, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, FileRef, Refusal, Registry, Replica, TooLarge};
 use sqlx::SqliteConnection;
 use support::Counted;
@@ -968,4 +968,57 @@ async fn the_front_of_the_outbox_gives_way_only_where_no_replica_can_show_it() {
         waiting(&replica, &mut p.conn).await,
         [DELETED, DELETED, "key", "value"]
     );
+}
+
+/// An edit of a row that is two records is a change to each. Its base goes with the last of them to
+/// give way, and until then the edit is compared with changes from elsewhere.
+#[tokio::test]
+async fn an_edits_base_goes_once_every_change_of_it_gave_way() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id").field_reporting_conflicts("a"),
+        ])
+        .unwrap()
+    };
+    let mut p = Peer::new(
+        &["CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)"],
+        registry(),
+    )
+    .await;
+    p.checking = false;
+    let replica = Replica::new(registry());
+    p.run("INSERT INTO t VALUES (1, 'base'), (2, 'base')").await;
+    replica
+        .declare_same(&mut p.conn, "t", "[1]", "[2]")
+        .await
+        .unwrap();
+    sent(&replica, &mut p.conn).await;
+    p.run(&format!("UPDATE t SET a = '{}'", long())).await;
+    replica.collect(&mut p.conn).await.unwrap();
+    let edit = replica.outbox(&mut p.conn, 10).await.unwrap().changes;
+    let members: Vec<Gid> = edit.iter().map(|c| c.gid).collect();
+    assert_eq!(members.len(), 2, "{edit:?}");
+    let mut clock = edit[0].clock;
+    clock.node = Gid([9; 16]);
+
+    for (to, gives_way, met) in [
+        (&members[..1], true, 1),
+        (&members[1..], true, 1),
+        (&members[..], false, 0),
+    ] {
+        clock.wall_ms += 1;
+        let theirs: Vec<Change> = to
+            .iter()
+            .map(|&gid| Change {
+                gid,
+                value: Value::Text("theirs".into()),
+                clock,
+                ..edit[0].clone()
+            })
+            .collect();
+        let applied = replica.apply(&mut p.conn, &theirs).await.unwrap();
+        assert_eq!(applied.conflicts.len(), met, "{:?}", applied.conflicts);
+        assert_eq!(replica.give_way(&mut p.conn).await.unwrap(), gives_way);
+    }
+    assert!(waiting(&replica, &mut p.conn).await.is_empty());
 }

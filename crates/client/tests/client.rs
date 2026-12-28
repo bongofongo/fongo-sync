@@ -2057,6 +2057,54 @@ async fn a_conflict_found_by_a_sync_whose_send_fails_is_reported() {
     assert!(report.applied.conflicts.is_empty(), "{report:#?}");
 }
 
+/// An edit too long for the server, that gave way to another device's, is met by none of the edits
+/// that follow: the one that replaced it is reported, and those made knowing that one are not.
+#[tokio::test]
+async fn an_edit_that_gave_way_conflicts_with_no_later_edit() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
+        .await;
+    a.run("INSERT INTO notes (book_id, body) VALUES (1, 'base')")
+        .await;
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let long = "x".repeat(500);
+    a.run(&format!("UPDATE notes SET body = '{long}'")).await;
+    a.replica.collect(&mut a.conn).await.unwrap();
+    server.with(|s| s.caps.max_batch_bytes = Some(400));
+    let error = a.sync(&server).await.unwrap_err();
+    assert!(matches!(error, Error::ChangeTooLarge { .. }), "{error:?}");
+
+    for (body, met) in [("two", 1), ("three", 0), ("four", 0)] {
+        later();
+        b.run(&format!("UPDATE notes SET body = '{body}'")).await;
+        b.sync(&server).await.unwrap();
+        let report = a.sync(&server).await.unwrap();
+        let conflicts = &report.applied.conflicts;
+        assert_eq!(conflicts.len(), met, "{body}: {conflicts:#?}");
+        for c in conflicts {
+            assert_eq!(c.local, Value::Text(long.clone()));
+            assert_eq!(c.remote, Value::Text("two".into()));
+        }
+        assert_eq!(a.lines("SELECT body FROM notes").await, [body]);
+    }
+
+    // An edit made since is remembered with what it replaced.
+    a.run("UPDATE notes SET body = 'five'").await;
+    later();
+    b.run("UPDATE notes SET body = 'six'").await;
+    b.sync(&server).await.unwrap();
+    let report = a.sync(&server).await.unwrap();
+    let met = report.applied.conflicts.iter();
+    let met: Vec<_> = met.map(|c| (c.base.clone(), c.local.clone())).collect();
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(met, [(Some(text("four")), text("five"))], "{report:#?}");
+    let mut peers = [a, b];
+    settle(&mut peers, &server).await;
+    assert_converged(&mut peers).await;
+}
+
 /// A failed send leaves two reports in one batch. A bad second row must
 /// fail the whole read, even after the first row has already decoded.
 #[tokio::test]

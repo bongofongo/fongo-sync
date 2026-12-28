@@ -3896,7 +3896,9 @@ impl Replica {
     /// - writes a field of a deleted entity of a minted collection. Only making a row restores an
     ///   entity, and a row made in such a collection is always a new one.
     ///
-    /// A deletion and an alias always stay.
+    /// A deletion and an alias always stay. The edit a change taken out made is no longer compared
+    /// with changes from elsewhere, once no other change of it waits: the one that replaced it was
+    /// as it was applied, and no replica ever sees the edit.
     pub async fn give_way(&self, conn: &mut SqliteConnection) -> Result<bool> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
@@ -3925,6 +3927,7 @@ impl Replica {
                             "DELETE FROM main.fongo_outbox WHERE seq = ?1",
                             std::slice::from_ref(&after),
                         )?;
+                        self.forget_base(db, &change)?;
                     } else if first.is_none() {
                         return Ok(false);
                     }
@@ -3934,6 +3937,43 @@ impl Replica {
             })
         })
         .await
+    }
+
+    /// Forgets the base of the edit `change` is of, unless another change of that edit waits in
+    /// the outbox: an edit of a group is a change to each of its members, with one base kept under
+    /// one of them.
+    fn forget_base(&self, db: &Db, change: &Change) -> Result<()> {
+        if !self
+            .registry
+            .index(&change.collection)
+            .is_some_and(|i| self.collection(i).remembers_edits(&change.field))
+        {
+            return Ok(());
+        }
+        let ev = self.evaluator();
+        let facts = Facts { db };
+        let members = match ev.session(&facts).target(&change.collection, change.gid) {
+            Ok(t) if !t.members.is_empty() => t.members,
+            _ => vec![change.gid],
+        };
+        for member in members {
+            db.exec(
+                "DELETE FROM main.fongo_bases
+                  WHERE collection = ?1 AND gid = ?2 AND field = ?3 AND local_clock = ?4
+                    AND NOT EXISTS (
+                        SELECT 1 FROM main.fongo_outbox o
+                         WHERE o.collection = fongo_bases.collection
+                           AND o.field = fongo_bases.field
+                           AND o.clock = fongo_bases.local_clock)",
+                &[
+                    Value::Text(change.collection.clone()),
+                    Value::Ref(member),
+                    Value::Text(change.field.clone()),
+                    Value::Text(change.clock.encode()),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// Whether no replica can come to show `change`, which this one made or resends; see
