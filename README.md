@@ -170,6 +170,132 @@ file-based identity. The example passes the recovery code in memory and
 uses `TestServer` directly. It needs no server setup or network connection
 to run once built. The directories are removed when the example returns.
 
+## Use it in your app
+
+The code here is from [a complete example](crates/app/examples/readme.rs), which two devices run
+over HTTP with `cargo run --locked -p fongo-sync-app --example readme`. Take the crates by path,
+or with `git` and a `rev` you choose. [Requirements](#requirements) says why sqlx is 0.9.
+
+```toml
+[dependencies]
+fongo-sync-app = { path = "../fongo-sync/crates/app" }
+fongo-sync-client = { path = "../fongo-sync/crates/client" }
+fongo-sync-http = { path = "../fongo-sync/crates/http" }
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+```
+
+Declare the synced tables and open the database through the library. `Schema` is the app's own:
+its `Migrations` create the tables and record a version, and its `Hooks::check_schema` refuses a
+newer one. `dir` is a private directory for this library alone.
+
+```rust
+let database = SqliteConnectOptions::new()
+    .filename(dir.join("books.db"))
+    .create_if_missing(true);
+let books = Collection::minted("books", "books", "id")
+    .field_reporting_conflicts("title")
+    .file("cover");
+let mut config = Config::new(database, Registry::new(vec![books])?);
+config.state_dir = Some(dir.to_owned());
+let opened = Library::open(config, Schema, &Schema).await?;
+```
+
+`opened.library` works without a server, and `opened.problem` says why sync cannot go on, if it
+cannot. The first device creates a library on `server`, an address such as
+`https://sync.example.org`, and shows the user `made.credentials.recovery_code()`, the only way
+back in if every device is lost. The next device joins with that `code`. Whoever holds it holds
+the library. `now` returns Unix seconds. A server may ask for a token to create a library. It
+goes where `None` is, and `Library::prepare_create` gives the library id to get it for.
+
+```rust
+let identity = IdentityFile::new(dir);
+let http = HttpTransport::new(Origin::parse(server)?)?;
+let made = match code {
+    None => library.create(&http, server, &identity, None, now).await?,
+    Some(code) => library.join(&http, server, &identity, code, now).await?,
+};
+let library_id = made.credentials.library_id();
+let scheduler = Scheduler::new(dir, library_id, env!("CARGO_PKG_VERSION"));
+scheduler.anew(library_id).await;
+```
+
+On later launches `identity.load()` gives the credentials and the server's address. Make the
+scheduler without `anew` then, which forgets a retry delay it saved.
+
+Write with ordinary SQL: triggers record each change in the write's own transaction. The library
+does not see the statement, so the app checks the schema itself. `BEGIN IMMEDIATE` takes the write
+lock before the check, so that another process cannot migrate the database between the two.
+
+```rust
+let mut db = library.connect().await?;
+let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+if library.hooks().pending(&mut tx).await? {
+    return Err("reopen the library to migrate it".into());
+}
+let written = write(&mut tx).await?;
+tx.commit().await?;
+```
+
+To sync when the user asks, an app without a scheduler calls `Library::sync_stored` alone. With
+one, `begin` marks a sync as running and notes which writes came before it. The sync reads the
+identity, sends and receives, and passes on a switch to another library that an interrupted move
+left. `end_with_collection` records the result, which sets the next automatic sync or retry.
+
+```rust
+let mut db = library.connect().await?;
+let begun = scheduler.begin(&mut db, library.replica()).await;
+let mut run = begun.ok_or("a sync is running")?;
+let result = library
+    .sync_stored_with_switch(http, identity, now, &mut (), |id| run.switched_to(id))
+    .await;
+run.end_with_collection(&result, &mut db, library.replica())
+    .await;
+```
+
+A sync moves rows, not the files they name. `Library::import_attachment` saves a file and the
+row that names it. `store` is a `DirectoryStore` on Unix or the app's own `FileStore`
+([Files](#files)). After a sync, move the bytes both ways:
+
+```rust
+let device = identity.load().await?.ok_or("not in a library")?;
+let credentials = &device.credentials;
+library
+    .upload(http, credentials, store, now, usize::MAX)
+    .await?;
+let received = library
+    .download(http, credentials, store, now, usize::MAX)
+    .await?;
+```
+
+### Automatic sync
+
+The scheduler decides when a sync is due and starts no task of its own, so the app asks it every
+few seconds. Here `move_files` is the code above and answers `received.parked > 0`.
+
+```rust
+let mut files_at = 0;
+loop {
+    let checked = library
+        .sync_stored_if_due(scheduler, http, identity, now, &mut ())
+        .await;
+    match checked {
+        Ok(IfDue::Ran(_)) => files_at = 0,
+        Ok(IfDue::Off) => break,
+        Ok(_) => {}
+        Err(error) => eprintln!("sync failed: {error}"),
+    }
+    if now() >= files_at {
+        let moved = move_files(library, joined, store).await;
+        if let Err(error) = &moved {
+            eprintln!("files failed: {error}");
+        }
+        files_at = now() + if matches!(moved, Ok(true)) { 15 } else { 600 };
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+}
+```
+
 ## Requirements
 
 Every crate but `fongo-sync-core` and `fongo-sync-protocol` needs Rust 1.94, sqlx 0.9.1 and
