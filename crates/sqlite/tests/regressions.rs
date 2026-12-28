@@ -4194,6 +4194,66 @@ async fn a_cycle_no_side_of_which_a_check_lets_in_is_held_with_what_sqlite_said(
     assert_eq!(again.held, applied.held);
 }
 
+/// Rings of `size` steps, each naming the next, are made at once and pulled. A CHECK lets only the
+/// last step of each ring name none. Returns the statements the pull ran.
+async fn rings_arrive(rings: i64, size: i64) -> u64 {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("steps", "steps", "id")
+                .field("name")
+                .field("last")
+                .reference("next_id", "steps"),
+        ])
+        .unwrap()
+    };
+    let schema = "CREATE TABLE steps (id INTEGER PRIMARY KEY, name TEXT, last INTEGER,
+                                      next_id INTEGER REFERENCES steps(id),
+                                      CHECK (last = 1 OR next_id IS NOT NULL))";
+    let mut hub = Vec::new();
+    let mut peers = make(2, &[schema], registry).await;
+    peers[0].run("BEGIN").await;
+    peers[0].run("PRAGMA defer_foreign_keys = ON").await;
+    for ring in 0..rings {
+        for i in 0..size {
+            let (id, next) = (ring * size + i + 1, ring * size + (i + 1) % size + 1);
+            let last = i64::from(i == size - 1);
+            peers[0]
+                .run(&format!(
+                    "INSERT INTO steps VALUES ({id}, 'step {id:04}', {last}, {next})"
+                ))
+                .await;
+        }
+    }
+    peers[0].run("COMMIT").await;
+    peers[0].push(&mut hub).await;
+    let statements = support::statements::Statements::watch(&mut peers[1].conn).await;
+    let applied = peers[1].pull(&hub).await;
+    let ran = statements.count();
+    assert_eq!(applied.waiting, 0, "{:#?}", applied.held.first());
+    let shown = same_everywhere(
+        &mut peers,
+        "SELECT s.name || ' to ' || n.name FROM steps s JOIN steps n ON n.id = s.next_id ORDER BY 1",
+    )
+    .await;
+    assert_eq!(shown.len() as i64, rings * size);
+    ran
+}
+
+/// Rows of one collection differ in whether they take the NULL, and which is tried first is
+/// chance: one that refuses it says nothing of the others.
+#[tokio::test]
+async fn a_ring_of_rows_arrives_where_a_check_lets_only_one_of_them_in_first() {
+    rings_arrive(8, 3).await;
+    rings_arrive(3, 7).await;
+}
+
+#[tokio::test]
+async fn a_long_ring_only_one_row_of_which_can_go_first_takes_work_in_proportion_to_it() {
+    let small = rings_arrive(1, 30).await;
+    let large = rings_arrive(1, 120).await;
+    assert!(large < small * 6, "{small} then {large}");
+}
+
 // Values that change rows under a unique constraint the registry does not name.
 
 fn ranked() -> Registry {

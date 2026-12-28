@@ -14,7 +14,7 @@ use crate::db::{ApplicationWrite, Db, as_gid, as_text, loaded, main_table, quote
 use crate::error::{Error, Result};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
-use crate::replica::{Ctx, HeldReason, Replica, mapping, rows_of, same};
+use crate::replica::{Ctx, HeldReason, RETRY_ROUNDS, Replica, mapping, rows_of, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, where_key};
 
@@ -243,7 +243,9 @@ impl Rows {
         let given: Vec<(&String, Value)> = row
             .iter()
             .filter(|(f, v)| {
-                step.parked && **v == Value::Null && !columns.accepts_null(&step.collection, f)
+                step.parked
+                    && **v == Value::Null
+                    && !columns.row_accepts_null(&step.collection, step.gid, f)
             })
             .filter_map(|(f, _)| {
                 // A NULL the row is to hold is not the plan's, and the table may refuse it.
@@ -560,6 +562,7 @@ impl Replica {
         let mut wrote = 0;
         // The collections whose tables' unique indexes the plan has been told of.
         let mut told: BTreeSet<usize> = BTreeSet::new();
+        let mut round = 1;
         let failed = loop {
             let plan = plan::order(&self.schema, &columns, &planned);
             let mut failed: BTreeSet<usize> = BTreeSet::new();
@@ -574,8 +577,8 @@ impl Replica {
                 cycle(cx, &rows.slots[i]);
                 failed.insert(i);
             }
-            // Columns found to refuse NULL. The plan being carried out does not know of them.
-            let mut refusing: Vec<(&String, &String)> = Vec::new();
+            // Fields of rows found to refuse NULL. The plan being carried out does not know of them.
+            let mut refusing: Vec<(&String, Gid, &String)> = Vec::new();
             let mut ask: BTreeSet<usize> = BTreeSet::new();
             let mut around: Option<Around> = None;
             let mut last: HashMap<Gid, usize> = HashMap::new();
@@ -628,9 +631,9 @@ impl Replica {
                                 let whole = target.get(f).unwrap_or(&Value::Null);
                                 if *v == Value::Null
                                     && *whole != Value::Null
-                                    && columns.accepts_null(&step.collection, f)
+                                    && columns.row_accepts_null(&step.collection, step.gid, f)
                                 {
-                                    refusing.push((&step.collection, f));
+                                    refusing.push((&step.collection, step.gid, f));
                                 }
                             }
                         }
@@ -649,9 +652,14 @@ impl Replica {
                 }
             }
             let mut closed = !refusing.is_empty();
-            for (collection, field) in refusing {
-                columns = columns.not_null(collection, field);
+            for (collection, gid, field) in refusing {
+                columns = if round < RETRY_ROUNDS {
+                    columns.row_not_null(collection, gid, field)
+                } else {
+                    columns.not_null(collection, field)
+                };
             }
+            round += 1;
             // The indexes are read only once a write was refused for a value another row holds:
             // most tables have none the plan does not know, and an apply where nothing is refused
             // asks nothing.
@@ -661,8 +669,9 @@ impl Replica {
                 closed |= more != columns;
                 columns = more;
             }
-            // Each round but the last closes a column or reads a table's indexes, each once, so
-            // the columns and tables bound the rounds, however many rows wait.
+            // Past the first few, each round but the last closes a column or reads a table's
+            // indexes, each once, so the columns and tables bound the rounds, however many rows
+            // wait.
             if !closed {
                 break failed;
             }

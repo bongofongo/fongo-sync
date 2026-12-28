@@ -490,6 +490,7 @@ pub struct Step {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Columns {
     not_null: BTreeSet<(String, String)>,
+    row_not_null: BTreeMap<(String, Gid), BTreeSet<String>>,
     stand_ins: BTreeSet<(String, String)>,
     unique: BTreeMap<String, Vec<Vec<String>>>,
 }
@@ -504,6 +505,17 @@ impl Columns {
     pub fn not_null(mut self, collection: &str, field: &str) -> Columns {
         self.not_null
             .insert((collection.to_string(), field.to_string()));
+        self
+    }
+
+    /// The same columns, with `field` of the one row `gid` of `collection` refusing NULL, as a
+    /// CHECK or a trigger may. The table cannot say which rows it refuses, so once it has refused
+    /// one, others may be refused too: see [`order`].
+    pub fn row_not_null(mut self, collection: &str, gid: Gid, field: &str) -> Columns {
+        self.row_not_null
+            .entry((collection.to_string(), gid))
+            .or_default()
+            .insert(field.to_string());
         self
     }
 
@@ -532,6 +544,17 @@ impl Columns {
         !self
             .not_null
             .contains(&(collection.to_string(), field.to_string()))
+    }
+
+    /// Whether `field` of row `gid` accepts NULL: its column does, and the row was not said to
+    /// refuse it.
+    pub fn row_accepts_null(&self, collection: &str, gid: Gid, field: &str) -> bool {
+        self.accepts_null(collection, field)
+            && (self.row_not_null.is_empty()
+                || self
+                    .row_not_null
+                    .get(&(collection.to_string(), gid))
+                    .is_none_or(|fields| !fields.contains(field)))
     }
 
     fn stands_in(&self, collection: &str, field: &str) -> bool {
@@ -583,7 +606,9 @@ enum Need {
 /// Where that search finds nothing to park before the set is written, or takes more than
 /// 8 · (r + e) + 4,096 steps for a set of r rows with e requirements among them, the set is
 /// planned again from its start, parking at each stall every row of it that can be parked;
-/// only then may a row be parked that earlier parkings have already taken off every cycle.
+/// only then may a row be parked that earlier parkings have already taken off every cycle. So is,
+/// at once, a set holding a row that `columns` says refuses NULL by itself: the more of its rows
+/// are tried, the fewer plans it takes to find the ones that accept it.
 ///
 /// A set is stuck, all of it, when it waits on a stuck row or when no parkings of its own rows
 /// let every one of them be written. A stuck row gets no step, not even a parking.
@@ -842,12 +867,17 @@ impl<'a> Rows<'a> {
         matches!(self.planned[r].action, RowAction::Insert(_))
     }
 
+    fn accepts_null(&self, r: usize, field: &str) -> bool {
+        let p = &self.planned[r];
+        self.columns.row_accepts_null(&p.collection, p.gid, field)
+    }
+
     /// Which field of unique set `u` parking row `r` sets to NULL: one its write changes if any
     /// accepts NULL, else any that does, else one that takes a stand-in, chosen the same way.
     fn release_field(&self, r: usize, u: usize) -> Option<String> {
         let p = &self.planned[r];
         let set = &self.uniques(&p.collection)[u];
-        let open = |f: &&String| self.columns.accepts_null(&p.collection, f);
+        let open = |f: &&String| self.accepts_null(r, f);
         // A row whose final write leaves the field NULL would keep the stand-in.
         let ends = |f: &&String| {
             let row = self.finals[r].as_ref();
@@ -893,7 +923,7 @@ impl<'a> Rows<'a> {
             Need::Exists => self
                 .referring(r, u)
                 .iter()
-                .any(|f| !self.columns.accepts_null(&self.planned[r].collection, f)),
+                .any(|f| !self.accepts_null(r, f)),
             Need::Release(set) => self.release_field(r, *set).is_none(),
             Need::Unrefer(_) => false,
         }
@@ -938,7 +968,7 @@ impl<'a> Rows<'a> {
                 match need {
                     Need::Exists => {
                         for f in self.referring(r, local.members[*u]) {
-                            if !self.columns.accepts_null(&p.collection, &f) {
+                            if !self.accepts_null(r, &f) {
                                 return None;
                             }
                             nulls.insert(f);
@@ -961,9 +991,7 @@ impl<'a> Rows<'a> {
                     continue;
                 }
                 let field = match need {
-                    Need::Unrefer(f) => {
-                        Some(f.clone()).filter(|f| self.columns.accepts_null(&p.collection, f))
-                    }
+                    Need::Unrefer(f) => Some(f.clone()).filter(|f| self.accepts_null(r, f)),
                     Need::Release(u) => self.release_field(r, *u),
                     Need::Exists => None,
                 };
@@ -1026,6 +1054,10 @@ impl<'a> Rows<'a> {
             }
         }
         crate::work::add(m + edges);
+        let refused = &self.columns.row_not_null;
+        if !refused.is_empty() && set.iter().any(|&r| refused.contains_key(&self.ids[r])) {
+            return self.every(&local, out, into);
+        }
         let budget = 8 * (m + edges) + 4096;
         self.fewest(&local, out.clone(), into.clone(), budget)
             .or_else(|| self.every(&local, out, into))

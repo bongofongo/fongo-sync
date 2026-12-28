@@ -599,11 +599,12 @@ fn uniques(c: &Collection) -> Vec<Vec<String>> {
     sets
 }
 
-/// What tables hold besides what the schema says: columns that refuse NULL, those of them that
-/// take a stand-in for a while, and sets of columns that are unique.
+/// What tables hold besides what the schema says: columns that refuse NULL, for every row or for
+/// one, those that take a stand-in for a while, and sets of columns that are unique.
 #[derive(Debug, Clone, Default)]
 struct Declared {
     not_null: BTreeSet<(String, String)>,
+    row_not_null: BTreeSet<(String, Gid, String)>,
     stand_ins: BTreeSet<(String, String)>,
     unique: BTreeSet<(String, Vec<String>)>,
 }
@@ -613,6 +614,9 @@ impl Declared {
         let mut columns = Columns::new();
         for (c, f) in &self.not_null {
             columns = columns.not_null(c, f);
+        }
+        for (c, g, f) in &self.row_not_null {
+            columns = columns.row_not_null(c, *g, f);
         }
         for (c, f) in &self.stand_ins {
             columns = columns.stand_in(c, f);
@@ -633,9 +637,10 @@ struct Tables<'a> {
 }
 
 impl Tables<'_> {
-    fn accepts_null(&self, c: &str, f: &str) -> bool {
+    fn accepts_null(&self, c: &str, g: Gid, f: &str) -> bool {
         let column = (c.to_string(), f.to_string());
-        !self.declared.not_null.contains(&column)
+        let row = (c.to_string(), g, f.to_string());
+        !self.declared.not_null.contains(&column) && !self.declared.row_not_null.contains(&row)
             || self.standing && self.declared.stand_ins.contains(&column)
     }
 
@@ -652,7 +657,7 @@ impl Tables<'_> {
             let coll = self.schema.collection(c).unwrap();
             for f in &coll.fields {
                 let v = r.get(&f.name).unwrap_or(&Value::Null);
-                if *v == Value::Null && !self.accepts_null(c, &f.name) {
+                if *v == Value::Null && !self.accepts_null(c, *g, &f.name) {
                     return Some(format!("{c} {g:?}.{} is NULL", f.name));
                 }
                 if let FieldKind::Reference(t) | FieldKind::Owner(t) = &f.kind {
@@ -700,7 +705,7 @@ impl Tables<'_> {
             let coll = self.schema.collection(&at.0).unwrap();
             let dangling = coll.fields.iter().find(|f| {
                 matches!(f.kind, FieldKind::Reference(_))
-                    && self.accepts_null(&at.0, &f.name)
+                    && self.accepts_null(&at.0, at.1, &f.name)
                     && problem.contains(&format!(".{} names missing", f.name))
             });
             match dangling {
@@ -906,7 +911,11 @@ fn arb_declared(schema: &Schema) -> impl Strategy<Value = Declared> + use<> {
     let fields: usize = schema.collections.iter().map(|c| c.fields.len()).sum();
     let picks = proptest::collection::vec(0u8..8, fields);
     let sets = proptest::collection::vec((0usize..8, 0usize..8, 0usize..8), 0..3);
-    (picks, sets).prop_map(move |(picks, sets)| {
+    let rows = prop_oneof![
+        Just(Vec::new()),
+        proptest::collection::vec((0usize..8, 0u8..4, 0usize..8), 1..6)
+    ];
+    (picks, sets, rows).prop_map(move |(picks, sets, rows)| {
         let mut declared = Declared::default();
         let mut picks = picks.into_iter();
         for c in &schema.collections {
@@ -920,6 +929,15 @@ fn arb_declared(schema: &Schema) -> impl Strategy<Value = Declared> + use<> {
                     declared.stand_ins.insert(column);
                 }
             }
+        }
+        for (c, i, f) in rows {
+            let c = c % schema.collections.len();
+            let coll = &schema.collections[c];
+            declared.row_not_null.insert((
+                coll.name.clone(),
+                Gid([c as u8 * 10 + i; 16]),
+                coll.fields[f % coll.fields.len()].name.clone(),
+            ));
         }
         for (c, f, g) in sets {
             let c = &schema.collections[c % schema.collections.len()];
@@ -1018,8 +1036,10 @@ fn plan_law(
             "a step for stuck {at:?}: {plan:#?}"
         );
         if step.parked {
+            // Where a row refuses NULL by itself, every row that can be is parked.
             prop_assert!(
-                tables.on_a_cycle(&table, &planned, &pending, &at),
+                !declared.row_not_null.is_empty()
+                    || tables.on_a_cycle(&table, &planned, &pending, &at),
                 "{at:?} parked though on no cycle of what waits: {plan:#?}"
             );
         } else {
@@ -1027,7 +1047,8 @@ fn plan_law(
             if let RowAction::Insert(row) | RowAction::Update(row) = &step.action {
                 for (f, v) in row {
                     prop_assert!(
-                        *v != Value::Null || columns.accepts_null(&step.collection, f),
+                        *v != Value::Null
+                            || columns.row_accepts_null(&step.collection, step.gid, f),
                         "a stand-in in a final write: {plan:#?}"
                     );
                 }
@@ -1218,6 +1239,37 @@ fn a_swap_of_not_null_unique_values_can_be_written() {
         step("sites", 1, &[("code", Value::Null)], true)
     );
     assert_eq!(plan.steps.len(), 3);
+}
+
+/// Each names the next, and only the last accepts NULL. One refusal says nothing of the other
+/// rows, but that more of them are worth trying.
+#[test]
+fn a_row_that_refuses_null_by_itself_leaves_the_others_of_its_ring_to_be_parked() {
+    let schema = Schema::new(vec![Collection::minted("n").reference("next", "n")]);
+    let planned: Vec<Planned> = (1..=6)
+        .map(|i| Planned {
+            collection: "n".into(),
+            gid: gid(i),
+            image: None,
+            action: RowAction::Insert(row(&[("next", Value::Ref(gid(i % 6 + 1)))])),
+        })
+        .collect();
+    let mut columns = Columns::new();
+    assert_eq!(
+        parked_rows(&order(&schema, &columns, &planned)),
+        vec![gid(1)]
+    );
+    columns = columns.row_not_null("n", gid(1), "next");
+    let plan = order(&schema, &columns, &planned);
+    assert!(plan.stuck.is_empty(), "{plan:?}");
+    assert_eq!(
+        parked_rows(&plan),
+        vec![gid(2), gid(3), gid(4), gid(5), gid(6)]
+    );
+    for i in 2..=6 {
+        columns = columns.row_not_null("n", gid(i), "next");
+    }
+    assert_eq!(order(&schema, &columns, &planned).stuck.len(), 6);
 }
 
 /// A stand-in would stay in a row whose final value for the field is NULL: once parked, the row

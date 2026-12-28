@@ -529,7 +529,7 @@ no owner to send. If its owner column refuses NULL, both replicas report the chi
 and sync again. Reusing the deleted owner's local id alone does not repair the reference.
 
 Rows that name each other go in with one of the references NULL at first. Where a `CHECK` or a
-trigger refuses that NULL in one of them, the other is tried so instead; rows no side of which
+trigger refuses that NULL in one of them, the others are tried so instead; rows none of which
 can go in first wait, with the refusal's code as the reason where SQLite gave one.
 
 Rows that swap values a unique index holds apart, or pass them round, are written the same way:
