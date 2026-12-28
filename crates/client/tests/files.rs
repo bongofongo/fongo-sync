@@ -31,7 +31,7 @@ use fongo_sync_client::protocol::{
     WrapSecret, open,
 };
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
-use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
+use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica, Resume};
 use fongo_sync_client::{
     Apply, Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport,
     Transport, TransportError, add_device, create_library_with, download, fetch, file_status,
@@ -2651,6 +2651,71 @@ async fn a_file_come_and_gone_while_a_device_was_away_is_reported_past_when_it_r
     assert_eq!(server.sweep(id).len(), 1);
 }
 
+/// The report a device owes over a file that came and went while it was away outlives the sync
+/// that read of the file: where it was lost, or that sync ended before it, the next sync sends
+/// it though it reads nothing new, and so does every sync after that moves the position. In a
+/// library nobody writes to, the server would otherwise keep the file for good.
+#[tokio::test]
+async fn a_report_lost_over_a_file_come_and_gone_is_sent_by_the_next_sync() {
+    for (seed, ends_before) in [(1036, false), (1037, true)] {
+        let mut w = library(None, seed).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+        w.devices[0]
+            .run(
+                "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+                Some(content(1)),
+            )
+            .await;
+        server.complete_directly(id, blob);
+        w.devices[0].sync(&server).await.unwrap();
+        w.devices[0]
+            .run("UPDATE books SET cover = NULL", None)
+            .await;
+        for _ in 0..2 {
+            w.devices[0].sync(&server).await.unwrap();
+        }
+        assert_eq!(server.files(id).retired.len(), 1);
+
+        let back = &mut w.devices[1];
+        let me = back.credentials.device_id();
+        if ends_before {
+            // The cursor is stored past what was read, and then the sync's own append fails.
+            back.run("INSERT INTO books (title) VALUES ('Persuasion')", None)
+                .await;
+            server.fail_if(|r| r.method == Method::Post);
+            back.sync(&server).await.unwrap_err();
+        } else {
+            server.fail_if(|r| r.target.ends_with("/settled"));
+            let report = back.sync(&server).await.unwrap();
+            assert!(report.files.failed.is_some(), "{report:?}");
+        }
+        server.behave();
+        assert_eq!(back.cursor().await, 2);
+        assert_eq!(server.files(id).settled.get(&me), None);
+        back.sync(&server).await.unwrap();
+        let head = server.log(id).len() as u64;
+        assert_eq!(
+            server.files(id).settled.get(&me),
+            Some(&head),
+            "the lost report was not sent, ended before it: {ends_before}"
+        );
+
+        // It is sent once, and again once the position moves.
+        assert_eq!(back.sync(&server).await.unwrap().files.settled, None);
+        w.devices[2].sync(&server).await.unwrap();
+        server.advance(DAY + 1);
+        assert_eq!(server.sweep(id).len(), 1);
+        w.devices[0]
+            .run("INSERT INTO books (title) VALUES ('Middlemarch')", None)
+            .await;
+        w.devices[0].sync(&server).await.unwrap();
+        let report = w.devices[1].sync(&server).await.unwrap();
+        assert_eq!(report.files.settled, Some(server.log(id).len() as u64));
+    }
+}
+
 /// A file only a field this version does not declare names is kept as unknown data, which counts:
 /// the device reports past the envelope that names it, and past those that follow.
 #[tokio::test]
@@ -2697,6 +2762,114 @@ async fn a_device_that_knows_of_no_file_reports_once_the_log_has_grown_by_a_hund
     }
     assert_eq!(reported, [100, 200]);
     assert_eq!(b.sync(&server).await.unwrap().files.settled, Some(205));
+}
+
+/// A value a migration wrote is kept as the device's own and sent in no envelope, but its file is
+/// claimed and queued to upload. Where the application gives it up before the upload is done, the
+/// device retires it once it is, and the server waits for every other device, none of which can
+/// know of the file. In a library nobody writes to, each reports a week after it left a report
+/// out, once, and the server deletes the file.
+#[tokio::test]
+async fn a_file_given_up_that_no_envelope_named_is_deleted_in_a_quiet_library() {
+    let mut w = library(None, 1038).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    w.devices[0]
+        .run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    for d in &mut w.devices {
+        d.sync(&server).await.unwrap();
+    }
+    let a = &mut w.devices[0];
+    a.store.put(&content_bytes(1));
+    a.replica.suspend(&mut a.conn).await.unwrap();
+    a.run("UPDATE books SET cover = ?", Some(content(1))).await;
+    let resumed = a
+        .replica
+        .resume_reported(&mut a.conn, Resume::Baseline)
+        .await
+        .unwrap();
+    note_files(&mut a.conn, id, &resumed.files, server.time())
+        .await
+        .unwrap();
+    assert_eq!(a.sync(&server).await.unwrap().files.claimed, 1);
+    a.run("UPDATE books SET cover = NULL", None).await;
+    a.sync(&server).await.unwrap();
+    let sent = upload(
+        &mut a.conn,
+        &a.replica,
+        &a.wire,
+        &a.credentials,
+        &a.store,
+        || server.time(),
+        9,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.done, 1);
+    for d in &mut w.devices {
+        d.sync(&server).await.unwrap();
+    }
+    let named = envelopes(&server, &w.keys)
+        .concat()
+        .iter()
+        .any(|c| reference(&c.value).is_some());
+    assert!(!named, "no envelope names the file");
+    assert!(server.files(id).is_complete(&blob));
+    assert_eq!(server.files(id).retired.len(), 1);
+
+    // The wait has passed, and two devices have not reported.
+    server.advance(6 * DAY);
+    for d in &mut w.devices {
+        assert_eq!(d.sync(&server).await.unwrap().files.settled, None);
+    }
+    assert!(server.sweep(id).is_empty());
+    server.advance(DAY);
+    for d in &mut w.devices[1..] {
+        assert_eq!(
+            d.sync(&server).await.unwrap().files.settled,
+            Some(2),
+            "a week on, the server still waits for this device"
+        );
+    }
+    assert_eq!(server.sweep(id).len(), 1);
+
+    // Nothing is owed until the position moves, and then not for another week.
+    server.advance(30 * DAY);
+    for d in &mut w.devices[1..] {
+        assert_eq!(d.sync(&server).await.unwrap().files.settled, None);
+    }
+    w.devices[1]
+        .run("INSERT INTO books (title) VALUES ('Persuasion')", None)
+        .await;
+    for (days, settled) in [(0, None), (6, None), (1, Some(3)), (30, None)] {
+        server.advance(days * DAY);
+        let report = w.devices[1].sync(&server).await.unwrap();
+        assert_eq!(report.files.settled, settled, "after {days} more days");
+    }
+}
+
+/// The week is counted anew where it was counted from a clock that ran ahead, so a clock set right
+/// does not put the report off until it reaches that time.
+#[tokio::test]
+async fn a_report_left_out_while_the_clock_ran_ahead_is_sent_a_week_after_it_is_set_right() {
+    let mut w = library(None, 1039).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    server.with(|s| s.caps.skew_secs = 1_000 * DAY);
+    let ahead = || server.time() + 400 * DAY;
+    let report = sync(&mut a.conn, &a.replica, &a.wire, &a.credentials, ahead)
+        .await
+        .unwrap();
+    assert_eq!((report.sent, report.files.settled), (2, None));
+    for (days, settled) in [(0, None), (6, None), (1, Some(1))] {
+        server.advance(days * DAY);
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.files.settled, settled, "after {days} more days");
+    }
 }
 
 /// A device that moved from another library holds a state its log cannot account for, so it

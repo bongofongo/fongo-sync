@@ -349,7 +349,10 @@ and is sent, also just before you delete the target. If you also wrote the row i
 since the last collect, the NULL is sent with that and competes with a move by clock. So is one
 left by a `REPLACE` that removed the target for a conflict with recursive triggers off, as SQLite
 then runs no delete trigger, and one left by a deletion during which a trigger of yours skipped
-another. A `BEFORE DELETE` trigger of yours that clears the references itself runs while the target
+another. So is one left by a deletion during which an `AFTER DELETE` trigger of yours, made after
+the kernel's and so run before it, puts a row back at the target's id, or calls `RAISE(FAIL, ...)`,
+which leaves the target gone and the kernel's trigger never run.
+A `BEFORE DELETE` trigger of yours that clears the references itself runs while the target
 is there: its NULLs count as the deletion's only where it runs after the kernel's trigger, that is
 where you made it before the install that laid the kernel's, since SQLite runs the newest trigger
 first; otherwise they are sent. A bounded
@@ -1986,6 +1989,12 @@ up to four such lists of retirement candidates. Claims attached to an
 outgoing batch still use the server’s limit for that batch.
 The client ignores IDs outside the list it asked about when deciding which
 local copies may go and which files a claim should queue for upload.
+A device that knows of no file in the library reports the position it settled at, which the
+server waits for before it deletes a retired file, only each time the log has grown by 100
+envelopes, or with the first sync about a week after it first left a report out. One that was put
+back to an earlier build for a while may not know of a file that build
+read of, if the build kept no record of the file and none of its syncs since got through sending:
+the server then keeps a retired file until that report, and deletes none early.
 
 The look makes sure the server holds every such content the store holds, whoever
 named it, so that a file another device named and could not upload, because it named it without

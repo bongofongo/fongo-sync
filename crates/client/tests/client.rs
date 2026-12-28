@@ -1122,6 +1122,128 @@ async fn a_page_too_slow_to_arrive_is_asked_for_again_smaller() {
     assert_converged(&mut [a, b]).await;
 }
 
+/// The look for an unanswered append past where the pull stops asks for smaller pages too, and
+/// reads as many envelopes in all, so that one that landed is found rather than sent again.
+#[tokio::test]
+async fn an_unanswered_append_is_found_past_a_stop_over_a_link_too_slow_for_one_page() {
+    let server = Server::new();
+    let [mut a, _] = pair(&server).await;
+    let keys = a.credentials.library().clone();
+    let writer = generate_signing_key().unwrap();
+    server.register(keys.id, writer.verifying_key());
+    let later = LibraryKeys::new(keys.id, [0x77; 32]);
+    let nonce = || random_nonce().unwrap();
+    server.inject(keys.id, seal(&[], &later, 1, &writer, nonce()));
+    assert!(a.sync(&server).await.unwrap().newer.is_some());
+
+    for _ in 0..3 {
+        server.inject(keys.id, seal(&[], &keys, 0, &writer, nonce()));
+    }
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    server.lose_if(is_append);
+    a.sync(&server).await.unwrap_err();
+    server.behave();
+    server.with(|s| s.store_again = true);
+    assert_eq!(server.log(keys.id).len(), 5);
+
+    let slow = SlowLink {
+        server: &server,
+        at_most: 2,
+        asked: Mutex::default(),
+    };
+    let report = sync(&mut a.conn, &a.replica, &slow, &a.credentials, now)
+        .await
+        .unwrap();
+    assert!(report.newer.is_some() && report.sent > 0, "{report:?}");
+    assert_eq!(slow.asked.into_inner().unwrap(), [1, 4, 2, 2]);
+    assert_eq!(server.log(keys.id).len(), 5);
+}
+
+/// Two devices stopped at an envelope of a device no list names, then `others` envelopes of the
+/// second device, then the first device's setting, whose append was never answered. The key
+/// returned lets both read on once it is registered.
+async fn unanswered_past_a_stop(server: &Server, others: usize) -> ([Peer; 2], SigningKey) {
+    let [mut a, mut b] = pair(server).await;
+    let keys = a.credentials.library().clone();
+    let unlisted = generate_signing_key().unwrap();
+    server.inject(
+        keys.id,
+        seal(&[], &keys, 0, &unlisted, random_nonce().unwrap()),
+    );
+    assert!(a.sync(server).await.unwrap().blocked.is_some());
+    for n in 0..others {
+        b.run(&format!("INSERT INTO settings VALUES ('b{n}', 'x')"))
+            .await;
+        b.sync(server).await.unwrap();
+    }
+    a.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    server.lose_if(is_append);
+    assert!(matches!(a.sync(server).await, Err(Error::Transport(_))));
+    server.behave();
+    assert_eq!(server.log(keys.id).len(), others + 2);
+    ([a, b], unlisted)
+}
+
+/// A device stopped before its unanswered envelope cannot tell by a read that the server lost the
+/// bytes: the look for it is refused where it comes to them. They are sent again, since no other
+/// device has them and none could read on past them.
+#[tokio::test]
+async fn an_unanswered_envelope_past_a_stop_is_sent_again_where_the_server_lost_its_bytes() {
+    for others in [0, 1, 3] {
+        let server = Server::new();
+        let ([mut a, b], unlisted) = unanswered_past_a_stop(&server, others).await;
+        let keys = a.credentials.library().clone();
+        server.lose_body(keys.id, others as u64 + 2);
+
+        let report = a.sync(&server).await;
+        assert!(
+            server.with(|s| s.lost.is_empty()),
+            "others={others}: the bytes were not sent again: {report:?}"
+        );
+        let report = report.unwrap();
+        assert!(report.blocked.is_some() && report.sent > 0, "{report:?}");
+        assert_eq!(server.log(keys.id).len(), others + 2);
+        assert_eq!(log_fault(&mut a.conn, keys.id).await.unwrap(), None);
+
+        server.register(keys.id, unlisted.verifying_key());
+        let mut peers = [a, b];
+        settle(&mut peers, &server).await;
+        assert_eq!(assert_converged(&mut peers).await.len(), others + 1);
+        assert_no_change_sent_twice(&server, &keys);
+    }
+}
+
+/// A server that only failed for a moment holds the envelope, and one that stores copies gains a
+/// second from the look it failed. It gains no more, and the copy changes nothing on any device.
+#[tokio::test]
+async fn a_look_past_a_stop_that_fails_for_a_moment_leaves_at_most_one_copy() {
+    let server = Server::new();
+    let ([mut a, b], unlisted) = unanswered_past_a_stop(&server, 1).await;
+    let keys = a.credentials.library().clone();
+    server.with(|s| s.store_again = true);
+    server.respond(|r| {
+        let internal = serde_json::to_vec(&ErrorBody::new(ErrorCode::Internal)).unwrap();
+        answer_if(r.target.contains("after=1"), 500, &internal)
+    });
+    assert!(a.sync(&server).await.unwrap().sent > 0);
+    server.behave();
+    server.with(|s| s.store_again = true);
+    for _ in 0..3 {
+        assert_eq!(a.sync(&server).await.unwrap().sent, 0);
+    }
+    assert_eq!(server.log(keys.id).len(), 4);
+
+    server.register(keys.id, unlisted.verifying_key());
+    let mut peers = [a, b];
+    for peer in &mut peers {
+        let report = peer.sync(&server).await.unwrap();
+        assert_eq!(report.applied.conflicts, [], "{report:?}");
+    }
+    settle(&mut peers, &server).await;
+    assert_eq!(assert_converged(&mut peers).await.len(), 2);
+    assert_eq!(server.log(keys.id).len(), 4);
+}
+
 /// Answers every page read with one envelope that is not an envelope, and says more follow.
 struct EndlessJunk<'a> {
     server: &'a Server,

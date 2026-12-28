@@ -236,7 +236,9 @@ impl<H: Hooks> Library<H> {
     /// `store` is read for every call. In between, the library and its clones keep in memory the
     /// credentials last read, with what they learned of the library's devices, so that a call which
     /// reads the same ones need not ask the server for the device list again. They are dropped by
-    /// [`Library::leave`], by a call that finds no identity or cannot read it, and with the library.
+    /// [`Library::leave`], by a call that finds no identity or cannot read it or that finishes a
+    /// move, by a [`Self::sync_stored_if_due`] that finds sync uninstalled or the library changed,
+    /// and with the library.
     pub async fn sync_stored<T: Transport, S: CredentialStore, A: Apply>(
         &self,
         transport: &T,
@@ -315,6 +317,15 @@ impl<H: Hooks> Library<H> {
                 },
             )
             .await;
+        // A job that ends before it reads the store forgets here what one that read it would.
+        let left = match &result {
+            Ok(IfDue::Off) => matches!(self.replica().installed(&mut conn).await, Ok(false)),
+            Err(SyncError::Identity(e)) => matches!(**e, MembershipError::LibraryChanged),
+            _ => false,
+        };
+        if left {
+            self.forget_synced_as();
+        }
         let _ = conn.close().await;
         result
     }
@@ -405,6 +416,8 @@ impl<H: Hooks> Library<H> {
                     MembershipError::Busy => SyncError::Busy,
                     error => identity(error),
                 })?;
+        // The library left is synced no more, wherever the one moved to is.
+        self.forget_synced_as();
         switched(next.library);
         let mut synced = if moved.server == current.server {
             let credentials = self.remembered(moved.credentials);

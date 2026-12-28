@@ -1,8 +1,12 @@
 //! What syncs and the application tell, kept as notices in the library's database, on testkit's
 //! server.
 
+#[path = "../../client/tests/support/held.rs"]
+mod held;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use fongo_sync_app::{
     Config, Library, NOTICES_KEPT_PER_KIND, Notice, NoticesError, SyncError, Synced, Told, Unseen,
@@ -11,6 +15,7 @@ use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Refusal};
 use fongo_sync_testkit::{Endpoint, TestServer, join, new_library};
+use held::Held;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
@@ -176,6 +181,7 @@ async fn a_lookup_dropped_in_the_applications_transaction_leaves_it_whole() {
     let notices = a.notices().await;
     assert_eq!(conflicts(&notices), 1);
     let mut db = a.conn().await;
+    let held = Held::new(&mut db, Duration::from_secs(10)).await;
     let mut tx = db.begin().await.unwrap();
     sqlx::query("UPDATE books SET title = 'Mine'")
         .execute(&mut *tx)
@@ -184,7 +190,7 @@ async fn a_lookup_dropped_in_the_applications_transaction_leaves_it_whole() {
     {
         let mut lookup = std::pin::pin!(notices[0].conflict_gid(&mut tx));
         let waits = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(lookup.as_mut().poll(cx).is_pending())
+            std::task::Poll::Ready(held.poll(lookup.as_mut(), cx).is_pending())
         })
         .await;
         assert!(waits);

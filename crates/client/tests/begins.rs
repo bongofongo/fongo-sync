@@ -5,13 +5,18 @@
 //! the lock first waits. Only the lines below begin otherwise, each for the reason given; none
 //! begins with sqlx's `begin_with`, which inside a transaction fails and rolls that back.
 
+#[path = "support/held.rs"]
+mod held;
+
 use std::future::poll_fn;
 use std::path::Path;
 use std::task::Poll;
+use std::time::Duration;
 
 use fongo_sync_client::protocol::{ContentHash, LibraryId};
 use fongo_sync_client::sqlite::FileChanges;
 use fongo_sync_client::{note_files, queued_uploads};
+use held::Held;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 
@@ -101,11 +106,12 @@ fn every_transaction_says_whether_it_writes() {
     assert!(stale.is_empty(), "allowed lines no longer there: {stale:?}");
 }
 
-/// Runs `call` until it has waited `waits` times, then drops it: whether it was still running.
-async fn dropped_after<T>(call: impl Future<Output = T>, waits: usize) -> bool {
+/// Runs `call`, which waits at each statement on the connection `held`, until it has waited
+/// `waits` times, then drops it: whether it was still running.
+async fn dropped_after<T>(held: &Held, call: impl Future<Output = T>, waits: usize) -> bool {
     let mut call = Box::pin(call);
     let mut waited = 0;
-    poll_fn(|cx| match call.as_mut().poll(cx) {
+    poll_fn(|cx| match held.poll(call.as_mut(), cx) {
         Poll::Ready(_) => Poll::Ready(false),
         Poll::Pending if waited == waits => Poll::Ready(true),
         Poll::Pending => {
@@ -121,6 +127,8 @@ async fn dropped_after<T>(call: impl Future<Output = T>, waits: usize) -> bool {
 /// what the application wrote in it. A begin of sqlx 0.9's dropped there ends that transaction.
 #[tokio::test]
 async fn a_call_dropped_at_any_point_leaves_the_callers_transaction_whole() {
+    // Short, as each call waits it out in the savepoint it begins without giving way.
+    const PATIENCE: Duration = Duration::from_millis(5);
     let library = LibraryId([7; 16]);
     let mut changes = FileChanges::default();
     changes.dropped.push(ContentHash([1; 32]));
@@ -137,15 +145,16 @@ async fn a_call_dropped_at_any_point_leaves_the_callers_transaction_whole() {
                 .await
                 .unwrap();
             note_files(&mut conn, library, &changes, 1).await.unwrap();
+            let held = Held::new(&mut conn, PATIENCE).await;
             let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
             sqlx::query("INSERT INTO mine VALUES ('before')")
                 .execute(&mut *tx)
                 .await
                 .unwrap();
             let dropped = if writes {
-                dropped_after(note_files(&mut tx, library, &changes, 2), waits).await
+                dropped_after(&held, note_files(&mut tx, library, &changes, 2), waits).await
             } else {
-                dropped_after(queued_uploads(&mut tx, library), waits).await
+                dropped_after(&held, queued_uploads(&mut tx, library), waits).await
             };
             sqlx::query("INSERT INTO mine VALUES ('after')")
                 .execute(&mut *tx)
