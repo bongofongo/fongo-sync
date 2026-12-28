@@ -577,6 +577,23 @@ not meant to be, and none failed that was not cut. Seconds are of one run. Each 
   three syncs. *Derived*: that is each one that received something, for the reason given above, and a
   scheduler that kept its credentials would ask for it a few times in all, some 30 requests fewer here.
   A sync with nothing to do still takes two requests and 302 bytes.
+- **With the client of `a75e6d0`**, the same evening, against `f4f0cbf`: a `Library` keeps the
+  credentials of its last sync while its store returns the same ones, and with them the device list.
+  The suite passed as before on both, 79 and none failed. `sync` took 76 requests on each (79 with
+  `84df51f`), 6,381,655 bytes up and 12,776,460 down. `scheduled`, one run each:
+
+  | | `durable-object`, `84df51f` | `a75e6d0` | `r2`, `84df51f` | `a75e6d0` |
+  |---|---:|---:|---:|---:|
+  | edits for two minutes: syncs | 49 | 49 | 47 | 47 |
+  | their requests | 168 | 138 | 164 | 133 |
+  | a minute with nothing to do: requests | 20 | 20 | 22 | 20 |
+  | the whole scenario: requests | 215 | 183 | 213 | 178 |
+  | bytes down | 106,041 | 60,857 | 107,593 | 61,624 |
+
+  This client also names rustls and the web PKI's roots whatever features of reqwest are on, and
+  sends no request again that a server turned away over HTTP/2; these runs are the only ones that
+  show it reaching a real `https://` address. `pages`, `cut`, `writers`, `lost` and `expiry` were
+  not run with it.
 - **A lost object.** The server answers `internal`, with status 500, for a chunk whose body is gone and
   for a page that would begin with such an envelope. Up to `982f74e` it did so for every page with one in
   it, so that a device that joined got no row at all. Since `f4f0cbf` a page ends before the lost
