@@ -514,6 +514,8 @@ async fn an_earlier_builds_client_tables_are_upgraded_with_everything_they_held(
         let columns = a.lines(COLUMNS).await;
         let before = rows_in(&mut a, &columns).await;
         assert_eq!(a.client_layout().await, [revision.layout]);
+        let mut new = Device::fresh(&old, false).await;
+        upgrade(&mut new, &old.server).await;
         let sending = "SELECT CAST(cursor AS TEXT) || ' ' || (sending_envelope IS NOT NULL)
                          FROM fongo_client_state";
         assert_eq!(a.lines(sending).await, [format!("{} 1", revision.cursor)]);
@@ -524,6 +526,7 @@ async fn an_earlier_builds_client_tables_are_upgraded_with_everything_they_held(
         upgrade(&mut a, &old.server).await;
         assert_eq!(a.client_layout().await, [LAYOUT]);
         assert_eq!(rows_in(&mut a, &columns).await, before);
+        assert_eq!(a.lines(COLUMNS).await, new.lines(COLUMNS).await);
         // Neither says that no file was named: the one kept no such record, and the other had
         // read of one.
         assert_eq!(a.lines(REPORTING).await, ["1 0 NULL"]);

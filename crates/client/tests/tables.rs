@@ -1237,7 +1237,8 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         "named: library BLOB NOT NULL PK1, hash BLOB NOT NULL PK2, size INTEGER NOT NULL PK3, \
          checked_at INTEGER NOT NULL DEFAULT 0",
         "moved: library BLOB NOT NULL PK1, moved_to BLOB NOT NULL",
-        "listed: library BLOB NOT NULL PK1, device BLOB NOT NULL PK2, key BLOB NOT NULL PK3",
+        "listed: library BLOB NOT NULL PK1, device BLOB NOT NULL PK2, key BLOB NOT NULL PK3, \
+         removed INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 1",
     ];
     let tables = [
         "uploads",
@@ -1254,7 +1255,7 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         state[0].ends_with(
             "blobs_seen INTEGER, rescan INTEGER NOT NULL DEFAULT 0, fetch_digest BLOB, \
                  none_named INTEGER NOT NULL DEFAULT 0, unreported_since INTEGER, \
-                 exact_at INTEGER"
+                 exact_at INTEGER, devices_rev INTEGER"
         ),
         "{state:?}"
     );
@@ -1282,6 +1283,76 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
             "fongo_client_named_due",
             "fongo_client_uploads_due"
         ]
+    );
+}
+
+/// Tables of any earlier layout end with the columns, defaults and keys, in order, that a fresh
+/// install makes.
+#[tokio::test]
+async fn tables_of_every_earlier_layout_are_upgraded_to_those_of_a_fresh_install() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    a.sync(&server).await.unwrap();
+    let tables = [
+        "meta",
+        "state",
+        "appended",
+        "passed",
+        "unclaimed",
+        "retiring",
+        "uploads",
+        "downloads",
+        "conflicts",
+        "refused",
+        "named",
+        "moved",
+        "listed",
+    ];
+    let fresh = columns_of(&mut a, &tables).await;
+    for layout in 1..=8 {
+        match layout {
+            1 => {
+                as_layout_four(&mut a).await;
+                as_layout_one(&mut a).await;
+            }
+            2 => as_layout_two(&mut a).await,
+            3 => as_layout_three(&mut a).await,
+            4 => as_layout_four(&mut a).await,
+            _ => as_layout_eight(&mut a.conn).await,
+        }
+        if layout == 5 {
+            a.run("DROP INDEX fongo_client_downloads_partials").await;
+            for column in ["partial", "accepting"] {
+                a.run(&format!(
+                    "ALTER TABLE fongo_client_downloads DROP COLUMN {column}"
+                ))
+                .await;
+            }
+        }
+        if (5..=6).contains(&layout) {
+            a.run("ALTER TABLE fongo_client_uploads DROP COLUMN heal")
+                .await;
+            a.run("DROP TABLE fongo_client_named").await;
+            a.run("DROP TABLE fongo_client_moved").await;
+        }
+        if (5..=7).contains(&layout) {
+            a.run("DROP TABLE fongo_client_refused").await;
+            a.run(&format!("UPDATE fongo_client_meta SET layout = {layout}"))
+                .await;
+        }
+        assert_ne!(columns_of(&mut a, &tables).await, fresh, "layout {layout}");
+        a.sync(&server).await.unwrap();
+        assert_eq!(layout_of(&mut a).await, ["9"], "layout {layout}");
+        assert_eq!(columns_of(&mut a, &tables).await, fresh, "layout {layout}");
+    }
+    // The keys kept on meeting another device's envelope have nothing to report.
+    b.run("INSERT INTO settings VALUES ('b1', 'x')").await;
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    assert_eq!(
+        a.lines("SELECT DISTINCT removed || ' ' || told FROM fongo_client_listed")
+            .await,
+        ["0 1"]
     );
 }
 

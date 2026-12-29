@@ -1800,6 +1800,7 @@ pub async fn as_layout_eight(conn: &mut SqliteConnection) {
         "DROP TABLE fongo_client_listed",
         "DROP TABLE IF EXISTS fongo_client_unsent",
         "ALTER TABLE fongo_client_state DROP COLUMN exact_at",
+        "ALTER TABLE fongo_client_state DROP COLUMN devices_rev",
         "UPDATE fongo_client_meta SET layout = 8",
     ] {
         sqlx::query(sql).execute(&mut *conn).await.unwrap();

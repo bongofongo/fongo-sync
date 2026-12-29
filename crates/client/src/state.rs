@@ -33,7 +33,9 @@
 //! 9 gives a column each to three facts layout 8 packed into `blobs_seen`, which
 //! [`unpack_blobs_seen`] takes apart, and adds the keys of the library's devices and the contents no
 //! envelope named yet, which a library synced under an earlier layout does not keep, since those
-//! layouts kept no record of every file the log names. Layout 1 kept no record of its layout: a sync of a layout-1
+//! layouts kept no record of every file the log names. It also has three columns that nothing uses
+//! yet, `devices_rev` of `fongo_client_state` and `removed` and `told` of `fongo_client_listed`, so
+//! that a report of the devices added to the library needs no other layout. Layout 1 kept no record of its layout: a sync of a layout-1
 //! build on these tables asks the server for its capabilities, adds a row with cursor 0 for a
 //! library that has none, and then fails reading the column `through`, which layout 2 renamed,
 //! before it reads the log or writes anything else. A build of layout 2 or later reads the layout
@@ -89,6 +91,11 @@ pub(crate) const META: &str =
 ///   `fongo_client_named` or `fongo_client_retiring` unless a retirement at or before it found the
 ///   content no longer referred to; 0 before the first, and NULL for good in a row an earlier layout
 ///   made, whose tables may lack a file the changes refer to.
+///
+/// And one no build writes or reads yet, kept for a report of the devices added to the library:
+///
+/// - `devices_rev`: the server's number for the list of devices `fongo_client_listed` holds, or
+///   NULL while it is not known, as it is in every row so far.
 const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     library BLOB PRIMARY KEY,
     cursor INTEGER NOT NULL DEFAULT 0,
@@ -116,7 +123,8 @@ const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     fetch_digest BLOB,
     none_named INTEGER NOT NULL DEFAULT 0,
     unreported_since INTEGER,
-    exact_at INTEGER)";
+    exact_at INTEGER,
+    devices_rev INTEGER)";
 
 const APPENDED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_appended (
     library BLOB NOT NULL,
@@ -256,10 +264,18 @@ const MOVED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_moved (
 /// The public keys of the library's devices, as the server listed them to `device`, this database's
 /// at the time, when it last asked: a sync of that device asks again only on meeting a signer they
 /// lack. Keys alone, as the id of each is its hash.
+///
+/// Two columns no build writes or reads yet, kept for a report of the devices added to the library.
+/// Every row has their defaults, which say of a key that there is nothing to report:
+///
+/// - `removed`: 1 where the server listed the key as removed when the list was last read.
+/// - `told`: 0 from when the key appears, or comes back from removed, until a sync has reported it.
 const LISTED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_listed (
     library BLOB NOT NULL,
     device BLOB NOT NULL,
     key BLOB NOT NULL,
+    removed INTEGER NOT NULL DEFAULT 0,
+    told INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (library, device, key)) WITHOUT ROWID";
 
 /// Contents this device's own writes named anew that no envelope the server accepted has named
@@ -322,10 +338,11 @@ const ADDED_IN_SIX: [(&str, &str); 2] = [
 const ADDED_IN_SEVEN: [(&str, &str); 1] = [("heal", "INTEGER NOT NULL DEFAULT 0")];
 
 /// What layout 9 adds to layout 8's `fongo_client_state`.
-const ADDED_IN_NINE: [(&str, &str); 3] = [
+const ADDED_IN_NINE: [(&str, &str); 4] = [
     ("none_named", "INTEGER NOT NULL DEFAULT 0"),
     ("unreported_since", "INTEGER"),
     ("exact_at", "INTEGER"),
+    ("devices_rev", "INTEGER"),
 ];
 
 /// How many of this database's appends it keeps a record of once read past, so that an append
