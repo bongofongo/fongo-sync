@@ -34,6 +34,7 @@ use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
 use crate::key_text;
+use crate::lost::{last_sent, not_work};
 use crate::marks;
 use crate::registry::{Collection, Field, Key, Kind};
 use crate::replica::{
@@ -906,11 +907,14 @@ impl Replica {
             .iter()
             .filter(|i| !i.waits && !i.found && i.recorded.is_none())
             .count();
+        let before = if earlier { last_sent(db)? } else { 0 };
         let mut set = match self.merge_unless(cx, &changes, true, through, facts)? {
             Ok(set) => set,
             Err(past) => return Ok(Edits::Beyond(past)),
         };
         if earlier {
+            // They come first in `changes`.
+            not_work(db, before, cx.recorded.len())?;
             cx.recorded.clear();
         }
         set.extend(touched);
@@ -1096,7 +1100,10 @@ impl Replica {
         let bases = cx.bases.len();
         self.write_to_the_living(cx, &facts, &mut changes, written, bases, false, true);
         drop(facts);
-        self.merge(cx, &changes, true)
+        let before = last_sent(cx.db)?;
+        let set = self.merge(cx, &changes, true)?;
+        not_work(cx.db, before, changes.len())?;
+        Ok(set)
     }
 
     /// Whether a change can leave members dead: a deletion, or a write to an owner field.

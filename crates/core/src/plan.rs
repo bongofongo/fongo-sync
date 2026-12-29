@@ -472,21 +472,31 @@ pub struct Planned {
 
 /// One write in a plan. A `parked` write is the first of two to its row: it sets to NULL the
 /// fields that keep a cycle of writes from proceeding (or inserts the row with them NULL), and a
-/// later step writes their final values. An adapter records every write, parked or not, in the
-/// row's image as what was written.
+/// later step writes their final values. Where it sets to NULL a column that refuses NULL, which
+/// [`Columns::stand_in`] then names, the adapter writes in place of the NULL a value no other row
+/// holds. An adapter records every write, parked or not, in the row's image as what was written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
     pub collection: String,
     pub gid: Gid,
     pub action: RowAction,
     pub parked: bool,
+    /// Whether a parked write sets a field to NULL for a unique set, so that the row goes without
+    /// values it holds, or is to take, only while others are written. Should its later step fail,
+    /// an adapter undoes the parking. One parked only for a row it refers to, not there yet or
+    /// about to go, may stand without that reference.
+    pub lets_go: bool,
 }
 
 /// What [`order`] needs to know of an adapter's tables beyond the schema: which columns refuse
-/// NULL. Every column accepts NULL unless named.
+/// NULL, and which sets of columns the tables hold unique besides the identity and natural keys.
+/// Every column accepts NULL unless named.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Columns {
     not_null: BTreeSet<(String, String)>,
+    row_not_null: BTreeMap<(String, Gid), BTreeSet<String>>,
+    stand_ins: BTreeSet<(String, String)>,
+    unique: BTreeMap<String, Vec<Vec<String>>>,
 }
 
 impl Columns {
@@ -502,9 +512,57 @@ impl Columns {
         self
     }
 
+    /// The same columns, with `field` of the one row `gid` of `collection` refusing NULL, as a
+    /// CHECK or a trigger may. The table cannot say which rows it refuses, so once it has refused
+    /// one, others may be refused too: see [`order`].
+    pub fn row_not_null(mut self, collection: &str, gid: Gid, field: &str) -> Columns {
+        self.row_not_null
+            .entry((collection.to_string(), gid))
+            .or_default()
+            .insert(field.to_string());
+        self
+    }
+
+    /// The same columns, with no two rows of `collection` agreeing, non-NULL, on every one of
+    /// `fields`. A set that only some rows are held to, as a partial index holds them, may be
+    /// named too: where several rows hold the values another takes, that one waits for the first
+    /// of them alone.
+    pub fn unique(mut self, collection: &str, fields: Vec<String>) -> Columns {
+        self.unique
+            .entry(collection.to_string())
+            .or_default()
+            .push(fields);
+        self
+    }
+
+    /// The same columns, with `collection.field`, which is no reference, taking for a while a
+    /// value of the adapter's own that no other row holds. A row then lets go of its values for a
+    /// unique set through this field where no field of the set accepts NULL ([`Step`]).
+    pub fn stand_in(mut self, collection: &str, field: &str) -> Columns {
+        self.stand_ins
+            .insert((collection.to_string(), field.to_string()));
+        self
+    }
+
     pub fn accepts_null(&self, collection: &str, field: &str) -> bool {
         !self
             .not_null
+            .contains(&(collection.to_string(), field.to_string()))
+    }
+
+    /// Whether `field` of row `gid` accepts NULL: its column does, and the row was not said to
+    /// refuse it.
+    pub fn row_accepts_null(&self, collection: &str, gid: Gid, field: &str) -> bool {
+        self.accepts_null(collection, field)
+            && (self.row_not_null.is_empty()
+                || self
+                    .row_not_null
+                    .get(&(collection.to_string(), gid))
+                    .is_none_or(|fields| !fields.contains(field)))
+    }
+
+    fn stands_in(&self, collection: &str, field: &str) -> bool {
+        self.stand_ins
             .contains(&(collection.to_string(), field.to_string()))
     }
 }
@@ -534,10 +592,10 @@ enum Need {
 
 /// An order for `planned` that tables with these constraints accept one write at a time: no NULL
 /// in a column `columns` says refuses it, every reference and owner field NULL or naming an
-/// existing row, and no two rows agreeing, non-NULL, on every field of an identity key or of a
-/// natural key. If the rows before (the images and the rows no action touches) and after (with
-/// every action done) both satisfy them, every step does too, and only stuck rows are left
-/// unwritten.
+/// existing row, and no two rows agreeing, non-NULL, on every field of an identity key, of a
+/// natural key or of a set `columns` says is unique. If the rows before (the images and the rows
+/// no action touches) and after (with every action done) both satisfy them, every step does too,
+/// and only stuck rows are left unwritten.
 ///
 /// A row is written after the rows it will refer to are inserted, after any row now holding the
 /// unique values it takes has let go of them, and it is deleted after the rows that refer to it
@@ -545,14 +603,16 @@ enum Need {
 /// written together once every row it waits on outside it is written. Within a set, when
 /// nothing can proceed, one row on a cycle of what remains is parked: only the fields that keep
 /// the cycle from proceeding are set to NULL, choosing, for a unique set, a field the row's own
-/// write changes where one accepts NULL. A row being inserted is parked by inserting it early,
-/// with NULL in every field that still waits on a row not yet written. The smallest
-/// (collection, gid) that can be parked is.
+/// write changes where one accepts NULL, and one that takes a stand-in only where none does. A
+/// row being inserted is parked by inserting it early, with NULL in every field that still waits
+/// on a row not yet written. The smallest (collection, gid) that can be parked is.
 ///
 /// Where that search finds nothing to park before the set is written, or takes more than
 /// 8 · (r + e) + 4,096 steps for a set of r rows with e requirements among them, the set is
 /// planned again from its start, parking at each stall every row of it that can be parked;
-/// only then may a row be parked that earlier parkings have already taken off every cycle.
+/// only then may a row be parked that earlier parkings have already taken off every cycle. So is,
+/// at once, a set holding a row that `columns` says refuses NULL by itself: the more of its rows
+/// are tried, the fewer plans it takes to find the ones that accept it.
 ///
 /// A set is stuck, all of it, when it waits on a stuck row or when no parkings of its own rows
 /// let every one of them be written. A stuck row gets no step, not even a parking.
@@ -736,20 +796,26 @@ impl<'a> Rows<'a> {
             let (Some(finished), Some(_)) = (&rows.finals[v], written) else {
                 continue;
             };
+            let keys = rows.keys(&p.collection).len();
             for (u, set) in rows.uniques(&p.collection).iter().enumerate() {
                 let Some(t) = tuple(finished, set) else {
                     continue;
                 };
-                for &h in holders
-                    .get(&(p.collection.clone(), u, t))
-                    .into_iter()
-                    .flatten()
-                {
+                // Values the row keeps are not taken from others that hold them.
+                if p.image.as_ref().and_then(|i| tuple(i, set)).as_ref() == Some(&t) {
+                    continue;
+                }
+                let holding = holders.get(&(p.collection.clone(), u, t));
+                let leaving = holding.into_iter().flatten().filter(|&&h| {
                     let was = planned[h].image.as_ref().and_then(|i| tuple(i, set));
                     let now = rows.finals[h].as_ref().and_then(|r| tuple(r, set));
-                    if h != v && was != now {
-                        edges.insert((h, v, Need::Release(u)));
-                    }
+                    h != v && was != now
+                });
+                // A set only some rows are held to can have any number of holders: waiting for
+                // each would take work in the square of them.
+                let most = if u < keys { usize::MAX } else { 1 };
+                for &h in leaving.take(most) {
+                    edges.insert((h, v, Need::Release(u)));
                 }
             }
         }
@@ -777,7 +843,22 @@ impl<'a> Rows<'a> {
             .unwrap_or_default()
     }
 
+    /// The sets of fields that no two rows of `collection` agree on: its keys, then those its
+    /// table holds unique besides.
     fn uniques(&self, collection: &str) -> Vec<Vec<String>> {
+        let mut sets = self.keys(collection);
+        sets.extend(
+            self.columns
+                .unique
+                .get(collection)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        sets
+    }
+
+    fn keys(&self, collection: &str) -> Vec<Vec<String>> {
         self.schema
             .collection(collection)
             .map(|c| {
@@ -794,12 +875,23 @@ impl<'a> Rows<'a> {
         matches!(self.planned[r].action, RowAction::Insert(_))
     }
 
+    fn accepts_null(&self, r: usize, field: &str) -> bool {
+        let p = &self.planned[r];
+        self.columns.row_accepts_null(&p.collection, p.gid, field)
+    }
+
     /// Which field of unique set `u` parking row `r` sets to NULL: one its write changes if any
-    /// accepts NULL, else any that does.
+    /// accepts NULL, else any that does, else one that takes a stand-in, chosen the same way.
     fn release_field(&self, r: usize, u: usize) -> Option<String> {
         let p = &self.planned[r];
         let set = &self.uniques(&p.collection)[u];
-        let open = |f: &&String| self.columns.accepts_null(&p.collection, f);
+        let open = |f: &&String| self.accepts_null(r, f);
+        // A row whose final write leaves the field NULL would keep the stand-in.
+        let ends = |f: &&String| {
+            let row = self.finals[r].as_ref();
+            row.is_none_or(|row| row.get(*f).is_some_and(|v| *v != Value::Null))
+        };
+        let stands = |f: &&String| self.columns.stands_in(&p.collection, f) && ends(f);
         let changes = |f: &&String| {
             let was = p.image.as_ref().and_then(|i| i.get(*f));
             let now = self.finals[r].as_ref().and_then(|row| row.get(*f));
@@ -812,6 +904,8 @@ impl<'a> Rows<'a> {
             .filter(open)
             .find(changes)
             .or_else(|| set.iter().find(open))
+            .or_else(|| set.iter().filter(stands).find(changes))
+            .or_else(|| set.iter().find(stands))
             .cloned()
     }
 
@@ -837,7 +931,7 @@ impl<'a> Rows<'a> {
             Need::Exists => self
                 .referring(r, u)
                 .iter()
-                .any(|f| !self.columns.accepts_null(&self.planned[r].collection, f)),
+                .any(|f| !self.accepts_null(r, f)),
             Need::Release(set) => self.release_field(r, *set).is_none(),
             Need::Unrefer(_) => false,
         }
@@ -856,6 +950,7 @@ impl<'a> Rows<'a> {
             gid: p.gid,
             action,
             parked: false,
+            lets_go: false,
         })
     }
 
@@ -874,6 +969,12 @@ impl<'a> Rows<'a> {
     ) -> Option<(Step, Row, Vec<(usize, Need)>)> {
         let p = &self.planned[r];
         let mut nulls: BTreeSet<String> = BTreeSet::new();
+        // A NULL the row is to hold is not the plan's.
+        let own = |f: &String| {
+            let last = self.finals[r].as_ref().and_then(|row| row.get(f));
+            last == Some(&Value::Null)
+        };
+        let mut lets_go = false;
         let mut satisfied: Vec<(usize, Need)> = Vec::new();
         if self.inserts(r) {
             // Inserted early, the row must wait for nothing: every field that makes it wait goes
@@ -882,14 +983,16 @@ impl<'a> Rows<'a> {
                 match need {
                     Need::Exists => {
                         for f in self.referring(r, local.members[*u]) {
-                            if !self.columns.accepts_null(&p.collection, &f) {
+                            if !self.accepts_null(r, &f) {
                                 return None;
                             }
                             nulls.insert(f);
                         }
                     }
                     Need::Release(set) => {
-                        nulls.insert(self.release_field(r, *set)?);
+                        let f = self.release_field(r, *set)?;
+                        lets_go |= !own(&f);
+                        nulls.insert(f);
                     }
                     Need::Unrefer(_) => {}
                 }
@@ -905,11 +1008,12 @@ impl<'a> Rows<'a> {
                     continue;
                 }
                 let field = match need {
-                    Need::Unrefer(f) => Some(f.clone()),
+                    Need::Unrefer(f) => Some(f.clone()).filter(|f| self.accepts_null(r, f)),
                     Need::Release(u) => self.release_field(r, *u),
                     Need::Exists => None,
                 };
-                if let Some(f) = field.filter(|f| self.columns.accepts_null(&p.collection, f)) {
+                if let Some(f) = field {
+                    lets_go |= matches!(need, Need::Release(_)) && !own(&f);
                     nulls.insert(f);
                     satisfied.push((*to, need.clone()));
                 }
@@ -943,6 +1047,7 @@ impl<'a> Rows<'a> {
             gid: p.gid,
             action,
             parked: true,
+            lets_go,
         };
         Some((step, image, satisfied))
     }
@@ -968,6 +1073,10 @@ impl<'a> Rows<'a> {
             }
         }
         crate::work::add(m + edges);
+        let refused = &self.columns.row_not_null;
+        if !refused.is_empty() && set.iter().any(|&r| refused.contains_key(&self.ids[r])) {
+            return self.every(&local, out, into);
+        }
         let budget = 8 * (m + edges) + 4096;
         self.fewest(&local, out.clone(), into.clone(), budget)
             .or_else(|| self.every(&local, out, into))

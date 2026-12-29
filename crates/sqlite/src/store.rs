@@ -251,6 +251,12 @@ pub(crate) const PINS_UNSHOWN: &str = "pins_unshown";
 /// the triggers, removed by `resume` with putting them back.
 pub(crate) const SUSPENDED: &str = "suspended";
 
+/// The `fongo_meta` key that holds which changes in the outbox are not new work, as ranges of
+/// their sequences, `first-last` between commas: those [`crate::Replica::resend`] put there again,
+/// which others may have seen, and those an upgrade of the registry recorded, which nobody made.
+/// A range the outbox holds nothing of any more is dropped when the next is noted.
+pub(crate) const NOT_WORK: &str = "outbox_not_work";
+
 /// What the kernel's tables are, as every operation reads them before anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {

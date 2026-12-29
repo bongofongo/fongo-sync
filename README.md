@@ -529,12 +529,37 @@ no owner to send. If its owner column refuses NULL, both replicas report the chi
 and sync again. Reusing the deleted owner's local id alone does not repair the reference.
 
 Rows that name each other go in with one of the references NULL at first. Where a `CHECK` or a
-trigger refuses that NULL in one of them, the other is tried so instead; rows no side of which
+trigger refuses that NULL in one of them, the others are tried so instead; rows none of which
 can go in first wait, with the refusal's code as the reason where SQLite gave one.
+
+Rows that swap values a unique index holds apart, or pass them round, are written the same way:
+one of them holds NULL in an indexed column while the others are written. The index need not be
+declared to the registry. If it is over synced columns and is not an identity's, a column that
+refuses NULL is given a value of the kernel's own instead (`fongo:` and a number in a text column,
+a whole number from 2^52 up in a numeric one). No apply leaves either in a row of the swap: if a
+`CHECK` or a trigger refuses it, or a row's final values, that swap is undone and its rows wait as
+they were. A swap or reorder that cannot finish on a device, because one of its rows is refused
+there, is undone from the first row that let go of its value to the last that did: every row
+written between them is left as it was and reported held, at each sync until the refusal clears.
+So one row blocked on this device holds back the whole reorder it is part of and the rows that
+wait for one of those, and nothing else. But the application's triggers run for these writes too,
+and what one copies elsewhere stays there once the swap is made. A trigger that keeps a history of
+such a column should pass over the kernel's values, in `NEW` and, on the write after, in `OLD`: `WHEN NEW.code NOT LIKE 'fongo:%'`
+for one that copies `NEW.code`. It may see a NULL that no device wrote as well.
+
+A partial index is treated as if it covered every row. Rows that swap
+values in an index on an expression or on a column that is not synced wait, with
+`SQLITE_CONSTRAINT_UNIQUE`. So do rows that swap values of a column which a foreign
+key of any table names with `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`: SQLite would change
+the rows that name them for each value held on the way. Where such a column is an identity's, or a
+reference that would have to be NULL for a while, the rows wait with `HeldReason::ConstraintCycle`.
+Values are compared exactly, so under an index with
+a collation such as `NOCASE` rows also wait where one takes a value that another's equals only by
+the collation.
 
 Even with foreign keys on, a move can wait if every possible first step would
 break a constraint. Suppose a book must have a shelf and each shelf must have a
-unique, non-NULL name. One device moves the book to a new shelf, deletes the
+unique, non-NULL name, its identity. One device moves the book to a new shelf, deletes the
 old shelf and gives the new shelf the old name before syncing. The receiver
 cannot create the new shelf while the old one holds the name, move the book
 before the new shelf exists, or delete the old shelf without losing the book.
@@ -543,8 +568,8 @@ in `Applied::held` with `reason: Some(HeldReason::ConstraintCycle)`. On the
 device that made the move, give the new shelf an unused name and sync both
 devices. Once the move has reached them, the name can be changed back.
 
-The same reason covers rows waiting on a cycle and swaps of required unique
-values. For a swap, sync the intermediate value to every affected device
+The same reason covers rows waiting on a cycle and swaps of required values
+of an identity. For a swap, sync the intermediate value to every affected device
 before restoring the desired value. A single sync after all the edits can
 leave the other devices waiting again. After a sync, use
 `synced.last().and_then(|report| notice.held_in(report))` with a notice
@@ -655,10 +680,16 @@ report after opening its library.
 let mut conn = library.connect().await?;
 let capture = library.replica().replace_capture(&mut conn).await?;
 if !capture.stale_collections.is_empty() {
-    eprintln!("Reinstall capture before writing to {:?}", capture.stale_collections);
+    eprintln!(
+        "Reinstall capture before writing to {:?}",
+        capture.stale_collections
+    );
 }
 if !capture.recursive_triggers && !capture.unsupported_indexes.is_empty() {
-    eprintln!("REPLACE can miss deletions through {:?}", capture.unsupported_indexes);
+    eprintln!(
+        "REPLACE can miss deletions through {:?}",
+        capture.unsupported_indexes
+    );
 }
 ```
 
@@ -681,14 +712,16 @@ can run the edit and check capture in one write transaction. Another
 connection cannot change the indexes between those operations.
 
 ```rust
-let report = library.edit_with_replacements(library_id, now, Some(&scheduler), async |db| {
-    sqlx::query("UPDATE OR REPLACE books SET year = ? WHERE id = ?")
-        .bind(year)
-        .bind(book_id)
-        .execute(db)
-        .await?;
-    Ok(())
-}).await?;
+let report = library
+    .edit_with_replacements(library_id, now, Some(&scheduler), async |db| {
+        sqlx::query("UPDATE OR REPLACE books SET year = ? WHERE id = ?")
+            .bind(year)
+            .bind(book_id)
+            .execute(db)
+            .await?;
+        Ok(())
+    })
+    .await?;
 ```
 
 Use the supplied connection and let the library commit. An import can create
@@ -913,6 +946,10 @@ row that comes back to its key after one is sent as a new record. A collection c
   is reported with the base as its remote value, and so is a write that leaves the field as it
   was, such as an upgrade recording a redrawn set again. A three-way merge then gives the local
   value back, so an application must not treat a remote value equal to the base as an error.
+  A conflict whose field is `$deleted` is of another kind: a deletion took work done elsewhere at
+  once; see [Merge rules](#merge-rules). It arrives also where no field is declared with
+  `field_reporting_conflicts`, so an application branches on `field == "$deleted"` first, before it
+  takes `field` for the name of a column.
 - columns it fills when inserting a row, and tables outside the registry whose rows follow a
   merged row.
 - fields that name files (`Collection::file`), holding a `FileRef` from `fongo-sync-protocol` or
@@ -1092,8 +1129,22 @@ different values.
 
 Deleting a row beats any edit of it made elsewhere, even a later one. An edit writes only the
 fields it changed, never the mark that says the row is deleted, so the row goes from the device
-that edited it too. That device is not told: no conflict or notice says so, and only
-`Applied::touched` lists the row, with `deleted` set. Making the row again is not an edit. In a
+that edited it too, and so do the rows added under it meanwhile, as the deletion of a row takes the
+rows it owns. `Applied::conflicts` says so, in every collection: each row that lost such work is
+reported as a conflict over the field `$deleted`, whose `remote_won` is true on the device whose
+work the deletion took, and false on the device that deleted the row, when the work reaches it.
+`Replica::merged` still reads what the row held, by the conflict's `gid`. The device whose deletion
+stands is told whenever such work reaches it. The other is told where it can be sure the deletion
+was made without knowing the work: the work was not yet sent, or is dated after the deletion. A
+deletion dated after work already sent may have been made knowing it, and there only
+`Applied::touched` lists the row, with `deleted` set. A row that stays and only lost a reference to
+a deleted row is not reported. Neither is what the kernel recorded for nobody: the values rows held
+when an install or an upgrade found them, and sets an upgrade drew anew. Of rows found, one no other
+device had made is reported where the deletion of its owner took it. Some edits that cannot be told
+apart from these are not reported either: a write to a field dated by a stamp that leaves the stamp
+as it was; on the device that deleted, a write to a field its registry does not declare, and the
+first write to a field without a value by a device whose clock is behind that of the row's latest
+write. Making the row again is not an edit. In a
 natural collection an insert at the same key, dated after the deletion, brings the record back. In
 a minted one it makes a new record. Where an identity or `declare_same` made several entities one
 record, the record stays while any of them lives, so a deletion made before its device had heard
@@ -1208,7 +1259,8 @@ the SQLite error. This includes changes made by the trigger itself, even when
 SQLite may already have undone them. The error's message names the table and the
 row's sync ID, which `Replica::key_for_gid` finds the row by. For rows that a merge
 moves from the row it gives up to the one it keeps, it names their table and the row
-given up. The caller can retry a failed operation after correcting the trigger. A write
+given up. The caller can retry a failed operation after correcting the trigger. Where the write
+was one of those by which rows swap unique values, only those rows wait. A write
 that a table's own constraint refuses is always undone, and its row waits for a later apply. That includes a delete that
 `ON DELETE RESTRICT`, or `ON DELETE SET NULL` on a `NOT NULL` column, refuses
 after another table's cascade ran, and one that would leave a deferred foreign
@@ -1377,10 +1429,14 @@ change nobody else is sent, which a resend would send again. It gives way once a
 its field replaces it, made here or on a device that can send, so the application asks the user
 to shorten the value. In a minted collection it also gives way once its row is deleted, so a long
 value of a row deleted long ago stops nothing; in a natural one, once the deleted row is made
-again with a value that fits. A natural key that is itself too long, the value of a `Max` field,
-which a smaller one never replaces, and a value of a row hidden only because its owner was
-deleted do not give way: only uninstalling the kernel from the database and installing again,
-which takes the rows as found rather than as edits, clears those. To avoid it at a first
+again with a value that fits. The value of a `Max` field gives way to a greater one that fits, a
+shorter one that sorts after it, say, and in a minted collection to its row's deletion; a smaller
+value or NULL written in its place is put back to the long one, and nothing says so. Two do not
+give way: a natural key that is itself too long, and a value of a row gone with its owner where the
+device that deleted the owner had never received the row. (One that had received it deletes the row
+too, and the value gives way to that.) Only uninstalling the kernel from the database and
+installing again, which takes the rows as found rather than as edits, clears those; a long key
+still in its row is shortened first. To avoid it at a first
 install, an application reads the limit the server states before it first installs
 (`fongo_sync_client::max_envelope`, which needs no sign-in) and gives it to the replica it first
 installs with (`Replica::with_max_envelope`). That install records the limit in the database
@@ -2221,18 +2277,20 @@ use fongo_sync_client::FileStore;
 // First setup on a known volume. Save id in device-local settings.
 let store = DirectoryStore::new(&attachment_dir).await?;
 let id = store.ensure_id().await?;
-let (file, book_id) = library.import_attachment(
-    &store,
-    std::io::Cursor::new(cover_bytes),
-    async |conn, cover| {
-        let row = sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
-            .bind("Romola")
-            .bind(cover.encode())
-            .execute(conn)
-            .await?;
-        Ok(row.last_insert_rowid())
-    },
-).await?;
+let (file, book_id) = library
+    .import_attachment(
+        &store,
+        std::io::Cursor::new(cover_bytes),
+        async |conn, cover| {
+            let row = sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
+                .bind("Romola")
+                .bind(cover.encode())
+                .execute(conn)
+                .await?;
+            Ok(row.last_insert_rowid())
+        },
+    )
+    .await?;
 let reader = store.open(&file).await?;
 ```
 
@@ -2350,10 +2408,16 @@ this store or your own `FileStore`. Pass a clock returning Unix seconds.
 Each call opens its own connection and can run alongside row sync.
 
 ```rust
-let sent = library.upload(&transport, &credentials, &store, &now, 8).await?;
-let received = library.download(&transport, &credentials, &store, &now, 8).await?;
+let sent = library
+    .upload(&transport, &credentials, &store, &now, 8)
+    .await?;
+let received = library
+    .download(&transport, &credentials, &store, &now, 8)
+    .await?;
 // When the reader selects an attachment, request it ahead of the queue.
-let status = library.fetch(&transport, &credentials, &store, &now, file).await?;
+let status = library
+    .fetch(&transport, &credentials, &store, &now, file)
+    .await?;
 ```
 
 The last argument to `upload` and `download` limits files per call.
@@ -2390,7 +2454,9 @@ ask which copies can be removed now. Both methods leave the files in place.
 
 ```rust
 let pending = library.queued_uploads(credentials.library_id()).await?;
-let allowed = library.may_drop(&transport, &credentials, &now, &[file.hash]).await?;
+let allowed = library
+    .may_drop(&transport, &credentials, &now, &[file.hash])
+    .await?;
 ```
 
 Keep all contents in `pending`, including parked uploads. An empty queue alone
@@ -2405,7 +2471,9 @@ includes parked uploads and requires no network access.
 ```rust
 let mut after = None;
 loop {
-    let page = library.queued_uploads_page(credentials.library_id(), after, 100).await?;
+    let page = library
+        .queued_uploads_page(credentials.library_id(), after, 100)
+        .await?;
     let Some(&last) = page.last() else { break };
     // Display or process this page before reading the next one.
     after = Some(last);
@@ -2421,7 +2489,9 @@ successive pages inside a single transaction.
 For a Unix `DirectoryStore`, request removal of one local copy directly.
 
 ```rust
-let removed = library.evict(&transport, &credentials, &store, &now, file).await?;
+let removed = library
+    .evict(&transport, &credentials, &store, &now, file)
+    .await?;
 ```
 
 Use the private store for this database and library. `evict` runs its own
@@ -2568,7 +2638,9 @@ Use a positive page size and advance even if a file still needs more chunks.
 ```rust
 let mut after = None;
 loop {
-    let page = library.recover_downloads(library_id, &store, &now, after, 8).await?;
+    let page = library
+        .recover_downloads(library_id, &store, &now, after, 8)
+        .await?;
     let Some(&(last, _)) = page.last() else { break };
     after = Some(last);
 }
@@ -2601,7 +2673,9 @@ the file store or contacting the server.
 ```rust
 let mut after = None;
 loop {
-    let page = library.queued_downloads_page(library_id, after, 100).await?;
+    let page = library
+        .queued_downloads_page(library_id, after, 100)
+        .await?;
     let Some(&(last, _)) = page.last() else { break };
     // Each pair holds a file reference and its FileStatus::ToDownload.
     after = Some(last);

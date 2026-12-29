@@ -389,7 +389,9 @@ pub struct SyncReport {
 /// envelope lands later in the log is told; the device whose envelope landed first has released
 /// its edit's base by the time it reads the other, and takes the other's value, when that wins,
 /// without a report. Envelopes carry no record of what their author had seen, so a change read
-/// after one's own envelope cannot be told apart from one made knowing it.
+/// after one's own envelope cannot be told apart from one made knowing it. A deletion that took
+/// concurrent work is told to the device that deleted, and to the other where it can be sure; see
+/// [`fongo_sync_sqlite::Conflict`].
 ///
 /// Whatever is held is also applied before this returns an error, so a failure part-way keeps the
 /// progress made.

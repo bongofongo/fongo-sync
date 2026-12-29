@@ -1482,6 +1482,87 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     Ok(columns)
 }
 
+/// The columns of table ?1 that a foreign key of any table names with an ON UPDATE action, by
+/// which SQLite changes the rows that name a value along with it. None while foreign keys are off.
+const FOLLOWED: &str = r#"WITH followed (name) AS (
+     SELECT COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(?1, 'main') AS p
+                               WHERE p.pk = k.seq + 1))
+       FROM main.sqlite_master AS m
+       CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+      WHERE m.type = 'table' AND k."table" = ?1 COLLATE NOCASE
+        AND k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+        AND (SELECT foreign_keys FROM main.pragma_foreign_keys))"#;
+
+/// The fields of collection `c` whose values rows of some table follow by an ON UPDATE action.
+/// One statement.
+pub(crate) fn followed(db: &Db, c: &Collection) -> Result<Vec<String>> {
+    let names = db.query(
+        &format!("{FOLLOWED} SELECT DISTINCT name FROM followed WHERE name IS NOT NULL"),
+        &[Value::Text(c.table.clone())],
+    )?;
+    let mut fields = Vec::new();
+    for name in &names {
+        let name = as_text(&name[0])?;
+        let field = c.fields.iter().find(|f| f.name.eq_ignore_ascii_case(name));
+        fields.extend(field.map(|f| f.name.clone()));
+    }
+    Ok(fields)
+}
+
+/// `columns`, with the sets of fields that collection `c`'s table holds unique besides its
+/// identities and natural key, and the fields of those that take a stand-in: plain ones outside
+/// the key. A partial index counts as if it held every row; an index on a
+/// column that is not synced, or on an expression, is left out, as the plan knows no values for
+/// it.
+///
+/// A column that a foreign key of any table names with an ON UPDATE action counts as refusing
+/// NULL, and takes no stand-in: SQLite would carry what the column holds for a while into the
+/// rows that name it, and a NULL there names nothing that would bring them back. Rows that move
+/// such values are still written in turn, and wait where only that would let them be written. One
+/// statement.
+pub(crate) fn uniques(db: &Db, c: &Collection, mut columns: Columns) -> Result<Columns> {
+    let parts = db.query(
+        &format!(
+            r#"{FOLLOWED}
+           SELECT i.name, l.name,
+                  EXISTS (SELECT 1 FROM followed AS f WHERE f.name = i.name COLLATE NOCASE)
+             FROM main.pragma_index_list(?1, 'main') AS l
+             CROSS JOIN main.pragma_index_info(l.name, 'main') AS i
+            WHERE l."unique" ORDER BY l.seq, i.seqno"#
+        ),
+        &[Value::Text(c.table.clone())],
+    )?;
+    let key: &[String] = match &c.key {
+        Key::Natural { fields } => fields,
+        Key::Minted { .. } => &[],
+    };
+    let known = |set: &[&Field]| {
+        let same = |k: &[String]| k.len() == set.len() && set.iter().all(|f| k.contains(&f.name));
+        same(key) || c.identity.iter().any(|k| same(k))
+    };
+    for index in parts.chunk_by(|a, b| a[1] == b[1]) {
+        let field = |part: &Vec<Value>| match &part[0] {
+            Value::Text(name) => c.fields.iter().find(|f| f.name == *name),
+            _ => None,
+        };
+        let Some(set) = index.iter().map(field).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        if known(&set) {
+            continue;
+        }
+        for (f, part) in set.iter().zip(index) {
+            if part[2] == Value::Int(1) {
+                columns = columns.not_null(&c.name, &f.name);
+            } else if matches!(f.kind, Kind::Plain) && !key.contains(&f.name) {
+                columns = columns.stand_in(&c.name, &f.name);
+            }
+        }
+        columns = columns.unique(&c.name, set.iter().map(|f| f.name.clone()).collect());
+    }
+    Ok(columns)
+}
+
 /// Whether SQLite keeps an index for the table's primary key. Of rowid tables, only one whose key
 /// is the rowid itself has none; that covers `INTEGER PRIMARY KEY DESC` (an index, not an alias)
 /// and WITHOUT ROWID tables (always an index).

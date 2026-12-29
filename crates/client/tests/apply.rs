@@ -1123,11 +1123,16 @@ async fn a_conflicts_key_is_the_row_its_entity_has_at_the_end_of_the_sync() {
         };
         let report = sync_hooked(&mut b, &server, &mut hook).await.unwrap();
         let at = format!("{pace:?} reused={reused}");
-        assert_eq!(report.applied.conflicts.len(), 1, "{at}");
-        let conflict = &report.applied.conflicts[0];
+        // The edit met another, and then the deletion took it.
+        let found: Vec<_> = report
+            .applied
+            .conflicts
+            .iter()
+            .map(|c| (c.field.as_str(), Some(c.gid), c.key.as_deref()))
+            .collect();
         assert_eq!(
-            (Some(conflict.gid), conflict.key.as_deref()),
-            (note, None),
+            found,
+            [("body", note, None), ("$deleted", note, None)],
             "{at}"
         );
         let ids = b.lines("SELECT CAST(id AS TEXT) FROM notes").await;

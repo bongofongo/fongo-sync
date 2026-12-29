@@ -233,6 +233,9 @@ take effect. Never use `quota_exceeded` for it ([api][api], "Temporary limits").
 - It gives up after 30 seconds without a byte of the answer, or 300 seconds in all. A request with
   a body gets time to be sent on top of the 30 seconds: 4 KiB a second, so 300 seconds alone bound
   a body of more than about a megabyte.
+- It keeps a connection open for the next request for 30 seconds, then opens another. Over HTTP/1.1
+  they count from the end of the last request, over HTTP/2 from its start, so one that took longer
+  leaves no connection to use again once it ends.
 
 An application may supply a transport of its own with other bounds.
 
