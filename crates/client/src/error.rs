@@ -50,10 +50,12 @@ pub enum Error {
     /// still applies what it receives, until the change gives way
     /// ([`Replica::give_way`](fongo_sync_sqlite::Replica::give_way)): once a later write of the
     /// field that fits replaces it, made here or received, or once the row is deleted in a minted
-    /// collection. So ask the user to shorten the value. A natural key that is itself too long,
-    /// the value of a `Max` field, and a value of a row hidden only because its owner was deleted
-    /// do not give way, and only uninstalling clears those. `gid` is the entity the change
-    /// writes, and `key` the key of the local row holding it, as
+    /// collection. So ask the user to shorten the value. That of a `Max` field gives way to a
+    /// greater value that fits, or to the row's deletion as above; a smaller one or NULL is put
+    /// back to the long one, and nothing says so. A natural key that is itself too long, and a
+    /// value of a row gone with its owner where the device that deleted the owner had never
+    /// received the row, do not give way, and only uninstalling clears those. `gid` is the entity
+    /// the change writes, and `key` the key of the local row holding it, as
     /// [`Replica::key_for_gid`](fongo_sync_sqlite::Replica::key_for_gid) gives it, `None` if no
     /// row does. Being `#[non_exhaustive]`, it is matched with `..` and built only by this crate.
     #[error(

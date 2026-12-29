@@ -538,9 +538,13 @@ declared to the registry. If it is over synced columns and is not an identity's,
 refuses NULL is given a value of the kernel's own instead (`fongo:` and a number in a text column,
 a whole number from 2^52 up in a numeric one). No apply leaves either in a row of the swap: if a
 `CHECK` or a trigger refuses it, or a row's final values, that swap is undone and its rows wait as
-they were. But the application's triggers run for these writes too, and what one copies elsewhere
-stays there once the swap is made. A trigger that keeps a history of such a column should pass over
-the kernel's values, in `NEW` and, on the write after, in `OLD`: `WHEN NEW.code NOT LIKE 'fongo:%'`
+they were. A swap or reorder that cannot finish on a device, because one of its rows is refused
+there, is undone from the first row that let go of its value to the last that did: every row
+written between them is left as it was and reported held, at each sync until the refusal clears.
+So one row blocked on this device holds back the whole reorder it is part of and the rows that
+wait for one of those, and nothing else. But the application's triggers run for these writes too,
+and what one copies elsewhere stays there once the swap is made. A trigger that keeps a history of
+such a column should pass over the kernel's values, in `NEW` and, on the write after, in `OLD`: `WHEN NEW.code NOT LIKE 'fongo:%'`
 for one that copies `NEW.code`. It may see a NULL that no device wrote as well.
 
 A partial index is treated as if it covered every row. Rows that swap
@@ -1417,10 +1421,14 @@ change nobody else is sent, which a resend would send again. It gives way once a
 its field replaces it, made here or on a device that can send, so the application asks the user
 to shorten the value. In a minted collection it also gives way once its row is deleted, so a long
 value of a row deleted long ago stops nothing; in a natural one, once the deleted row is made
-again with a value that fits. A natural key that is itself too long, the value of a `Max` field,
-which a smaller one never replaces, and a value of a row hidden only because its owner was
-deleted do not give way: only uninstalling the kernel from the database and installing again,
-which takes the rows as found rather than as edits, clears those. To avoid it at a first
+again with a value that fits. The value of a `Max` field gives way to a greater one that fits, a
+shorter one that sorts after it, say, and in a minted collection to its row's deletion; a smaller
+value or NULL written in its place is put back to the long one, and nothing says so. Two do not
+give way: a natural key that is itself too long, and a value of a row gone with its owner where the
+device that deleted the owner had never received the row. (One that had received it deletes the row
+too, and the value gives way to that.) Only uninstalling the kernel from the database and
+installing again, which takes the rows as found rather than as edits, clears those; a long key
+still in its row is shortened first. To avoid it at a first
 install, an application reads the limit the server states before it first installs
 (`fongo_sync_client::max_envelope`, which needs no sign-in) and gives it to the replica it first
 installs with (`Replica::with_max_envelope`). That install records the limit in the database
