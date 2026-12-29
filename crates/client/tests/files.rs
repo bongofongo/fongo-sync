@@ -587,11 +587,10 @@ struct World {
     lost: BTreeSet<ContentHash>,
     /// Contents some device put into its store; others were only ever named.
     held_once: BTreeSet<ContentHash>,
-    /// Contents a device let go of on `may_drop`'s advice.
-    evicted: BTreeSet<ContentHash>,
-    /// Contents a device wrote a reference to, without their bytes, after some device let go of
-    /// them: the rule that bytes come before the reference was broken, so nobody may hold them.
-    bare_after_eviction: BTreeSet<ContentHash>,
+    /// Contents a device wrote a reference to while its store lacked them and the server did, and
+    /// which the server has not held since: the rule that bytes come before the reference was
+    /// broken, so nobody may hold them, though a device let go of them or left with them before.
+    bare: BTreeSet<ContentHash>,
     /// The clock every database of the world reads.
     wall: Arc<Mutex<Wall>>,
     /// Where the streams of random bytes of the world's connections are drawn from.
@@ -663,8 +662,7 @@ impl World {
             skips: false,
             lost: BTreeSet::new(),
             held_once: BTreeSet::new(),
-            evicted: BTreeSet::new(),
-            bare_after_eviction: BTreeSet::new(),
+            bare: BTreeSet::new(),
             wall,
             streams,
             removed: Vec::new(),
@@ -1063,6 +1061,17 @@ impl World {
         self.uploads_reached(d, &before).await;
     }
 
+    /// Notes that device `d` is about to write a reference to content `k` without putting its bytes
+    /// into its store first, unless the store or the server holds them.
+    fn wrote_bare(&mut self, d: usize, k: u64) {
+        let file = content(k);
+        let id = self.keys.file_name_key().blob_id(&file.hash);
+        let complete = self.server.files(self.keys.id).is_complete(&id);
+        if !complete && !self.devices[d].store.holds(&file) {
+            self.bare.insert(file.hash);
+        }
+    }
+
     /// Checks that every upload device `d` queued at `before` and queues no more is complete on
     /// the server: the device lets a row go only once the server holds its file whole, and nothing
     /// is deleted while a run goes on.
@@ -1076,6 +1085,8 @@ impl World {
                 "device {d} let go of the upload of content {k}, which the server lacks"
             );
         }
+        self.bare
+            .retain(|hash| !files.is_complete(&key.blob_id(hash)));
     }
 
     /// Asks device `d` for content `k` with `fetch`, with a fault at a random request or none.
@@ -1147,7 +1158,6 @@ impl World {
                 .is_complete(&self.keys.file_name_key().blob_id(&file.hash));
             assert!(complete, "may_drop let a copy go that the server lacks");
             device.store.evict(&file);
-            self.evicted.insert(file.hash);
             self.tally.evicted += 1;
         }
     }
@@ -1252,6 +1262,7 @@ impl World {
             0..4 => {
                 let k = rng.below(8);
                 if rng.one_in(6) {
+                    self.wrote_bare(d, k);
                     self.devices[d].late.push(k);
                 } else {
                     self.devices[d].store.put(&content_bytes(k));
@@ -1566,9 +1577,7 @@ impl World {
                 // A new reference whose claiming append is refused for want of room leaves an
                 // id to claim, so the meddling comes before the sync reads its state.
                 let k = rng.below(8);
-                if self.evicted.contains(&content(k).hash) {
-                    self.bare_after_eviction.insert(content(k).hash);
-                }
+                self.wrote_bare(d, k);
                 let device = &mut self.devices[d];
                 device.since_report.insert(content(k).hash);
                 device
@@ -1651,7 +1660,7 @@ impl World {
     /// refused for a reason the final state still gives (a file too large, a library at its limit
     /// of records); and every content a device names that some device once held is held by some
     /// device or complete on the server, unless it was deleted within a limit of the protocol, a
-    /// device wrote a reference to it without its bytes after some device let go of it, or it went
+    /// device wrote a reference to it without its bytes while the server lacked it, or it went
     /// with a removed device before it was uploaded. An upload only a device's look at the contents
     /// its state refers to queued is kept only while it holds the file and refers to it. Every
     /// other upload a device lets go of along the way is complete on the server.
@@ -1817,7 +1826,7 @@ impl World {
                     || held
                     || self.lost.contains(&file.hash)
                     || !self.held_once.contains(&file.hash)
-                    || self.bare_after_eviction.contains(&file.hash)
+                    || self.bare.contains(&file.hash)
                     || self.held_by_removed.contains(&file.hash),
                 "content {k} is named and held nowhere"
             );
@@ -2071,6 +2080,25 @@ async fn the_schedule_of_seed_49_holds() {
         world.tally.renamed > 0,
         "nothing was named anew during a run"
     );
+}
+
+/// Seed 120 of the schedules above: a device writes a reference without its bytes, which only a
+/// device that had left ever held, where no row named them.
+#[tokio::test]
+async fn the_schedule_of_seed_120_holds() {
+    let world = schedule(120, 300).await;
+    assert!(
+        world.bare.contains(&content(2).hash),
+        "nothing named the content without its bytes"
+    );
+}
+
+/// Seed 161 of the schedules above: a device leaves just after uploading a file that no other
+/// device's rows ever showed, though an envelope named it.
+#[tokio::test]
+async fn the_schedule_of_seed_161_holds() {
+    let world = schedule(161, 300).await;
+    assert!(world.tally.left > 0, "no device removed itself");
 }
 
 /// One schedule of `steps` random steps from `seed`, and its quiet end.
@@ -3098,6 +3126,92 @@ async fn a_device_that_leaves_after_uploading_a_file_no_envelope_named_retires_i
         }
         assert!(!server.files(id).is_complete(&blob), "{case}");
     }
+}
+
+/// A file whose reference was given up before any envelope carried it goes with the device that
+/// leaves: nothing named it, so it was never queued. A reference another device writes to it
+/// afterwards, without putting the bytes into its store first, names a file held nowhere; that
+/// device says so, and uploads the file once it has the bytes.
+#[tokio::test]
+async fn a_reference_written_without_its_bytes_after_their_holder_left_waits_as_not_held() {
+    let mut w = library(None, 1059).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let file = content(1);
+    let blob = w.keys.file_name_key().blob_id(&file.hash);
+    let mut a = w.devices.remove(0);
+    a.store.put(&content_bytes(1));
+    let insert = "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)";
+    a.run(insert, Some(file)).await;
+    a.run("UPDATE books SET cover = NULL", None).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await;
+    assert!(a.queued_uploads().await.is_empty(), "nothing names it");
+    assert!(!server.files(id).is_complete(&blob));
+    a.leave(&server).await;
+
+    let b = &mut w.devices[0];
+    b.run(insert, Some(file)).await;
+    b.sync(&server).await.unwrap();
+    b.upload(&server).await;
+    let waits = FileStatus::ToUpload {
+        refused: Some(FileRefusal::NotHeld),
+    };
+    assert_eq!(
+        file_status(&mut b.conn, id, &[file]).await.unwrap(),
+        [waits]
+    );
+    assert!(!server.files(id).is_complete(&blob));
+
+    b.store.put(&content_bytes(1));
+    server.advance(DAY);
+    b.upload(&server).await;
+    assert!(server.files(id).is_complete(&blob));
+}
+
+/// A value that lost to a later one as it arrived names its file in the log alone: no row of a
+/// device that reads it ever shows the file. Those devices keep it all the same, so the file is
+/// deleted though the only device that ever showed it uploads it and leaves at once.
+#[tokio::test]
+async fn a_file_named_only_by_a_value_that_lost_is_deleted_though_its_uploader_left() {
+    let mut w = library(None, 1058).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    w.devices[0]
+        .run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    for d in &mut w.devices {
+        d.sync(&server).await.unwrap();
+    }
+    let set = "UPDATE books SET cover = ?";
+    let mut a = w.devices.remove(0);
+    a.store.put(&content_bytes(1));
+    a.run(set, Some(content(1))).await;
+    a.sync(&server).await.unwrap();
+    let b = &mut w.devices[0];
+    b.store.put(&content_bytes(2));
+    b.run(set, Some(content(2))).await;
+    b.sync(&server).await.unwrap();
+    w.devices[1].sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    for d in w.devices.iter_mut().chain([&mut a]) {
+        assert_eq!(d.shown().await, [content(2)]);
+    }
+    a.upload(&server).await;
+    assert!(server.files(id).is_complete(&blob));
+    a.leave(&server).await;
+    assert!(server.files(id).retired.is_empty(), "an envelope named it");
+
+    for _ in 0..4 {
+        for d in &mut w.devices {
+            d.sync(&server).await.unwrap();
+            d.upload(&server).await;
+        }
+        server.advance(DAY);
+        server.sweep(id);
+    }
+    assert!(!server.files(id).is_complete(&blob));
 }
 
 /// What a value kept as the device's own, an envelope whose answer was lost or an envelope read
