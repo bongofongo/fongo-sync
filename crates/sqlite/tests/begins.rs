@@ -38,6 +38,17 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "db.exec(\"SAVEPOINT fongo_step\", &[])?;",
         "a step of a collect, inside `atomically_writing`",
     ),
+    (
+        "reconcile.rs",
+        "cx.db.exec(\"SAVEPOINT fongo_around\", &[])?;",
+        "`Around::begin`: some of the writes an operation makes to bring rows to their targets, \
+         inside `atomically_writing`",
+    ),
+    (
+        "reconcile.rs",
+        "None => Around::begin(cx, until, wrote)?,",
+        "`Replica::reconcile`, which only operations inside `atomically_writing` run",
+    ),
 ];
 
 /// Whether `line` may begin a transaction.

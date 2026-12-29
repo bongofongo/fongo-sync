@@ -99,6 +99,10 @@ struct Around {
 }
 
 impl Around {
+    /// Begins it in a savepoint. It takes no lock and need not say that it writes: rows are only
+    /// brought to their targets by an operation in [`Db::atomically_writing`], which holds the
+    /// write lock already. What it does ends at a later step of the plan, so no closure holds it;
+    /// an error between ends the operation, whose own savepoint undoes this one with it.
     fn begin(cx: &mut Ctx, until: usize, wrote: usize) -> Result<Around> {
         // Undone, the pause would be too, while the kernel takes it to stand.
         cx.db.pause_capture()?;
