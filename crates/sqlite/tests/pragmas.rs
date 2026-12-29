@@ -2,7 +2,8 @@
 //! asked of `main`, as each runs on an application's database: a temporary object of a pragma's
 //! name takes the place of the bare name, and a pragma asked of no schema lists a temporary table
 //! of the name it is given. `pragma_table_list` takes no schema; its one reader keeps the rows of
-//! `main`.
+//! `main`. `pragma_foreign_keys` is a setting of the connection and takes no argument at all, so it
+//! is only named in `main`.
 
 use std::path::{Path, PathBuf};
 
@@ -44,7 +45,11 @@ fn every_pragma_read_as_a_table_is_named_in_main_and_asked_of_main() {
             let rest = &text[at..];
             let call = &rest[..rest.find(')').map_or(rest.len(), |end| end + 1)];
             let named = text[..at].ends_with("main.");
-            let asked = call.starts_with("pragma_table_list(") || call.ends_with(", 'main')");
+            let name = rest
+                .split(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+                .next();
+            let asked = matches!(name, Some("pragma_table_list" | "pragma_foreign_keys"))
+                || call.ends_with(", 'main')");
             if !(named && asked) {
                 let line = text[..at].lines().count();
                 found.push(format!("{}:{line}: {call}", path.display()));
