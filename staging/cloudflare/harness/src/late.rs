@@ -122,6 +122,57 @@ async fn once(a: &Device, b: &Device, delay: u64, n: usize) -> Result<(f64, Stri
     ))
 }
 
+/// B asks again 15 seconds after each run that set a file aside, which is all the README tells an
+/// application to do, and stops after a run that set none aside. The file is uploaded 40 seconds
+/// after its row, so past the second try.
+async fn by_the_reports(a: &Device, b: &Device) -> Result<String, Failure> {
+    let content = Numbers(8).bytes(LEN);
+    let file = row_first(a, "by the reports", &content).await?;
+    let begun = Instant::now();
+    let since = || begun.elapsed().as_secs_f64();
+    let sender = async {
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        a.upload(&a.server).await?;
+        Ok::<_, Failure>(since())
+    };
+    let receiver = async {
+        b.sync().await?;
+        let before = asked(b);
+        let mut runs = Vec::new();
+        loop {
+            let report = ask(b).await?;
+            runs.push(format!("{} at {:.0} s", report.parked, since()));
+            if report.parked == 0 {
+                let held = report.done == 1;
+                return Ok((runs, held, asked(b) - before, since()));
+            }
+            tokio::time::sleep(Duration::from_secs(WAITS[0])).await;
+        }
+    };
+    let (uploaded, (runs, held, requests, stopped)) = tokio::try_join!(sender, receiver)?;
+    if !held {
+        let due = due(b).await?.saturating_sub(b.now());
+        tokio::time::sleep(Duration::from_secs(due + 1)).await;
+        let report = ask(b).await?;
+        ensure!(
+            report.done == 1,
+            "B: the download ended as {report:?} once it was due"
+        );
+    }
+    b.holds(&file, &content).await?;
+    Ok(format!(
+        "runs that set aside {}, {requests} requests; B {} when it stopped asking {stopped:.0} s after \
+         the row, and the upload ended after {uploaded:.1} s{}",
+        runs.join(", "),
+        if held { "held the file" } else { "had no file" },
+        if held {
+            ""
+        } else {
+            "; it came with the next run once it was due"
+        }
+    ))
+}
+
 pub async fn scenario(phases: &mut Phases, place: &Place) -> Result<(), Failure> {
     let a = Device::open("A", place).await?;
     let b = Device::open("B", place).await?;
@@ -149,6 +200,13 @@ pub async fn scenario(phases: &mut Phases, place: &Place) -> Result<(), Failure>
         lates.sort_by(f64::total_cmp);
         all.push((delay, lates));
     }
+
+    phases
+        .run(
+            "upload 40 s late, B asks by the reports alone",
+            async || by_the_reports(&a, &b).await,
+        )
+        .await?;
 
     let content = Numbers(9).bytes(LEN);
     let mut file = None;

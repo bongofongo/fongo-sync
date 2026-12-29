@@ -104,10 +104,15 @@ struct Work {
     what: &'static str,
     /// The note's title, which never changes, or the folder's id, unless it was new.
     row: Option<String>,
-    /// What the edit wrote. No two edits of a body, a name or a file write the same.
-    wrote: Option<String>,
-    /// What the row held for the device that deleted it.
-    deleted: Option<Vec<String>>,
+    did: Deed,
+}
+
+#[derive(Debug, Clone)]
+enum Deed {
+    /// The field it wrote, and what. No two edits of a body, a name or a file write the same.
+    Wrote(&'static str, String),
+    /// It deleted the row, whose fields held this for the device that did.
+    Deleted(Vec<(&'static str, String)>),
 }
 
 /// A conflict over a row's `$deleted`: work that a deletion took.
@@ -123,44 +128,56 @@ struct Lost {
 
 impl Lost {
     fn is(&self, work: &Work) -> bool {
-        match &work.row {
-            Some(row) => *row == self.row,
-            None => work.wrote.is_some() && work.wrote == self.name,
+        match (&work.row, &work.did) {
+            (Some(row), _) => *row == self.row,
+            (None, Deed::Wrote(_, name)) => self.name.as_ref() == Some(name),
+            (None, Deed::Deleted(_)) => false,
         }
     }
 
-    /// The edit and the deletion that met, where `works` has a deletion of the row by one device
-    /// and, by another, an edit that the first had not seen. One of the two is the device that
-    /// tells of it.
+    /// The edit and the deletion that met, one of them by the device that tells of it: a deletion
+    /// by one device and, by another, an edit it had not seen. That is one made after the edit
+    /// whose value the deleted row showed, since the later of two wins.
     fn explained(&self, works: &[Work]) -> Option<String> {
-        let here = |work: &&Work| work.device == self.device;
+        let here = |work: &Work| work.device == self.device;
         let of_row = || works.iter().filter(|work| self.is(work));
-        let deletions = of_row().filter(|w| w.deleted.is_some());
-        // The deletion was made elsewhere where it won over the edit made here.
-        let deletions = deletions.filter(|w| here(w) != self.conflict.remote_won);
-        for deletion in deletions {
-            let seen = deletion.deleted.iter().flatten();
-            let seen: BTreeSet<&String> = seen.collect();
-            let edits = of_row().filter(|w| w.deleted.is_none() && w.device != deletion.device);
-            let edits = edits.filter(|w| here(w) == self.conflict.remote_won);
-            let unseen = |w: &&Work| w.wrote.as_ref().is_some_and(|wrote| !seen.contains(wrote));
-            // Of the edits the one nearest to the deletion: an older one may only be written over.
-            let apart = |w: &Work| {
-                let (a, b) = (w.at, deletion.at);
-                a.max(b).duration_since(a.min(b))
+        let mut met = Vec::new();
+        for deletion in of_row() {
+            let Deed::Deleted(held) = &deletion.did else {
+                continue;
             };
-            if let Some(edit) = edits.filter(unseen).min_by_key(|w| apart(w)) {
-                return Some(format!(
-                    "{} by {}, {} by {}, {:.1} s apart",
-                    edit.what,
-                    edit.device,
-                    deletion.what,
-                    deletion.device,
-                    apart(edit).as_secs_f64()
-                ));
+            // It was made elsewhere where it won over the edit made here.
+            if here(deletion) == self.conflict.remote_won {
+                continue;
+            }
+            for (field, shown) in held {
+                let writes = |work: &&Work| matches!(&work.did, Deed::Wrote(f, _) if f == field);
+                let wrote = |work: &&Work| matches!(&work.did, Deed::Wrote(_, w) if w == shown);
+                let before = |work: &&Work| work.at <= deletion.at;
+                let edits = || of_row().filter(writes);
+                // A folder's first name is found by itself, since the folder was new and had no id.
+                let of_it = |work: &&Work| work.row.is_none() || self.is(work);
+                let shown = works.iter().filter(of_it).filter(writes).filter(wrote);
+                let Some(shown) = shown.filter(before).map(|w| w.at).max() else {
+                    continue;
+                };
+                let unseen = edits().filter(|w| w.at > shown && w.device != deletion.device);
+                let unseen = unseen.filter(|w| here(w) == self.conflict.remote_won);
+                met.extend(unseen.map(|edit| {
+                    let (a, b) = (edit.at, deletion.at);
+                    (a.max(b).duration_since(a.min(b)), edit, deletion)
+                }));
             }
         }
-        None
+        let (apart, edit, deletion) = met.into_iter().min_by_key(|(apart, ..)| *apart)?;
+        Some(format!(
+            "{} by {}, {} by {}, {:.1} s apart",
+            edit.what,
+            edit.device,
+            deletion.what,
+            deletion.device,
+            apart.as_secs_f64()
+        ))
     }
 }
 
@@ -357,7 +374,11 @@ impl<'a> Soaked<'a> {
                     .bind(text.clone())
                     .bind(folder),
                 Some(name),
-                Ok(text),
+                Ok(vec![
+                    ("body", text),
+                    ("folder", moved_to),
+                    ("file", String::new()),
+                ]),
             ),
             (22..=47, Some((note, _))) => (
                 "bodies changed",
@@ -365,7 +386,7 @@ impl<'a> Soaked<'a> {
                     .bind(text.clone())
                     .bind(note),
                 title(note),
-                Ok(text),
+                Ok(vec![("body", text)]),
             ),
             (48..=57, Some((note, _))) => (
                 "notes moved",
@@ -373,7 +394,7 @@ impl<'a> Soaked<'a> {
                     .bind(folder)
                     .bind(note),
                 title(note),
-                Ok(moved_to),
+                Ok(vec![("folder", moved_to)]),
             ),
             (58..=66, Some((note, _))) => (
                 "notes deleted",
@@ -382,14 +403,18 @@ impl<'a> Soaked<'a> {
                 Err(held.get(&note).map_or(Vec::new(), |note| {
                     let folder = note.3.and_then(|id| gids.get(&id).cloned());
                     let folder = folder.unwrap_or_else(|| NO_FOLDER.to_owned());
-                    vec![note.2.clone(), folder, note.4.clone()]
+                    vec![
+                        ("body", note.2.clone()),
+                        ("folder", folder),
+                        ("file", note.4.clone()),
+                    ]
                 })),
             ),
             (67..=73, _) => (
                 "folders added",
                 sqlx::query("INSERT INTO folders (name) VALUES (?)").bind(name.clone()),
                 None,
-                Ok(name),
+                Ok(vec![("name", name)]),
             ),
             (74..=78, _) => (
                 "folders renamed",
@@ -397,14 +422,14 @@ impl<'a> Soaked<'a> {
                     .bind(name.clone())
                     .bind(folder),
                 into,
-                Ok(name),
+                Ok(vec![("name", name)]),
             ),
             (79..=83, _) => (
                 FOLDERS_DELETED,
                 sqlx::query("DELETE FROM folders WHERE id = ?").bind(folder),
                 into,
                 Err(folder
-                    .and_then(|id| names.get(&id).cloned())
+                    .and_then(|id| Some(("name", names.get(&id)?.clone())))
                     .into_iter()
                     .collect()),
             ),
@@ -412,7 +437,7 @@ impl<'a> Soaked<'a> {
                 "files cleared",
                 sqlx::query("UPDATE notes SET file = NULL WHERE id = ?").bind(with_file),
                 with_file.and_then(title),
-                Ok(String::new()),
+                Ok(vec![("file", String::new())]),
             ),
             (_, Some((note, named))) => {
                 db.close().await?;
@@ -431,8 +456,7 @@ impl<'a> Soaked<'a> {
                     device: self.device.name,
                     what,
                     row: title(note),
-                    wrote: Some(crate::hex(&file.encode()).to_uppercase()),
-                    deleted: None,
+                    did: Deed::Wrote("file", crate::hex(&file.encode()).to_uppercase()),
                 });
                 return Ok(());
             }
@@ -453,22 +477,20 @@ impl<'a> Soaked<'a> {
                 device,
                 what: "folder cleared by its deletion",
                 row: Some(note.1.clone()),
-                wrote: Some(NO_FOLDER.to_owned()),
-                deleted: None,
+                did: Deed::Wrote("folder", NO_FOLDER.to_owned()),
             }));
         }
-        let (wrote, deleted) = match wrote {
-            Ok(wrote) => (Some(wrote), None),
-            Err(held) => (None, Some(held)),
+        let deeds: Vec<Deed> = match wrote {
+            Ok(wrote) => wrote.into_iter().map(|(f, w)| Deed::Wrote(f, w)).collect(),
+            Err(held) => vec![Deed::Deleted(held)],
         };
-        self.did.works.push(Work {
+        self.did.works.extend(deeds.into_iter().map(|did| Work {
             at,
             device,
             what,
-            row,
-            wrote,
-            deleted,
-        });
+            row: row.clone(),
+            did,
+        }));
         Ok(())
     }
 
@@ -978,15 +1000,16 @@ mod tests {
 
     #[test]
     fn only_an_edit_the_deletion_had_not_seen_explains_lost_work() {
-        let at = Instant::now();
-        let work = |device, wrote: Option<&str>, deleted: Option<&str>| Work {
-            at,
+        let begun = Instant::now();
+        let work = |device, at: u64, did: Deed| Work {
+            at: begun + Duration::from_secs(at),
             device,
             what: "edited",
             row: Some("one".to_owned()),
-            wrote: wrote.map(str::to_owned),
-            deleted: deleted.map(|held| vec![held.to_owned()]),
+            did,
         };
+        let wrote = |body: &str| Deed::Wrote("body", body.to_owned());
+        let deleted = |body: &str| Deed::Deleted(vec![("body", body.to_owned())]);
         let lost = |device, remote_won: bool| Lost {
             device,
             row: "one".to_owned(),
@@ -1002,14 +1025,31 @@ mod tests {
                 remote_won,
             },
         };
-        let unseen = [work("A", Some("new"), None), work("B", None, Some("old"))];
+        let first = work("B", 0, wrote("old"));
+        let unseen = [
+            first.clone(),
+            work("A", 1, wrote("new")),
+            work("B", 2, deleted("old")),
+        ];
         assert!(lost("A", true).explained(&unseen).is_some());
         assert!(lost("B", false).explained(&unseen).is_some());
         assert!(lost("A", false).explained(&unseen).is_none());
         assert!(lost("C", true).explained(&unseen).is_none());
-        let seen = [work("A", Some("new"), None), work("B", None, Some("new"))];
+        let seen = [
+            first.clone(),
+            work("A", 1, wrote("new")),
+            work("B", 2, deleted("new")),
+        ];
         assert!(lost("A", true).explained(&seen).is_none());
         assert!(lost("B", false).explained(&seen).is_none());
+        // Written over by one that B had seen, it was lost to that and not to the deletion.
+        let over = [
+            first,
+            work("A", 1, wrote("new")),
+            work("C", 2, wrote("newer")),
+            work("B", 3, deleted("newer")),
+        ];
+        assert!(lost("A", true).explained(&over).is_none());
     }
 
     #[test]

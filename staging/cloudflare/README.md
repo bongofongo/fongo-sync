@@ -144,7 +144,7 @@ fail as it does:
 | `scheduled` | the scheduler of `fongo-sync-app` decides when three devices sync, while edits arrive for two minutes, until they agree, and for a minute after | 185 | 4½ min |
 | `soak [<minutes> [<devices> [<seed>]]]` | devices, 4 for 30 minutes unless told otherwise, that edit at random, files too, with some syncs broken off; then all of them have to agree, [below](#a-soak) | 6,200 | 31 min |
 | `lost <program>` | R2 loses an envelope between two others, which is then sent again by hand, and a file's chunk; needs `r2` and a way to delete objects, [below](#an-object-that-r2-lost) | 68 | 13 s |
-| `late` | A sends the row that names a file and uploads the file 5 or 40 seconds later, three times each; B asks for it at once, and again when its client is due to. Then what asking too early costs | 125 | 5 min |
+| `late` | A sends the row that names a file and uploads the file 5 or 40 seconds later, three times each; B asks for it at once, and again when its client is due to; once more, asking only as the reports suggest. Then what asking too early costs | 143 | 6 min |
 | `expiry` | creates with tokens that have run out, run out meanwhile, or are good for too long | 28 | 20 s |
 | `ended <library id>` | asks whether a library's time is up; exits with 0 if it is and 1 if not | 3 | |
 
@@ -168,9 +168,10 @@ more device joins. It fails unless all of them hold the same rows, every file th
 no row waiting for another and no transfer due for those files; and at any sync that reports an envelope
 refused, blocked or from a newer version, a row that cannot be sent, a node that two databases share, or a
 stop. It then names the rows that differ. It lists each row held back, and each time a device was told that a
-deletion took work (a conflict over `$deleted`), with the edit and the deletion that met: it keeps what each
-edit wrote and what each deleted row held, so one that no such pair explains is printed as `NOT EXPLAINED`.
-That does not fail the run. With `FONGO_SOAK_KEEP` set to a directory it copies the
+deletion took work (a conflict over `$deleted`), with the edit and the deletion that met. For that it keeps
+what each edit wrote and what each deleted row held: the pair has to be an edit on one device made after the
+one whose value the row still showed on the device that deleted it. A report without such a pair is printed as
+`NOT EXPLAINED`, with all that was done to its row, and does not fail the run. With `FONGO_SOAK_KEEP` set to a directory it copies the
 databases of a failed run there; the server keeps the library until it expires.
 
 The pace is set by the free plan: four devices make some 200 requests a minute, 6,000 in half an hour.
@@ -510,6 +511,9 @@ On a computer with Node 26, on 24 to 28 December 2026:
   asks again after 15 seconds, then 1, 4 and 16 minutes, and in the end none had to be asked for by hand,
   where after half an hour of `8e85c56` 5 and 20 had. For this the soak now calls `download` after each
   whole sync while any file waits; before, it did so only when one waited that had not been refused.
+- On 28 December, 18:09 to 19:18 CST (29 December in UTC), with the client and suite of `180cc51`, against
+  the same two deployments: the suite with 79 passed, 0 failed and 16 skipped on both, every scenario passed
+  on both, files sent after their rows timed, and two soaks on each; [below](#the-client-of-180cc51).
 - The conformance suite of `03f771f`, through the real client and `HttpTransport` over plain HTTP on
   loopback, against `07c1bec`: 76 passed, 0 failed, 15 skipped, with each store. The three checks more
   than in the suite of `acc8853`, which the lines below about `6f707fc` and `f61a6dc` are of, are those
@@ -776,6 +780,112 @@ Half an hour of `soak` on each deployment, one after the other, four devices eac
 - Cloudflare's own count for both deployments on that day until then: 19,643 requests and no error but the
   requests that the soak itself gave up; 18,373 rows written in 7,571 requests to the objects with
   `durable-object` and 13,303 in 7,008 with `r2`.
+
+### The client of `180cc51`
+
+On 28 December 2026, 18:09 to 19:18 CST, on Cloudflare, against the server of `f4f0cbf`, which was not deployed
+again. Both stores were run at the same time, on a computer that was busy with other tests, so the seconds
+are longer than those above and say little. Everything passed at the first run. The computer's clock was right
+this time: its offset was 0 s in every run. `npm test` passed again too, 162 of 162.
+
+| Scenario | Store | Requests with `8e85c56` | Requests | Bytes up | Bytes down | Seconds | of them waiting |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `sync` | `durable-object` | 76 | 76 | 6,381,655 | 12,776,460 | 42 | 17 |
+| | `r2` | 76 | 76 | 6,381,655 | 12,776,460 | 38 | 12 |
+| `pages` | `durable-object` | 374 | 374 | 5,455,153 | 10,955,796 | 75 | 27 |
+| | `r2` | 374 | 374 | 5,455,153 | 10,955,796 | 89 | 44 |
+| `cut` | `durable-object` | 48 | 48 | 27,264,981 | 14,687,762 | 86 | 12 |
+| | `r2` | 48 | 48 | 27,264,981 | 14,687,762 | 83 | 14 |
+| `writers` | `durable-object` | 1,851 | 1,775 | 338,369 | 1,665,549 | 186 | 99 |
+| | `r2` | 1,525 | 1,391 | 264,694 | 1,430,294 | 185 | 258 |
+| `scheduled` | `durable-object` | 183 | 186 | 16,970 | 61,477 | 269 | 9 |
+| | `r2` | 185 | 173 | 16,534 | 60,236 | 270 | 26 |
+| `lost` | `r2` | 68 | 68 | 307,659 | 17,105 | 15 | 9 |
+| `expiry` | `durable-object` | 28 | 28 | 3,876 | 7,574 | 19 | 2 |
+| | `r2` | 28 | 28 | 3,876 | 7,574 | 19 | 2 |
+
+- Where the content is fixed, requests and bytes are the same to the byte as with `8e85c56`. `writers` and
+  `scheduled` do as much as fits into their time. In `writers` no sync failed, and 566 and 441 appends made
+  logs of 566 and 441 envelopes.
+- `ended` said of a library of the same day on each store that it lives. No library's end was looked at: none
+  is old enough on Cloudflare, and the run on workerd eight days ahead was not repeated.
+
+**A file uploaded after its row**, which `3ab8bf3` made the client ask for again after 15 seconds, then 1, 4 and
+16 minutes, where it waited an hour before. `late`, twice on each store: A sends a row that names a file of 300
+KB and begins to upload the file 5 or 40 seconds later. B syncs at once and calls `download`, is told that the
+file is not there, and calls again when its client is due to ask.
+
+| The upload begins | B is refused | Store | From the end of the upload until B holds the file, six runs, in seconds | With a first wait of an hour (*derived*) |
+|---|---:|---|---|---:|
+| 5 s after the row | once | `durable-object` | 10.3, 10.3, 10.3, 10.4, 10.6, 11.1 | 3,595 |
+| | | `r2` | 10.2, 10.3, 10.3, 10.4, 10.4, 10.7 | 3,595 |
+| 40 s after the row | twice | `durable-object` | 35.3, 35.6, 35.6, 35.7, 35.7, 36.1 | 3,560 |
+| | | `r2` | 35.3, 35.5, 35.5, 35.6, 35.7, 36.1 | 3,560 |
+
+- The store makes no difference: the time is what is left of the client's wait, and half a second for the file.
+  *Derived*: an upload that ends within 15 seconds of B's first try comes at most 15 seconds late, one within
+  75 seconds at most a minute, one within five minutes and a quarter at most four, one within 21 minutes and a
+  quarter at most 16, and a later one up to an hour or more, as before.
+- **Nothing tells an application when to ask again.** `TransferReport` counts the files set aside in this run
+  (`parked`) and those due now (`waiting`), `FileStatus` says that one was refused, and neither says when it is
+  due or how often it was tried. `download` does not wait, and the scheduler moves no files. The times are
+  in the client's own table alone, which `late` reads to check them.
+- **"Again 15 seconds after a run that reports files `parked`", as the repository's README puts it, covers the
+  first wait only.** B did just that with an upload 40 seconds late, once on each store: the runs at 0 and 15
+  seconds set the file aside, the one at 30 seconds found nothing due and set nothing aside, and there B
+  stopped, 10 seconds before the file was there. It then has to wait for the application's timer, or for a sync that brings
+  other files. The run after the file was due, at 75 seconds, got it.
+- So an application today has to keep the times itself: after a run that set files aside, call `download` 15
+  seconds, 75 seconds, 5¼ minutes and 21¼ minutes later, whatever the runs between report, and once when it
+  starts, since a restart forgets this. Or it calls on a short timer for as long as `queued_downloads_page`,
+  which asks no server, lists a refused file.
+- **What that costs.** A `download` with nothing due makes one request, for the capabilities, which the Worker
+  answers alone, so it writes no row. A try that is refused makes two, and one that gets a file of one chunk three. *Derived*: a
+  timer of 15 seconds makes 240 requests an hour for each device while a file is missing, 5,760 a day if it never
+  comes, where the four times above make eight requests. `fetch` asks at once whatever the wait, two requests
+  when refused, and got the file within a second of its upload, in three; but it is for one file, and the
+  application would have to know when.
+
+**Two soaks on each store**, of 30 and of 15 minutes, four devices, both stores at once with the same seed:
+
+| | `durable-object`, 30 min | `r2`, 30 min | `durable-object`, 15 min | `r2`, 15 min |
+|---|---:|---:|---:|---:|
+| seed | 20261229 | 20261229 | 20270101 | 20270101 |
+| edits | 1,392 | 1,348 | 701 | 666 |
+| syncs done, dropped, and with an append's answer lost | 785, 103, 58 | 756, 103, 56 | 380, 49, 28 | 359, 52, 26 |
+| conflicts told over an edited field | 31 | 34 | 17 | 11 |
+| work told lost to a deletion | 51 | 44 | 6 | 23 |
+| rows held back | 0 | 0 | 0 | 0 |
+| envelopes in the log | 660 | 647 | 321 | 305 |
+| files sent, and received, by the four | 176, 683 | 170, 653 | 82, 318 | 80, 317 |
+| files not there yet when asked for | 49 | 58 | 22 | 19 |
+| still missing at the end and asked for with `fetch` | 0 | 3 | 0 | 0 |
+| requests | 6,103 | 5,940 | 2,976 | 2,861 |
+| rows and files on all five in the end | 190, 27 | 178, 34 | 127, 14 | 122, 17 |
+
+- **In all four, all five devices held the same rows and every file they name, with its hash**, and no upload
+  or download was left for those files. No sync or transfer failed by itself, and none reported a fault, a stop
+  or a row held back.
+- **Work lost to a deletion**, which this client tells as a conflict over the row's `$deleted`: 124 reports, 46
+  by the device that did the work and 78 by the one that deleted the row. In the two shorter soaks each of the 29 was traced to an edit on one device and
+  a deletion on another that had not seen it, at most 10.9 s apart. The 95 of the longer ones were traced by an
+  earlier form of that check, which also took an edit that had been written over since. All 95 had such a pair,
+  but it proves less: one, a note added on D and deleted on B 27.5 s later, more likely met another edit.
+  Whether any lost work went untold was not checked.
+- Three reports, of two notes, were as traced of work nobody did by hand: a device deleted a folder, SQLite cleared the folder of the notes
+  in it, and another device had deleted one of those notes. An application that shows each such conflict to its
+  user would show these too.
+- Of the files, 1,971 came and 148 requests found one not there yet. The soak calls `download` after each
+  whole sync, every few seconds, so it does not depend on the times above.
+- The device that joins at the end again fetched files of deleted rows too: 79 where the rows name 27.
+
+Cloudflare counted 24,368 requests for both Workers on that UTC day until 19:21 CST, against 24,300 by the
+harness's own tables with 590 for each run of the suite; 21,660 rows written with `durable-object` and 16,483 with `r2`.
+It counts some minutes late.
+
+Not run with this client: anything on workerd or, but for a few minutes of `soak` and `late` to try the
+harness, on the stand-ins; the end of a library; a file whose upload ends past the second wait, so the waits of 4 and
+16 minutes were not seen to run out; and notifications, which this server lacks.
 
 A reviewer that had not written the server, another instance of the same kind of AI model, read it
 against the contract and Cloudflare's documentation and tried to break it. It found a way to replay
