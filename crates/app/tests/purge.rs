@@ -162,11 +162,12 @@ async fn two_libraries_recover_a_cover_offline_after_reopening() {
     recover_cover(b"cover 1").await;
 }
 
-/// A cover uploaded and never named by anything sent is known to its own device alone: as the
-/// device removes itself through the library, it has the server delete the cover, and a cover the
-/// log names stays.
+/// A cover uploaded and never named by anything sent is known to its own device alone. As the
+/// device removes itself through the library it retires nothing, since its own record cannot rule
+/// out that the log names the cover, so the server keeps both that cover and the one the log names:
+/// a leak, until the server deletes after a grace period what no device ever claimed.
 #[tokio::test]
-async fn a_library_that_removes_its_own_device_leaves_no_cover_only_it_knew_of() {
+async fn a_library_that_removes_its_own_device_leaves_a_cover_only_it_knew_of() {
     let (server, a, b, source, _) = synced_cover(b"named").await;
     server.offer_removal(true);
     let clock = || server.time();
@@ -200,8 +201,8 @@ async fn a_library_that_removes_its_own_device_leaves_no_cover_only_it_knew_of()
     let removal = a.library.remove_device(&server, &store, me, clock).await;
     assert_eq!(removal.unwrap(), Removal::ThisDevice);
     b.sync(&server).await.unwrap();
-    assert_eq!(server.sweep(), 1);
-    assert_eq!(server.files(), 1);
+    assert_eq!(server.sweep(), 0);
+    assert_eq!(server.files(), 2);
 }
 
 /// Interrupt the second chunk, recover the first offline, then resume online.

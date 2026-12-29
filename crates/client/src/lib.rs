@@ -166,9 +166,9 @@
 //! included, such as a lost phone. The server then refuses every request the removed device makes,
 //! closes its notification channel ([`channel_closed`]), and no longer waits for it before
 //! deleting retired files; a lost device that is not removed holds that back for good. A device that
-//! leaves calls [`remove_this_device`], which first retires what it uploaded and nothing it sent
-//! names, as no other device knows of those files. The removed
-//! device keeps its database and what it had not sent, which reaches the others if it rejoins with
+//! leaves calls [`remove_this_device`]. What it uploaded and nothing it sent names it remembers but
+//! does not retire, so those files stay on the server until the server has a grace period for them.
+//! The removed device keeps its database and what it had not sent, which reaches the others if it rejoins with
 //! [`join_library_with`] and its stored credentials, restoring its key into a free slot.
 //!
 //! That is all removal does, and it rests on the server. The removed device still holds the

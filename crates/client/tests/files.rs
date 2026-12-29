@@ -600,6 +600,9 @@ struct World {
     /// Contents only a removed device held, not complete on the server and still queued there to
     /// upload when it was removed: they went with it.
     held_by_removed: BTreeSet<ContentHash>,
+    /// Contents a device that removed itself remembered as named by no envelope, each with the last
+    /// position kept with it. Nothing retires such a file until the server has a grace period.
+    left_behind: BTreeMap<ContentHash, u64>,
     /// Until when the server refuses every file as too large, if it does.
     refused_until: Option<u64>,
     /// The draws of the refusals, apart from the schedule's, so that the rest of a schedule is as
@@ -667,6 +670,7 @@ impl World {
             streams,
             removed: Vec::new(),
             held_by_removed: BTreeSet::new(),
+            left_behind: BTreeMap::new(),
             refused_until: None,
             side: Rng::new(!seed),
             tally: Tally::default(),
@@ -687,7 +691,7 @@ impl World {
     }
 
     /// Removes device `d`, by itself on every other call, as a user who is done with it does, which
-    /// retires what it uploaded and no envelope names, and otherwise
+    /// leaves what it uploaded and no envelope names on the server, and otherwise
     /// from another device, as a user does with a lost one: whatever it had
     /// not sent or uploaded is gone, and the server no longer waits for it to delete files. A
     /// content goes with it only where no device left holds it, the server lacks it whole and the
@@ -699,6 +703,10 @@ impl World {
         let device = self.devices[d].credentials.device_id();
         if self.tally.steps.is_multiple_of(2) {
             self.check_unsent(d).await;
+            for (hash, through) in self.devices[d].remembered().await {
+                let kept = self.left_behind.entry(hash).or_default();
+                *kept = through.max(*kept);
+            }
             let gone = &mut self.devices[d];
             let clock = || server.time();
             let (conn, own) = (&mut gone.conn, &gone.credentials);
@@ -1396,7 +1404,7 @@ impl World {
     }
 
     /// Checks that the changes through the position kept with each content device `d` remembers as
-    /// named by no envelope do not refer to it, since a device that leaves retires it through there.
+    /// named by no envelope do not refer to it, as the record says.
     async fn check_unsent(&mut self, d: usize) {
         let device = &mut self.devices[d];
         let rows = device.remembered().await;
@@ -1862,10 +1870,47 @@ impl World {
         }
     }
 
+    /// Whether the file `id` of content `hash` was known only to devices that removed themselves: one
+    /// remembered it, no envelope past the position kept with it names it in any field, and no
+    /// device left has it as a candidate or remembers it. Such a file is an allowed leak; any other
+    /// that nothing names must be deleted.
+    async fn only_left_behind(&mut self, id: BlobId, hash: ContentHash) -> bool {
+        let Some(&through) = self.left_behind.get(&hash) else {
+            return false;
+        };
+        let named_past = envelopes(&self.server, &self.keys)
+            .iter()
+            .skip(through as usize)
+            .flatten()
+            .any(|c| reference(&c.value).is_some_and(|f| f.hash == hash));
+        if named_past
+            || self
+                .server
+                .files(self.keys.id)
+                .retirements
+                .contains_key(&id)
+        {
+            return false;
+        }
+        for device in &mut self.devices {
+            let candidate: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM fongo_client_retiring WHERE hash = ?")
+                    .bind(&hash.0[..])
+                    .fetch_optional(&mut device.conn)
+                    .await
+                    .unwrap();
+            if candidate.is_some() || device.remembered().await.iter().any(|(h, _)| *h == hash) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// No faults from here on: every file the log names is complete, every device writes once more so that the
     /// log grows past any floor, and every device syncs every day until well past the wait. Then
     /// every complete file that no device that never skipped refers to, and no device claims, is
-    /// deleted, where some device never skipped.
+    /// deleted, where some device never skipped, but for one only a device that removed itself
+    /// remembered ([`World::only_left_behind`]).
     async fn quiet(&mut self, rng: &mut Rng) {
         self.server.behave();
         self.server.set_blobs(true);
@@ -1962,7 +2007,7 @@ impl World {
                     .unwrap();
                 named |= claim.iter().any(|f| f.hash == hash);
             }
-            if !named {
+            if !named && !self.only_left_behind(id, hash).await {
                 expected.push(hash);
             }
         }
@@ -3065,11 +3110,40 @@ async fn a_file_kept_as_the_devices_own_and_given_up_once_uploaded_is_deleted() 
     }
 }
 
+/// What a device remembers of the files no envelope named is its own record alone, which a server
+/// whose log was restored to an earlier position does not bear out. So a device that removes itself
+/// asks the server for nothing but its removal, and the record stays with it.
+#[tokio::test]
+async fn a_device_that_removes_itself_retires_nothing_it_only_remembers() {
+    let mut w = library(None, 1049).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    let a = &mut w.devices[0];
+    a.run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    a.sync(&server).await.unwrap();
+    a.store.put(&content_bytes(1));
+    let set = "UPDATE books SET cover = ?";
+    a.write_and_upload(&server, set, Some(content(1))).await;
+    let remembered = a.remembered().await;
+    assert_eq!(remembered, [(content(1).hash, 1)]);
+
+    let from = server.with(|s| s.requests.len());
+    a.leave(&server).await;
+    assert_eq!(asked(&server, from), ["capabilities", "remove"]);
+    assert!(server.files(id).retired.is_empty());
+    assert!(server.files(id).is_complete(&blob));
+    assert_eq!(a.remembered().await, remembered);
+}
+
 /// A file uploaded before any envelope named it, whose device then leaves the library, is known to
 /// no device that stays, whether the value naming it was still waiting to be sent or already given
-/// up. The device retires it as it goes, and the server deletes it once the others have reported.
+/// up. It stays on the server however long the others go on reporting: a leak, until the server
+/// itself deletes after a grace period what no device ever claimed. The device that leaves does not
+/// retire it, since it cannot rule out that the log comes to name the file at a position it judged.
 #[tokio::test]
-async fn a_device_that_leaves_after_uploading_a_file_no_envelope_named_retires_it_first() {
+async fn a_file_no_envelope_named_stays_on_the_server_once_its_device_left() {
     for (n, given_up, files_before) in [
         (0, false, false),
         (1, true, false),
@@ -3112,9 +3186,7 @@ async fn a_device_that_leaves_after_uploading_a_file_no_envelope_named_retires_i
         // What it knows outlives a restart.
         a.conn = connect(&a.path).await;
         a.leave(&server).await;
-        let retired = server.files(id).retired;
-        assert_eq!(retired.len(), 1, "{case}");
-        assert_eq!((retired[0].0, retired[0].1.through), (blob, 1), "{case}");
+        assert!(server.files(id).retired.is_empty(), "{case}");
 
         // The others report at the latest a week after they first left a report out.
         for _ in 0..9 {
@@ -3124,7 +3196,8 @@ async fn a_device_that_leaves_after_uploading_a_file_no_envelope_named_retires_i
             server.advance(DAY);
             server.sweep(id);
         }
-        assert!(!server.files(id).is_complete(&blob), "{case}");
+        assert!(server.files(id).is_complete(&blob), "{case}");
+        assert!(server.files(id).retired.is_empty(), "{case}");
     }
 }
 
@@ -3215,8 +3288,8 @@ async fn a_file_named_only_by_a_value_that_lost_is_deleted_though_its_uploader_l
 }
 
 /// What a value kept as the device's own, an envelope whose answer was lost or an envelope read
-/// since names is not retired by a device that leaves, and a file another device named meanwhile,
-/// unknown to the one that leaves, outlives its retirement.
+/// since names is not retired by a device that leaves, nor is a file another device named meanwhile,
+/// unknown to the one that leaves: it retires nothing.
 #[tokio::test]
 async fn a_device_that_leaves_retires_no_file_something_else_names() {
     for (n, named_by) in ["kept", "lost answer", "sent", "read", "not read"]
@@ -3280,8 +3353,7 @@ async fn a_device_that_leaves_retires_no_file_something_else_names() {
             _ => {}
         }
         a.leave(&server).await;
-        let retired = server.files(id).retired.len();
-        assert_eq!(retired, usize::from(named_by == "not read"), "{named_by}");
+        assert!(server.files(id).retired.is_empty(), "{named_by}");
         for _ in 0..9 {
             for d in &mut w.devices[1..] {
                 d.sync(&server).await.unwrap();
@@ -3298,6 +3370,7 @@ async fn a_device_that_leaves_retires_no_file_something_else_names() {
 /// leaves.
 #[tokio::test]
 async fn a_device_that_leaves_retires_no_file_a_field_unknown_here_names() {
+    // Holds trivially while a device that leaves retires nothing; kept for when one does.
     let mut w = library(None, 1072).await;
     let server = w.server.clone();
     let id = w.keys.id;
@@ -3333,6 +3406,7 @@ async fn a_device_that_leaves_retires_no_file_a_field_unknown_here_names() {
 /// late, after the content was named anew.
 #[tokio::test]
 async fn a_device_that_leaves_retires_no_file_given_up_without_a_report() {
+    // Holds trivially while a device that leaves retires nothing; kept for when one does.
     for (n, late) in [(0, false), (1, true)] {
         let mut w = library(None, 1073 + n).await;
         let server = w.server.clone();
@@ -3398,8 +3472,9 @@ async fn outlives_the_others_reports(w: &mut World, server: &Server, gone: usize
     );
 }
 
-/// The user asked to leave, so a server that refuses to retire the files left behind, or fails to
-/// answer, keeps no device in; the memory stays, for a device that comes back.
+/// The user asked to leave, so a server that refuses to retire files, or fails to answer, keeps no
+/// device in, trivially while one that leaves asks for no retirement; the memory stays, for a device
+/// that comes back.
 #[tokio::test]
 async fn a_device_leaves_though_its_files_cannot_be_retired() {
     let mut w = library(None, 1070).await;

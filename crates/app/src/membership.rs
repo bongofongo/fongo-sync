@@ -627,10 +627,10 @@ impl<H: Hooks> Library<H> {
     ///
     /// A device may remove itself, and then keeps its rows, its identity and its record of the
     /// library; to go for good it removes itself first and then leaves ([`Library::leave`]), since
-    /// a leave drops the credentials it asks with. Before it is removed it asks the server to retire
-    /// the files it uploaded that nothing it sent names, which no other device could
-    /// ([`fongo_sync_client::remove_this_device`]); a leave alone leaves them on the server. [`MembershipError::Off`] where the library does
-    /// not sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as for
+    /// a leave drops the credentials it asks with. The files it uploaded that nothing it sent names
+    /// stay on the server, whether it removes itself or only leaves, until the server has a grace
+    /// period for them ([`fongo_sync_client::remove_this_device`]). [`MembershipError::Off`] where
+    /// the library does not sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as for
     /// [`Library::list_devices`]: a device of the library left is not removed from there. Takes
     /// the turn and the sync lock as [`Library::sync`] does.
     pub async fn remove_device<T: Transport, S: CredentialStore>(

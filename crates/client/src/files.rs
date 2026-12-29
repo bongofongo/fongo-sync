@@ -31,10 +31,12 @@
 //!   past the last one the server acknowledged, however many were lost in between.
 //! - A content this device's own write names anew is kept in `fongo_client_unsent` until an
 //!   envelope naming it is in the log, since until then no other device can know of the file it may
-//!   have uploaded. Given up while the device stays, it is a candidate like any other; a device
-//!   that removes itself retires what is left there first ([`retire_unsent`]). The memory is this
-//!   device's own, so the others still report now and then in a library they know of no file in:
-//!   the server waits for each of them before it deletes such a file.
+//!   have uploaded. Given up while the device stays, it is a candidate like any other. What is left
+//!   there when a device removes itself is retired by nobody, since the record cannot rule out that
+//!   a log restored to an earlier position comes to name the file at one it judged: the file stays
+//!   on the server until the server has a grace period of its own for such files. The memory is
+//!   this device's own, so the others still report now and then in a library they know of no file
+//!   in: the server waits for each of them before it deletes a file.
 //! - Other connections may write, collect, apply or resume while a sync runs. Just before the
 //!   settled report, the client checks that no other connection has committed since that read,
 //!   and leaves the report to a later sync if one has. The application may write on the sync's own
@@ -75,9 +77,9 @@ const MAX_IDS: usize = 1_000;
 const DUE_LISTS: usize = 4;
 /// How far the log grows before a device that knows of no file in the library reports all the
 /// same. The server may wait for it over a file it cannot know of, one uploaded for a value another
-/// device kept as its own and gave up, or one that device retired as it left, which no envelope
-/// named: waiting keeps such a file longer, and never deletes one too early. What a device remembers
-/// of its own files ([`add_unsent`]) cannot stand in for this, as these are another device's.
+/// device kept as its own and gave up, which no envelope named: waiting keeps such a file longer,
+/// and never deletes one too early. What a device remembers of its own files ([`add_unsent`]) cannot
+/// stand in for this, as these are another device's.
 const UNREPORTED: u64 = 100;
 /// Days after such a device first left a report out until it reports however little the log grew,
 /// so that a library nobody writes to does not keep such a file for good.
@@ -85,9 +87,6 @@ const UNREPORTED_DAYS: i64 = 7;
 /// Values and rows held back that one look for a file in the state reads at a time, and how many
 /// times it reads on past values that only look like references before it takes one for a file.
 const FILES_LOOK: (usize, usize) = (16, 4);
-/// Changes waiting to be sent that a device that leaves looks through for the files they name. One
-/// that only a change past these names stays on the server.
-const WAITING_READ: u32 = 20_000;
 
 /// What one sync did about files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -375,119 +374,6 @@ async fn drop_unsent(
             .bind(&hash.0[..])
             .execute(&mut *conn)
             .await?;
-    }
-    Ok(())
-}
-
-/// Before this device gives up its membership: retires the files it began or finished uploading
-/// that no envelope named, each through the position kept with it. No other device knows of them,
-/// so once this one is gone nothing would ever retire them.
-///
-/// Left alone are a file an envelope being sent names, which may have landed, one to claim, one
-/// a row held back or a value kept as the device's own names, and one the state refers to, as
-/// [`retire`] asks it, though no change waiting to be sent names it. An envelope naming one of the
-/// rest that lands later carries its claim past `through`, which voids the retirement. A device that
-/// skipped an envelope, or with a fault in its log, retires nothing. Nothing is written, so that a
-/// departure that fails afterwards, and is tried again or given up, leaves the memory whole.
-pub(crate) async fn retire_unsent<T: Transport, N: Fn() -> u64 + Sync>(
-    rpc: &Rpc<'_, T, N>,
-    conn: &mut SqliteConnection,
-    replica: &Replica,
-    credentials: &Credentials,
-    caps: &Capabilities,
-) -> Result<(), Error> {
-    if !caps.blobs {
-        return Ok(());
-    }
-    let library = credentials.library_id();
-    let key = credentials.library().file_name_key();
-    let mut tx = reading(conn).await?;
-    let read = async {
-        if !state::has_unsent(&mut tx).await? {
-            return Ok((Vec::new(), HashSet::new()));
-        }
-        let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT u.hash, u.through FROM main.fongo_client_unsent u
-               JOIN main.fongo_client_state s ON s.library = u.library
-              WHERE u.library = ? AND u.sent = 0 AND s.skipped IS NULL AND s.fault_kind IS NULL
-              ORDER BY u.through, u.hash",
-        )
-        .bind(&library.0[..])
-        .fetch_all(&mut *tx)
-        .await?;
-        if rows.is_empty() {
-            return Ok((Vec::new(), HashSet::new()));
-        }
-        let rows = rows
-            .into_iter()
-            .map(|(hash, through)| {
-                let hash = <[u8; 32]>::try_from(hash.as_slice())
-                    .map_err(|_| state::corrupt("an unsent content is not 32 bytes"))?;
-                Ok((ContentHash(hash), seq_of(through)?))
-            })
-            .collect::<Result<Vec<(ContentHash, u64)>, Error>>()?;
-        let unclaimed: Vec<Vec<u8>> =
-            sqlx::query_scalar("SELECT id FROM main.fongo_client_unclaimed WHERE library = ?")
-                .bind(&library.0[..])
-                .fetch_all(&mut *tx)
-                .await?;
-        let settling = replica.settling(&mut tx).await?;
-        let mut spared: HashSet<Vec<u8>> = unclaimed.into_iter().collect();
-        spared.extend(
-            settling
-                .claim
-                .iter()
-                .map(|f| key.blob_id(&f.hash).0.to_vec()),
-        );
-        let hashes: Vec<ContentHash> = rows.iter().map(|(hash, _)| *hash).collect();
-        let referred = replica.refers(&mut tx, &hashes).await?;
-        let waiting: HashSet<ContentHash> = if settling.pending && referred.contains(&true) {
-            let outbox = replica.outbox(&mut tx, WAITING_READ).await?;
-            named_by(&outbox.changes).iter().map(|f| f.hash).collect()
-        } else {
-            HashSet::new()
-        };
-        for (hash, referred) in hashes.iter().zip(referred) {
-            if referred && !waiting.contains(hash) {
-                spared.insert(key.blob_id(hash).0.to_vec());
-            }
-        }
-        Ok::<_, Error>((rows, spared))
-    }
-    .await;
-    tx.rollback().await?;
-    let (rows, spared) = read?;
-    let unsent: Vec<(u64, BlobId)> = rows
-        .iter()
-        .map(|(hash, through)| (*through, key.blob_id(hash)))
-        .filter(|(_, id)| !spared.contains(&id.0[..]))
-        .collect();
-    for list in unsent.chunk_by(|a, b| a.0 == b.0) {
-        for list in list.chunks(id_limit(caps)) {
-            let ids: Vec<BlobId> = list.iter().map(|(_, id)| *id).collect();
-            // A retirement of a file the server does not hold whole is ignored, so only those it
-            // does are named.
-            let body = post(
-                rpc,
-                credentials,
-                Route::BlobsQuery(library),
-                &BlobIds { ids },
-            )
-            .await?;
-            let held: CompleteBlobs = json(&body, "a query's answer is not the documented JSON")?;
-            let held: HashSet<BlobId> = held.complete.into_iter().collect();
-            let ids: Vec<BlobId> = list
-                .iter()
-                .map(|(_, id)| *id)
-                .filter(|id| held.contains(id))
-                .collect();
-            if ids.is_empty() {
-                continue;
-            }
-            let through = list[0].0;
-            let retire = RetireBlobs { through, ids };
-            post(rpc, credentials, Route::BlobsRetire(library), &retire).await?;
-        }
     }
     Ok(())
 }

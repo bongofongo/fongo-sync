@@ -9,7 +9,6 @@ use sqlx::SqliteConnection;
 
 use crate::credentials::Credentials;
 use crate::error::Error;
-use crate::files;
 use crate::rpc::{Body, Rpc, json};
 use crate::standing::Feature;
 use crate::transport::{Method, Transport};
@@ -156,8 +155,8 @@ pub enum Removal {
     ThisDevice,
 }
 
-/// Removes `device` from the library, signed by this device, which may name itself, though
-/// [`remove_this_device`] then leaves no file behind that only this device knew of.
+/// Removes `device` from the library, signed by this device, which may name itself, as
+/// [`remove_this_device`] does.
 ///
 /// From then on the server refuses every request the removed device makes, reads included, and
 /// closes its notification channel ([`crate::ChannelClosed::DeviceRemoved`]); it no longer waits
@@ -214,17 +213,15 @@ pub async fn remove_device<T: Transport>(
     remove(&rpc, &caps, credentials, device).await
 }
 
-/// Removes this device from the library, as [`remove_device`] naming it does, once it has asked the
-/// server to retire the files it uploaded that nothing it sent names, such as one of a photo whose
-/// row was never synced. No other device knows of those, so [`remove_device`] alone would leave them
-/// in the library for good. A file the log, an envelope on its way, a row held back or a value kept
-/// as this device's own names is left as it is, and so is every file where this device skipped an
-/// envelope, moved here, resent everything, or first synced the library with a build that kept no
-/// record of each file the log names: it cannot tell which are safe to retire. One retired that this device names after all, once
-/// it is back, it uploads again if it was deleted meanwhile.
+/// Removes this device from the library, as [`remove_device`] naming it does. A file it uploaded
+/// that nothing it sent names, such as one of a photo whose row was never synced, stays on the
+/// server: this device remembers it in its own database and no other device knows of it, but it does
+/// not retire it, since that record cannot rule out that the log of a server restored from a backup
+/// comes to name the file. Such a file only takes room, until the server has a grace period after
+/// which it deletes files no device ever claimed.
 ///
-/// Call it with the database of `credentials`, while no sync of it runs. It writes nothing there,
-/// and a failure to retire does not keep the device from being removed.
+/// Call it with the database of `credentials`, while no sync of it runs. It neither reads nor writes
+/// anything there today.
 pub async fn remove_this_device<T: Transport>(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -236,9 +233,10 @@ pub async fn remove_this_device<T: Transport>(
         transport,
         now: &now,
     };
+    // The files only this device remembers stay on the server: retiring them on its record alone
+    // could delete one that a restored log names.
+    let _ = (conn, replica);
     let caps = removing(&rpc).await?;
-    // The user asked to leave: a file left behind only takes room.
-    let _ = files::retire_unsent(&rpc, conn, replica, credentials, &caps).await;
     remove(&rpc, &caps, credentials, credentials.device_id()).await
 }
 

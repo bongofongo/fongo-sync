@@ -280,8 +280,9 @@ const LISTED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_listed (
 
 /// Contents this device's own writes named anew that no envelope the server accepted has named
 /// since: only this device knows of them, and an upload may have begun or finished. The changes
-/// through `through` do not refer to the content, which stays true whatever is written later, so it
-/// may be retired through there. `sent` is 1 while an envelope naming it is recorded as being sent.
+/// through `through` do not refer to the content, which stays true whatever is written later, though
+/// not of a log the server restored to before there, so nothing is retired on this record alone.
+/// `sent` is 1 while an envelope naming it is recorded as being sent.
 ///
 /// Made with the first content kept, not with the other tables: opening a library reads its whole
 /// schema, and one without files needs no table for them.
