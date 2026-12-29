@@ -95,9 +95,11 @@ pub struct SchedulePolicy {
     /// ([`Stop::rechecks`]). Counted from the end of the last sync. Default 15 min.
     pub interval: Duration,
     /// The wait after the first failure in a row; it doubles with each, up to `max_backoff`.
-    /// A sync that got further in the server's log before it failed, reading it or adding to it,
-    /// starts the count again, so that a long log is read in short waits over a link that drops
-    /// every sync. Default 30 s.
+    /// A sync that got further in the server's log before it failed starts the count again, so
+    /// that a long log is read in short waits over a link that drops every sync: reading it or
+    /// adding to it both count. While an envelope waits that was
+    /// sent in vain, only having one accepted counts, so that it does not go up again and again
+    /// because other devices write. Default 30 s.
     pub first_backoff: Duration,
     /// The longest wait after a failure. Default 30 min.
     pub max_backoff: Duration,
@@ -1837,9 +1839,28 @@ struct PendingWrites {
     position: Option<u64>,
 }
 
-/// How far in the log of `library` the device is; `None` where that cannot be read.
+/// How far in the log of `library` the device got: where it has read and applied to or, while an
+/// envelope is recorded as being sent, where the last one the server accepted landed. A sync sends
+/// after it has read, so with one recorded it is sending that fails, however far each sync reads
+/// before it. `None` where that cannot be read.
 async fn position(conn: &mut SqliteConnection, library: LibraryId) -> Option<u64> {
-    fongo_sync_client::cursor(conn, library).await.ok()
+    let read = fongo_sync_client::cursor(conn, library).await.ok()?;
+    let sending: Result<Option<Option<i64>>, _> = sqlx::query_scalar(
+        "SELECT max((SELECT coalesce(max(seq), 0) FROM main.fongo_client_appended
+                      WHERE library = ?1),
+                    (SELECT coalesce(max(seq), 0) FROM main.fongo_client_passed
+                      WHERE library = ?1))
+         FROM main.fongo_client_state WHERE library = ?1 AND sending_envelope IS NOT NULL",
+    )
+    .bind(&library.0[..])
+    .fetch_optional(conn)
+    .await;
+    match sending {
+        Ok(None) => Some(read),
+        Ok(Some(accepted)) => u64::try_from(accepted.unwrap_or(0)).ok(),
+        // Before the first sync the client's tables are not there.
+        Err(_) => (read == 0).then_some(0),
+    }
 }
 
 /// Takes in the writes an ask found waiting, each taken at its date or, where that is after
@@ -2247,8 +2268,9 @@ struct Kept {
     started: Option<KeptMark>,
     ended_at: Option<i64>,
     failures: u32,
-    /// How far in the log the device was before the last failure counted: once it is further, that
-    /// sync or one since got something done, and only what failed after it counts.
+    /// How far in the log the device got before the last failure counted, as [`position`] tells:
+    /// once it is further, that sync or one since got something done, and only what failed after
+    /// it counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     failed_from: Option<u64>,
     stopped: Option<KeptStop>,

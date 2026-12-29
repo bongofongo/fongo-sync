@@ -461,6 +461,80 @@ async fn a_failed_sync_that_sent_an_envelope_waits_as_after_a_first_failure() {
     }
 }
 
+/// An uplink too slow for the envelope that waits, or a proxy that refuses it, while another device
+/// goes on writing: each sync reads what is new and sends the whole envelope in vain. What it read
+/// must not bring the next try forward, or the envelope goes up again every half minute.
+#[tokio::test]
+async fn syncs_that_read_on_but_never_send_wait_longer_each_time() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Append {
+        Lost,
+        Refused,
+        CutOff,
+    }
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    for append in [Append::Lost, Append::Refused, Append::CutOff] {
+        let server = TestServer::new();
+        let t = base();
+        let mut d = opened_and_synced(&server, "never-sent", t).await;
+        let joined = join(&server, &d.device.credentials).await.unwrap();
+        let mut other = Device::in_memory(SCHEMA, replica(), joined).await.unwrap();
+        d.device
+            .execute("INSERT INTO books (title) VALUES ('Middlemarch')")
+            .await
+            .unwrap();
+        let mut now = t + ms(SchedulePolicy::default().interval);
+        let (end, mut write_at) = (now + DAY, now);
+        let mut waits = Vec::new();
+        while now < end {
+            while write_at <= now {
+                other
+                    .execute("INSERT INTO books (title) VALUES ('Romola')")
+                    .await
+                    .unwrap();
+                other.sync(&server).await.unwrap();
+                write_at += 5 * 60 * 1000;
+            }
+            d.set_clock(now);
+            let sent = server.count(Endpoint::Append);
+            match append {
+                Append::Lost => {
+                    server.drop_at(Endpoint::Append, 1);
+                    assert!(d.if_due(&server).await.is_err());
+                }
+                Append::Refused => {
+                    server.refuse_appends(Some(ErrorCode::TooLarge));
+                    assert!(d.if_due(&server).await.is_err());
+                    server.refuse_appends(None);
+                }
+                Append::CutOff => {
+                    server.hold_nth_on(Endpoint::Append, 1);
+                    tokio::select! {
+                        result = d.if_due(&server) => panic!("{result:?}"),
+                        () = server.held() => {}
+                    }
+                    server.release();
+                }
+            }
+            // One held never reaches the count: that it was held says that it was sent.
+            assert!(append == Append::CutOff || server.count(Endpoint::Append) > sent);
+            let (next, why) = d.not_due(&server).await;
+            assert_eq!(why, Due::Retry);
+            waits.push((next.unwrap() - now) / 1000);
+            now = next.unwrap();
+        }
+        let doubled = waits.iter().zip([30, 60, 120, 240, 480, 960]);
+        assert!(
+            doubled.clone().all(|(wait, doubled)| *wait == doubled)
+                && waits[6..].iter().all(|&wait| wait == 1800),
+            "{append:?}: {} tries in a day, waiting {:?}",
+            waits.len(),
+            &waits[..10]
+        );
+        assert_eq!(waits.len(), 53, "{append:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_temporary_refusal_backs_off() {
     let server = TestServer::new();
