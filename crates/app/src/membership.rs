@@ -627,7 +627,9 @@ impl<H: Hooks> Library<H> {
     ///
     /// A device may remove itself, and then keeps its rows, its identity and its record of the
     /// library; to go for good it removes itself first and then leaves ([`Library::leave`]), since
-    /// a leave drops the credentials it asks with. [`MembershipError::Off`] where the library does
+    /// a leave drops the credentials it asks with. Before it is removed it asks the server to retire
+    /// the files it uploaded that nothing it sent names, which no other device could
+    /// ([`fongo_sync_client::remove_this_device`]); a leave alone leaves them on the server. [`MembershipError::Off`] where the library does
     /// not sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as for
     /// [`Library::list_devices`]: a device of the library left is not removed from there. Takes
     /// the turn and the sync lock as [`Library::sync`] does.
@@ -640,10 +642,21 @@ impl<H: Hooks> Library<H> {
     ) -> Result<Removal, MembershipError> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
-        let identity = self.syncing_as(store).await?;
-        fongo_sync_client::remove_device(transport, &identity.credentials, device, now)
+        let credentials = self.syncing_as(store).await?.credentials;
+        if device == credentials.device_id() {
+            let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+            fongo_sync_client::remove_this_device(
+                &mut conn,
+                self.replica(),
+                transport,
+                &credentials,
+                now,
+            )
             .await
-            .map_err(MembershipError::Client)
+        } else {
+            fongo_sync_client::remove_device(transport, &credentials, device, now).await
+        }
+        .map_err(MembershipError::Client)
     }
 
     async fn check_leave_layouts(

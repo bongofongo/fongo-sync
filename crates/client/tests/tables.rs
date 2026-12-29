@@ -1253,7 +1253,8 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
     assert!(
         state[0].ends_with(
             "blobs_seen INTEGER, rescan INTEGER NOT NULL DEFAULT 0, fetch_digest BLOB, \
-                 none_named INTEGER NOT NULL DEFAULT 0, unreported_since INTEGER"
+                 none_named INTEGER NOT NULL DEFAULT 0, unreported_since INTEGER, \
+                 exact_at INTEGER"
         ),
         "{state:?}"
     );

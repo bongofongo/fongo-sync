@@ -1486,7 +1486,9 @@ device never retires a file there, its state holding changes from outside that l
 `list_devices` lists the library's devices, and `remove_device` removes one, such as a lost phone,
 or this device as it leaves: the server refuses every request of the removed device, closes its
 notification channel, which `channel_closed` says not to open again, and stops waiting for it
-before deleting files, which a lost device left in the library would hold back for good. In
+before deleting files, which a lost device left in the library would hold back for good. A device
+that leaves goes with `remove_this_device`, which first retires the files it uploaded that nothing
+it sent names, since no other device knows of those. In
 `fongo-sync-app` they are `Library::list_devices` and `Library::remove_device`, which ask as the
 identity stored. The
 removed device keeps what it had not sent, and sends it if it rejoins with its stored

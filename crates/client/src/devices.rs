@@ -1,10 +1,15 @@
 //! Listing a library's devices and removing one.
 
-use fongo_sync_protocol::api::{Devices, ErrorCode, RemoveDevice, Route, devices_path};
+use fongo_sync_protocol::api::{
+    Capabilities, Devices, ErrorCode, RemoveDevice, Route, devices_path,
+};
 use fongo_sync_protocol::{DeviceId, MemberCheck};
+use fongo_sync_sqlite::Replica;
+use sqlx::SqliteConnection;
 
 use crate::credentials::Credentials;
 use crate::error::Error;
+use crate::files;
 use crate::rpc::{Body, Rpc, json};
 use crate::standing::Feature;
 use crate::transport::{Method, Transport};
@@ -151,7 +156,8 @@ pub enum Removal {
     ThisDevice,
 }
 
-/// Removes `device` from the library, signed by this device, which may name itself.
+/// Removes `device` from the library, signed by this device, which may name itself, though
+/// [`remove_this_device`] then leaves no file behind that only this device knew of.
 ///
 /// From then on the server refuses every request the removed device makes, reads included, and
 /// closes its notification channel ([`crate::ChannelClosed::DeviceRemoved`]); it no longer waits
@@ -204,10 +210,53 @@ pub async fn remove_device<T: Transport>(
         transport,
         now: &now,
     };
+    let caps = removing(&rpc).await?;
+    remove(&rpc, &caps, credentials, device).await
+}
+
+/// Removes this device from the library, as [`remove_device`] naming it does, once it has asked the
+/// server to retire the files it uploaded that nothing it sent names, such as one of a photo whose
+/// row was never synced. No other device knows of those, so [`remove_device`] alone would leave them
+/// in the library for good. A file the log, an envelope on its way, a row held back or a value kept
+/// as this device's own names is left as it is; one retired that this device names after all, once
+/// it is back, it uploads again if it was deleted meanwhile.
+///
+/// Call it with the database of `credentials`, while no sync of it runs. It writes nothing there,
+/// and a failure to retire does not keep the device from being removed.
+pub async fn remove_this_device<T: Transport>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    transport: &T,
+    credentials: &Credentials,
+    now: impl Fn() -> u64 + Sync,
+) -> Result<Removal, Error> {
+    let rpc = Rpc {
+        transport,
+        now: &now,
+    };
+    let caps = removing(&rpc).await?;
+    // The user asked to leave: a file left behind only takes room.
+    let _ = files::retire_unsent(&rpc, conn, replica, credentials, &caps).await;
+    remove(&rpc, &caps, credentials, credentials.device_id()).await
+}
+
+/// The server's capabilities, where it removes devices.
+async fn removing<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+) -> Result<Capabilities, Error> {
     let caps = rpc.capabilities().await?;
     if !caps.device_removal {
         return Err(Error::NotOffered(Feature::DeviceRemoval));
     }
+    Ok(caps)
+}
+
+async fn remove<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    caps: &Capabilities,
+    credentials: &Credentials,
+    device: DeviceId,
+) -> Result<Removal, Error> {
     let this = device == credentials.device_id();
     let body = serde_json::to_vec(&RemoveDevice { device }).expect("protocol messages serialise");
     let answer = rpc

@@ -9,10 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use fongo_sync_app::{BoxError, Config, Library, Migrations, OpenError, Pacer, SyncError, Synced};
+use fongo_sync_app::{
+    BoxError, Config, CredentialStore, Identity, IdentityFile, Library, Migrations, OpenError,
+    Pacer, Purpose, SyncError, Synced,
+};
 use fongo_sync_client::protocol::FileRef;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
-use fongo_sync_client::{Apply, Credentials, Error as ClientError, FileStatus, download, upload};
+use fongo_sync_client::{
+    Apply, Credentials, Error as ClientError, FileStatus, Removal, download, note_files, upload,
+};
 use fongo_sync_testkit::{Endpoint, TestServer, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
@@ -155,6 +160,48 @@ async fn queued(a: &Shelf, library: fongo_sync_client::protocol::LibraryId, file
 #[tokio::test]
 async fn two_libraries_recover_a_cover_offline_after_reopening() {
     recover_cover(b"cover 1").await;
+}
+
+/// A cover uploaded and never named by anything sent is known to its own device alone: as the
+/// device removes itself through the library, it has the server delete the cover, and a cover the
+/// log names stays.
+#[tokio::test]
+async fn a_library_that_removes_its_own_device_leaves_no_cover_only_it_knew_of() {
+    let (server, a, b, source, _) = synced_cover(b"named").await;
+    server.offer_removal(true);
+    let clock = || server.time();
+    let store = IdentityFile::new(scratch("identity"));
+    let identity = Identity::new(a.credentials.clone(), "server", Purpose::Create);
+    store.store(&identity).await.unwrap();
+    let upload = || a.library.upload(&server, &a.credentials, &source, clock, 9);
+    assert_eq!(upload().await.unwrap().done, 1);
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+
+    let unsent = source.put(b"unsent");
+    let mut conn = a.conn().await;
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
+        .bind(unsent.encode())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let collected = Replica::new(registry())
+        .collect_reported(&mut conn)
+        .await
+        .unwrap();
+    let id = a.credentials.library_id();
+    note_files(&mut conn, id, &collected.files, server.time())
+        .await
+        .unwrap();
+    assert_eq!(upload().await.unwrap().done, 1);
+    assert_eq!(server.files(), 2);
+
+    let me = a.credentials.device_id();
+    let removal = a.library.remove_device(&server, &store, me, clock).await;
+    assert_eq!(removal.unwrap(), Removal::ThisDevice);
+    b.sync(&server).await.unwrap();
+    assert_eq!(server.sweep(), 1);
+    assert_eq!(server.files(), 1);
 }
 
 /// Interrupt the second chunk, recover the first offline, then resume online.

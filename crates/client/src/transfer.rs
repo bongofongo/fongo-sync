@@ -485,10 +485,15 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             files::add_named(tx, library, &files, false, now).await?;
             queue::add(tx, Queue::Downloads, library, &down, now, false).await?;
             if last {
-                sqlx::query("UPDATE main.fongo_client_state SET rescan = 0 WHERE library = ?")
-                    .bind(&library.0[..])
-                    .execute(&mut *tx)
-                    .await?;
+                // The contents are whole from here on, so the next settled report can say where the
+                // state was exact.
+                sqlx::query(
+                    "UPDATE main.fongo_client_state
+                        SET rescan = 0, exact_at = coalesce(exact_at, 0) WHERE library = ?",
+                )
+                .bind(&library.0[..])
+                .execute(&mut *tx)
+                .await?;
             }
             Ok(true)
         })

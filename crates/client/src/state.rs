@@ -31,7 +31,10 @@
 //! layout, as below, so none syncs such a library; layout 8 adds the envelopes skipped that no sync
 //! has returned, and what an earlier layout's sync skipped and never returned is not known; layout
 //! 9 gives a column each to three facts layout 8 packed into `blobs_seen`, which
-//! [`unpack_blobs_seen`] takes apart, and adds the keys of the library's devices. Layout 1 kept no record of its layout: a sync of a layout-1
+//! [`unpack_blobs_seen`] takes apart, and adds the keys of the library's devices and the contents no
+//! envelope named yet, which a device upgraded from layout 7 or 8 does not keep, since those layouts
+//! recorded no position its state was exactly the changes through, and one upgraded from before
+//! them keeps once the walk is done. Layout 1 kept no record of its layout: a sync of a layout-1
 //! build on these tables asks the server for its capabilities, adds a row with cursor 0 for a
 //! library that has none, and then fails reading the column `through`, which layout 2 renamed,
 //! before it reads the log or writes anything else. A build of layout 2 or later reads the layout
@@ -83,6 +86,9 @@ pub(crate) const META: &str =
 ///   never deleting one early.
 /// - `unreported_since`: the day since the epoch on which such a device first left a settled report
 ///   out since its last; NULL while it left none out.
+/// - `exact_at`: a position the state was exactly the changes through, whose files are each in
+///   `fongo_client_named` or `fongo_client_retiring` unless a retirement at or before it found the
+///   content no longer referred to; 0 before the first, and NULL where that is not known.
 const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     library BLOB PRIMARY KEY,
     cursor INTEGER NOT NULL DEFAULT 0,
@@ -109,7 +115,8 @@ const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     rescan INTEGER NOT NULL DEFAULT 0,
     fetch_digest BLOB,
     none_named INTEGER NOT NULL DEFAULT 0,
-    unreported_since INTEGER)";
+    unreported_since INTEGER,
+    exact_at INTEGER)";
 
 const APPENDED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_appended (
     library BLOB NOT NULL,
@@ -255,6 +262,20 @@ const LISTED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_listed (
     key BLOB NOT NULL,
     PRIMARY KEY (library, device, key)) WITHOUT ROWID";
 
+/// Contents this device's own writes named anew that no envelope the server accepted has named
+/// since: only this device knows of them, and an upload may have begun or finished. The changes
+/// through `through` do not refer to the content, which stays true whatever is written later, so it
+/// may be retired through there. `sent` is 1 while an envelope naming it is recorded as being sent.
+///
+/// Made with the first content kept, not with the other tables: opening a library reads its whole
+/// schema, and one without files needs no table for them.
+pub(crate) const UNSENT: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_unsent (
+    library BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    through INTEGER NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (library, hash)) WITHOUT ROWID";
+
 /// What layout 2 adds to layout 1's `fongo_client_state`, after renaming two of its columns.
 const ADDED_IN_TWO: [(&str, &str); 5] = [
     ("sending_after", "INTEGER"),
@@ -301,9 +322,10 @@ const ADDED_IN_SIX: [(&str, &str); 2] = [
 const ADDED_IN_SEVEN: [(&str, &str); 1] = [("heal", "INTEGER NOT NULL DEFAULT 0")];
 
 /// What layout 9 adds to layout 8's `fongo_client_state`.
-const ADDED_IN_NINE: [(&str, &str); 2] = [
+const ADDED_IN_NINE: [(&str, &str); 3] = [
     ("none_named", "INTEGER NOT NULL DEFAULT 0"),
     ("unreported_since", "INTEGER"),
+    ("exact_at", "INTEGER"),
 ];
 
 /// How many of this database's appends it keeps a record of once read past, so that an append
@@ -507,8 +529,8 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     // One statement, so that a move committing on another connection comes wholly before or after
     // it, even outside a transaction: a row the move dropped is never made again.
     sqlx::query(
-        "INSERT OR IGNORE INTO main.fongo_client_state (library, none_named)
-         SELECT ?1, 1 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
+        "INSERT OR IGNORE INTO main.fongo_client_state (library, none_named, exact_at)
+         SELECT ?1, 1, 0 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
     )
     .bind(&library.0[..])
     .execute(&mut *conn)
@@ -1503,6 +1525,25 @@ pub(crate) async fn read_chain(
     read
 }
 
+/// Whether a content was ever kept as one no envelope named: only then is there a table of them.
+pub(crate) async fn has_unsent(conn: &mut SqliteConnection) -> Result<bool, Error> {
+    exists(conn, "fongo_client_unsent").await
+}
+
+/// Forgets every content kept as one no envelope named.
+pub(crate) async fn forget_unsent(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<(), Error> {
+    if has_unsent(conn).await? {
+        sqlx::query("DELETE FROM main.fongo_client_unsent WHERE library = ?")
+            .bind(&library.0[..])
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// [`crate::resend_all`] once the connection is checked.
 pub(crate) async fn resend_all(
     conn: &mut SqliteConnection,
@@ -1542,6 +1583,7 @@ pub(crate) async fn resend_all(
             .execute(&mut *tx)
             .await?;
     }
+    forget_unsent(&mut tx, library).await?;
     let sent = replica.resend(&mut tx).await?;
     tx.commit().await?;
     Ok(sent)
@@ -1672,6 +1714,13 @@ pub(crate) async fn move_library(
         .bind(to)
         .execute(&mut *tx)
         .await?;
+    if has_unsent(&mut tx).await? {
+        sqlx::query("DELETE FROM main.fongo_client_unsent WHERE library IN (?, ?)")
+            .bind(from)
+            .bind(to)
+            .execute(&mut *tx)
+            .await?;
+    }
     // Moved back to a library it left, the database syncs it again; one it left for `from` it
     // left for `to` now.
     sqlx::query("DELETE FROM main.fongo_client_moved WHERE library = ?")

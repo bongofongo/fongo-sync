@@ -165,7 +165,9 @@
 //! [`list_devices`] lists the library's devices, and [`remove_device`] removes one, this device
 //! included, such as a lost phone. The server then refuses every request the removed device makes,
 //! closes its notification channel ([`channel_closed`]), and no longer waits for it before
-//! deleting retired files; a lost device that is not removed holds that back for good. The removed
+//! deleting retired files; a lost device that is not removed holds that back for good. A device that
+//! leaves calls [`remove_this_device`], which first retires what it uploaded and nothing it sent
+//! names, as no other device knows of those files. The removed
 //! device keeps its database and what it had not sent, which reaches the others if it rejoins with
 //! [`join_library_with`] and its stored credentials, restoring its key into a free slot.
 //!
@@ -218,7 +220,9 @@ pub use clock::{Ahead, clock_offset};
 pub use credentials::{
     CREDENTIALS_FORMAT, CREDENTIALS_FORMAT_WITHOUT_WRAP, Credentials, CredentialsError,
 };
-pub use devices::{DeviceInfo, DeviceList, Removal, list_devices, remove_device};
+pub use devices::{
+    DeviceInfo, DeviceList, Removal, list_devices, remove_device, remove_this_device,
+};
 pub use download::{
     download, fetch, finish_download, may_drop, queue_missing_downloads, queued_partials,
 };
