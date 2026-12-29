@@ -558,7 +558,10 @@ A partial index is treated as if it covered every row. Rows that swap
 values in an index on an expression or on a column that is not synced wait, with
 `SQLITE_CONSTRAINT_UNIQUE`. So do rows that swap values of a column which a foreign
 key of any table names with `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`: SQLite would change
-the rows that name them for each value held on the way. Where such a column is an identity's, or a
+the rows that name them for each value held on the way. Until this is fixed, a synced column that
+follows another by `ON UPDATE CASCADE` can be left differing from what was sent, and nothing reports
+it, when the value it follows moves from one row to another in one sync: do not sync such a column,
+or do not declare `ON UPDATE CASCADE` on a synced unique value. Where such a column is an identity's, or a
 reference that would have to be NULL for a while, the rows wait with `HeldReason::ConstraintCycle`.
 Values are compared exactly, so under an index with
 a collation such as `NOCASE` rows also wait where one takes a value that another's equals only by

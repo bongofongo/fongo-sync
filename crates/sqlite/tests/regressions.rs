@@ -4823,6 +4823,39 @@ async fn a_row_refused_after_it_gave_up_a_value_for_good_has_it_again() {
     );
 }
 
+/// A shelf takes the code another moved on from, and labels of a synced table follow both. Each
+/// label is to show, on the device that receives this, the code it was sent with.
+async fn labels_that_follow_a_moved_code(then: &[&str], shown: [&str; 2]) {
+    let (mut peers, mut hub) = shelves_with_followers(true).await;
+    for sql in [
+        "UPDATE shelves SET code = 'z' WHERE id = 1",
+        "UPDATE shelves SET code = 'x' WHERE id = 2",
+    ] {
+        peers[0].run(sql).await;
+    }
+    for sql in then {
+        peers[0].run(sql).await;
+    }
+    assert_eq!(peers[0].lines(LABELS).await, shown);
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(peers[1].lines(SHELVES).await, ["x q", "z p"], "{applied:?}");
+    assert_eq!(peers[1].lines(LABELS).await, shown, "{applied:?}");
+}
+
+#[tokio::test]
+#[ignore = "known: labels are written before the shelves, whose cascade then carries them on"]
+async fn a_synced_label_that_followed_a_moved_code_shows_what_was_sent() {
+    labels_that_follow_a_moved_code(&[], ["p z", "q x"]).await;
+}
+
+#[tokio::test]
+#[ignore = "known: labels are written before the shelves, whose cascade then carries them on"]
+async fn a_synced_label_put_back_on_a_moved_code_shows_what_was_sent() {
+    let back = "UPDATE labels SET code = 'x' WHERE body = 'p'";
+    labels_that_follow_a_moved_code(&[back], ["p x", "q x"]).await;
+}
+
 /// A shelf that is to have no code would give it up first, but labels of a synced table follow it,
 /// and one is to name that code in the end. SQLite would take the label along to NULL, and nothing
 /// would bring it back, so the shelves wait and every label shows what it is to.
