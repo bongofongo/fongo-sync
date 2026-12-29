@@ -218,7 +218,9 @@ pub async fn remove_device<T: Transport>(
 /// server to retire the files it uploaded that nothing it sent names, such as one of a photo whose
 /// row was never synced. No other device knows of those, so [`remove_device`] alone would leave them
 /// in the library for good. A file the log, an envelope on its way, a row held back or a value kept
-/// as this device's own names is left as it is; one retired that this device names after all, once
+/// as this device's own names is left as it is, and so is every file where this device skipped an
+/// envelope, moved here, resent everything, or first synced the library with a build that kept no
+/// record of each file the log names: it cannot tell which are safe to retire. One retired that this device names after all, once
 /// it is back, it uploads again if it was deleted meanwhile.
 ///
 /// Call it with the database of `credentials`, while no sync of it runs. It writes nothing there,

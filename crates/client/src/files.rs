@@ -85,6 +85,9 @@ const UNREPORTED_DAYS: i64 = 7;
 /// Values and rows held back that one look for a file in the state reads at a time, and how many
 /// times it reads on past values that only look like references before it takes one for a file.
 const FILES_LOOK: (usize, usize) = (16, 4);
+/// Changes waiting to be sent that a device that leaves looks through for the files they name. One
+/// that only a change past these names stays on the server.
+const WAITING_READ: u32 = 20_000;
 
 /// What one sync did about files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -140,6 +143,18 @@ pub(crate) fn names_a_file(changes: &[Change]) -> bool {
         .any(|c| matches!(&c.value, Value::Blob(b) if FileRef::decode(b).is_ok()))
 }
 
+/// Every reference to a file that `changes` set, in any field, whether this version of the
+/// application declares it as naming files or not.
+fn named_by(changes: &[Change]) -> Vec<FileRef> {
+    changes
+        .iter()
+        .filter_map(|change| match &change.value {
+            Value::Blob(bytes) => FileRef::decode(bytes).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
 /// How many of `changes`, from the front, set references to at most `max` distinct ids, where
 /// `files` is what the outbox gives for all of them: a change counts when its value is one of
 /// those references. At least 1 when `changes` is not empty, as one change sets at most one.
@@ -181,15 +196,7 @@ pub(crate) fn envelope_claims(
             "the envelope recorded as being sent does not open, so its files are unknown",
         )
     })?;
-    let files: Vec<FileRef> = opened
-        .changes
-        .iter()
-        .filter_map(|c| match &c.value {
-            Value::Blob(b) => FileRef::decode(b).ok(),
-            _ => None,
-        })
-        .collect();
-    Ok(ids_of(credentials, &files))
+    Ok(ids_of(credentials, &named_by(&opened.changes)))
 }
 
 /// Records that the device skipped the envelope at `seq`, keeping the lowest, and forgets every
@@ -215,9 +222,21 @@ pub(crate) async fn record_skipped(
 
 /// Remembers the contents of `files`, which an operation named anew, as ones no envelope named,
 /// before the operation is recorded otherwise. The changes through the position kept do not refer
-/// to them: either no envelope through the cursor named any file, or the state was exactly the
-/// changes through `exact_at` and each file they refer to is still kept as named or as a candidate,
-/// so that one kept as neither is not among them. Where neither is known nothing is remembered.
+/// to them. Where no envelope through the cursor named any file, none can. Otherwise the state was
+/// exactly the changes through `exact_at`, and a content they refer to is always kept as named or
+/// as a candidate, so that one kept as neither is not among them:
+///
+/// - Each content an envelope names, in whatever field, is kept as named in the transaction that
+///   moves the cursor past the envelope ([`keep_read`]) or records it as being sent
+///   ([`seal_unsent`]), whatever the operations report.
+/// - What ends that, a report that the state gave the content up ([`take`]) or the look at the
+///   contents named finding so, makes it a candidate in the same transaction.
+/// - A candidate the state refers to after all is forgotten only while kept as named, and one it
+///   does not refer to only as `exact_at` moves to where that was so ([`retire`]). A value merging
+///   gave up never comes back, so only a later envelope, which keeps it again, can name it there.
+/// - A device that resends everything, moves, or skips an envelope counts as having skipped one, and
+///   remembers nothing. A row made by an earlier layout has no `exact_at`, as that layout kept less
+///   than this; the walk of the references does not give it one, since it can miss a file.
 async fn add_unsent(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -250,20 +269,21 @@ async fn add_unsent(
     Ok(())
 }
 
-/// Marks the contents of `files`, which an envelope recorded as being sent names, as on their way.
+/// Marks the contents `changes`, those of an envelope recorded as being sent, name as on their way.
 /// Each is kept as named too, even where the application left out what its own operation did, so
 /// that no envelope in the log names a content the tables never held.
 pub(crate) async fn seal_unsent(
     conn: &mut SqliteConnection,
     library: LibraryId,
-    files: &[FileRef],
+    changes: &[Change],
     now: u64,
 ) -> Result<(), Error> {
+    let files = named_by(changes);
     if files.is_empty() {
         return Ok(());
     }
     record_file(conn, library).await?;
-    add_named(conn, library, files, false, now).await?;
+    add_named(conn, library, &files, false, now).await?;
     if !state::has_unsent(conn).await? {
         return Ok(());
     }
@@ -277,12 +297,14 @@ pub(crate) async fn seal_unsent(
     Ok(())
 }
 
-/// The envelope recorded as being sent was refused: what it named is unsent still.
-pub(crate) async fn unseal_unsent(
+/// Forgets `envelope` as being sent once it was refused: what it named is unsent still. Another
+/// envelope recorded since stays, with what it names.
+pub(crate) async fn sending_refused(
     conn: &mut SqliteConnection,
     library: LibraryId,
+    envelope: &[u8],
 ) -> Result<(), Error> {
-    if !state::has_unsent(conn).await? {
+    if !state::clear_sending(conn, library, envelope).await? || !state::has_unsent(conn).await? {
         return Ok(());
     }
     sqlx::query("UPDATE main.fongo_client_unsent SET sent = 0 WHERE library = ? AND sent = 1")
@@ -292,12 +314,16 @@ pub(crate) async fn unseal_unsent(
     Ok(())
 }
 
-/// The envelope recorded as being sent is in the log, and what it named with it.
-pub(crate) async fn accept_unsent(
+/// Forgets `envelope` as being sent once it is in the log, and what it names as unsent, where it
+/// may name a file. Another envelope recorded since stays, with what it names.
+pub(crate) async fn sending_landed(
     conn: &mut SqliteConnection,
     library: LibraryId,
+    envelope: &[u8],
+    may_name_a_file: bool,
 ) -> Result<(), Error> {
-    if !state::has_unsent(conn).await? {
+    let cleared = state::clear_sending(conn, library, envelope).await?;
+    if !cleared || !may_name_a_file || !state::has_unsent(conn).await? {
         return Ok(());
     }
     sqlx::query("DELETE FROM main.fongo_client_unsent WHERE library = ? AND sent = 1")
@@ -307,20 +333,32 @@ pub(crate) async fn accept_unsent(
     Ok(())
 }
 
-/// Forgets as unsent what `changes`, read from the log, name.
-pub(crate) async fn forget_named(
+/// Keeps every content `changes`, read from the log, name as named, and forgets it as unsent. An
+/// operation reports a content only where a field this version declares comes to name it, so one
+/// named by a field it does not, or by a value that lost to another, is kept here alone. Those of
+/// `reported`, which [`take`] took, are kept already, as named or as candidates.
+pub(crate) async fn keep_read(
     conn: &mut SqliteConnection,
     library: LibraryId,
     changes: &[Change],
+    reported: Option<&FileChanges>,
+    now: u64,
 ) -> Result<(), Error> {
-    let named: BTreeSet<ContentHash> = changes
+    let files = named_by(changes);
+    let mut kept: HashSet<ContentHash> = HashSet::new();
+    if let Some(reported) = reported {
+        let named = reported.added.iter().chain(&reported.automatic);
+        kept.extend(named.map(|file| file.hash));
+        kept.extend(&reported.dropped);
+    }
+    let unreported: Vec<FileRef> = files
         .iter()
-        .filter_map(|change| match &change.value {
-            Value::Blob(bytes) => FileRef::decode(bytes).ok().map(|file| file.hash),
-            _ => None,
-        })
+        .filter(|file| !kept.contains(&file.hash))
+        .copied()
         .collect();
-    drop_unsent(conn, library, &Vec::from_iter(named)).await
+    add_named(conn, library, &unreported, false, now).await?;
+    let hashes: BTreeSet<ContentHash> = files.iter().map(|file| file.hash).collect();
+    drop_unsent(conn, library, &Vec::from_iter(hashes)).await
 }
 
 async fn drop_unsent(
@@ -345,9 +383,10 @@ async fn drop_unsent(
 /// that no envelope named, each through the position kept with it. No other device knows of them,
 /// so once this one is gone nothing would ever retire them.
 ///
-/// Left alone are a file an envelope being sent names, which may have landed, one to claim, and one
-/// a row held back or a value kept as the device's own names. An envelope naming one of the rest
-/// that lands later carries its claim past `through`, which voids the retirement. A device that
+/// Left alone are a file an envelope being sent names, which may have landed, one to claim, one
+/// a row held back or a value kept as the device's own names, and one the state refers to, as
+/// [`retire`] asks it, though no change waiting to be sent names it. An envelope naming one of the
+/// rest that lands later carries its claim past `through`, which voids the retirement. A device that
 /// skipped an envelope, or with a fault in its log, retires nothing. Nothing is written, so that a
 /// departure that fails afterwards, and is tried again or given up, leaves the memory whole.
 pub(crate) async fn retire_unsent<T: Transport, N: Fn() -> u64 + Sync>(
@@ -365,7 +404,7 @@ pub(crate) async fn retire_unsent<T: Transport, N: Fn() -> u64 + Sync>(
     let mut tx = reading(conn).await?;
     let read = async {
         if !state::has_unsent(&mut tx).await? {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok((Vec::new(), HashSet::new()));
         }
         let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
             "SELECT u.hash, u.through FROM main.fongo_client_unsent u
@@ -377,30 +416,52 @@ pub(crate) async fn retire_unsent<T: Transport, N: Fn() -> u64 + Sync>(
         .fetch_all(&mut *tx)
         .await?;
         if rows.is_empty() {
-            return Ok((rows, Vec::new(), Vec::new()));
+            return Ok((Vec::new(), HashSet::new()));
         }
+        let rows = rows
+            .into_iter()
+            .map(|(hash, through)| {
+                let hash = <[u8; 32]>::try_from(hash.as_slice())
+                    .map_err(|_| state::corrupt("an unsent content is not 32 bytes"))?;
+                Ok((ContentHash(hash), seq_of(through)?))
+            })
+            .collect::<Result<Vec<(ContentHash, u64)>, Error>>()?;
         let unclaimed: Vec<Vec<u8>> =
             sqlx::query_scalar("SELECT id FROM main.fongo_client_unclaimed WHERE library = ?")
                 .bind(&library.0[..])
                 .fetch_all(&mut *tx)
                 .await?;
-        let kept = replica.settling(&mut tx).await?.claim;
-        Ok::<_, Error>((rows, unclaimed, kept))
+        let settling = replica.settling(&mut tx).await?;
+        let mut spared: HashSet<Vec<u8>> = unclaimed.into_iter().collect();
+        spared.extend(
+            settling
+                .claim
+                .iter()
+                .map(|f| key.blob_id(&f.hash).0.to_vec()),
+        );
+        let hashes: Vec<ContentHash> = rows.iter().map(|(hash, _)| *hash).collect();
+        let referred = replica.refers(&mut tx, &hashes).await?;
+        let waiting: HashSet<ContentHash> = if settling.pending && referred.contains(&true) {
+            let outbox = replica.outbox(&mut tx, WAITING_READ).await?;
+            named_by(&outbox.changes).iter().map(|f| f.hash).collect()
+        } else {
+            HashSet::new()
+        };
+        for (hash, referred) in hashes.iter().zip(referred) {
+            if referred && !waiting.contains(hash) {
+                spared.insert(key.blob_id(hash).0.to_vec());
+            }
+        }
+        Ok::<_, Error>((rows, spared))
     }
     .await;
     tx.rollback().await?;
-    let (rows, unclaimed, kept) = read?;
-    let mut spared: HashSet<Vec<u8>> = unclaimed.into_iter().collect();
-    spared.extend(kept.iter().map(|f| key.blob_id(&f.hash).0.to_vec()));
-    let mut unsent = Vec::with_capacity(rows.len());
-    for (hash, through) in rows {
-        let hash = <[u8; 32]>::try_from(hash.as_slice())
-            .map_err(|_| state::corrupt("an unsent content is not 32 bytes"))?;
-        let id = key.blob_id(&ContentHash(hash));
-        if !spared.contains(&id.0[..]) {
-            unsent.push((seq_of(through)?, id));
-        }
-    }
+    let (rows, spared) = read?;
+    let unsent: Vec<(u64, BlobId)> = rows
+        .iter()
+        .map(|(hash, through)| (*through, key.blob_id(hash)))
+        .filter(|(_, id)| !spared.contains(&id.0[..]))
+        .collect();
     for list in unsent.chunk_by(|a, b| a.0 == b.0) {
         for list in list.chunks(id_limit(caps)) {
             let ids: Vec<BlobId> = list.iter().map(|(_, id)| *id).collect();
@@ -576,8 +637,8 @@ pub(crate) async fn add_unclaimed(
 /// fetched automatically name ([`FileChanges::automatic`]), to download, and every content it
 /// named anew ([`FileChanges::added`]), so that [`crate::upload`] makes sure the server holds it
 /// if this device does. A sync takes them from its own operations. A content left out of
-/// `dropped` is never retired by this device, which is never unsafe: the file stays on the
-/// server. One left out of `automatic` is downloaded only once another operation reports it, or
+/// `dropped` is retired by this device only once a later [`crate::upload`] finds that the state no
+/// longer refers to it, which is never unsafe: the file stays on the server until then. One left out of `automatic` is downloaded only once another operation reports it, or
 /// on [`crate::fetch`]; one left out of `added` is looked at within a day of the last look.
 ///
 /// It may run inside the caller's transaction, ideally the one of the operation it reports on.
@@ -1230,8 +1291,7 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         sqlx::query(
             "UPDATE main.fongo_client_state
                 SET settled_sent = max(settled_sent, ?1), unreported_since = NULL,
-                    exact_at = CASE WHEN ?2 AND rescan = 0 THEN max(exact_at, ?1)
-                                    ELSE exact_at END
+                    exact_at = CASE WHEN ?2 THEN max(exact_at, ?1) ELSE exact_at END
               WHERE library = ?3",
         )
         .bind(as_i64(seq)?)
@@ -1244,7 +1304,8 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     .await
 }
 
-/// Forgets the due candidates the snapshot's state refers to, asks the server which of the rest
+/// Forgets the due candidates the snapshot's state refers to that are kept as named, and looks at
+/// the others it refers to again a day later, asks the server which of the rest
 /// it holds complete, and retires those through the snapshot's cursor. A candidate retired
 /// before that the server no longer holds complete is forgotten; one never complete is kept, to
 /// look at again a day later.
@@ -1325,8 +1386,7 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     write(conn, steps, async |tx: &mut SqliteConnection| {
         // The changes through an earlier position may refer to a candidate forgotten below.
         sqlx::query(
-            "UPDATE main.fongo_client_state
-                SET exact_at = CASE WHEN rescan = 0 THEN max(exact_at, ?) END WHERE library = ?",
+            "UPDATE main.fongo_client_state SET exact_at = max(exact_at, ?) WHERE library = ?",
         )
         .bind(through)
         .bind(&library.0[..])
@@ -1334,7 +1394,7 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         .await?;
         let handled: Vec<ContentHash> = retired.iter().chain(&gone).map(|due| due.hash).collect();
         drop_unsent(tx, library, &handled).await?;
-        for due in referred.iter().chain(&gone) {
+        for due in &gone {
             sqlx::query(
                 "DELETE FROM main.fongo_client_retiring WHERE library = ? AND hash = ? AND added = ?",
             )
@@ -1343,6 +1403,24 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             .bind(due.added)
             .execute(&mut *tx)
             .await?;
+        }
+        for due in &referred {
+            let forgotten = sqlx::query(
+                "DELETE FROM main.fongo_client_retiring WHERE library = ?1 AND hash = ?2 AND added = ?3
+                    AND EXISTS (SELECT 1 FROM main.fongo_client_named
+                                 WHERE library = ?1 AND hash = ?2)",
+            )
+            .bind(&library.0[..])
+            .bind(&due.hash.0[..])
+            .bind(due.added)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            // Kept as named nowhere, as where a report that it was given up came after it was
+            // named anew: forgotten, nothing would tell that the log may name it.
+            if forgotten == 0 {
+                checked.push(due);
+            }
         }
         for (due, through) in retired
             .iter()
@@ -1370,6 +1448,54 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another handle on the database may have ended the envelope this one was sending and recorded
+    /// the next. What the next names is then left on its way, however the first ended.
+    #[tokio::test]
+    async fn an_envelope_that_ended_leaves_what_the_one_recorded_since_names_on_its_way() {
+        use sqlx::Connection;
+        let mut conn = SqliteConnection::connect(":memory:").await.unwrap();
+        let library = LibraryId([1; 16]);
+        state::ensure(&mut conn, library).await.unwrap();
+        sqlx::query(state::UNSENT).execute(&mut conn).await.unwrap();
+        let next = state::Sending {
+            through: 2,
+            envelope: b"next".to_vec(),
+            after: None,
+            claims: None,
+        };
+        state::record_sending(&mut conn, library, &next)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO fongo_client_unsent VALUES (?, x'aa', 1, 1)")
+            .bind(&library.0[..])
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let sent = "SELECT sent FROM fongo_client_unsent";
+        for landed in [false, true] {
+            if landed {
+                sending_landed(&mut conn, library, b"first", true)
+                    .await
+                    .unwrap();
+            } else {
+                sending_refused(&mut conn, library, b"first").await.unwrap();
+            }
+            let now: Option<i64> = sqlx::query_scalar(sent)
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(now, Some(1), "landed: {landed}");
+        }
+        sending_landed(&mut conn, library, b"next", true)
+            .await
+            .unwrap();
+        let left: Option<i64> = sqlx::query_scalar(sent)
+            .fetch_optional(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(left, None);
+    }
 
     #[test]
     fn claim_answers_only_queue_their_own_files_including_all_sizes() {

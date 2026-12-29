@@ -485,15 +485,10 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             files::add_named(tx, library, &files, false, now).await?;
             queue::add(tx, Queue::Downloads, library, &down, now, false).await?;
             if last {
-                // The contents are whole from here on, so the next settled report can say where the
-                // state was exact.
-                sqlx::query(
-                    "UPDATE main.fongo_client_state
-                        SET rescan = 0, exact_at = coalesce(exact_at, 0) WHERE library = ?",
-                )
-                .bind(&library.0[..])
-                .execute(&mut *tx)
-                .await?;
+                sqlx::query("UPDATE main.fongo_client_state SET rescan = 0 WHERE library = ?")
+                    .bind(&library.0[..])
+                    .execute(&mut *tx)
+                    .await?;
             }
             Ok(true)
         })
@@ -729,8 +724,8 @@ pub async fn upload<T: Transport, S: FileStore>(
 /// in the order they came due: one named anew comes due as it is named, one asked about a day after
 /// it was asked, and one kept with a time past the clock, as it ran ahead then, at once, after
 /// those due already; one of those the lists leave out is kept as come due a day before the clock,
-/// so that it keeps its place before those that come due later. It forgets those the state no
-/// longer refers to; asks the server about the
+/// so that it keeps its place before those that come due later. It keeps those the state no
+/// longer refers to as candidates to retire instead; asks the server about the
 /// rest; queues for upload, as only this look does, those it lacks that no upload covers and that
 /// the store holds or cannot answer for now or at all, unless the state stopped referring to them
 /// meanwhile; and drops uploads the server holds complete if still queued at the same version
@@ -814,6 +809,9 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         let hashes: Vec<ContentHash> = gone.iter().map(|f| f.hash).collect();
         for (file, referred) in gone.iter().zip(replica.refers(tx, &hashes).await?) {
             if !referred {
+                // Given up in an operation nothing reported, or by a value that lost to another. The
+                // log may name it still where the first is not sent yet, so it stays known.
+                files::add_candidates(tx, library, &[file.hash], now).await?;
                 sqlx::query(
                     "DELETE FROM main.fongo_client_named WHERE library = ? AND hash = ? AND size = ?",
                 )

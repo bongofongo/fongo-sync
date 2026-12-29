@@ -1492,7 +1492,8 @@ or this device as it leaves: the server refuses every request of the removed dev
 notification channel, which `channel_closed` says not to open again, and stops waiting for it
 before deleting files, which a lost device left in the library would hold back for good. A device
 that leaves goes with `remove_this_device`, which first retires the files it uploaded that nothing
-it sent names, since no other device knows of those. In
+it sent names, since no other device knows of those; a device that skipped an envelope, moved or
+resent everything, or first synced the library with an earlier build, cannot tell and leaves them. In
 `fongo-sync-app` they are `Library::list_devices` and `Library::remove_device`, which ask as the
 identity stored. The
 removed device keeps what it had not sent, and sends it if it rejoins with its stored

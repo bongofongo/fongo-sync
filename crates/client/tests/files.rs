@@ -351,6 +351,11 @@ impl Device {
         note_files(&mut self.conn, library, &collected.files, server.time())
             .await
             .unwrap();
+        self.upload(server).await;
+    }
+
+    /// Uploads what is due.
+    async fn upload(&mut self, server: &Server) {
         let (conn, store) = (&mut self.conn, &self.store);
         let clock = || server.time();
         upload(
@@ -695,6 +700,7 @@ impl World {
         let server = self.server.clone();
         let device = self.devices[d].credentials.device_id();
         if self.tally.steps.is_multiple_of(2) {
+            self.check_unsent(d).await;
             let gone = &mut self.devices[d];
             let clock = || server.time();
             let (conn, own) = (&mut gone.conn, &gone.credentials);
@@ -1232,6 +1238,7 @@ impl World {
             }
         }
         device.check_accepts(d).await;
+        self.check_unsent(d).await;
     }
 
     async fn write(&mut self, rng: &mut Rng, d: usize) {
@@ -3170,6 +3177,111 @@ async fn a_device_that_leaves_retires_no_file_something_else_names() {
         }
         assert!(server.files(id).is_complete(&blob), "{named_by}");
     }
+}
+
+/// A content only a field this version does not declare names is one the log names, though no
+/// operation reported it: named here too, and never sent, its file is not retired as the device
+/// leaves.
+#[tokio::test]
+async fn a_device_that_leaves_retires_no_file_a_field_unknown_here_names() {
+    let mut w = library(None, 1072).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    let versions: Vec<u8> = w.devices.iter().map(|d| d.version).collect();
+    let newer = versions.iter().position(|v| *v >= 2).expect("a newer one");
+    let older = versions.iter().position(|v| *v == 1).expect("an older one");
+    w.devices[newer].store.put(&content_bytes(1));
+    for (sql, back) in [
+        (
+            "INSERT INTO books (title, back) VALUES ('Emma', ?)",
+            Some(content(1)),
+        ),
+        ("INSERT INTO books (title) VALUES ('Persuasion')", None),
+    ] {
+        w.devices[newer].run(sql, back).await;
+        w.devices[newer].sync(&server).await.unwrap();
+        w.devices[newer].upload(&server).await;
+        w.devices[older].sync(&server).await.unwrap();
+    }
+    let a = &mut w.devices[older];
+    a.store.put(&content_bytes(1));
+    let set = "UPDATE books SET cover = ? WHERE title = 'Persuasion'";
+    a.write_and_upload(&server, set, Some(content(1))).await;
+    a.leave(&server).await;
+    outlives_the_others_reports(&mut w, &server, older, blob).await;
+    assert!(server.files(id).retired.is_empty());
+}
+
+/// An application need not report that its own operation gave a content up. The log names it still
+/// while that is not sent, so where the device names it again and leaves, its file is not retired,
+/// whether the look at the contents named found it given up meanwhile or the report of it came
+/// late, after the content was named anew.
+#[tokio::test]
+async fn a_device_that_leaves_retires_no_file_given_up_without_a_report() {
+    for (n, late) in [(0, false), (1, true)] {
+        let mut w = library(None, 1073 + n).await;
+        let server = w.server.clone();
+        let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+        let a = &mut w.devices[0];
+        a.store.put(&content_bytes(1));
+        let insert = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        a.write_and_upload(&server, insert, Some(content(1))).await;
+        a.sync(&server).await.unwrap();
+        let title = "INSERT INTO books (title) VALUES ('Persuasion')";
+        a.run(title, None).await;
+        a.sync(&server).await.unwrap();
+        // So that no upload is left that keeps the content as a candidate once it is done.
+        a.upload(&server).await;
+        let clear = "UPDATE books SET cover = NULL WHERE title = 'Emma'";
+        let set = "UPDATE books SET cover = ? WHERE title = 'Persuasion'";
+        if late {
+            // Given up, named again and sent before the first of the two is reported.
+            a.run(clear, None).await;
+            let given_up = a.replica.collect_reported(&mut a.conn).await.unwrap();
+            assert_eq!(given_up.files.dropped, [content(1).hash]);
+            a.run(set, Some(content(1))).await;
+            a.sync(&server).await.unwrap();
+            a.upload(&server).await;
+            let library = a.library();
+            note_files(&mut a.conn, library, &given_up.files, server.time())
+                .await
+                .unwrap();
+            a.sync(&server).await.unwrap();
+            let clear = "UPDATE books SET cover = NULL WHERE title = 'Persuasion'";
+            a.run(clear, None).await;
+            a.replica.collect_reported(&mut a.conn).await.unwrap();
+        } else {
+            a.run(clear, None).await;
+            a.replica.collect_reported(&mut a.conn).await.unwrap();
+        }
+        server.advance(DAY + 1);
+        a.upload(&server).await;
+        a.write_and_upload(&server, set, Some(content(1))).await;
+        a.leave(&server).await;
+        outlives_the_others_reports(&mut w, &server, 0, blob).await;
+        assert!(server.files(w.keys.id).retired.is_empty(), "late: {late}");
+    }
+}
+
+/// Lets the devices but `gone` sync and report for longer than the server waits, and checks that it
+/// still holds the file `blob`.
+async fn outlives_the_others_reports(w: &mut World, server: &Server, gone: usize, blob: BlobId) {
+    let id = w.keys.id;
+    for _ in 0..9 {
+        for (d, device) in w.devices.iter_mut().enumerate() {
+            if d != gone {
+                device.sync(server).await.unwrap();
+            }
+        }
+        server.advance(DAY);
+        server.sweep(id);
+    }
+    assert!(
+        server.files(id).is_complete(&blob),
+        "the server deleted a file the log names, retired as {:?}",
+        server.files(id).retired
+    );
 }
 
 /// The user asked to leave, so a server that refuses to retire the files left behind, or fails to

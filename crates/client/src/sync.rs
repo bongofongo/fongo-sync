@@ -1326,12 +1326,7 @@ async fn clear_sending<A: Apply>(
     envelope: &[u8],
 ) -> Result<(), Error> {
     let (mut tx, began) = steps.begin(conn).await?;
-    let cleared = async {
-        state::clear_sending(&mut tx, library, envelope).await?;
-        files::unseal_unsent(&mut tx, library).await
-    }
-    .await;
-    if let Err(error) = cleared {
+    if let Err(error) = files::sending_refused(&mut tx, library, envelope).await {
         return Err(abandon(tx, error).await);
     }
     tx.commit().await?;
@@ -1440,7 +1435,7 @@ impl Sealing<'_> {
             claims: Some(claims),
         };
         state::record_sending(conn, self.library, &sending).await?;
-        files::seal_unsent(conn, self.library, &outbox.files, self.now).await?;
+        files::seal_unsent(conn, self.library, &outbox.changes, self.now).await?;
         // Every file the envelope may name, held here or not: the upload sorts them out.
         queue::add(
             conn,
@@ -1792,7 +1787,8 @@ impl Pull {
             }
             if steps.named_files {
                 files::record_file(&mut tx, library).await?;
-                files::forget_named(&mut tx, library, &self.held).await?;
+                let reported = applied.as_ref().map(|a| &a.files);
+                files::keep_read(&mut tx, library, &self.held, reported, steps.now).await?;
             }
             if let Some((device, keys)) = &steps.listed {
                 state::keep_listed(&mut tx, library, *device, keys).await?;
@@ -1800,8 +1796,7 @@ impl Pull {
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
             if let Some((through, envelope)) = &self.landed {
                 replica.acknowledge(&mut tx, *through).await?;
-                state::clear_sending(&mut tx, library, envelope).await?;
-                files::accept_unsent(&mut tx, library).await?;
+                files::sending_landed(&mut tx, library, envelope, true).await?;
                 let digest = state::digest(envelope);
                 state::record_appended(&mut tx, library, self.read, *through, digest).await?;
             }
@@ -2604,10 +2599,8 @@ async fn acknowledge<A: Apply>(
         let (position, cursor) = state::stored_position(&mut tx, library).await?;
         let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
         replica.acknowledge(&mut tx, through).await?;
-        state::clear_sending(&mut tx, library, &sending.envelope).await?;
-        if sending.claims.as_ref().is_none_or(|ids| !ids.is_empty()) {
-            files::accept_unsent(&mut tx, library).await?;
-        }
+        let named = sending.claims.as_ref().is_none_or(|ids| !ids.is_empty());
+        files::sending_landed(&mut tx, library, &sending.envelope, named).await?;
         state::record_appended(&mut tx, library, seq, through, digest).await?;
         if follows {
             let (chain_seq, chain) = state::stored_chain(&mut tx, library).await?;

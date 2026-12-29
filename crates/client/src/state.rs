@@ -32,9 +32,8 @@
 //! has returned, and what an earlier layout's sync skipped and never returned is not known; layout
 //! 9 gives a column each to three facts layout 8 packed into `blobs_seen`, which
 //! [`unpack_blobs_seen`] takes apart, and adds the keys of the library's devices and the contents no
-//! envelope named yet, which a device upgraded from layout 7 or 8 does not keep, since those layouts
-//! recorded no position its state was exactly the changes through, and one upgraded from before
-//! them keeps once the walk is done. Layout 1 kept no record of its layout: a sync of a layout-1
+//! envelope named yet, which a library synced under an earlier layout does not keep, since those
+//! layouts kept no record of every file the log names. Layout 1 kept no record of its layout: a sync of a layout-1
 //! build on these tables asks the server for its capabilities, adds a row with cursor 0 for a
 //! library that has none, and then fails reading the column `through`, which layout 2 renamed,
 //! before it reads the log or writes anything else. A build of layout 2 or later reads the layout
@@ -88,7 +87,8 @@ pub(crate) const META: &str =
 ///   out since its last; NULL while it left none out.
 /// - `exact_at`: a position the state was exactly the changes through, whose files are each in
 ///   `fongo_client_named` or `fongo_client_retiring` unless a retirement at or before it found the
-///   content no longer referred to; 0 before the first, and NULL where that is not known.
+///   content no longer referred to; 0 before the first, and NULL for good in a row an earlier layout
+///   made, whose tables may lack a file the changes refer to.
 const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     library BLOB PRIMARY KEY,
     cursor INTEGER NOT NULL DEFAULT 0,
@@ -1347,13 +1347,14 @@ pub(crate) async fn record_claims(
     Ok(())
 }
 
-/// Forgets `envelope` as being sent; another envelope recorded since stays.
+/// Forgets `envelope` as being sent; another envelope recorded since stays. Returns whether it was
+/// recorded.
 pub(crate) async fn clear_sending(
     conn: &mut SqliteConnection,
     library: LibraryId,
     envelope: &[u8],
-) -> Result<(), Error> {
-    sqlx::query(
+) -> Result<bool, Error> {
+    let cleared = sqlx::query(
         "UPDATE main.fongo_client_state
          SET sending_through = NULL, sending_envelope = NULL, sending_after = NULL,
              sending_claims = NULL
@@ -1362,8 +1363,9 @@ pub(crate) async fn clear_sending(
     .bind(&library.0[..])
     .bind(envelope)
     .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected();
+    Ok(cleared > 0)
 }
 
 /// Records where the pull stopped at a later version's envelope, unless the stored position is
