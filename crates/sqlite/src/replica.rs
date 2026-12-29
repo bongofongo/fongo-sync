@@ -25,7 +25,7 @@ use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::image;
-use crate::lost::{Met, last_sent, not_work};
+use crate::lost::Met;
 use crate::registry::{Collection, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
@@ -368,12 +368,12 @@ pub enum HeldReason {
 /// `local` and a `remote` equal to `base` gives `local` back, so these reports are harmless;
 /// `remote` equal to `base` is not an error.
 ///
-/// Look first whether `field` is `$deleted`, before taking it for the name of a column: such a
-/// conflict has no column to write a merged value to, and arrives also where no field is declared
-/// with [`crate::Collection::field_reporting_conflicts`].
+/// An application that asks for lost work looks first whether `field` is `$deleted`, before taking
+/// it for the name of a column: such a conflict has no column to write a merged value to.
 ///
-/// A deletion that took concurrent work is reported as a conflict over the row's `$deleted`
-/// ([`fongo_sync_core::DELETED`]), whatever fields report conflicts: an edit of a row another
+/// Of a collection that asks for it, by declaring `$deleted` ([`fongo_sync_core::DELETED`]) with
+/// [`crate::Collection::field_reporting_conflicts`], a deletion that took concurrent work is
+/// reported as a conflict over the row's `$deleted`, whatever fields report conflicts: an edit of a row another
 /// replica deleted, or a row added or edited under one, which goes with its owner. `base` is
 /// `Int(0)`, the row there, and `key` is `None`, as the row is gone. Each row whose work was lost is
 /// reported, by the apply on which the two meet:
@@ -2517,6 +2517,7 @@ impl Replica {
             )?;
             db.hold_settings()?;
         }
+        self.tell_work(db)?;
         // An operation sets it back itself; were it ever left at 1, no write would be captured.
         meta_set(db, APPLYING, Value::Int(0))?;
         tables::columns(db, &self.registry)?;
@@ -3882,7 +3883,7 @@ impl Replica {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
-                let before = last_sent(db)?;
+                let before = self.before_not_work(db)?;
                 let mut sent = 0;
                 for table in ["fongo_shadow", "fongo_foreign"] {
                     let n = db.exec(
@@ -3919,7 +3920,7 @@ impl Replica {
                     )?;
                 }
                 let sent = sent + aliases.len();
-                not_work(db, before, sent)?;
+                self.not_work(db, before, sent)?;
                 Ok(sent)
             })
         })

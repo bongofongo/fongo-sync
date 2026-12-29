@@ -956,10 +956,12 @@ row that comes back to its key after one is sent as a new record. A collection c
   is reported with the base as its remote value, and so is a write that leaves the field as it
   was, such as an upgrade recording a redrawn set again. A three-way merge then gives the local
   value back, so an application must not treat a remote value equal to the base as an error.
-  A conflict whose field is `$deleted` is of another kind: a deletion took work done elsewhere at
-  once; see [Merge rules](#merge-rules). It arrives also where no field is declared with
-  `field_reporting_conflicts`, so an application branches on `field == "$deleted"` first, before it
-  takes `field` for the name of a column.
+  Declaring `$deleted` so, which names no column, asks for the work on the collection's rows that a
+  deletion took, reported as a conflict whose field is `$deleted`; see [Merge rules](#merge-rules).
+  A collection that does not ask, as none does by default, is told of none. A registry may begin to
+  ask in any version: no row is written again for it, and reports cover the work done from its first
+  install on. An application that asks branches on `field == "$deleted"` first, before it takes
+  `field` for the name of a column.
 - columns it fills when inserting a row, and tables outside the registry whose rows follow a
   merged row.
 - fields that name files (`Collection::file`), holding a `FileRef` from `fongo-sync-protocol` or
@@ -1140,7 +1142,8 @@ different values.
 Deleting a row beats any edit of it made elsewhere, even a later one. An edit writes only the
 fields it changed, never the mark that says the row is deleted, so the row goes from the device
 that edited it too, and so do the rows added under it meanwhile, as the deletion of a row takes the
-rows it owns. `Applied::conflicts` says so, in every collection: each row that lost such work is
+rows it owns. `Applied::conflicts` says so of each collection that asks for it, with
+`Collection::field_reporting_conflicts("$deleted")`: each of its rows that lost such work is
 reported as a conflict over the field `$deleted`, whose `remote_won` is true on the device whose
 work the deletion took, and false on the device that deleted the row, when the work reaches it.
 `Replica::merged` still reads what the row held, by the conflict's `gid`. The device whose deletion

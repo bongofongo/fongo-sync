@@ -222,6 +222,14 @@ impl Collection {
     /// A field whose concurrent edits [`crate::Replica::apply`] reports in
     /// [`crate::Applied::conflicts`], so the application can combine them. The later edit is
     /// still the one kept until the application writes something else.
+    ///
+    /// `$deleted` ([`fongo_sync_core::DELETED`]) names no column: declared so, it asks for the
+    /// work on this collection's rows that a deletion took, reported as a [`crate::Conflict`] over
+    /// `$deleted`. A collection that does not ask is told of none, whatever its fields report, and
+    /// nothing is read or kept for it. Asking is this replica's alone, not recorded with the
+    /// fields nor told to others: a registry may begin to ask or stop in any version, and an
+    /// install that begins writes no row again. Reports then cover the work done from that install
+    /// on, and not what already waited to be sent. [`Registry::collections`] shows no such field.
     pub fn field_reporting_conflicts(mut self, name: &str) -> Collection {
         self.fields.push(Field {
             name: name.into(),
@@ -428,6 +436,9 @@ pub struct Registry {
     collections: Vec<Collection>,
     /// Fields no longer used, as (collection, field); see [`Registry::retire`].
     retired: BTreeSet<(String, String)>,
+    /// The collections that ask for the work deletions took; see
+    /// [`Collection::field_reporting_conflicts`].
+    reports_lost: BTreeSet<String>,
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -439,8 +450,23 @@ fn is_identifier(text: &str) -> bool {
 }
 
 impl Registry {
-    pub fn new(collections: Vec<Collection>) -> Result<Registry> {
+    pub fn new(mut collections: Vec<Collection>) -> Result<Registry> {
         let bad = |message: String| Err(Error::Registry(message));
+        let mut reports_lost = BTreeSet::new();
+        for c in &mut collections {
+            // Declared any other way it is refused below, as reserved.
+            let asks = |f: &Field| {
+                f.name == DELETED
+                    && f.reports_conflicts
+                    && f.stamp.is_none()
+                    && f.strategy == Strategy::Lww
+                    && matches!(f.kind, Kind::Plain)
+            };
+            if let Some(at) = c.fields.iter().position(asks) {
+                c.fields.remove(at);
+                reports_lost.insert(c.name.clone());
+            }
+        }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut minted: BTreeSet<&str> = BTreeSet::new();
         for c in &collections {
@@ -628,6 +654,7 @@ impl Registry {
         let registry = Registry {
             collections,
             retired: BTreeSet::new(),
+            reports_lost,
         };
         registry.model_schema().check().map_err(Error::Registry)?;
         Ok(registry)
@@ -657,6 +684,15 @@ impl Registry {
         }
         self.retired.insert((collection.into(), field.into()));
         Ok(self)
+    }
+
+    /// Whether `collection` asks for the work deletions took, or any does with `None`; see
+    /// [`Collection::field_reporting_conflicts`].
+    pub(crate) fn reports_lost(&self, collection: Option<&str>) -> bool {
+        match collection {
+            Some(name) => self.reports_lost.contains(name),
+            None => !self.reports_lost.is_empty(),
+        }
     }
 
     /// Whether `collection.field` is retired; see [`Registry::retire`].
@@ -908,7 +944,10 @@ impl Registry {
                 c.fields[i].stamp = None;
             }
         }
-        Registry::new(collections)
+        // What is asked for is the current registry's too.
+        let mut registry = Registry::new(collections)?;
+        registry.reports_lost.clone_from(&current.reports_lost);
+        Ok(registry)
     }
 }
 

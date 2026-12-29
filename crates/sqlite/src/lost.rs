@@ -12,6 +12,11 @@
 //! in an earlier apply was lost to that one, not to the deletion, unless its field reports
 //! conflicts or the row holds other writes of this replica.
 //!
+//! Only collections that ask are told of ([`Collection::field_reporting_conflicts`]). Where none
+//! does, nothing here is read or kept.
+//!
+//! [`Collection::field_reporting_conflicts`]: crate::Collection::field_reporting_conflicts
+//!
 //! Only what someone did is work, not what the kernel recorded for them: the values rows held when
 //! an install or an upgrade found them, or a set it drew anew ([`Replica::works`]). Where the two
 //! cannot be told apart nothing is reported, since one upgrade writes every row.
@@ -67,6 +72,9 @@ impl Replica {
     /// merging does not, so it costs no statement.
     pub(crate) fn met(&self, cx: &Ctx, before: &Remembered<'_>, incoming: &[Change]) -> Met {
         let mut met = Met::default();
+        if !self.registry.reports_lost(None) {
+            return met;
+        }
         let limit = cx.db.length_limit();
         // The entities with an owner that `incoming` brings work on, and the owners it gives them.
         let mut owned: BTreeMap<Entity, BTreeMap<Gid, Hlc>> = BTreeMap::new();
@@ -133,7 +141,8 @@ impl Replica {
                 continue;
             }
             owners.insert((change.gid, &change.field), &change.value);
-            if !self.works(change, entries) {
+            if !self.registry.reports_lost(Some(&change.collection)) || !self.works(change, entries)
+            {
                 continue;
             }
             let works = if deleted_here {
@@ -218,6 +227,9 @@ impl Replica {
     /// the rows are up to date. An apply that brings neither a deletion nor work on a row deleted
     /// here asks nothing.
     pub(crate) fn lost_work(&self, cx: &Ctx, met: &Met) -> Result<Vec<Conflict>> {
+        if !self.registry.reports_lost(None) {
+            return Ok(Vec::new());
+        }
         let ev = self.evaluator();
         let facts = Facts { db: cx.db };
         let mut session = ev.session(&facts);
@@ -246,6 +258,10 @@ impl Replica {
             .filter(|(_, (_, deleted))| *deleted)
             .map(|((idx, _, gid), _)| (*idx, *gid))
             .chain(cx.hold_reasons.keys().copied())
+            .filter(|(idx, _)| {
+                self.registry
+                    .reports_lost(Some(&self.collection(*idx).name))
+            })
             .collect();
         if let Some(earliest) = met.deletions.values().min()
             && !removed.is_empty()
@@ -422,7 +438,8 @@ impl<'a> Outboxed<'a> {
         if waits {
             // Never empty, as a list of values must not be.
             let mut not_work = String::from("(0, 0)");
-            for (first, last) in ranges(cx.db)? {
+            // With nothing noted, nothing says what waits is work.
+            for (first, last) in ranges(cx.db)?.unwrap_or_else(|| vec![(0, i64::MAX)]) {
                 not_work.push_str(&format!(", ({first}, {last})"));
             }
             // A clock's text is 12 digits of wall time, 8 of counter and its node's id. The value
@@ -493,47 +510,90 @@ fn edits_kept(db: &Db) -> Result<bool> {
 }
 
 /// The sequence of the last change in the outbox, or 0.
-pub(crate) fn last_sent(db: &Db) -> Result<i64> {
+fn last_sent(db: &Db) -> Result<i64> {
     let rows = db.query("SELECT coalesce(max(seq), 0) FROM main.fongo_outbox", &[])?;
     rows.first().map_or(Ok(0), |r| as_int(&r[0]))
 }
 
-/// Notes that the first `count` changes put in the outbox past `after` are not new work; see
-/// [`NOT_WORK`].
-pub(crate) fn not_work(db: &Db, after: i64, count: usize) -> Result<()> {
-    let least = |after| -> Result<Option<i64>> {
-        let rows = db.query(
-            "SELECT seq FROM main.fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT 1",
-            &[Value::Int(after)],
-        )?;
-        rows.first().map(|r| as_int(&r[0])).transpose()
-    };
-    let (Some(oldest), Some(first), true) = (least(0)?, least(after)?, count > 0) else {
-        return Ok(());
-    };
-    let last = first.saturating_add(i64::try_from(count).unwrap_or(i64::MAX) - 1);
-    let mut noted = ranges(db)?;
-    noted.retain(|(_, last)| *last >= oldest);
-    match noted.last_mut() {
-        Some(before) if before.1 >= first - 1 => before.1 = last,
-        _ => noted.push((first, last)),
+/// Where the outbox ended before changes that are not new work are put there, for
+/// [`Replica::not_work`]. `None` where no collection asks for lost work, so that nothing is noted.
+pub(crate) struct Before(Option<i64>);
+
+impl Replica {
+    /// Begins to tell work from what is not in the outbox, where a collection asks for lost work
+    /// and none did at the last install, or ends it where none asks any more. What waits when it
+    /// begins counts as not work: no record says what of it was only sent again.
+    pub(crate) fn tell_work(&self, db: &Db) -> Result<()> {
+        let noted = meta_get(db, NOT_WORK)?.is_some();
+        match (self.registry.reports_lost(None), noted) {
+            (true, false) => {
+                let waits = match last_sent(db)? {
+                    0 => String::new(),
+                    last => format!("0-{last}"),
+                };
+                meta_set(db, NOT_WORK, Value::Text(waits))
+            }
+            (false, true) => {
+                db.exec(
+                    "DELETE FROM main.fongo_meta WHERE key = ?1",
+                    &[Value::Text(NOT_WORK.into())],
+                )?;
+                db.hold_settings()
+            }
+            _ => Ok(()),
+        }
     }
-    let noted: Vec<String> = noted.iter().map(|(a, b)| format!("{a}-{b}")).collect();
-    meta_set(db, NOT_WORK, Value::Text(noted.join(",")))
+
+    pub(crate) fn before_not_work(&self, db: &Db) -> Result<Before> {
+        let asks = self.registry.reports_lost(None);
+        Ok(Before(asks.then(|| last_sent(db)).transpose()?))
+    }
+
+    /// Notes that the first `count` changes put in the outbox past `before` are not new work; see
+    /// [`NOT_WORK`].
+    pub(crate) fn not_work(&self, db: &Db, before: Before, count: usize) -> Result<()> {
+        let least = |after| -> Result<Option<i64>> {
+            let rows = db.query(
+                "SELECT seq FROM main.fongo_outbox WHERE seq > ?1 ORDER BY seq LIMIT 1",
+                &[Value::Int(after)],
+            )?;
+            rows.first().map(|r| as_int(&r[0])).transpose()
+        };
+        let Before(Some(after)) = before else {
+            return Ok(());
+        };
+        let Some(mut noted) = ranges(db)? else {
+            return Ok(());
+        };
+        let (Some(oldest), Some(first), true) = (least(0)?, least(after)?, count > 0) else {
+            return Ok(());
+        };
+        let last = first.saturating_add(i64::try_from(count).unwrap_or(i64::MAX) - 1);
+        noted.retain(|(_, last)| *last >= oldest);
+        match noted.last_mut() {
+            Some(before) if before.1 >= first - 1 => before.1 = last,
+            _ => noted.push((first, last)),
+        }
+        let noted: Vec<String> = noted.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+        meta_set(db, NOT_WORK, Value::Text(noted.join(",")))
+    }
 }
 
-/// The ranges [`NOT_WORK`] holds. One that does not parse is none.
-fn ranges(db: &Db) -> Result<Vec<(i64, i64)>> {
+/// The ranges [`NOT_WORK`] holds, or `None` where no install under a registry that asks for lost
+/// work made it. One that does not parse is none.
+fn ranges(db: &Db) -> Result<Option<Vec<(i64, i64)>>> {
     let Some(Value::Text(noted)) = meta_get(db, NOT_WORK)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    Ok(noted
-        .split(',')
-        .filter_map(|range| {
-            let (first, last) = range.split_once('-')?;
-            Some((first.parse().ok()?, last.parse().ok()?))
-        })
-        .collect())
+    Ok(Some(
+        noted
+            .split(',')
+            .filter_map(|range| {
+                let (first, last) = range.split_once('-')?;
+                Some((first.parse().ok()?, last.parse().ok()?))
+            })
+            .collect(),
+    ))
 }
 
 /// The clock of the deletion that wins among an entity's entries, if one does.
