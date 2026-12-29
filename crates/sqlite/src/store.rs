@@ -175,6 +175,11 @@ pub(crate) const TABLES: &[&str] = &[
         clock TEXT NOT NULL)",
     // What waits of one entity. By its id alone, which entities of two collections as good as
     // never share: every change sent pays for the index when it is put here and when it goes.
+    // Simulated in SQL with 200,000 changes waiting, in WAL: collecting them wrote 14 % more pages
+    // (374,000 for 328,000), acknowledging them all 44,500 pages for 6,300 (1.8 s for 0.4 s), and
+    // the file was about 30 % larger while they waited. Without it each apply that deletes a row
+    // written here read the whole outbox, which took 3.9 s. An upgrade builds it inside the
+    // install's write transaction, at about 2 s for each million changes waiting.
     "CREATE INDEX IF NOT EXISTS main.fongo_outbox_gid ON fongo_outbox (gid)",
     "CREATE TABLE IF NOT EXISTS main.fongo_held (
         collection TEXT NOT NULL,

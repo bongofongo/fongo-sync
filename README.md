@@ -375,8 +375,12 @@ adopted by the steps after it, in batches, as a whole install at that moment wou
 what the application writes meanwhile is collected after them as its edits. The kernel's tables
 are of layout 9: a build of layout 3 or 4 refuses to install over them and one of layout 5 to 8
 refuses every call on them, and this one upgrades layouts 3 to 8 in place at its next
-install or suspend. That upgrade also indexes every change waiting to be sent, once, which takes a
-second or two for a million of them on a slow laptop. Every call reads the layout first: this build refuses tables of a later
+install or suspend. That upgrade also indexes every change waiting to be sent, once, inside the
+install's write transaction, which takes about two seconds for a million of them on a slow laptop.
+The index costs writes from then on: in a simulation of 200,000 changes waiting, collecting them
+wrote 14 % more pages, acknowledging them all took 1.8 s where it took 0.4 s, and the file was about
+30 % larger while they waited; without it, an apply that deletes a row written here read the whole
+outbox, 3.9 s each time. Every call reads the layout first: this build refuses tables of a later
 layout in every call, and layouts 3 to 8 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but

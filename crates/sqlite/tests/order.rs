@@ -386,12 +386,16 @@ async fn dump(conn: &mut SqliteConnection) -> Vec<String> {
 
 /// The install or the suspend that upgrades layout 8, stopped at any statement, leaves the
 /// database as it was; once done, what waits to be sent is indexed and as it was, and what was
-/// marked is still to be collected, or is collected by the install.
+/// marked is still to be collected, or is collected by the install. A few statements, such as one
+/// that begins a savepoint, end before they would see that they are to stop: the upgrade is then
+/// whole.
 #[tokio::test]
 async fn an_upgrade_from_layout_eight_stopped_anywhere_changes_nothing() {
     for suspends in [false, true] {
-        let mut n = 1;
-        loop {
+        let (mut n, mut stopped) = (0, 0);
+        let mut all = 0;
+        // At 0 nothing is stopped, which counts the statements there are.
+        while n <= all {
             let world = World::new(9);
             let mut peer = Peer::in_world(&world, 0, SCHEMA, registry(false)).await;
             peer.run("INSERT INTO t (id, k, v) VALUES (1, 0, 'a'), (2, 1, 'c')")
@@ -410,13 +414,19 @@ async fn an_upgrade_from_layout_eight_stopped_anywhere_changes_nothing() {
             } else {
                 peer.replica.install(&mut peer.conn).await
             };
+            let ran = statements.count();
             statements.stop_at(0);
+            if n == 0 {
+                upgraded.as_ref().unwrap();
+                all = ran;
+            }
+            n += 1;
             if upgraded.is_err() {
-                assert_eq!(dump(&mut peer.conn).await, before, "stopped at {n}");
-                n += 1;
+                assert_eq!(dump(&mut peer.conn).await, before, "stopped at {}", n - 1);
+                stopped += 1;
                 continue;
             }
-            assert!(n > 20, "stopped at {n} places only");
+            assert_eq!(ran, all, "not stopped at {}", n - 1);
             let layout = "SELECT value FROM fongo_meta WHERE key = 'layout'";
             assert_eq!(peer.int(layout).await, 9);
             let index = "SELECT count(*) FROM sqlite_master WHERE name = 'fongo_outbox_gid'";
@@ -425,8 +435,9 @@ async fn an_upgrade_from_layout_eight_stopped_anywhere_changes_nothing() {
             assert_eq!(peer.lines(waiting).await[..waited.len()], waited);
             let marked = peer.int("SELECT count(*) FROM fongo_dirty").await;
             assert_eq!(marked, i64::from(suspends));
-            break;
         }
+        eprintln!("{all} statements, {stopped} of them stopping the upgrade");
+        assert!(stopped > 20 && stopped * 10 > all * 8, "{stopped} of {all}");
     }
 }
 
