@@ -173,6 +173,7 @@ mod reconcile;
 mod registry;
 mod rekey;
 mod replica;
+mod shown;
 mod store;
 mod tables;
 

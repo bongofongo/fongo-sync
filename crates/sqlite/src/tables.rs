@@ -210,11 +210,11 @@ pub(crate) fn key_params(db: &Db, c: &Collection, key: &str) -> Result<Vec<Value
     match &c.key {
         Key::Minted { .. } => local_of(key)
             .map(|local| vec![Value::Int(local)])
-            .ok_or_else(|| Error::Corrupt(format!("`{key}` is not a minted key"))),
+            .ok_or_else(|| Error::Corrupt(format!("a key of `{}` is not a minted key", c.name))),
         Key::Natural { fields } => {
             let values = key_text::read(key)
                 .filter(|v| v.len() == fields.len())
-                .ok_or_else(|| Error::Corrupt(format!("`{key}` is not a key of `{}`", c.name)))?;
+                .ok_or_else(|| Error::Corrupt(format!("a key is not one of `{}`", c.name)))?;
             if values.iter().any(|v| matches!(v, Value::Real(_))) && !key_text::alike(db)? {
                 return Err(key_text::refused(&c.name));
             }

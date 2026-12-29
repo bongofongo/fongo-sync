@@ -115,7 +115,7 @@ pub struct Collected {
 /// While a row is held the database has a write not yet sent, so the device never settles: no
 /// file retired anywhere in the library is deleted, and `fongo-sync-client`'s `may_drop`
 /// answers no on this device, until the write fits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TooLarge {
     pub collection: String,
@@ -138,7 +138,7 @@ pub struct TooLarge {
 /// it. Every other row is collected and every other change applied as usual. It is sent by the
 /// first collect after the application has rewritten the value; a row the application removes
 /// instead is no longer reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Unsendable {
     pub collection: String,
@@ -313,7 +313,7 @@ pub struct SharedNode {
 /// can read the entity's merged values with [`Replica::merged`], change its own rows, and call
 /// [`Replica::apply`] with no changes to try again. [`Replica::made`] and
 /// [`Replica::written_here`] let one replica alone make that change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Held {
     pub collection: String,
     pub gid: Gid,
@@ -393,7 +393,7 @@ pub enum HeldReason {
 ///
 /// A device that keeps conflicts until it has reported them, as the client's sync does, can
 /// report one twice after a crash or a failed sync.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Conflict {
     pub collection: String,
     pub gid: Gid,
@@ -424,7 +424,7 @@ pub struct Conflict {
 /// registry draws the set narrower wrote it, or where the local write was collected by an
 /// earlier version, which remembered nothing for a field of a set that reports no conflicts.
 /// What [`Conflict`] says of a remote value equal to the base holds here too.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SetConflict {
     pub collection: String,
@@ -439,7 +439,7 @@ pub struct SetConflict {
 }
 
 /// One field of a [`SetConflict`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SetField {
     pub field: String,
@@ -490,7 +490,7 @@ pub struct Inspection {
 }
 
 /// A row an apply wrote or removed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Touched {
     pub collection: String,
     /// The row's key as the JSON array the change-capture triggers record: `[7]` for a minted
@@ -501,7 +501,7 @@ pub struct Touched {
 }
 
 /// What [`Replica::declare_same`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Declared {
     /// The key of the row that now stands for both, as [`Touched::key`] writes keys: `keep`'s,

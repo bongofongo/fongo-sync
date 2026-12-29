@@ -248,6 +248,9 @@ The move does not undo any of the following:
   `IdentityFile::encode`). How well the keychain guards the secrets is up to the system.
 - Finding the secrets in the database. The client never writes them there and never logs them
   ([client][client]).
+- Reading the user's values in an application's log of what a sync reported. `Debug` of the reports,
+  their conflicts, held rows and file changes, of the notices and of the client's errors shows a
+  field's value by its type and length and a row's key by its length ([shown.rs][shown]).
 
 **Detected**
 
@@ -262,6 +265,9 @@ The move does not undo any of the following:
 
 - The database is not encrypted by these crates, and neither are the files in `DirectoryStore`
   ([directory.rs][directory]). Whoever reads the disk reads the library as that device holds it.
+- What an application logs besides. `Debug` of a value or a change shows it whole, and so does that
+  of a replica's outbox and `Inspection`; a refused `declare_same` names the key it was given, and
+  the text of an error of the application's own, or of its file store, is shown as it came.
 - Deleted data. Deleting a row leaves the last value of each of its fields in the kernel's tables
   ([store.rs][store], `fongo_shadow`), and the envelopes that carried its values stay, encrypted, in
   the server's log, which is append-only ([fault.rs][fault], `LogFault`). `Library::purge` clears
@@ -299,6 +305,7 @@ The move does not undo any of the following:
 [protocol]: ../crates/protocol/src/lib.rs
 [recovery]: ../crates/protocol/src/recovery.rs
 [replica]: ../crates/sqlite/src/replica.rs
+[shown]: ../crates/sqlite/src/shown.rs
 [request]: ../crates/protocol/src/request.rs
 [route]: ../crates/protocol/src/api/route.rs
 [state]: ../crates/client/src/state.rs

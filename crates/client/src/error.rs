@@ -1,3 +1,5 @@
+use std::fmt;
+
 use fongo_sync_protocol::RecoveryError;
 use fongo_sync_protocol::api::ErrorCode;
 use thiserror::Error;
@@ -7,7 +9,9 @@ use crate::transport::TransportError;
 
 /// Why a call failed. None of them leaves the database or the server's log inconsistent: the
 /// next call picks up where this one stopped.
-#[derive(Debug, Error)]
+///
+/// `Debug` shows a row's key by its length alone, as it may hold what the user typed.
+#[derive(Error)]
 #[non_exhaustive]
 pub enum Error {
     /// The transport had no response to give. Retry later. Whether the server acted on the
@@ -173,6 +177,88 @@ pub enum Error {
     NotListed { removed: bool },
 }
 
+/// A key by its length.
+struct Bytes(usize);
+
+impl fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({} bytes)", self.0)
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Transport(a) => f.debug_tuple("Transport").field(a).finish(),
+            Error::Server { status, code } => f
+                .debug_struct("Server")
+                .field("status", status)
+                .field("code", code)
+                .finish(),
+            Error::ClockSkew => f.write_str("ClockSkew"),
+            Error::MalformedResponse(a) => f.debug_tuple("MalformedResponse").field(a).finish(),
+            Error::NewerProtocol { server, client } => f
+                .debug_struct("NewerProtocol")
+                .field("server", server)
+                .field("client", client)
+                .finish(),
+            Error::ChangeTooLarge {
+                collection,
+                field,
+                gid,
+                key,
+                bytes,
+                max,
+            } => f
+                .debug_struct("ChangeTooLarge")
+                .field("collection", collection)
+                .field("field", field)
+                .field("gid", gid)
+                .field("key", &key.as_ref().map(|key| Bytes(key.len())))
+                .field("bytes", bytes)
+                .field("max", max)
+                .finish(),
+            Error::MaxBatchTooSmall { max } => f
+                .debug_struct("MaxBatchTooSmall")
+                .field("max", max)
+                .finish(),
+            Error::RegisteredOtherwise { credentials } => f
+                .debug_struct("RegisteredOtherwise")
+                .field("credentials", credentials)
+                .finish(),
+            Error::WrapKeyNotSigned => f.write_str("WrapKeyNotSigned"),
+            Error::RecoveryCode(a) => f.debug_tuple("RecoveryCode").field(a).finish(),
+            Error::Randomness => f.write_str("Randomness"),
+            Error::Database(a) => f.debug_tuple("Database").field(a).finish(),
+            Error::NewerClientTables { found, known } => f
+                .debug_struct("NewerClientTables")
+                .field("found", found)
+                .field("known", known)
+                .finish(),
+            Error::LogFault(a) => f.debug_tuple("LogFault").field(a).finish(),
+            Error::ResolvedMeanwhile => f.write_str("ResolvedMeanwhile"),
+            Error::MovedMeanwhile => f.write_str("MovedMeanwhile"),
+            Error::MovedAway { to } => f.debug_struct("MovedAway").field("to", to).finish(),
+            Error::NoLogFault => f.write_str("NoLogFault"),
+            Error::NotStoppedAt { seq } => {
+                f.debug_struct("NotStoppedAt").field("seq", seq).finish()
+            }
+            Error::Application(a) => f.debug_tuple("Application").field(a).finish(),
+            Error::TransactionEnded => f.write_str("TransactionEnded"),
+            Error::ConnectionUnsound { source } => f
+                .debug_struct("ConnectionUnsound")
+                .field("source", source)
+                .finish(),
+            Error::Store(a) => f.debug_tuple("Store").field(a).finish(),
+            Error::NotOffered(a) => f.debug_tuple("NotOffered").field(a).finish(),
+            Error::NotListed { removed } => f
+                .debug_struct("NotListed")
+                .field("removed", removed)
+                .finish(),
+        }
+    }
+}
+
 impl Error {
     /// Whether the call failed because the transport had no response ([`Error::Transport`]) or
     /// because the server is over one of its temporary limits ([`ErrorCode::RateLimited`]), and
@@ -204,5 +290,47 @@ impl Error {
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Error {
         Error::Database(error.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fongo_sync_sqlite::core::{Gid, Value};
+
+    use super::Error;
+    use crate::SyncReport;
+
+    #[test]
+    fn the_debug_output_of_a_sync_hides_values_and_keys() {
+        let refused = Error::ChangeTooLarge {
+            collection: "books".into(),
+            field: "title".into(),
+            gid: Gid([1; 16]),
+            key: Some("[\"s3cret-title\"]".into()),
+            bytes: 900,
+            max: 800,
+        };
+        let mut report = SyncReport::default();
+        report.applied.conflicts.push(fongo_sync_sqlite::Conflict {
+            collection: "books".into(),
+            gid: Gid([1; 16]),
+            key: None,
+            field: "title".into(),
+            base: None,
+            local: Value::Text("s3cret-title".into()),
+            remote: Value::Null,
+            remote_won: false,
+        });
+        for text in [
+            format!("{refused:?}"),
+            format!("{refused:#?}"),
+            refused.to_string(),
+            format!("{report:?}"),
+            format!("{report:#?}"),
+        ] {
+            assert!(!text.contains("s3cret"), "{text}");
+            assert!(text.contains("books") && text.contains("title"), "{text}");
+        }
+        assert!(format!("{refused:?}").contains("bytes: 900"));
     }
 }

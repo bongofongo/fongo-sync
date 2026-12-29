@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use fongo_sync_client::protocol::{DeviceId, LibraryId};
 use fongo_sync_client::sqlite::core::Gid;
@@ -22,8 +22,9 @@ const VERSION_KEY: &str = "notices_version";
 const FOUND_KEY: &str = "found";
 const APPLICATION: &str = "app:";
 
-/// What a notice tells.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a notice tells. `Debug` shows a key and the application's data by their lengths alone, as
+/// they may hold what the user typed.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Told {
     /// A field edited here and elsewhere at once, as the kernel's `Conflict` reports it: the
@@ -120,6 +121,107 @@ pub enum Told {
         key: String,
         data: String,
     },
+}
+
+/// Text or bytes by their length.
+struct Length(usize);
+
+impl fmt::Debug for Length {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({} bytes)", self.0)
+    }
+}
+
+impl fmt::Debug for Told {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let some = |key: &Option<String>| key.as_ref().map(|key| Length(key.len()));
+        match self {
+            Told::Conflict {
+                collection,
+                key,
+                field,
+                remote_won,
+            } => f
+                .debug_struct("Conflict")
+                .field("collection", collection)
+                .field("key", &some(key))
+                .field("field", field)
+                .field("remote_won", remote_won)
+                .finish(),
+            Told::SetConflict {
+                collection,
+                gid,
+                key,
+                fields,
+                remote_won,
+            } => f
+                .debug_struct("SetConflict")
+                .field("collection", collection)
+                .field("gid", gid)
+                .field("key", &some(key))
+                .field("fields", fields)
+                .field("remote_won", remote_won)
+                .finish(),
+            Told::Held {
+                collection,
+                gid,
+                key,
+            } => f
+                .debug_struct("Held")
+                .field("collection", collection)
+                .field("gid", gid)
+                .field("key", &some(key))
+                .finish(),
+            Told::TooLarge {
+                collection,
+                key,
+                field,
+                bytes,
+                max,
+            } => f
+                .debug_struct("TooLarge")
+                .field("collection", collection)
+                .field("key", &Length(key.len()))
+                .field("field", field)
+                .field("bytes", bytes)
+                .field("max", max)
+                .finish(),
+            Told::Unsendable {
+                collection,
+                key,
+                key_bytes,
+                why,
+            } => f
+                .debug_struct("Unsendable")
+                .field("collection", collection)
+                .field("key", &Length(key.len()))
+                .field("key_bytes", &Length(key_bytes.len()))
+                .field("why", why)
+                .finish(),
+            Told::Copied { node, here } => f
+                .debug_struct("Copied")
+                .field("node", node)
+                .field("here", here)
+                .finish(),
+            Told::Refused { seq, device, why } => f
+                .debug_struct("Refused")
+                .field("seq", seq)
+                .field("device", device)
+                .field("why", why)
+                .finish(),
+            Told::FilesFailed { message } => f
+                .debug_struct("FilesFailed")
+                .field("message", message)
+                .finish(),
+            Told::SecretsInFile => f.write_str("SecretsInFile"),
+            Told::Application { kind, key, data } => f
+                .debug_struct("Application")
+                .field("kind", kind)
+                .field("key", &Length(key.len()))
+                .field("data", &Length(data.len()))
+                .finish(),
+        }
+    }
 }
 
 /// One thing told, kept until there are too many of its kind.
@@ -1795,6 +1897,64 @@ mod tests {
         tell_with_badge(conn, telling, None)
             .await
             .map(|(shown, _)| shown)
+    }
+
+    /// A notice names the row it is about by its key, which may be what the user typed.
+    #[test]
+    fn the_debug_output_of_notices_hides_keys_and_the_applications_data() {
+        let secret = || "[\"s3cret-title\"]".to_owned();
+        let collection = || "books".to_owned();
+        for told in [
+            Told::Conflict {
+                collection: collection(),
+                key: Some(secret()),
+                field: "title".into(),
+                remote_won: true,
+            },
+            Told::SetConflict {
+                collection: collection(),
+                gid: Gid([1; 16]),
+                key: Some(secret()),
+                fields: vec!["title".into()],
+                remote_won: true,
+            },
+            Told::Held {
+                collection: collection(),
+                gid: Gid([1; 16]),
+                key: Some(secret()),
+            },
+            Told::TooLarge {
+                collection: collection(),
+                key: secret(),
+                field: "title".into(),
+                bytes: 9,
+                max: 8,
+            },
+            Told::Unsendable {
+                collection: collection(),
+                key: secret(),
+                key_bytes: secret().into_bytes(),
+                why: Unsent::KeyNotUtf8,
+            },
+            Told::Application {
+                kind: collection(),
+                key: secret(),
+                data: secret(),
+            },
+        ] {
+            let notice = Notice {
+                id: 1,
+                rev: 1,
+                at: 0,
+                seen: false,
+                told,
+            };
+            for text in [format!("{notice:?}"), format!("{notice:#?}")] {
+                assert!(!text.contains("s3cret"), "{text}");
+                assert!(!text.contains("115, 51, 99"), "{text}");
+                assert!(text.contains("books"), "{text}");
+            }
+        }
     }
 
     #[tokio::test]
