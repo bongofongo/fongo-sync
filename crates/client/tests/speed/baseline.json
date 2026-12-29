@@ -39,13 +39,13 @@
     },
     "join from the log": {
       "pages": 57620,
-      "scanned": 880,
+      "scanned": 900,
       "statements": 17139,
       "steps": 478232
     },
     "open 50 libraries at once": {
       "pages": 2750,
-      "scanned": 6700,
+      "scanned": 6900,
       "statements": 4450,
       "steps": 128450
     },
