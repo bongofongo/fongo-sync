@@ -1581,7 +1581,11 @@ async fn exchanged(
             .applied
             .conflicts
             .iter()
-            .map(|c| format!("{c:?}"))
+            .map(|c| {
+                // The report's own debug output hides the values and the key.
+                let sides = format!("local: {:?}, remote: {:?}", c.local, c.remote);
+                format!("{c:?} key: {:?}, base: {:?}, {sides}", c.key, c.base)
+            })
             .collect();
         found.sort();
         conflicts.push(found.join("; "));
