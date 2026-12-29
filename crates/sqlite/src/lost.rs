@@ -77,12 +77,8 @@ impl Replica {
             let Some(c) = self.schema.collection(&change.collection) else {
                 continue;
             };
-            // Clearing the file of a row long deleted, as `Replica::purge_step` does, is no work.
-            let cleared = change.value == Value::Null
-                && self.registry.is_file(&change.collection, &change.field);
             if change.clock.node == cx.node
                 || change.field == ALIAS
-                || cleared
                 || !well_formed(change)
                 || !storable(change, limit)
             {
@@ -101,6 +97,13 @@ impl Replica {
                 .any(|e| e.field == change.field && e.clock.node == cx.node)
             {
                 met.replaced.insert((change.collection.clone(), change.gid));
+            }
+            // Clearing the file of a row long deleted, as `Replica::purge_step` does, is no work,
+            // though it may replace some.
+            if change.value == Value::Null
+                && self.registry.is_file(&change.collection, &change.field)
+            {
+                continue;
             }
             let deletes = change.field == DELETED && change.value == Value::Int(1);
             let deleted_here = deletion(entries).is_some_and(|clock| clock.node == cx.node);

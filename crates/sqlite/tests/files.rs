@@ -756,6 +756,101 @@ async fn a_purge_elsewhere_is_no_work_lost_to_the_delete() {
     assert_eq!((applied.accepted, applied.conflicts), (1, Vec::new()));
 }
 
+/// Two devices that hold a book with a cover, and an edit of `column` one of them has not sent.
+/// The other then runs `ends` in turn, each dated after the edit. Returns the work the first says
+/// it lost in each apply: of all that at once, or of each statement's changes alone.
+async fn lost_to(seed: u64, column: &str, ends: &[&str], at_once: bool) -> Vec<usize> {
+    let world = World::new(seed);
+    let replica = Replica::new(registry(2));
+    let mut a = database(&world, 1, &replica).await;
+    let mut b = database(&world, 2, &replica).await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    replica.collect(&mut a).await.unwrap();
+    let made = sent(&replica, &mut a).await;
+    replica.apply(&mut b, &made).await.unwrap();
+    with_file(&mut b, &format!("UPDATE books SET {column} = ?1"), file(2)).await;
+    replica.collect(&mut b).await.unwrap();
+    let mut batches = Vec::new();
+    for end in ends {
+        world.later(1_000);
+        if *end == "purge" {
+            let steps = purge(&replica, &mut a, u64::MAX, 10).await;
+            assert_eq!(steps.iter().map(|p| p.cleared).sum::<usize>(), 1);
+        } else {
+            run(&mut a, end).await;
+            replica.collect(&mut a).await.unwrap();
+        }
+        batches.push(sent(&replica, &mut a).await);
+    }
+    if at_once {
+        batches = vec![batches.concat()];
+    }
+    let mut lost = Vec::new();
+    for batch in batches {
+        let applied = replica.apply(&mut b, &batch).await.unwrap();
+        for c in &applied.conflicts {
+            assert_eq!((c.field.as_str(), c.remote_won), (DELETED, true), "{c:?}");
+        }
+        lost.push(applied.conflicts.len());
+    }
+    lost
+}
+
+/// Clearing a file is no work, but what it cleared may be: an edit not sent is lost to the
+/// deletion that comes with the clearing, as an edit of any other field is.
+#[tokio::test]
+async fn an_unsent_file_lost_to_a_delete_that_cleared_the_field_too_is_reported() {
+    const DELETE: &str = "DELETE FROM books";
+    let mut told = Vec::new();
+    for (column, ends) in [
+        ("cover", [DELETE, "purge"]),
+        ("cover", ["UPDATE books SET cover = NULL", DELETE]),
+        ("title", ["UPDATE books SET title = NULL", DELETE]),
+    ] {
+        let at_once = lost_to(31, column, &ends, true).await;
+        told.push((column, ends[0], at_once));
+    }
+    assert_eq!(
+        told,
+        [
+            ("cover", DELETE, vec![1]),
+            ("cover", "UPDATE books SET cover = NULL", vec![1]),
+            ("title", "UPDATE books SET title = NULL", vec![1]),
+        ]
+    );
+}
+
+/// In applies of their own, the deletion is told of when it comes first, and the clearing after it
+/// adds nothing. An edit cleared in an earlier apply was lost to the clearing, in a field that
+/// reports no conflicts, and the deletion after it took nothing: neither apply says anything.
+#[tokio::test]
+async fn an_unsent_file_cleared_in_an_earlier_apply_is_not_lost_to_the_delete_after_it() {
+    const DELETE: &str = "DELETE FROM books";
+    let purged = lost_to(32, "cover", &[DELETE, "purge"], false).await;
+    assert_eq!(purged, [1, 0]);
+    let cleared = lost_to(
+        33,
+        "cover",
+        &["UPDATE books SET cover = NULL", DELETE],
+        false,
+    )
+    .await;
+    assert_eq!(cleared, [0, 0]);
+    let titled = lost_to(
+        34,
+        "title",
+        &["UPDATE books SET title = NULL", DELETE],
+        false,
+    )
+    .await;
+    assert_eq!(titled, [0, 0]);
+}
+
 /// A field already cleared, or whose winner a clearing cannot beat, is not written again.
 #[tokio::test]
 async fn purging_writes_only_where_its_null_wins() {
