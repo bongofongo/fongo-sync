@@ -4039,21 +4039,30 @@ impl Replica {
             Ok(t) if !t.members.is_empty() => t.members,
             _ => vec![change.gid],
         };
-        for member in members {
+        // Each change of the edit is to one of the members, at the edit's clock.
+        let of = |member: Gid| {
+            [
+                Value::Ref(member),
+                Value::Text(change.collection.clone()),
+                Value::Text(change.field.clone()),
+                Value::Text(change.clock.encode()),
+            ]
+        };
+        for &member in &members {
+            let waits = db.query(
+                "SELECT 1 FROM main.fongo_outbox
+                  WHERE gid = ?1 AND collection = ?2 AND field = ?3 AND clock = ?4 LIMIT 1",
+                &of(member),
+            )?;
+            if !waits.is_empty() {
+                return Ok(());
+            }
+        }
+        for &member in &members {
             db.exec(
                 "DELETE FROM main.fongo_bases
-                  WHERE collection = ?1 AND gid = ?2 AND field = ?3 AND local_clock = ?4
-                    AND NOT EXISTS (
-                        SELECT 1 FROM main.fongo_outbox o
-                         WHERE o.collection = fongo_bases.collection
-                           AND o.field = fongo_bases.field
-                           AND o.clock = fongo_bases.local_clock)",
-                &[
-                    Value::Text(change.collection.clone()),
-                    Value::Ref(member),
-                    Value::Text(change.field.clone()),
-                    Value::Text(change.clock.encode()),
-                ],
+                  WHERE gid = ?1 AND collection = ?2 AND field = ?3 AND local_clock = ?4",
+                &of(member),
             )?;
         }
         Ok(())
