@@ -9,8 +9,8 @@
 //! later than those its replica had seen. A sent edit dated before the deletion may have been
 //! seen, and is not reported here. The other way there is no doubt: a change new to a replica
 //! that has already deleted the row was not known to it. An edit that one from elsewhere replaced
-//! in an earlier apply was lost to that one, not to the deletion, unless the row holds other
-//! writes of this replica.
+//! in an earlier apply was lost to that one, not to the deletion, unless its field reports
+//! conflicts or the row holds other writes of this replica.
 //!
 //! Only what someone did is work, not what the kernel recorded for them: the values rows held when
 //! an install or an upgrade found them, or a set it drew anew ([`Replica::works`]). Where the two
@@ -252,22 +252,25 @@ impl Replica {
             // the apply collected, which is not sent.
             if edits || last_sent(cx.db)? > 0 || cx.issued > *earliest {
                 // The outbox has no index by row, so it is read once, and only for a row that
-                // holds a write of this replica: any other lost no work of its own.
+                // holds a write of this replica or an edit kept: any other lost no work of its own.
                 let mut unsent = None;
                 for (idx, gid) in removed {
                     let collection = &self.collection(idx).name;
                     let Ok(target) = session.target(collection, gid) else {
                         continue;
                     };
-                    let members: Vec<(Entity, Vec<Entry>)> = target
-                        .members
-                        .iter()
-                        .map(|&m| ((collection.clone(), m), facts.entries(collection, m)))
-                        .filter(|(m, entries)| {
-                            entries.iter().any(|e| e.clock.node == cx.node)
-                                || met.replaced.contains(m)
-                        })
-                        .collect();
+                    let mut members = Vec::new();
+                    for &m in &target.members {
+                        let member = (collection.clone(), m);
+                        let entries = facts.entries(collection, m);
+                        let kept = edits && self.edit_kept(cx.db, &member)?;
+                        if kept
+                            || met.replaced.contains(&member)
+                            || entries.iter().any(|e| e.clock.node == cx.node)
+                        {
+                            members.push((member, entries, kept));
+                        }
+                    }
                     if members.is_empty() {
                         continue;
                     }
@@ -289,23 +292,21 @@ impl Replica {
                     }) {
                         continue;
                     }
-                    let mut worked = false;
-                    for (m, entries) in &members {
+                    let worked = members.iter().any(|(m, entries, kept)| {
                         // A row found that another replica made or deleted too was known to it.
                         let own = || {
                             entries
                                 .iter()
                                 .any(|e| e.field == DELETED && e.clock.node == cx.node)
                         };
-                        worked = worked
+                        *kept
                             || unsent.get(m).is_some_and(|u| u.work || u.found && own())
                             || entries.iter().any(|e| {
                                 e.clock.node == cx.node
                                     && e.clock > since
                                     && !self.dated_by_stamp(collection, &e.field)
                             })
-                            || edits && self.edit_kept(cx.db, m)?;
-                    }
+                    });
                     if worked {
                         lost.insert(((collection.clone(), target.canonical), true));
                     }
