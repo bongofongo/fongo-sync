@@ -9,7 +9,9 @@ use fongo_sync_app::{
 };
 use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
-use fongo_sync_client::{Credentials, Request, Response, Standing, Transport, TransportError};
+use fongo_sync_client::{
+    Credentials, Error as ClientError, Request, Response, Standing, Transport, TransportError,
+};
 use fongo_sync_testkit::seeded::{Replicas, Rng, Schedule, assert_settled, play};
 use fongo_sync_testkit::{Device, Endpoint, TestServer, join, new_library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -975,6 +977,92 @@ async fn an_envelope_refused_for_want_of_a_subscription_is_not_sent_again_until_
     assert!(a.sync(&server).await.unwrap().sent() > 0);
     assert_eq!(server.count(Endpoint::Append), sent + 2);
     assert_eq!(server.count(Endpoint::Status), asked + 1);
+}
+
+/// While the server refuses to say for now, or no answer comes, the envelope refused before stays
+/// here and the sync fails as the question did. The first sync whose question is answered goes by
+/// the answer. A refusal that may be for good leaves only the append to ask by.
+#[tokio::test]
+async fn an_envelope_refused_for_want_of_a_subscription_waits_while_the_status_cannot_be_read() {
+    let server = TestServer::new();
+    let pair = shelves(&server, "lapsed-unread", 1).await;
+    let a = &pair[0];
+    server.offer_files(true);
+    server.require_entitlement("renewal");
+    a.exec("INSERT INTO books (title) VALUES ('Romola')").await;
+    server.lapse();
+    let sent = server.count(Endpoint::Append);
+    assert!(a.sync(&server).await.is_err());
+    assert_eq!(server.count(Endpoint::Append), sent + 1);
+
+    for renewed in [false, true] {
+        if renewed {
+            fongo_sync_client::present_entitlement(&server, &a.credentials, "renewal", || {
+                server.time()
+            })
+            .await
+            .unwrap();
+        }
+        for (status, code) in [
+            (429, "rate_limited"),
+            (429, "of a gateway"),
+            (500, "internal"),
+            (503, "of a gateway"),
+        ] {
+            server.refuse_files(Some((status, code)));
+            let refused = a.sync(&server).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(SyncError::Client(ClientError::Server { status: s, .. })) if *s == status
+                ),
+                "{status} {code}: {refused:?}"
+            );
+            server.refuse_files(None);
+        }
+        server.unreachable_at(Endpoint::Status, 1);
+        let unanswered = a.sync(&server).await;
+        assert!(
+            matches!(
+                &unanswered,
+                Err(SyncError::Client(ClientError::Transport(_)))
+            ),
+            "{unanswered:?}"
+        );
+        assert_eq!(server.count(Endpoint::Append), sent + 1, "{renewed}");
+        if !renewed {
+            // The server answers again, and says that the library still is not entitled.
+            let refused = a.sync(&server).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(SyncError::Client(e)) if e.standing() == Some(Standing::NotEntitled)
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(server.count(Endpoint::Append), sent + 1);
+        }
+    }
+    assert!(a.sync(&server).await.unwrap().sent() > 0);
+    assert_eq!(server.count(Endpoint::Append), sent + 2);
+}
+
+/// A server that will not say for a reason that may stand is asked by the append, as one that
+/// offers no status is: the envelope must not wait for an answer that never comes.
+#[tokio::test]
+async fn an_envelope_is_sent_again_to_a_server_that_refuses_its_status_for_good() {
+    let server = TestServer::new();
+    let pair = shelves(&server, "lapsed-refused", 1).await;
+    let a = &pair[0];
+    server.offer_files(true);
+    a.exec("INSERT INTO books (title) VALUES ('Romola')").await;
+    server.refuse_appends(Some(ErrorCode::NotEntitled));
+    assert!(a.sync(&server).await.is_err());
+    server.refuse_appends(None);
+    server.refuse_files(Some((404, "of a later version")));
+    let sent = server.count(Endpoint::Append);
+    let _ = a.sync(&server).await;
+    assert_eq!(server.count(Endpoint::Append), sent + 1);
 }
 
 /// A server that offers no status can only be asked by sending the envelope again.

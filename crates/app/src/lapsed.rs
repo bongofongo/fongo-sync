@@ -12,6 +12,8 @@ use fongo_sync_client::{
 /// append. Where the server says that the library is still not entitled, the append is answered
 /// `not_entitled` here, as the server would, without its envelope being sent: a sync that checks
 /// on a lapsed library over and over then costs two small requests, not the envelope each time.
+/// While the status cannot be read for now, the append fails as that did, and the next sync asks
+/// again: the envelope went up in vain once, and nothing says yet that it would not now.
 /// Everything else goes as it is, so the sync still receives what others sent.
 pub(crate) struct Asking<'a, T, N> {
     pub(crate) transport: &'a T,
@@ -27,10 +29,18 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Transport for Asking<'_, T, N> {
         let asks = self.refused.load(Ordering::Relaxed) && appends(&request);
         if asks {
             match library_status(self.transport, self.credentials, self.now).await {
-                Ok(status) if !status.entitled => return Ok(not_entitled()),
+                Ok(status) if !status.entitled => {
+                    let code = ErrorCode::NotEntitled;
+                    return Ok(refusal(code.status(), code));
+                }
                 Ok(_) => self.refused.store(false, Ordering::Relaxed),
                 Err(ClientError::Transport(error)) => return Err(error),
-                // A server without files offers no status: only the append can tell.
+                // Refused for now: too many requests, or a failure of the server's own.
+                Err(ClientError::Server { status, code }) if status == 429 || status >= 500 => {
+                    return Ok(refusal(status, code));
+                }
+                // A server without files offers no status, and any other answer may be the one it
+                // gives every time: only the append can tell.
                 Err(_) => {}
             }
         }
@@ -50,16 +60,11 @@ fn appends(request: &Request) -> bool {
         )
 }
 
-fn not_entitled() -> Response {
-    let code = ErrorCode::NotEntitled;
-    let body = ErrorBody {
-        code,
-        message: code.message().to_owned(),
-        fallback: None,
-    };
+/// The answer of a server that refuses a request with `status` and `code`.
+fn refusal(status: u16, code: ErrorCode) -> Response {
     Response {
-        status: code.status(),
+        status,
         headers: Vec::new(),
-        body: serde_json::to_vec(&body).expect("protocol messages serialise"),
+        body: serde_json::to_vec(&ErrorBody::new(code)).expect("protocol messages serialise"),
     }
 }

@@ -347,10 +347,12 @@ impl<H: Hooks> Library<H> {
     /// Once the server refused what this device has to send as the library is not entitled
     /// ([`Standing::NotEntitled`]), later syncs still receive what others sent, but ask for the
     /// library's status in place of sending the refused envelope again, and fail the same way
-    /// until the server says that the library is entitled. A server that offers no status is sent
-    /// the envelope each time. This `Library` and its clones remember the refusal while open;
-    /// after a restart only [`Self::sync_stored_if_due`] knows of it, from the schedule, and any
-    /// other sync sends the envelope once more.
+    /// until the server says that the library is entitled. While the server cannot say for now, as
+    /// when it limits requests, fails or does not answer, they fail as the question did. A server
+    /// that offers no status is sent the envelope each time. This `Library` and its clones
+    /// remember the refusal while open; after a restart only [`Self::sync_stored_if_due`] knows of
+    /// it, from the schedule, where the last sync before it failed so, and any other sync sends
+    /// the envelope once more.
     pub async fn sync<T: Transport, A: Apply>(
         &self,
         transport: &T,
