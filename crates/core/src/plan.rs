@@ -474,14 +474,18 @@ pub struct Planned {
 /// fields that keep a cycle of writes from proceeding (or inserts the row with them NULL), and a
 /// later step writes their final values. Where it sets to NULL a column that refuses NULL, which
 /// [`Columns::stand_in`] then names, the adapter writes in place of the NULL a value no other row
-/// holds; should the row's later step then fail, it undoes the parking. An adapter records every
-/// write, parked or not, in the row's image as what was written.
+/// holds. An adapter records every write, parked or not, in the row's image as what was written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
     pub collection: String,
     pub gid: Gid,
     pub action: RowAction,
     pub parked: bool,
+    /// Whether a parked write sets a field to NULL for a unique set, so that the row goes without
+    /// values it holds, or is to take, only while others are written. Should its later step fail,
+    /// an adapter undoes the parking. One parked only for a row it refers to, not there yet or
+    /// about to go, may stand without that reference.
+    pub lets_go: bool,
 }
 
 /// What [`order`] needs to know of an adapter's tables beyond the schema: which columns refuse
@@ -946,6 +950,7 @@ impl<'a> Rows<'a> {
             gid: p.gid,
             action,
             parked: false,
+            lets_go: false,
         })
     }
 
@@ -964,6 +969,12 @@ impl<'a> Rows<'a> {
     ) -> Option<(Step, Row, Vec<(usize, Need)>)> {
         let p = &self.planned[r];
         let mut nulls: BTreeSet<String> = BTreeSet::new();
+        // A NULL the row is to hold is not the plan's.
+        let own = |f: &String| {
+            let last = self.finals[r].as_ref().and_then(|row| row.get(f));
+            last == Some(&Value::Null)
+        };
+        let mut lets_go = false;
         let mut satisfied: Vec<(usize, Need)> = Vec::new();
         if self.inserts(r) {
             // Inserted early, the row must wait for nothing: every field that makes it wait goes
@@ -979,7 +990,9 @@ impl<'a> Rows<'a> {
                         }
                     }
                     Need::Release(set) => {
-                        nulls.insert(self.release_field(r, *set)?);
+                        let f = self.release_field(r, *set)?;
+                        lets_go |= !own(&f);
+                        nulls.insert(f);
                     }
                     Need::Unrefer(_) => {}
                 }
@@ -1000,6 +1013,7 @@ impl<'a> Rows<'a> {
                     Need::Exists => None,
                 };
                 if let Some(f) = field {
+                    lets_go |= matches!(need, Need::Release(_)) && !own(&f);
                     nulls.insert(f);
                     satisfied.push((*to, need.clone()));
                 }
@@ -1033,6 +1047,7 @@ impl<'a> Rows<'a> {
             gid: p.gid,
             action,
             parked: true,
+            lets_go,
         };
         Some((step, image, satisfied))
     }

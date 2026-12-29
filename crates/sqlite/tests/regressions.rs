@@ -4814,6 +4814,134 @@ async fn a_swap_one_of_whose_rows_is_refused_leaves_no_row_without_its_value() {
     }
 }
 
+/// The same of a reference that is a row's identity: it was NULL to let go of the guest it named,
+/// not for want of a row to name.
+#[tokio::test]
+async fn a_swap_of_references_one_of_whose_rows_is_refused_leaves_no_row_without_its_own() {
+    let schema = [
+        "CREATE TABLE guests (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE seats (id INTEGER PRIMARY KEY, code TEXT UNIQUE,
+                             guest INTEGER UNIQUE REFERENCES guests(id))",
+    ];
+    let shown = "SELECT s.code || ' ' || ifnull(g.name, 'nobody')
+                   FROM seats s LEFT JOIN guests g ON g.id = s.guest ORDER BY s.id";
+    for identity in [false, true] {
+        let registry = || {
+            let seats = Collection::minted("seats", "seats", "id")
+                .field("code")
+                .reference("guest", "guests");
+            let seats = if identity {
+                seats.identity(&["guest"])
+            } else {
+                seats
+            };
+            let guests = Collection::minted("guests", "guests", "id").field("name");
+            Registry::new(vec![guests, seats]).unwrap()
+        };
+        // Which of the two is written first is chance.
+        for refused in [1, 2] {
+            let case = format!("{identity} {refused}");
+            let mut hub = Vec::new();
+            let mut peers = make(2, &schema, registry).await;
+            peers[0]
+                .run("INSERT INTO guests VALUES (1, 'ann'), (2, 'bob')")
+                .await;
+            peers[0]
+                .run("INSERT INTO seats VALUES (1, 'a', 1), (2, 'b', 2)")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            let before = peers[1].lines(shown).await;
+            peers[1]
+                .run("INSERT INTO seats VALUES (3, 'q', NULL)")
+                .await;
+            later();
+            for sql in [
+                "UPDATE seats SET guest = NULL WHERE id = 1",
+                "UPDATE seats SET guest = 1 WHERE id = 2",
+                "UPDATE seats SET guest = 2 WHERE id = 1",
+                &format!("UPDATE seats SET code = 'q' WHERE id = {refused}"),
+            ] {
+                peers[0].run(sql).await;
+            }
+            peers[0].push(&mut hub).await;
+            let applied = peers[1].pull(&hub).await;
+            assert_eq!(peers[1].lines(shown).await[..2], before[..], "{case}");
+            assert_eq!(applied.waiting, 2, "{case}: {applied:?}");
+            assert!(applied.touched.is_empty(), "{case}: {applied:?}");
+            peers[1]
+                .run("UPDATE seats SET code = 'r' WHERE id = 3")
+                .await;
+            let applied = peers[1].apply(&[]).await;
+            assert_eq!(applied.waiting, 0, "{case}: {applied:?}");
+            settle(&mut peers, &mut hub).await;
+            let wanted = match refused {
+                1 => ["b ann", "q bob", "r nobody"],
+                _ => ["a bob", "q ann", "r nobody"],
+            };
+            let shown = shown.replace("ORDER BY s.id", "ORDER BY s.code");
+            assert_eq!(same_everywhere(&mut peers, &shown).await, wanted, "{case}");
+        }
+    }
+}
+
+/// Of two new rows that name each other, one is refused for a code in use, and the other goes in
+/// without its reference: it has let go of nothing, though the table's unique indexes were read.
+#[tokio::test]
+async fn a_new_row_stands_without_its_reference_to_one_refused_for_a_value_in_use() {
+    let schema = [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, code TEXT UNIQUE,
+                                       pair INTEGER REFERENCES notes(id))",
+    ];
+    let registry = || {
+        let notes = Collection::minted("notes", "notes", "id")
+            .field("code")
+            .reference("pair", "notes");
+        Registry::new(vec![notes]).unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    // Which of a pair is tried first is chance, and only the refused one going first asks for the
+    // other to be tried after the indexes were read: of eight pairs, some do.
+    let pairs = 1..=8;
+    for n in pairs.clone() {
+        peers[1]
+            .run(&format!("INSERT INTO notes VALUES ({n}, 'q{n}', NULL)"))
+            .await;
+        let (one, other) = (2 * n, 2 * n + 1);
+        peers[0]
+            .run(&format!(
+                "INSERT INTO notes VALUES ({one}, 'a{n}', NULL), ({other}, 'q{n}', {one})"
+            ))
+            .await;
+        peers[0]
+            .run(&format!("UPDATE notes SET pair = {other} WHERE id = {one}"))
+            .await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    let shown = "SELECT n.code || ' ' || ifnull(p.code, 'alone') FROM notes n
+                   LEFT JOIN notes p ON p.id = n.pair ORDER BY 1";
+    let numbered = |lines: &[&str]| -> Vec<String> {
+        let each = |line: &&str| {
+            pairs
+                .clone()
+                .map(|n| line.replace('#', &n.to_string()))
+                .collect()
+        };
+        lines.iter().flat_map::<Vec<_>, _>(each).collect()
+    };
+    let wanted = numbered(&["a# alone", "q# alone"]);
+    assert_eq!(peers[1].lines(shown).await, wanted, "{applied:?}");
+    peers[1]
+        .run("UPDATE notes SET code = replace(code, 'q', 'r') WHERE code LIKE 'q%'")
+        .await;
+    let applied = peers[1].apply(&[]).await;
+    assert_eq!(applied.waiting, 0, "{applied:?}");
+    settle(&mut peers, &mut hub).await;
+    let wanted = numbered(&["a# q#", "q# a#", "r# alone"]);
+    assert_eq!(same_everywhere(&mut peers, shown).await, wanted);
+}
+
 /// One of the shelves could hold NULL for a while, but the other cannot leave the code its label
 /// names.
 #[tokio::test]

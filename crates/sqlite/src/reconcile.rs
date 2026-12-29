@@ -610,8 +610,7 @@ impl Replica {
             for (n, step) in plan.steps.iter().enumerate() {
                 let Some(i) = slot_of(step.gid) else { continue };
                 let standing = rows.standing(&columns, step, i, targets.get(&i));
-                let idx = rows.slots[i].idx;
-                if self.lets_go(idx, step, targets.get(&i), told.contains(&idx)) {
+                if step.lets_go {
                     if last.is_empty() {
                         last.extend(plan.steps.iter().enumerate().map(|(n, s)| (s.gid, n)));
                     }
@@ -766,23 +765,6 @@ impl Replica {
             }
         }
         Ok(clears)
-    }
-
-    /// Whether `step`, to a row of collection `idx` bound for `target`, makes the row let go of a
-    /// unique value for a while. The plan sets a plain field to NULL for nothing else. It sets a
-    /// reference so for a row that is not there yet too, and a row in the table without that one
-    /// stands; so once the plan was `told` of the table's indexes, either counts.
-    fn lets_go(&self, idx: usize, step: &Step, target: Option<&Row>, told: bool) -> bool {
-        let (RowAction::Insert(row) | RowAction::Update(row)) = &step.action else {
-            return false;
-        };
-        let c = self.collection(idx);
-        step.parked
-            && row.iter().any(|(f, v)| {
-                // A NULL the row is to hold is not the plan's.
-                let own = target.and_then(|t| t.get(f)) == Some(&Value::Null);
-                *v == Value::Null && !own && (told || self.target_of(c, f).is_none())
-            })
     }
 
     /// Notes, for a bounded step, the rows named before and after a write. A later mark may

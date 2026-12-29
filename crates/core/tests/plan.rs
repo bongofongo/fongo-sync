@@ -922,6 +922,7 @@ impl Tables<'_> {
                     gid: p.gid,
                     action: p.action.clone(),
                     parked: false,
+                    lets_go: false,
                 };
                 self.apply(&mut t, &step).is_ok()
             }) else {
@@ -933,6 +934,7 @@ impl Tables<'_> {
                 gid: p.gid,
                 action: p.action.clone(),
                 parked: false,
+                lets_go: false,
             };
             self.apply(&mut table, &step).unwrap();
         }
@@ -1190,12 +1192,14 @@ fn update(c: &str, n: u8, before: Row, after: Row) -> Planned {
     }
 }
 
+/// One write to a row, `parked` to let go of a unique value or whole.
 fn step(c: &str, n: u8, fields: &[(&str, Value)], parked: bool) -> Step {
     Step {
         collection: c.into(),
         gid: gid(n),
         action: RowAction::Update(row(fields)),
         parked,
+        lets_go: parked,
     }
 }
 
@@ -1611,14 +1615,13 @@ fn a_parking_leaves_a_reference_that_keeps_no_cycle_waiting() {
         deleted(4, &[("r1", 3)]),
     ];
     let plan = order(&schema, &Columns::new(), &planned);
-    let parked: Vec<&Step> = plan.steps.iter().filter(|s| s.parked).collect();
-    assert_eq!(
-        parked,
-        [
-            &step("n", 1, &[("r1", Value::Null)], true),
-            &step("n", 3, &[("r1", Value::Null)], true),
-        ]
-    );
+    let parked: Vec<Step> = plan.steps.into_iter().filter(|s| s.parked).collect();
+    // No unique set asks for these: a row may stand without its reference.
+    let unreferred = |n| Step {
+        lets_go: false,
+        ..step("n", n, &[("r1", Value::Null)], true)
+    };
+    assert_eq!(parked, [unreferred(1), unreferred(3)]);
     assert!(plan.stuck.is_empty());
 }
 
