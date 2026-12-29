@@ -1106,7 +1106,10 @@ fn asking_for_lost_work_declares_no_field() {
             .field_reporting_conflicts(DELETED),
     ] {
         let refused = Registry::new(vec![wrong]).unwrap_err().to_string();
-        assert!(refused.contains("`$deleted` in `books`"), "{refused}");
+        assert!(
+            refused.contains("`books.$deleted` is reserved"),
+            "{refused}"
+        );
     }
 }
 
