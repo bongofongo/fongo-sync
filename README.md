@@ -1138,17 +1138,18 @@ stands is told whenever such work reaches it. The other is told where it can be 
 was made without knowing the work: the work was not yet sent, or is dated after the deletion. A
 deletion dated after work already sent may have been made knowing it, and there only
 `Applied::touched` lists the row, with `deleted` set. A row that stays and only lost a reference to
-a deleted row is not reported. Neither is what the kernel recorded for nobody: the values rows held
-when an install or an upgrade found them, and sets an upgrade drew anew. Of rows found, one no other
-device had made is reported where the deletion of its owner took it. Some edits that cannot be told
-apart from these are not reported either: a write to a field dated by a stamp that leaves the stamp
-as it was; on the device that deleted, a write to a field its registry does not declare, and the
-first write to a field without a value by a device whose clock is behind that of the row's latest
-write. Making the row again is not an edit. In a
-natural collection an insert at the same key, dated after the deletion, brings the record back. In
-a minted one it makes a new record. Where an identity or `declare_same` made several entities one
-record, the record stays while any of them lives, so a deletion made before its device had heard
-of one of them leaves that one shown.
+a deleted row is not reported. Neither is an edit that a later one from elsewhere had replaced in an
+earlier apply, where the row held nothing else of that device's. Neither is what the kernel recorded
+for nobody: the values rows held when an install or an upgrade found them, and sets an upgrade drew
+anew. Of rows found, one no other device had made is reported where the deletion of its owner took
+it. Some edits that cannot be told apart from these are not reported either: a write to a field
+dated by a stamp that leaves the stamp as it was; on the device that deleted, a write to a field its
+registry does not declare, and the first write to a field without a value by a device whose clock is
+behind that of the row's latest write. Making the row again is not an edit. In a natural collection
+an insert at the same key, dated after the deletion, brings the record back. In a minted one it
+makes a new record. Where an identity or `declare_same` made several entities one record, the record
+stays while any of them lives, so a deletion made before its device had heard of one of them leaves
+that one shown.
 
 A field declared with `Collection::field_stamped` is dated by a stamp the application writes beside
 it: another field of its collection, merged by greatest value, holding milliseconds since the Unix
