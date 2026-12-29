@@ -574,8 +574,9 @@ impl Replica {
         let mut wrote = 0;
         // The collections whose tables' unique indexes the plan has been told of.
         let mut told: BTreeSet<usize> = BTreeSet::new();
-        // Of each collection a plan was to clear a value in, the fields other rows follow.
-        let mut followed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        // Of each collection a plan was to clear a value in, the fields other rows follow, and
+        // whether synced ones do.
+        let mut followed: BTreeMap<usize, BTreeMap<String, bool>> = BTreeMap::new();
         let mut round = 1;
         let failed = loop {
             let plan = loop {
@@ -592,9 +593,9 @@ impl Replica {
                     if !clears.contains(&rows.slots[i].idx) {
                         continue;
                     }
-                    for f in &followed[&rows.slots[i].idx] {
+                    for (f, synced) in &followed[&rows.slots[i].idx] {
                         if image.get(f).is_some_and(|v| *v != Value::Null)
-                            && !ends_null(&targets, i, f)
+                            && (*synced || !ends_null(&targets, i, f))
                         {
                             columns = columns.row_not_null(&p.collection, p.gid, f);
                         }
@@ -749,16 +750,18 @@ impl Replica {
     /// The collections in which `steps` set to NULL for a while a value that a row in the table
     /// holds and rows of any table follow by an ON UPDATE action. SQLite would carry the NULL
     /// into those, and a NULL there names nothing that would bring them back. A NULL the row is to
-    /// end with is not for a while: the rows that follow it end with it too. What is followed is
-    /// read into `followed`, with one statement for each collection, only where a plan clears
-    /// a value of it: most applies clear none.
+    /// end with is not for a while: the rows that follow it end with it too, unless they are
+    /// synced. Those have values of their own to end with, which may be the one given up, and one
+    /// that holds its own already is not written again. What is followed is read into `followed`,
+    /// with one statement for each collection, only where a plan clears a value of it: most
+    /// applies clear none.
     fn clears_followed(
         &self,
         db: &Db,
         rows: &Rows,
         targets: &HashMap<usize, Row>,
         steps: &[Step],
-        followed: &mut BTreeMap<usize, Vec<String>>,
+        followed: &mut BTreeMap<usize, BTreeMap<String, bool>>,
     ) -> Result<BTreeSet<usize>> {
         let mut clears = BTreeSet::new();
         for step in steps.iter().filter(|s| s.parked) {
@@ -772,9 +775,13 @@ impl Replica {
             }
             let names = match followed.entry(idx) {
                 Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(new) => new.insert(tables::followed(db, self.collection(idx))?),
+                Entry::Vacant(new) => {
+                    new.insert(tables::followed(db, &self.registry, self.collection(idx))?)
+                }
             };
-            let cleared = |f: &String| fields.contains_key(f) && !ends_null(targets, i, f);
+            let cleared = |(f, synced): (&String, &bool)| {
+                fields.contains_key(f) && (*synced || !ends_null(targets, i, f))
+            };
             if names.iter().any(cleared) {
                 clears.insert(idx);
             }

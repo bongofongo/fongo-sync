@@ -4823,6 +4823,55 @@ async fn a_row_refused_after_it_gave_up_a_value_for_good_has_it_again() {
     );
 }
 
+/// A shelf that is to have no code would give it up first, but labels of a synced table follow it,
+/// and one is to name that code in the end. SQLite would take the label along to NULL, and nothing
+/// would bring it back, so the shelves wait and every label shows what it is to.
+#[tokio::test]
+async fn a_value_synced_rows_follow_is_not_given_up_first_even_for_good() {
+    for put_back in [false, true] {
+        let (mut peers, mut hub) = shelves_with_followers(true).await;
+        for sql in [
+            "UPDATE shelves SET code = NULL WHERE id = 1",
+            "UPDATE shelves SET code = 'x', name = 'r' WHERE id = 2",
+            "UPDATE shelves SET name = 'q' WHERE id = 1",
+        ] {
+            peers[0].run(sql).await;
+        }
+        if put_back {
+            // The label holds what it held before, so nothing of it is sent.
+            let back = "UPDATE labels SET code = 'x' WHERE body = 'p'";
+            peers[0].run(back).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        let labels = sent.iter().filter(|c| c.collection == "labels").count();
+        assert_eq!(labels, 2 - usize::from(put_back), "{sent:?}");
+        let applied = peers[1].pull(&hub).await;
+        let shown = peers[1].lines(LABELS).await;
+        let first = if put_back { "p x" } else { "p none" };
+        assert_eq!(shown, [first, "q x"], "{applied:?}");
+        assert_eq!(peers[1].lines(SHELVES).await, ["x p", "y q"]);
+        assert_eq!(applied.waiting, 2, "{applied:?}");
+        let cycle = |h: &Held| h.reason == Some(HeldReason::ConstraintCycle);
+        assert!(applied.held.iter().all(cycle), "{applied:?}");
+        assert!(peers[1].push(&mut hub).await.is_empty());
+
+        // Another name for the first shelf leaves nothing for either to wait on but the code.
+        later();
+        peers[0].run("UPDATE labels SET code = NULL").await;
+        peers[0]
+            .run("UPDATE shelves SET name = 's' WHERE id = 1")
+            .await;
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].pull(&hub).await;
+        assert_eq!(applied.waiting, 0, "{applied:?}");
+        assert_eq!(
+            same_everywhere(&mut peers, SHELVES).await,
+            ["none s", "x r"]
+        );
+        same_everywhere(&mut peers, LABELS).await;
+    }
+}
+
 /// Where nothing need hold a value for a while, the rows are written in turn, and those that
 /// name them follow.
 #[tokio::test]

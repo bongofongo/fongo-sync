@@ -1483,28 +1483,47 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
 }
 
 /// The columns of table ?1 that a foreign key of any table names with an ON UPDATE action, by
-/// which SQLite changes the rows that name a value along with it. None while foreign keys are off.
-const FOLLOWED: &str = r#"WITH followed (name) AS (
+/// which SQLite changes the rows that name a value along with it, each with the table and column
+/// that name it. None while foreign keys are off.
+const FOLLOWED: &str = r#"WITH followed (name, by_table, by_column) AS (
      SELECT COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(?1, 'main') AS p
-                               WHERE p.pk = k.seq + 1))
+                               WHERE p.pk = k.seq + 1)), m.name, k."from"
        FROM main.sqlite_master AS m
        CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
       WHERE m.type = 'table' AND k."table" = ?1 COLLATE NOCASE
         AND k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
         AND (SELECT foreign_keys FROM main.pragma_foreign_keys))"#;
 
-/// The fields of collection `c` whose values rows of some table follow by an ON UPDATE action.
-/// One statement.
-pub(crate) fn followed(db: &Db, c: &Collection) -> Result<Vec<String>> {
+/// The fields of collection `c` whose values rows of some table follow by an ON UPDATE action,
+/// each with whether what follows it is a synced column of `registry`'s, whose rows the kernel
+/// brings to values of their own. One statement.
+pub(crate) fn followed(
+    db: &Db,
+    registry: &Registry,
+    c: &Collection,
+) -> Result<BTreeMap<String, bool>> {
     let names = db.query(
-        &format!("{FOLLOWED} SELECT DISTINCT name FROM followed WHERE name IS NOT NULL"),
+        &format!(
+            "{FOLLOWED} SELECT DISTINCT name, by_table, by_column FROM followed
+                         WHERE name IS NOT NULL"
+        ),
         &[Value::Text(c.table.clone())],
     )?;
-    let mut fields = Vec::new();
-    for name in &names {
-        let name = as_text(&name[0])?;
-        let field = c.fields.iter().find(|f| f.name.eq_ignore_ascii_case(name));
-        fields.extend(field.map(|f| f.name.clone()));
+    let mut fields = BTreeMap::new();
+    for row in &names {
+        let (name, table, column) = (as_text(&row[0])?, as_text(&row[1])?, as_text(&row[2])?);
+        let synced = registry.collections().iter().any(|c| {
+            c.table.eq_ignore_ascii_case(table)
+                && (c.fields.iter().any(|f| f.name.eq_ignore_ascii_case(column))
+                    || c.key_columns()
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(column)))
+        });
+        for f in &c.fields {
+            if f.name.eq_ignore_ascii_case(name) {
+                *fields.entry(f.name.clone()).or_insert(false) |= synced;
+            }
+        }
     }
     Ok(fields)
 }
