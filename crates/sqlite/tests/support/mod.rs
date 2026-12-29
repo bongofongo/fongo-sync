@@ -51,10 +51,21 @@ pub async fn lock(conn: &mut SqliteConnection) -> LockedSqliteHandle<'_> {
     conn.lock_handle().await.unwrap()
 }
 
+/// Takes the kernel's tables back to how layout 8 laid them down: no index of the outbox.
+pub async fn unindexed_outbox(conn: &mut SqliteConnection) {
+    for sql in [
+        "DROP INDEX fongo_outbox_gid",
+        "UPDATE fongo_meta SET value = 8 WHERE key = 'layout'",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
+}
+
 /// Takes the kernel's tables back to how layout 7 laid them down: marks that do not say whether
 /// a row's writes only cleared references, and triggers that do not, with none that runs as a row
 /// others refer to is removed.
 pub async fn uncleared_marks(conn: &mut SqliteConnection) {
+    unindexed_outbox(conn).await;
     for t in rows(
         conn,
         "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'fongo_*_ad'

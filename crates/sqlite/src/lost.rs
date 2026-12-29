@@ -23,7 +23,7 @@ use fongo_sync_core::model::FieldKind;
 use fongo_sync_core::source::{Entry, Source, keep, slot, well_formed};
 use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 
-use crate::db::{Db, as_gid, as_int, as_text};
+use crate::db::{Db, as_int, as_text};
 use crate::error::Result;
 use crate::replica::{Conflict, Ctx, Replica, just_past, meta_get, meta_set, same, storable};
 use crate::store::{Facts, NOT_WORK, Remembered};
@@ -35,7 +35,7 @@ const FOUND: &str = "000000000000";
 type Entity = (String, Gid);
 
 /// What an entity's writes not sent hold.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Unsent {
     /// Work, as [`Replica::works`] tells it.
     work: bool,
@@ -248,12 +248,13 @@ impl Replica {
             && !removed.is_empty()
         {
             let edits = edits_kept(cx.db)?;
+            let waits = last_sent(cx.db)? > 0;
             // Nothing this replica wrote is later than its clock when the apply began, but what
             // the apply collected, which is not sent.
-            if edits || last_sent(cx.db)? > 0 || cx.issued > *earliest {
-                // The outbox has no index by row, so it is read once, and only for a row that
-                // holds a write of this replica or an edit kept: any other lost no work of its own.
-                let mut unsent = None;
+            if edits || waits || cx.issued > *earliest {
+                // The outbox is asked only about a row that holds a write of this replica or an
+                // edit kept: any other lost no work of its own.
+                let mut unsent = Outboxed::of(cx, waits)?;
                 for (idx, gid) in removed {
                     let collection = &self.collection(idx).name;
                     let Ok(target) = session.target(collection, gid) else {
@@ -283,30 +284,37 @@ impl Replica {
                     let Some(since) = since else {
                         continue;
                     };
-                    let unsent = match &mut unsent {
-                        Some(read) => read,
-                        none => none.insert(self.unsent(cx)?),
-                    };
-                    if deaths.iter().any(|(e, clock)| {
-                        clock.node == cx.node || unsent.get(e).is_some_and(|u| u.deleted)
-                    }) {
+                    let mut deleted_here = false;
+                    for (e, clock) in &deaths {
+                        if clock.node == cx.node || unsent.read(self, e)?.deleted {
+                            deleted_here = true;
+                            break;
+                        }
+                    }
+                    if deleted_here {
                         continue;
                     }
-                    let worked = members.iter().any(|(m, entries, kept)| {
+                    let mut worked = false;
+                    for (m, entries, kept) in &members {
+                        let later = entries.iter().any(|e| {
+                            e.clock.node == cx.node
+                                && e.clock > since
+                                && !self.dated_by_stamp(collection, &e.field)
+                        });
                         // A row found that another replica made or deleted too was known to it.
                         let own = || {
                             entries
                                 .iter()
                                 .any(|e| e.field == DELETED && e.clock.node == cx.node)
                         };
-                        *kept
-                            || unsent.get(m).is_some_and(|u| u.work || u.found && own())
-                            || entries.iter().any(|e| {
-                                e.clock.node == cx.node
-                                    && e.clock > since
-                                    && !self.dated_by_stamp(collection, &e.field)
-                            })
-                    });
+                        if *kept || later || {
+                            let unsent = unsent.read(self, m)?;
+                            unsent.work || unsent.found && own()
+                        } {
+                            worked = true;
+                            break;
+                        }
+                    }
                     if worked {
                         lost.insert(((collection.clone(), target.canonical), true));
                     }
@@ -393,44 +401,78 @@ impl Replica {
         }
         Ok(false)
     }
+}
 
-    /// The entities with writes of this replica not sent, but for those [`NOT_WORK`] notes, and
-    /// what those hold. It reads the whole outbox.
-    fn unsent(&self, cx: &Ctx) -> Result<BTreeMap<Entity, Unsent>> {
-        // Never empty, as a list of values must not be.
-        let mut not_work = String::from("(0, 0)");
-        for (first, last) in ranges(cx.db)? {
-            not_work.push_str(&format!(", ({first}, {last})"));
-        }
-        let rows = cx.db.query(
+/// What the outbox holds of the entities asked about, each read once.
+struct Outboxed<'a> {
+    db: &'a Db,
+    node: Value,
+    /// The question, or none while the outbox is empty.
+    sql: Option<String>,
+    read: BTreeMap<Entity, Unsent>,
+}
+
+impl<'a> Outboxed<'a> {
+    /// `waits` says whether the outbox holds anything.
+    fn of(cx: &Ctx<'a>, waits: bool) -> Result<Outboxed<'a>> {
+        let mut sql = None;
+        if waits {
+            // Never empty, as a list of values must not be.
+            let mut not_work = String::from("(0, 0)");
+            for (first, last) in ranges(cx.db)? {
+                not_work.push_str(&format!(", ({first}, {last})"));
+            }
             // A clock's text is 12 digits of wall time, 8 of counter and its node's id. The value
-            // and clock of a group are those of its last change.
-            &format!(
+            // and clock of a group are those of its last change. The index is by `gid` alone.
+            sql = Some(format!(
                 "WITH not_work(first, last) AS (VALUES {not_work})
-                 SELECT collection, gid, field, substr(clock, 1, 12) = '{FOUND}', value, max(seq)
+                 SELECT field, substr(clock, 1, 12) = '{FOUND}', value, max(seq)
                    FROM main.fongo_outbox
-                  WHERE field <> '$alias' AND substr(clock, 21) = ?1
+                  WHERE gid = ?1 AND collection = ?2 AND field <> '$alias'
+                    AND substr(clock, 21) = ?3
                     AND (field = '$deleted' OR substr(clock, 1, 12) <> '{FOUND}')
                     AND NOT EXISTS (SELECT 1 FROM not_work WHERE seq BETWEEN first AND last)
-                  GROUP BY collection, gid, field"
-            ),
-            &[Value::Text(cx.node.to_hex())],
+                  GROUP BY field"
+            ));
+        }
+        Ok(Outboxed {
+            db: cx.db,
+            node: Value::Text(cx.node.to_hex()),
+            sql,
+            read: BTreeMap::new(),
+        })
+    }
+
+    /// What the entity's writes of this replica not sent hold, but for those [`NOT_WORK`] notes.
+    fn read(&mut self, replica: &Replica, entity: &Entity) -> Result<Unsent> {
+        let Some(sql) = &self.sql else {
+            return Ok(Unsent::default());
+        };
+        if let Some(read) = self.read.get(entity) {
+            return Ok(*read);
+        }
+        let (collection, gid) = entity;
+        let rows = self.db.query(
+            sql,
+            &[
+                Value::Ref(*gid),
+                Value::Text(collection.clone()),
+                self.node.clone(),
+            ],
         )?;
-        let mut unsent: BTreeMap<Entity, Unsent> = BTreeMap::new();
+        let mut unsent = Unsent::default();
         for r in rows {
-            let (collection, field) = (as_text(&r[0])?, as_text(&r[2])?);
-            let of = unsent
-                .entry((collection.to_string(), as_gid(&r[1])?))
-                .or_default();
+            let field = as_text(&r[0])?;
             if field != DELETED {
-                of.work |= !self.dated_by_stamp(collection, field);
-            } else if as_int(&r[3])? == 1 {
-                of.found = true;
+                unsent.work |= !replica.dated_by_stamp(collection, field);
+            } else if as_int(&r[1])? == 1 {
+                unsent.found = true;
             } else {
-                of.work = true;
-                of.deleted = r[4] == Value::Int(1);
+                unsent.work = true;
+                unsent.deleted = r[2] == Value::Int(1);
             }
         }
+        self.read.insert(entity.clone(), unsent);
         Ok(unsent)
     }
 }

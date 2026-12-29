@@ -2400,7 +2400,7 @@ impl Replica {
     /// oldest possible writes, so they fill gaps in a library but never overwrite it. Refuses a
     /// registry whose tables lack a column it names, or whose natural key columns accept NULL,
     /// and kernel tables of a layout it cannot upgrade, which [`Replica::uninstall`] removes;
-    /// layouts 3 to 7 are upgraded in place. Where there are no kernel tables, the client's own
+    /// layouts 3 to 8 are upgraded in place. Where there are no kernel tables, the client's own
     /// tables (named `fongo_client_...`) are removed first: they describe a state that is gone.
     /// Refuses with [`Error::Suspended`] while capture is
     /// suspended: only [`Replica::resume`] puts the triggers back then, having compared the

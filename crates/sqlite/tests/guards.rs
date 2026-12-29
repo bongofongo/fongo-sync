@@ -492,6 +492,8 @@ enum Laid {
     OlderSix,
     /// Kernel tables of layout 7, laid down as the upgrade tests lay them.
     OlderSeven,
+    /// Kernel tables of layout 8, laid down as the upgrade tests lay them.
+    OlderEight,
     /// Kernel tables of layout 2, which this build does not upgrade.
     Unknown,
     /// Kernel tables that record no layout.
@@ -581,6 +583,9 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
     if let Laid::OlderSix | Laid::OlderSeven = state {
         support::uncleared_marks(&mut c).await;
     }
+    if let Laid::OlderEight = state {
+        support::unindexed_outbox(&mut c).await;
+    }
     let sql: &[&str] = match state {
         Laid::Installed | Laid::Absent | Laid::ClientOnly => &[],
         Laid::NoMeta => &["DROP TABLE fongo_meta"],
@@ -595,8 +600,8 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
             replica.suspend(&mut c).await.unwrap();
             &["UPDATE books SET title = 'Romola!' WHERE id = 2"]
         }
-        Laid::Newer => &["UPDATE fongo_meta SET value = 9 WHERE key = 'layout'"],
-        Laid::OlderFive | Laid::OlderSeven => &[],
+        Laid::Newer => &["UPDATE fongo_meta SET value = 10 WHERE key = 'layout'"],
+        Laid::OlderFive | Laid::OlderSeven | Laid::OlderEight => &[],
         Laid::OlderSix => &["UPDATE fongo_meta SET value = 6 WHERE key = 'layout'"],
         Laid::Older => &[
             "DROP TABLE fongo_found",
@@ -650,12 +655,13 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Laid::Installed => "Current",
             Laid::Suspended | Laid::OddFlag => "Suspended(Recorded)",
             Laid::TriggersLost => "Suspended(CaptureLost([\"books\", \"notes\"]))",
-            Laid::Newer => "Newer(9)",
+            Laid::Newer => "Newer(10)",
             Laid::Older => "Older(3)",
             Laid::OlderFour => "Older(4)",
             Laid::OlderFive => "Older(5)",
             Laid::OlderSix => "Older(6)",
             Laid::OlderSeven => "Older(7)",
+            Laid::OlderEight => "Older(8)",
             Laid::Unknown => "Unknown(Some(2))",
             Laid::Unrecorded => "Unknown(None)",
             Laid::Absent | Laid::ClientOnly => "Absent",
@@ -684,32 +690,40 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Uninstall => ok(false),
             _ => ("Err(Corrupt(".into(), true),
         },
-        Laid::Newer => refused("NewerLayout { found: 9, known: 8 }"),
-        Laid::Older | Laid::OlderFour | Laid::OlderFive | Laid::OlderSix | Laid::OlderSeven => {
+        Laid::Newer => refused("NewerLayout { found: 10, known: 9 }"),
+        Laid::Older
+        | Laid::OlderFour
+        | Laid::OlderFive
+        | Laid::OlderSix
+        | Laid::OlderSeven
+        | Laid::OlderEight => {
             match call {
                 // A suspend upgrades the layout, as an install does.
                 Install | InstallStep | Resume | Uninstall | Suspend => ok(false),
                 Suspended => ("Ok(false)".into(), true),
-                _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 8 }"),
+                _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 9 }"),
                 _ if matches!(state, Laid::OlderFour) => {
-                    refused("OlderLayout { found: 4, known: 8 }")
+                    refused("OlderLayout { found: 4, known: 9 }")
                 }
                 _ if matches!(state, Laid::OlderFive) => {
-                    refused("OlderLayout { found: 5, known: 8 }")
+                    refused("OlderLayout { found: 5, known: 9 }")
                 }
                 _ if matches!(state, Laid::OlderSix) => {
-                    refused("OlderLayout { found: 6, known: 8 }")
+                    refused("OlderLayout { found: 6, known: 9 }")
                 }
-                _ => refused("OlderLayout { found: 7, known: 8 }"),
+                _ if matches!(state, Laid::OlderSeven) => {
+                    refused("OlderLayout { found: 7, known: 9 }")
+                }
+                _ => refused("OlderLayout { found: 8, known: 9 }"),
             }
         }
         Laid::Unknown => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: Some(2), known: 8 }"),
+            _ => refused("UnknownLayout { found: Some(2), known: 9 }"),
         },
         Laid::Unrecorded => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: None, known: 8 }"),
+            _ => refused("UnknownLayout { found: None, known: 9 }"),
         },
         Laid::Absent | Laid::ClientOnly => match call {
             Install | InstallStep | Resume => ok(false),
@@ -736,6 +750,7 @@ async fn every_call_in_every_state() {
         Laid::OlderFive,
         Laid::OlderSix,
         Laid::OlderSeven,
+        Laid::OlderEight,
         Laid::Unknown,
         Laid::Unrecorded,
         Laid::Absent,
@@ -766,7 +781,7 @@ async fn every_call_in_every_state() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Layouts 3 to 7 are upgraded by an install, and only then do the other calls work on them.
+/// Layouts 3 to 8 are upgraded by an install, and only then do the other calls work on them.
 #[tokio::test]
 async fn an_older_layout_works_once_installed() {
     for state in [
@@ -775,6 +790,7 @@ async fn an_older_layout_works_once_installed() {
         Laid::OlderFive,
         Laid::OlderSix,
         Laid::OlderSeven,
+        Laid::OlderEight,
     ] {
         for &c in CALLS {
             let (mut conn, replica) = laid(state).await;
@@ -1035,11 +1051,11 @@ fn pinned(inspection: &fongo_sync_sqlite::Inspection, field: &str) -> bool {
 }
 
 /// Capture dropped without a suspend being recorded, as a build that recorded none left it, at
-/// this layout or at layouts 7, 6, 5, 4 and 3: an install is refused, and a resume compares the
+/// this layout or at layouts 8, 7, 6, 5, 4 and 3: an install is refused, and a resume compares the
 /// tables as after a suspend, sending or keeping what was written meanwhile as asked.
 #[tokio::test]
 async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
-    for layout in [8, 7, 6, 5, 4, 3] {
+    for layout in [9, 8, 7, 6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let world = World::new(10);
             let mut c = database(&world, 0).await;
@@ -1060,6 +1076,9 @@ async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
             }
             if layout == 7 {
                 support::uncleared_marks(&mut c).await;
+            }
+            if layout == 8 {
+                support::unindexed_outbox(&mut c).await;
             }
             if layout < 6 {
                 support::unnumbered_marks(&mut c).await;
@@ -2214,13 +2233,13 @@ const ADD_YEAR: &[&str] = &[
 ];
 
 /// An application update brings both a kernel of a later layout and a migration of its own, so
-/// the first call on its database, at layout 7, 6, 5, 4 or 3, is a suspend. It suspends, the migration
-/// runs, and the resume keeps everything: a write captured before and not collected is sent,
+/// the first call on its database, at layout 8, 7, 6, 5, 4 or 3, is a suspend. It suspends, the
+/// migration runs, and the resume keeps everything: a write captured before and not collected is sent,
 /// what came from elsewhere stays, a write made while suspended is sent or kept as asked, and
 /// capture works after.
 #[tokio::test]
 async fn an_older_layout_suspends_for_a_migration_and_resumes() {
-    for layout in [7, 6, 5, 4, 3] {
+    for layout in [8, 7, 6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let at = format!("layout {layout}, {how:?}");
             let world = World::new(12);
@@ -2252,6 +2271,8 @@ async fn an_older_layout_suspends_for_a_migration_and_resumes() {
                 .await;
             } else if layout == 7 {
                 support::uncleared_marks(&mut c).await;
+            } else if layout == 8 {
+                support::unindexed_outbox(&mut c).await;
             } else {
                 support::unnumbered_marks(&mut c).await;
             }

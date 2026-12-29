@@ -371,10 +371,11 @@ written again. The rows found
 in a collection's tables when it is first installed in steps are recorded by that install and
 adopted by the steps after it, in batches, as a whole install at that moment would adopt them;
 what the application writes meanwhile is collected after them as its edits. The kernel's tables
-are of layout 8: a build of layout 3 or 4 refuses to install over them and one of layout 5, 6 or 7
-refuses every call on them, and this one upgrades layouts 3 to 7 in place at its next
-install or suspend. Every call reads the layout first: this build refuses tables of a later
-layout in every call, and layouts 3 to 7 in every call but `install`, `install_step`,
+are of layout 9: a build of layout 3 or 4 refuses to install over them and one of layout 5 to 8
+refuses every call on them, and this one upgrades layouts 3 to 8 in place at its next
+install or suspend. That upgrade also indexes every change waiting to be sent, once, which takes a
+second or two for a million of them on a slow laptop. Every call reads the layout first: this build refuses tables of a later
+layout in every call, and layouts 3 to 8 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but
 `uninstall` fails with `Error::Corrupt`. `Replica::installed_state` says which of these the
