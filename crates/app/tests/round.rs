@@ -994,6 +994,38 @@ async fn an_envelope_is_sent_again_to_a_server_with_no_status_to_ask_for() {
     assert!(shelf.sync(&server).await.unwrap().sent() > 0);
 }
 
+/// An append that such a server takes is what says that the library is entitled again: nothing after
+/// it asks.
+#[tokio::test]
+async fn a_server_with_no_status_is_not_asked_for_it_once_it_takes_an_envelope_again() {
+    let server = TestServer::new();
+    let shelf = shelf("renewed-no-status", new_library(&server).await.unwrap()).await;
+    shelf
+        .exec("INSERT INTO books (title) VALUES ('Romola')")
+        .await;
+    server.refuse_appends(Some(ErrorCode::NotEntitled));
+    assert!(shelf.sync(&server).await.is_err());
+    server.refuse_appends(None);
+    server.max_batch_bytes(1_000);
+    let title = "Middlemarch ".repeat(5);
+    for asked in [1, 0] {
+        for n in 0..60 {
+            shelf
+                .exec(&format!("INSERT INTO books (title) VALUES ('{title}{n}')"))
+                .await;
+        }
+        let capabilities = server.count(Endpoint::Capabilities);
+        let appends = server.count(Endpoint::Append);
+        let synced = shelf.sync(&server).await.unwrap();
+        assert!(server.count(Endpoint::Append) - appends > 3);
+        // Each round asks for the capabilities once itself.
+        assert_eq!(
+            server.count(Endpoint::Capabilities) - capabilities - synced.rounds.len(),
+            asked
+        );
+    }
+}
+
 /// Another program's sync of the library, holding its sync lock, makes a sync fail at once, as no
 /// attempt, without reaching the server; once it lets go, the sync runs.
 #[tokio::test]

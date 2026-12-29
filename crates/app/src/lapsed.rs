@@ -17,14 +17,15 @@ pub(crate) struct Asking<'a, T, N> {
     pub(crate) transport: &'a T,
     pub(crate) credentials: &'a Credentials,
     pub(crate) now: &'a N,
-    /// The library was last found not entitled. Cleared once the server says it is, so that the
-    /// rest of the sync's envelopes go without asking.
+    /// The library was last found not entitled. Cleared once the server says it is, or takes an
+    /// append, so that the envelopes after go without asking.
     pub(crate) refused: &'a AtomicBool,
 }
 
 impl<T: Transport, N: Fn() -> u64 + Sync> Transport for Asking<'_, T, N> {
     async fn send(&self, request: Request) -> Result<Response, TransportError> {
-        if self.refused.load(Ordering::Relaxed) && appends(&request) {
+        let asks = self.refused.load(Ordering::Relaxed) && appends(&request);
+        if asks {
             match library_status(self.transport, self.credentials, self.now).await {
                 Ok(status) if !status.entitled => return Ok(not_entitled()),
                 Ok(_) => self.refused.store(false, Ordering::Relaxed),
@@ -33,7 +34,11 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Transport for Asking<'_, T, N> {
                 Err(_) => {}
             }
         }
-        self.transport.send(request).await
+        let response = self.transport.send(request).await?;
+        if asks && (200..300).contains(&response.status) {
+            self.refused.store(false, Ordering::Relaxed);
+        }
+        Ok(response)
     }
 }
 

@@ -348,7 +348,9 @@ impl<H: Hooks> Library<H> {
     /// ([`Standing::NotEntitled`]), later syncs still receive what others sent, but ask for the
     /// library's status in place of sending the refused envelope again, and fail the same way
     /// until the server says that the library is entitled. A server that offers no status is sent
-    /// the envelope each time.
+    /// the envelope each time. This `Library` and its clones remember the refusal while open;
+    /// after a restart only [`Self::sync_stored_if_due`] knows of it, from the schedule, and any
+    /// other sync sends the envelope once more.
     pub async fn sync<T: Transport, A: Apply>(
         &self,
         transport: &T,
