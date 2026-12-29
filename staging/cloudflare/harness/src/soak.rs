@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use fongo_sync_app::{SyncError, Synced};
 use fongo_sync_client::protocol::FileRef;
+use fongo_sync_client::sqlite::Conflict;
+use fongo_sync_client::sqlite::core::{DELETED, Gid, Value};
 use fongo_sync_client::{Error, FileStatus, Method, Request, Response, Transport, TransportError};
 use sqlx::{Connection, SqliteConnection};
 
@@ -34,6 +36,9 @@ const MOST_REQUESTS: u64 = 6_800;
 const PASSES: usize = 8;
 /// The notes, by title, that half of the edits go to, so that devices meet in them.
 const HOT: usize = 4;
+const FOLDERS_DELETED: &str = "folders deleted, with notes in them or not";
+/// What an edit wrote that left a note in no folder.
+const NO_FOLDER: &str = "no folder";
 /// Files a transfer takes at most.
 const FILES: usize = 20;
 
@@ -91,6 +96,98 @@ impl<T: Transport> Transport for Losing<'_, T> {
     }
 }
 
+/// An edit, kept so that a row reported lost to a deletion can be traced to the edits that met.
+#[derive(Debug, Clone)]
+struct Work {
+    at: Instant,
+    device: &'static str,
+    what: &'static str,
+    /// The note's title, which never changes, or the folder's id, unless it was new.
+    row: Option<String>,
+    /// What the edit wrote. No two edits of a body, a name or a file write the same.
+    wrote: Option<String>,
+    /// What the row held for the device that deleted it.
+    deleted: Option<Vec<String>>,
+}
+
+/// A conflict over a row's `$deleted`: work that a deletion took.
+#[derive(Debug)]
+struct Lost {
+    device: &'static str,
+    /// As in [`Work`].
+    row: String,
+    /// The folder's last name.
+    name: Option<String>,
+    conflict: Conflict,
+}
+
+impl Lost {
+    fn is(&self, work: &Work) -> bool {
+        match &work.row {
+            Some(row) => *row == self.row,
+            None => work.wrote.is_some() && work.wrote == self.name,
+        }
+    }
+
+    /// The edit and the deletion that met, where `works` has a deletion of the row by one device
+    /// and, by another, an edit that the first had not seen. One of the two is the device that
+    /// tells of it.
+    fn explained(&self, works: &[Work]) -> Option<String> {
+        let here = |work: &&Work| work.device == self.device;
+        let of_row = || works.iter().filter(|work| self.is(work));
+        let deletions = of_row().filter(|w| w.deleted.is_some());
+        // The deletion was made elsewhere where it won over the edit made here.
+        let deletions = deletions.filter(|w| here(w) != self.conflict.remote_won);
+        for deletion in deletions {
+            let seen = deletion.deleted.iter().flatten();
+            let seen: BTreeSet<&String> = seen.collect();
+            let edits = of_row().filter(|w| w.deleted.is_none() && w.device != deletion.device);
+            let edits = edits.filter(|w| here(w) == self.conflict.remote_won);
+            let unseen = |w: &&Work| w.wrote.as_ref().is_some_and(|wrote| !seen.contains(wrote));
+            // Of the edits the one nearest to the deletion: an older one may only be written over.
+            let apart = |w: &Work| {
+                let (a, b) = (w.at, deletion.at);
+                a.max(b).duration_since(a.min(b))
+            };
+            if let Some(edit) = edits.filter(unseen).min_by_key(|w| apart(w)) {
+                return Some(format!(
+                    "{} by {}, {} by {}, {:.1} s apart",
+                    edit.what,
+                    edit.device,
+                    deletion.what,
+                    deletion.device,
+                    apart(edit).as_secs_f64()
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// Counts what was reported lost to deletions, and names each that no two edits explain.
+fn tell_lost(lost: &[Lost], works: &[Work]) {
+    let rows: BTreeSet<_> = lost.iter().map(|l| (l.device, &l.row)).collect();
+    let mine = lost.iter().filter(|l| l.conflict.remote_won).count();
+    let explained: Vec<_> = lost.iter().map(|l| l.explained(works)).collect();
+    println!(
+        "\nwork reported lost to a deletion: {} times, of {} rows by device; {mine} by the device \
+         that did the work, {} by the one that deleted; {} explained by an edit and a deletion \
+         that had not seen each other",
+        lost.len(),
+        rows.len(),
+        lost.len() - mine,
+        explained.iter().flatten().count()
+    );
+    for (lost, explained) in lost.iter().zip(explained) {
+        let told = explained.unwrap_or_else(|| format!("NOT EXPLAINED: {lost:?}"));
+        println!("  {} told of {}: {told}", lost.device, lost.row);
+        if told.starts_with("NOT") {
+            let of_row = works.iter().filter(|work| lost.is(work));
+            of_row.for_each(|work| println!("    {work:?}"));
+        }
+    }
+}
+
 /// What a device did, by what it was.
 #[derive(Debug, Default)]
 struct Did {
@@ -105,7 +202,17 @@ struct Did {
     remote_won: usize,
     /// The most rows a sync left waiting for others.
     waiting: usize,
+    works: Vec<Work>,
+    lost: Vec<Lost>,
     notes: Vec<String>,
+}
+
+/// A note's id, title, body, folder and file.
+type Held = (i64, String, String, Option<i64>, String);
+
+/// A folder, as [`Work`] and [`Lost`] name it.
+fn row_of(gid: Gid) -> String {
+    crate::hex(&gid.0)
 }
 
 fn count(of: &mut BTreeMap<&'static str, u64>, what: &'static str) {
@@ -128,6 +235,8 @@ impl Did {
         self.remote_won += other.remote_won;
         self.waiting = self.waiting.max(other.waiting);
         self.notes.extend(other.notes);
+        self.works.extend(other.works);
+        self.lost.extend(other.lost);
     }
 }
 
@@ -203,13 +312,26 @@ impl<'a> Soaked<'a> {
     /// One edit, as an application makes it, to a row this device holds now.
     async fn edit(&mut self, numbers: &mut Numbers) -> Result<(), Failure> {
         let mut db = self.device.library.connect().await?;
-        let folders: Vec<i64> = sqlx::query_scalar("SELECT id FROM folders ORDER BY name")
-            .fetch_all(&mut db)
-            .await?;
-        let notes: Vec<(i64, bool)> =
-            sqlx::query_as("SELECT id, file IS NOT NULL FROM notes ORDER BY title")
+        let named: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, name FROM folders ORDER BY name")
                 .fetch_all(&mut db)
                 .await?;
+        let folders: Vec<i64> = named.iter().map(|(id, _)| *id).collect();
+        let gids = (self.device.library.replica())
+            .gids_of(&mut db, "folders", &folders)
+            .await?;
+        let gids: BTreeMap<i64, String> = folders
+            .iter()
+            .zip(gids)
+            .filter_map(|(id, gid)| Some((*id, gid.map(row_of)?)))
+            .collect();
+        let names: BTreeMap<i64, String> = named.into_iter().collect();
+        let held: Vec<Held> =
+            sqlx::query_as("SELECT id, title, body, folder, hex(file) FROM notes ORDER BY title")
+                .fetch_all(&mut db)
+                .await?;
+        let notes: Vec<(i64, bool)> = held.iter().map(|n| (n.0, !n.4.is_empty())).collect();
+        let held: BTreeMap<i64, Held> = held.into_iter().map(|note| (note.0, note)).collect();
         let mut one_of = |len: usize| (numbers.next() as usize) % len.max(1);
         let folder = folders.get(one_of(folders.len())).copied();
         let among = if one_of(2) == 0 { HOT } else { notes.len() };
@@ -222,48 +344,75 @@ impl<'a> Soaked<'a> {
         let name = format!("{} {made:05}", self.device.name);
         let text = numbers.text(20);
 
+        let title = |note: i64| held.get(&note).map(|note| note.1.clone());
+        let into = folder.and_then(|id| gids.get(&id).cloned());
+        let moved_to = into.clone().unwrap_or_else(|| NO_FOLDER.to_owned());
         let kind = numbers.next() % 100;
-        let (what, query) = match (kind, note) {
+        // With the row it is of, and what it writes or, where it deletes the row, what that held.
+        let (what, query, row, wrote) = match (kind, note) {
             (0..=21, _) | (_, None) => (
                 "notes added",
                 sqlx::query("INSERT INTO notes (title, body, folder) VALUES (?, ?, ?)")
-                    .bind(name)
-                    .bind(text)
+                    .bind(name.clone())
+                    .bind(text.clone())
                     .bind(folder),
+                Some(name),
+                Ok(text),
             ),
             (22..=47, Some((note, _))) => (
                 "bodies changed",
                 sqlx::query("UPDATE notes SET body = ? WHERE id = ?")
-                    .bind(text)
+                    .bind(text.clone())
                     .bind(note),
+                title(note),
+                Ok(text),
             ),
             (48..=57, Some((note, _))) => (
                 "notes moved",
                 sqlx::query("UPDATE notes SET folder = ? WHERE id = ?")
                     .bind(folder)
                     .bind(note),
+                title(note),
+                Ok(moved_to),
             ),
             (58..=66, Some((note, _))) => (
                 "notes deleted",
                 sqlx::query("DELETE FROM notes WHERE id = ?").bind(note),
+                title(note),
+                Err(held.get(&note).map_or(Vec::new(), |note| {
+                    let folder = note.3.and_then(|id| gids.get(&id).cloned());
+                    let folder = folder.unwrap_or_else(|| NO_FOLDER.to_owned());
+                    vec![note.2.clone(), folder, note.4.clone()]
+                })),
             ),
             (67..=73, _) => (
                 "folders added",
-                sqlx::query("INSERT INTO folders (name) VALUES (?)").bind(name),
+                sqlx::query("INSERT INTO folders (name) VALUES (?)").bind(name.clone()),
+                None,
+                Ok(name),
             ),
             (74..=78, _) => (
                 "folders renamed",
                 sqlx::query("UPDATE folders SET name = ? WHERE id = ?")
-                    .bind(name)
+                    .bind(name.clone())
                     .bind(folder),
+                into,
+                Ok(name),
             ),
             (79..=83, _) => (
-                "folders deleted, with notes in them or not",
+                FOLDERS_DELETED,
                 sqlx::query("DELETE FROM folders WHERE id = ?").bind(folder),
+                into,
+                Err(folder
+                    .and_then(|id| names.get(&id).cloned())
+                    .into_iter()
+                    .collect()),
             ),
             (84..=86, _) => (
                 "files cleared",
                 sqlx::query("UPDATE notes SET file = NULL WHERE id = ?").bind(with_file),
+                with_file.and_then(title),
+                Ok(String::new()),
             ),
             (_, Some((note, named))) => {
                 db.close().await?;
@@ -274,24 +423,56 @@ impl<'a> Soaked<'a> {
                     40_000
                 };
                 let len = 2_000 + (numbers.next() % (most - 2_000)) as usize;
-                self.attach(note, numbers.bytes(len)).await?;
+                let file = self.attach(note, numbers.bytes(len)).await?;
                 let what = if named { "files replaced" } else { "files set" };
                 count(&mut self.did.edits, what);
+                self.did.works.push(Work {
+                    at: Instant::now(),
+                    device: self.device.name,
+                    what,
+                    row: title(note),
+                    wrote: Some(crate::hex(&file.encode()).to_uppercase()),
+                    deleted: None,
+                });
                 return Ok(());
             }
         };
         let changed = query.execute(&mut db).await?.rows_affected();
         db.close().await?;
-        let what = if changed == 0 {
-            "edits of nothing"
-        } else {
-            what
-        };
+        if changed == 0 {
+            count(&mut self.did.edits, "edits of nothing");
+            return Ok(());
+        }
         count(&mut self.did.edits, what);
+        let (at, device) = (Instant::now(), self.device.name);
+        if what == FOLDERS_DELETED {
+            // SQLite clears the notes' folder, which is an edit of each.
+            let inside = held.values().filter(|note| note.3 == folder);
+            self.did.works.extend(inside.map(|note| Work {
+                at,
+                device,
+                what: "folder cleared by its deletion",
+                row: Some(note.1.clone()),
+                wrote: Some(NO_FOLDER.to_owned()),
+                deleted: None,
+            }));
+        }
+        let (wrote, deleted) = match wrote {
+            Ok(wrote) => (Some(wrote), None),
+            Err(held) => (None, Some(held)),
+        };
+        self.did.works.push(Work {
+            at,
+            device,
+            what,
+            row,
+            wrote,
+            deleted,
+        });
         Ok(())
     }
 
-    async fn attach(&self, note: i64, content: Vec<u8>) -> Result<(), Failure> {
+    async fn attach(&self, note: i64, content: Vec<u8>) -> Result<FileRef, Failure> {
         let import = async |db: &mut SqliteConnection, file: FileRef| {
             sqlx::query("UPDATE notes SET file = ? WHERE id = ?")
                 .bind(file.encode())
@@ -301,14 +482,14 @@ impl<'a> Soaked<'a> {
                 .map(drop)
         };
         let (library, files) = (&self.device.library, &self.device.files);
-        library
+        let (file, ()) = library
             .import_attachment(files, Cursor::new(content), import)
             .await?;
-        Ok(())
+        Ok(file)
     }
 
     /// Fails if `synced` reports anything that no honest device and server bring about.
-    fn read(&mut self, synced: &Synced, requests: u64) -> Result<(), Failure> {
+    async fn read(&mut self, synced: &Synced, requests: u64) -> Result<(), Failure> {
         for round in &synced.rounds {
             let (report, applied) = (&round.report, &round.report.applied);
             let sound = report.blocked.is_none()
@@ -321,9 +502,19 @@ impl<'a> Soaked<'a> {
                 && report.files.refused.is_none()
                 && report.files.claims_refused.is_none();
             ensure!(sound, "{}: a sync reports {report:?}", self.device.name);
-            self.did.conflicts += applied.conflicts.len() + applied.set_conflicts.len();
-            self.did.remote_won += applied.conflicts.iter().filter(|c| c.remote_won).count();
+            let (lost, edits): (Vec<_>, Vec<_>) =
+                (applied.conflicts.iter()).partition(|c| c.field == DELETED);
+            self.did.conflicts += edits.len() + applied.set_conflicts.len();
+            self.did.remote_won += edits.iter().filter(|c| c.remote_won).count();
+            for conflict in lost {
+                let lost = self.lost(conflict).await?;
+                self.did.lost.push(lost);
+            }
             self.did.waiting = self.did.waiting.max(applied.waiting);
+            for held in &applied.held {
+                let note = format!("{}: held back: {held:?}", self.device.name);
+                self.did.notes.push(note);
+            }
             if let Some(failed) = &report.files.failed {
                 let note = format!("{}: files: {failed}", self.device.name);
                 self.did.notes.push(note);
@@ -337,6 +528,29 @@ impl<'a> Soaked<'a> {
         };
         self.did.costs.entry(kind).or_default().push(requests);
         Ok(())
+    }
+
+    /// What a deletion took, by what its row held.
+    async fn lost(&self, conflict: &Conflict) -> Result<Lost, Failure> {
+        let mut db = self.device.library.connect().await?;
+        let merged = self
+            .device
+            .library
+            .replica()
+            .merged(&mut db, &conflict.collection, conflict.gid)
+            .await?;
+        db.close().await?;
+        let text = |field: &str| match merged.get(field) {
+            Some(Value::Text(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let title = text("title").filter(|_| conflict.collection == "notes");
+        Ok(Lost {
+            device: self.device.name,
+            row: title.unwrap_or_else(|| row_of(conflict.gid)),
+            name: text("name"),
+            conflict: conflict.clone(),
+        })
     }
 
     /// Syncs once. `None` where that was broken off, or got no answer.
@@ -361,7 +575,7 @@ impl<'a> Soaked<'a> {
             Ok(synced) => {
                 self.took = begun.elapsed();
                 count(&mut self.did.ends, "syncs done");
-                self.read(&synced, self.asked() - before)?;
+                self.read(&synced, self.asked() - before).await?;
                 Ok(Some(synced))
             }
             Err(SyncError::Client(error))
@@ -694,6 +908,7 @@ async fn run(phases: &mut Phases, place: &Place, plan: &Plan) -> Result<(), Fail
         .await?;
 
     let mut appends = 0;
+    let (mut works, mut lost) = (Vec::new(), Vec::new());
     phases
         .run("they edit and sync", async || {
             let seeds = plan.seed..;
@@ -711,6 +926,8 @@ async fn run(phases: &mut Phases, place: &Place, plan: &Plan) -> Result<(), Fail
                 did.add(one);
             }
             tell(&did);
+            works = did.works;
+            lost = did.lost;
             let log = locked(&place.log);
             appends = log.of(APPEND).requests + log.of(APPEND_CLAIMING).requests;
             let edits: u64 = did.edits.values().sum();
@@ -723,6 +940,7 @@ async fn run(phases: &mut Phases, place: &Place, plan: &Plan) -> Result<(), Fail
             let mut did = Did::default();
             let passes = quiet(&together, &mut did).await?;
             tell(&did);
+            lost.extend(did.lost);
             let head = devices[0]
                 .sync()
                 .await?
@@ -743,9 +961,11 @@ async fn run(phases: &mut Phases, place: &Place, plan: &Plan) -> Result<(), Fail
             let mut did = Did::default();
             let passes = quiet(&[&late], &mut did).await?;
             tell(&did);
+            lost.extend(did.lost);
             Ok(format!("{passes} passes"))
         })
         .await?;
+    tell_lost(&lost, &works);
     together.push(&late);
     phases
         .run("what they hold", async || compare(&together).await)
@@ -755,6 +975,42 @@ async fn run(phases: &mut Phases, place: &Place, plan: &Plan) -> Result<(), Fail
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_edit_the_deletion_had_not_seen_explains_lost_work() {
+        let at = Instant::now();
+        let work = |device, wrote: Option<&str>, deleted: Option<&str>| Work {
+            at,
+            device,
+            what: "edited",
+            row: Some("one".to_owned()),
+            wrote: wrote.map(str::to_owned),
+            deleted: deleted.map(|held| vec![held.to_owned()]),
+        };
+        let lost = |device, remote_won: bool| Lost {
+            device,
+            row: "one".to_owned(),
+            name: None,
+            conflict: Conflict {
+                collection: "notes".to_owned(),
+                gid: Gid([1; 16]),
+                key: None,
+                field: DELETED.to_owned(),
+                base: Some(Value::Int(0)),
+                local: Value::Int(i64::from(!remote_won)),
+                remote: Value::Int(i64::from(remote_won)),
+                remote_won,
+            },
+        };
+        let unseen = [work("A", Some("new"), None), work("B", None, Some("old"))];
+        assert!(lost("A", true).explained(&unseen).is_some());
+        assert!(lost("B", false).explained(&unseen).is_some());
+        assert!(lost("A", false).explained(&unseen).is_none());
+        assert!(lost("C", true).explained(&unseen).is_none());
+        let seen = [work("A", Some("new"), None), work("B", None, Some("new"))];
+        assert!(lost("A", true).explained(&seen).is_none());
+        assert!(lost("B", false).explained(&seen).is_none());
+    }
 
     #[test]
     fn a_row_that_is_not_the_same_on_two_devices_is_told() {

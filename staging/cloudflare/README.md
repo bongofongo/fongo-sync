@@ -144,6 +144,7 @@ fail as it does:
 | `scheduled` | the scheduler of `fongo-sync-app` decides when three devices sync, while edits arrive for two minutes, until they agree, and for a minute after | 185 | 4½ min |
 | `soak [<minutes> [<devices> [<seed>]]]` | devices, 4 for 30 minutes unless told otherwise, that edit at random, files too, with some syncs broken off; then all of them have to agree, [below](#a-soak) | 6,200 | 31 min |
 | `lost <program>` | R2 loses an envelope between two others, which is then sent again by hand, and a file's chunk; needs `r2` and a way to delete objects, [below](#an-object-that-r2-lost) | 68 | 13 s |
+| `late` | A sends the row that names a file and uploads the file 5 or 40 seconds later, three times each; B asks for it at once, and again when its client is due to. Then what asking too early costs | 125 | 5 min |
 | `expiry` | creates with tokens that have run out, run out meanwhile, or are good for too long | 28 | 20 s |
 | `ended <library id>` | asks whether a library's time is up; exits with 0 if it is and 1 if not | 3 | |
 
@@ -166,7 +167,10 @@ Then the devices sync until a pass over them moves nothing and only reads, withi
 more device joins. It fails unless all of them hold the same rows, every file these name with its hash,
 no row waiting for another and no transfer due for those files; and at any sync that reports an envelope
 refused, blocked or from a newer version, a row that cannot be sent, a node that two databases share, or a
-stop. It then names the rows that differ. With `FONGO_SOAK_KEEP` set to a directory it copies the
+stop. It then names the rows that differ. It lists each row held back, and each time a device was told that a
+deletion took work (a conflict over `$deleted`), with the edit and the deletion that met: it keeps what each
+edit wrote and what each deleted row held, so one that no such pair explains is printed as `NOT EXPLAINED`.
+That does not fail the run. With `FONGO_SOAK_KEEP` set to a directory it copies the
 databases of a failed run there; the server keeps the library until it expires.
 
 The pace is set by the free plan: four devices make some 200 requests a minute, 6,000 in half an hour.
