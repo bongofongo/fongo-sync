@@ -6,34 +6,37 @@
 //! it reads the log past it; and where its latest appends that it has read past landed. For files:
 //! the ids the envelope being sent claims, ids appended without their claims and not claimed since,
 //! whether the device ever skipped an envelope, the last position it reported settled at, whether
-//! the server last offered files, with whether no file was ever named, the contents it may retire, the files it is to upload, with
-//! whether only the look at the contents the state refers to queued each, and to download, whether
-//! the state's references are to be walked into the download queue or only into the contents and
-//! the fetch modes they were last walked under, and the contents the state refers to with when the
-//! server was last asked whether it holds each. And the conflicts applies, and
-//! [`crate::Apply::caught_up`] where a sync keeps them, found that no sync has returned yet; the
-//! envelopes skipped that no sync has returned yet; and the libraries the database moved from,
-//! which it syncs no more. No secret is stored here.
+//! the server last offered files, whether no file was ever named and since when a settled report
+//! was left out, the contents it may retire, the files it is to upload, with whether only the look
+//! at the contents the state refers to queued each, and to download, whether the state's references
+//! are to be walked into the download queue or only into the contents and the fetch modes they were
+//! last walked under, and the contents the state refers to with when the server was last asked
+//! whether it holds each. And the conflicts applies, and [`crate::Apply::caught_up`] where a sync
+//! keeps them, found that no sync has returned yet; the envelopes skipped that no sync has returned
+//! yet; and the libraries the database moved from, which it syncs no more. No secret is stored
+//! here.
 //!
-//! The tables are of layout 8, recorded in `fongo_client_meta`. Layouts 1 to 7 are upgraded in
+//! The tables are of layout 9, recorded in `fongo_client_meta`. Layouts 1 to 8 are upgraded in
 //! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
 //! having skipped an envelope, since an earlier layout kept no record of it: it never retires a
 //! file again until it joins afresh. One upgraded from before layout 6 is marked (`rescan` 1) to
-//! have the state's references walked into the download queue and the contents it refers to by
-//! the next transfer, whose look at those contents queues the uploads, since no layout before 6
-//! queued downloads, and none before 5 queued uploads; one
-//! upgraded from layout 6 (`rescan` 2) to have them walked into the contents alone, which no
-//! earlier layout kept, without opening a file or queueing one, since its queues are whole. Layout
-//! 6 adds the token of the partial file a download is assembled in, and whether it is being
-//! accepted; layout 7 adds the contents the state refers to, marks an upload only the look at them
-//! queued, and adds the record of the libraries moved from, which builds of layouts 2 to 6 never
-//! read: each refuses these tables by their recorded layout, as below, so none syncs such a
-//! library; layout 8 adds the envelopes skipped that no sync has returned, and what an earlier
-//! layout's sync skipped and never returned is not known. Layout 1 kept no record of its layout: a sync of a layout-1 build on these tables asks
-//! the server for its capabilities, adds a row with cursor 0 for a library that has none, and then
-//! fails reading the column `through`, which layout 2 renamed, before it reads the log or writes
-//! anything else. A build of layout 2 or later reads the layout first, so every sync of it that
-//! begins after the upgrade refuses these tables with [`Error::NewerClientTables`].
+//! have the state's references walked into the download queue and the contents it refers to by the
+//! next transfer, whose look at those contents queues the uploads, since no layout before 6 queued
+//! downloads, and none before 5 queued uploads; one upgraded from layout 6 (`rescan` 2) to have
+//! them walked into the contents alone, which no earlier layout kept, without opening a file or
+//! queueing one, since its queues are whole. Layout 6 adds the token of the partial file a download
+//! is assembled in, and whether it is being accepted; layout 7 adds the contents the state refers
+//! to, marks an upload only the look at them queued, and adds the record of the libraries moved
+//! from, which builds of layouts 2 to 6 never read: each refuses these tables by their recorded
+//! layout, as below, so none syncs such a library; layout 8 adds the envelopes skipped that no sync
+//! has returned, and what an earlier layout's sync skipped and never returned is not known; layout
+//! 9 gives a column each to three facts layout 8 packed into `blobs_seen`, which
+//! [`unpack_blobs_seen`] takes apart. Layout 1 kept no record of its layout: a sync of a layout-1
+//! build on these tables asks the server for its capabilities, adds a row with cursor 0 for a
+//! library that has none, and then fails reading the column `through`, which layout 2 renamed,
+//! before it reads the log or writes anything else. A build of layout 2 or later reads the layout
+//! first, so every sync of it that begins after the upgrade refuses these tables with
+//! [`Error::NewerClientTables`].
 //!
 //! A sync of a layout-2 build already running when another connection upgrades the tables goes on
 //! with its own statements, which touch none of layout 3's columns. It can move the cursor alone,
@@ -60,26 +63,26 @@ use crate::error::Error;
 use crate::fault::LogFault;
 
 /// The layout of the client's tables this build reads and writes.
-pub(crate) const LAYOUT: i64 = 8;
-
-/// Added to `blobs_seen`, which is otherwise NULL until the server is seen offering files, then 1
-/// while it offers them and 0 while it does not: no envelope the device read and nothing it holds
-/// ever named a file in the library. Only a row made with the cursor at 0 begins with it, so a
-/// row of an earlier build, which kept no such record, never says so. A build that does not know
-/// it stores 0 or 1 over it, which says no more than that the device cannot tell, but only in a
-/// sync that gets through sending. Should such a build move the cursor past an envelope naming a
-/// file and complete no sync from then on, this stays, and is false. The files that build kept a
-/// record of are found all the same; for any other, the device reports where it settled only once
-/// the log has grown enough or a week has passed, and the server meanwhile keeps a retired file,
-/// never deleting one early.
-///
-/// Beside it, from its third bit on, stands the day since the epoch on which the device first left
-/// a settled report out since its last, or 0: `blobs_seen >> 2`.
-pub(crate) const NONE_NAMED: i64 = 2;
+pub(crate) const LAYOUT: i64 = 9;
 
 pub(crate) const META: &str =
     "CREATE TABLE IF NOT EXISTS main.fongo_client_meta (layout INTEGER NOT NULL)";
 
+/// One row per library. Its columns about whether the device reports where it settled:
+///
+/// - `blobs_seen`: whether the server offered files when a sync last looked, 1 or 0, or NULL while
+///   it was never seen offering them.
+/// - `none_named`: 1 while no envelope the device read and nothing it holds ever named a file in the
+///   library; 0 once one was named, and where the device cannot tell. Only a row made with the
+///   cursor at 0 begins with 1. A layout-8 build kept it in `blobs_seen`, and one that did not know
+///   it stored 0 or 1 over it, which says no more than that the device cannot tell, but only in a
+///   sync that got through sending. Where such a build moved the cursor past an envelope naming a
+///   file and completed no sync from then on, this is 1 and false. The files that build kept a
+///   record of are found all the same; for any other, the device reports where it settled only once
+///   the log has grown enough or a week has passed, and the server meanwhile keeps a retired file,
+///   never deleting one early.
+/// - `unreported_since`: the day since the epoch on which such a device first left a settled report
+///   out since its last; NULL while it left none out.
 const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     library BLOB PRIMARY KEY,
     cursor INTEGER NOT NULL DEFAULT 0,
@@ -104,7 +107,9 @@ const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     settled_sent INTEGER NOT NULL DEFAULT 0,
     blobs_seen INTEGER,
     rescan INTEGER NOT NULL DEFAULT 0,
-    fetch_digest BLOB)";
+    fetch_digest BLOB,
+    none_named INTEGER NOT NULL DEFAULT 0,
+    unreported_since INTEGER)";
 
 const APPENDED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_appended (
     library BLOB NOT NULL,
@@ -286,6 +291,12 @@ const ADDED_IN_SIX: [(&str, &str); 2] = [
 /// What layout 7 adds to layout 5's `fongo_client_uploads`.
 const ADDED_IN_SEVEN: [(&str, &str); 1] = [("heal", "INTEGER NOT NULL DEFAULT 0")];
 
+/// What layout 9 adds to layout 8's `fongo_client_state`.
+const ADDED_IN_NINE: [(&str, &str); 2] = [
+    ("none_named", "INTEGER NOT NULL DEFAULT 0"),
+    ("unreported_since", "INTEGER"),
+];
+
 /// How many of this database's appends it keeps a record of once read past, so that an append
 /// answered with the place of an earlier copy of the same envelope is told from reuse.
 const PASSED_KEPT: i64 = 1_024;
@@ -386,6 +397,7 @@ enum Layout {
     Five,
     Six,
     Seven,
+    Eight,
     Current,
 }
 
@@ -432,6 +444,7 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
         [5] => Ok(Layout::Five),
         [6] => Ok(Layout::Six),
         [7] => Ok(Layout::Seven),
+        [8] => Ok(Layout::Eight),
         [LAYOUT] => Ok(Layout::Current),
         [later] if later > LAYOUT => Err(Error::NewerClientTables {
             found: later,
@@ -452,7 +465,7 @@ pub(crate) enum FileQueues {
 pub(crate) async fn file_queues(conn: &mut SqliteConnection) -> Result<FileQueues, Error> {
     Ok(match layout(conn).await? {
         Layout::Five => FileQueues::Basic,
-        Layout::Six | Layout::Seven | Layout::Current => FileQueues::WithPartials,
+        Layout::Six | Layout::Seven | Layout::Eight | Layout::Current => FileQueues::WithPartials,
         _ => FileQueues::Absent,
     })
 }
@@ -474,11 +487,10 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     // One statement, so that a move committing on another connection comes wholly before or after
     // it, even outside a transaction: a row the move dropped is never made again.
     sqlx::query(
-        "INSERT OR IGNORE INTO main.fongo_client_state (library, blobs_seen)
-         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
+        "INSERT OR IGNORE INTO main.fongo_client_state (library, none_named)
+         SELECT ?1, 1 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
     )
     .bind(&library.0[..])
-    .bind(NONE_NAMED)
     .execute(&mut *conn)
     .await?;
     check_moved(conn, library).await
@@ -490,7 +502,7 @@ pub(crate) async fn has_partials(
     library: LibraryId,
 ) -> Result<bool, Error> {
     match layout(conn).await? {
-        Layout::Seven | Layout::Current => check_moved(conn, library).await?,
+        Layout::Seven | Layout::Eight | Layout::Current => check_moved(conn, library).await?,
         Layout::Six => {}
         _ => return Ok(false),
     }
@@ -551,7 +563,7 @@ async fn add_columns(
     Ok(())
 }
 
-/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 7 in place, in one
+/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 8 in place, in one
 /// transaction.
 async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     let mut tx = writing(conn).await?;
@@ -576,7 +588,13 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     }
     if !matches!(
         found,
-        Layout::Three | Layout::Four | Layout::Five | Layout::Six | Layout::Seven | Layout::Current
+        Layout::Three
+            | Layout::Four
+            | Layout::Five
+            | Layout::Six
+            | Layout::Seven
+            | Layout::Eight
+            | Layout::Current
     ) && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_THREE).await?;
@@ -587,7 +605,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     }
     if !matches!(
         found,
-        Layout::Four | Layout::Five | Layout::Six | Layout::Seven | Layout::Current
+        Layout::Four | Layout::Five | Layout::Six | Layout::Seven | Layout::Eight | Layout::Current
     ) && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FOUR).await?;
@@ -597,7 +615,9 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             .await?;
     }
     if !matches!(found, Layout::Current) {
-        if !matches!(found, Layout::Seven) && exists(&mut tx, "fongo_client_state").await? {
+        if !matches!(found, Layout::Seven | Layout::Eight)
+            && exists(&mut tx, "fongo_client_state").await?
+        {
             add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FIVE).await?;
             // No layout before 7 kept the contents the state refers to: the state's references
             // are walked into them, and into the download queue where an earlier layout kept none.
@@ -613,6 +633,10 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
         }
         if exists(&mut tx, "fongo_client_uploads").await? {
             add_columns(&mut tx, "fongo_client_uploads", &ADDED_IN_SEVEN).await?;
+        }
+        if exists(&mut tx, "fongo_client_state").await? {
+            add_columns(&mut tx, "fongo_client_state", &ADDED_IN_NINE).await?;
+            unpack_blobs_seen(&mut tx).await?;
         }
         for sql in [
             STATE,
@@ -642,6 +666,29 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             .await?;
     }
     tx.commit().await?;
+    Ok(())
+}
+
+/// Takes apart what layout 8 packed into `blobs_seen`, on rows of that layout or an earlier one.
+/// There 2 or more said that no file was ever named: its lowest bit was then whether the server was
+/// seen offering files, and from its third bit on stood the day a settled report was first left out,
+/// or 0. Below 2 it said only whether the server offered files, as it does now, and whether a file
+/// was named was not known.
+///
+/// The column keeps its name and its first fact rather than being dropped: SQLite checks the whole
+/// schema when a column is dropped, so a view of the application's that no longer resolves would
+/// fail the upgrade, and [`crate::file_status`] reads it from tables of layouts 5 on without
+/// upgrading them.
+async fn unpack_blobs_seen(conn: &mut SqliteConnection) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE main.fongo_client_state SET
+            none_named = 1,
+            unreported_since = CASE WHEN blobs_seen >= 4 THEN blobs_seen >> 2 END,
+            blobs_seen = nullif(blobs_seen & 1, 0)
+          WHERE blobs_seen >= 2",
+    )
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -1608,6 +1655,7 @@ async fn read_cursor(
         | Layout::Five
         | Layout::Six
         | Layout::Seven
+        | Layout::Eight
         | Layout::Current => {
             "SELECT CASE WHEN anchor_seq < cursor AND chain_seq <= anchor_seq THEN anchor_seq
                          ELSE cursor END

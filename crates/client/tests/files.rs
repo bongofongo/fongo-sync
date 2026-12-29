@@ -2923,6 +2923,29 @@ async fn a_file_kept_as_the_devices_own_and_given_up_once_uploaded_is_deleted() 
     }
 }
 
+/// Whether the server offers files and whether one was ever named are facts apart: a server that
+/// stops offering them for a while takes nothing from what the device knows of its library, which
+/// still has nothing to report.
+#[tokio::test]
+async fn a_server_that_stopped_offering_files_for_a_while_is_still_owed_no_report() {
+    let mut w = library(None, 1043).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    for (offered, title) in [(true, "Emma"), (false, "Persuasion"), (true, "Romola")] {
+        server.set_blobs(offered);
+        a.run(
+            &format!("INSERT INTO books (title) VALUES ('{title}')"),
+            None,
+        )
+        .await;
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.files.offered, offered);
+        assert_eq!(report.files.settled, None, "after {title}");
+    }
+    server.advance(7 * DAY);
+    assert_eq!(a.sync(&server).await.unwrap().files.settled, Some(3));
+}
+
 /// The week is counted anew where it was counted from a clock that ran ahead, so a clock set right
 /// does not put the report off until it reaches that time.
 #[tokio::test]

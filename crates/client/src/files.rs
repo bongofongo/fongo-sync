@@ -278,11 +278,10 @@ pub(crate) async fn record_file(
     library: LibraryId,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE main.fongo_client_state SET blobs_seen = nullif(blobs_seen & 1, 0)
-          WHERE library = ?1 AND blobs_seen >= ?2",
+        "UPDATE main.fongo_client_state SET none_named = 0, unreported_since = NULL
+          WHERE library = ? AND none_named = 1",
     )
     .bind(&library.0[..])
-    .bind(state::NONE_NAMED)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -473,8 +472,8 @@ struct Snapshot {
     due: Vec<Due>,
     /// No file was ever named in the library, as far as the client recorded.
     none_named: bool,
-    /// The day such a device first left a report out since its last, or 0.
-    unreported_since: i64,
+    /// The day such a device first left a report out since its last, if it did.
+    unreported_since: Option<i64>,
     /// The client keeps a record of some file of this library: a candidate, a content the state
     /// refers to, or one to upload or download.
     recorded: bool,
@@ -536,11 +535,10 @@ async fn snapshot(
                     OR EXISTS (SELECT 1 FROM main.fongo_client_retiring r WHERE r.library = s.library)
                     OR EXISTS (SELECT 1 FROM main.fongo_client_uploads u WHERE u.library = s.library)
                     OR EXISTS (SELECT 1 FROM main.fongo_client_downloads d WHERE d.library = s.library),
-                    coalesce(s.blobs_seen >= ?, 0), coalesce(s.blobs_seen >> 2, 0)
+                    s.none_named, s.unreported_since
                FROM main.fongo_client_state s WHERE s.library = ?",
         )
         .bind(resets)
-        .bind(state::NONE_NAMED)
         .bind(&library.0[..])
         .fetch_optional(&mut *tx)
         .await?
@@ -642,17 +640,16 @@ async fn owes_a_report<A: Apply>(
     }
     let (today, since) = (queue::at(now / DAY), snap.unreported_since);
     // A day to come was read from a fast clock: counted from today instead.
-    if (1..=today).contains(&since) {
+    if let Some(since) = since.filter(|since| (1..=today).contains(since)) {
         return Ok(today - since >= UNREPORTED_DAYS);
     }
     write(conn, steps, async |tx: &mut SqliteConnection| {
         sqlx::query(
-            "UPDATE main.fongo_client_state SET blobs_seen = (blobs_seen & 3) | (?1 << 2)
-              WHERE library = ?2 AND blobs_seen >= ?3",
+            "UPDATE main.fongo_client_state SET unreported_since = ?
+              WHERE library = ? AND none_named = 1",
         )
         .bind(today)
         .bind(&library.0[..])
-        .bind(state::NONE_NAMED)
         .execute(&mut *tx)
         .await?;
         Ok(())
@@ -746,10 +743,6 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
             .await?
             .ok_or(Error::MovedMeanwhile)?;
     let offered = i64::from(caps.blobs);
-    let seen = match seen {
-        Some(seen) if seen >= state::NONE_NAMED => (seen & 1 == 1).then_some(1),
-        seen => seen,
-    };
     // A server never seen offering files needs no record that it does not.
     if seen != Some(offered) && (caps.blobs || seen.is_some()) {
         write(conn, steps, async |tx: &mut SqliteConnection| {
@@ -762,17 +755,11 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
                 .execute(&mut *tx)
                 .await?;
             }
-            // Beside a server that offers files, what is stored now of whether one was named stays.
-            sqlx::query(
-                "UPDATE main.fongo_client_state SET blobs_seen =
-                    CASE WHEN ?1 = 1 AND blobs_seen >= ?2 THEN blobs_seen | 1 ELSE ?1 END
-                  WHERE library = ?3",
-            )
-            .bind(offered)
-            .bind(state::NONE_NAMED)
-            .bind(&library.0[..])
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("UPDATE main.fongo_client_state SET blobs_seen = ? WHERE library = ?")
+                .bind(offered)
+                .bind(&library.0[..])
+                .execute(&mut *tx)
+                .await?;
             Ok(())
         })
         .await?;
@@ -1009,7 +996,7 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     write(conn, steps, async |tx: &mut SqliteConnection| {
         sqlx::query(
             "UPDATE main.fongo_client_state
-                SET settled_sent = max(settled_sent, ?), blobs_seen = blobs_seen & 3
+                SET settled_sent = max(settled_sent, ?), unreported_since = NULL
               WHERE library = ?",
         )
         .bind(as_i64(seq)?)
