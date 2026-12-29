@@ -194,10 +194,7 @@ async fn indexed(conn: &mut SqliteConnection, texts: &std::collections::BTreeSet
 /// the deletion of a book with a note, both edited here, while an edit of every book waits to be
 /// sent, in a library of `books` books.
 async fn small_costs(books: i64, files: bool) -> [(u64, u64); 3] {
-    // Lost work asked for, which costs an apply of a deletion more.
-    let asks = registry_with(files).collections().to_vec().into_iter();
-    let asks = asks.map(|c| c.field_reporting_conflicts("$deleted"));
-    let replica = Replica::new(Registry::new(asks.collect()).unwrap());
+    let replica = Replica::new(registry_with(files));
     let (mut a, mut b) = library(&replica, books).await;
     let batch = small_batch(&replica, &mut a).await;
     let statements = Statements::watch(&mut b).await;

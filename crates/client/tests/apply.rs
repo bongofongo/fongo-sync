@@ -1098,7 +1098,6 @@ async fn a_conflicts_key_is_the_row_its_entity_has_at_the_end_of_the_sync() {
     for (pace, reused) in paces().into_iter().flat_map(|p| [(p, false), (p, true)]) {
         let server = Server::new();
         let [mut a, mut b] = pair(&server).await;
-        b.ask_for_lost_work().await;
         a.run("INSERT INTO books (title) VALUES ('Middlemarch')")
             .await;
         a.run("INSERT INTO notes (book_id, body) VALUES (1, 'base')")

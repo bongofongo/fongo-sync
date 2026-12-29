@@ -93,11 +93,7 @@ impl Shelf {
 }
 
 async fn open(dir: PathBuf, credentials: Credentials) -> Shelf {
-    open_with(dir, credentials, registry()).await
-}
-
-async fn open_with(dir: PathBuf, credentials: Credentials, registry: Registry) -> Shelf {
-    let mut config = Config::new(options(&dir.join("library.db")), registry);
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
     config.state_dir = Some(dir.clone());
     let library = Library::open(config, (), &()).await.unwrap().library;
     Shelf {
@@ -172,33 +168,10 @@ async fn an_applys_conflicts_outlive_a_round_that_fails_after_it() {
     assert_eq!(a.notices().await, notices);
 }
 
-/// Work a deletion took makes no notice, on the device that did it or the one that deleted, for an
-/// application that did not ask for it, though it asked for the conflicts of a field.
-#[tokio::test]
-async fn an_edit_lost_to_a_deletion_is_not_told_unless_asked_for() {
-    let (server, a, b) = two_shelves("lost-unasked", 2).await;
-    a.exec("UPDATE books SET title = 'Silas Marner' WHERE id = 1")
-        .await;
-    b.exec("DELETE FROM books").await;
-    b.sync(&server).await.unwrap();
-    for shelf in [&a, &b, &a] {
-        let synced = shelf.sync(&server).await.unwrap();
-        assert_eq!(synced.last().unwrap().applied.conflicts, []);
-        assert_eq!(shelf.notices().await, []);
-    }
-    assert_eq!(a.count("SELECT count(*) FROM books").await, 0);
-}
-
-/// Work a deletion elsewhere took is one notice, which names the row whose values can still be
-/// read, once the application's next version asks for it.
+/// Work a deletion elsewhere took is one notice, which names the row whose values can still be read.
 #[tokio::test]
 async fn an_edit_lost_to_a_deletion_is_told_once() {
     let (server, a, b) = two_shelves("lost", 2).await;
-    let asks = registry().collections()[0]
-        .clone()
-        .field_reporting_conflicts("$deleted");
-    let asks = Registry::new(vec![asks]).unwrap();
-    let a = open_with(a.dir, a.credentials, asks).await;
     a.exec("UPDATE books SET title = 'Silas Marner' WHERE id = 1")
         .await;
     b.exec("DELETE FROM books").await;

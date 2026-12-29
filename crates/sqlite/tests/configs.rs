@@ -5305,9 +5305,7 @@ async fn an_edit_lost_to_a_delete_that_waits_is_reported_once() {
     ];
     let registry = || {
         Registry::new(vec![
-            Collection::minted("parents", "parents", "id")
-                .field("name")
-                .field_reporting_conflicts("$deleted"),
+            Collection::minted("parents", "parents", "id").field("name"),
             Collection::minted("children", "children", "id").reference("parent", "parents"),
         ])
         .unwrap()

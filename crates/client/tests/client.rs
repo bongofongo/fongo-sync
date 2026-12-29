@@ -2352,9 +2352,6 @@ async fn damaged_saved_conflicts_survive_until_the_batch_can_be_read() {
 async fn work_lost_to_a_deletion_is_reported_once_on_each_device() {
     let server = Server::new();
     let [mut a, mut b] = pair(&server).await;
-    for peer in [&mut a, &mut b] {
-        peer.ask_for_lost_work().await;
-    }
     a.run("INSERT INTO books (title) VALUES ('Middlemarch'), ('Romola')")
         .await;
     a.sync(&server).await.unwrap();

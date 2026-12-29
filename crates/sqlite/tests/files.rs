@@ -761,9 +761,7 @@ async fn a_purge_elsewhere_is_no_work_lost_to_the_delete() {
 /// it lost in each apply: of all that at once, or of each statement's changes alone.
 async fn lost_to(seed: u64, column: &str, ends: &[&str], at_once: bool) -> Vec<usize> {
     let world = World::new(seed);
-    let asks = registry(2).collections().to_vec().into_iter();
-    let asks = asks.map(|c| c.field_reporting_conflicts(DELETED));
-    let replica = Replica::new(Registry::new(asks.collect()).unwrap());
+    let replica = Replica::new(registry(2));
     let mut a = database(&world, 1, &replica).await;
     let mut b = database(&world, 2, &replica).await;
     with_file(

@@ -1655,14 +1655,6 @@ impl Peer {
         }
     }
 
-    /// Declares anew that every collection reports the work deletions take.
-    pub async fn ask_for_lost_work(&mut self) {
-        let collections = self.replica.registry().collections().iter().cloned();
-        let asking = collections.map(|c| c.field_reporting_conflicts("$deleted"));
-        self.replica = Replica::new(Registry::new(asking.collect()).unwrap());
-        self.replica.install(&mut self.conn).await.unwrap();
-    }
-
     /// A replica over a database file that already holds the schema, such as a backup.
     pub async fn open(path: &std::path::Path, credentials: Credentials) -> Peer {
         let mut conn = SqliteConnectOptions::new()
