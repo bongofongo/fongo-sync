@@ -1843,8 +1843,9 @@ struct PendingWrites {
 
 /// How far in the log of `library` the device got: where it has read and applied to or, while an
 /// envelope is recorded as being sent, where the last one the server accepted landed. A sync sends
-/// after it has read, so with one recorded it is sending that fails, however far each sync reads
-/// before it. `None` where that cannot be read.
+/// after it has read, so where sending is what fails each sync can still read further. One that
+/// fails as it reads, with an envelope recorded, cannot be told apart here and is taken for one
+/// that could not send. `None` where that cannot be read.
 async fn position(conn: &mut SqliteConnection, library: LibraryId) -> Option<u64> {
     let read = fongo_sync_client::cursor(conn, library).await.ok()?;
     let sending: Result<Option<Option<i64>>, _> = sqlx::query_scalar(
