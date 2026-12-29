@@ -348,8 +348,9 @@ async fn failures_back_off_doubling_to_a_cap_and_a_success_resets() {
     assert_eq!(d.not_due(&server).await.1, Due::Idle);
 }
 
-/// Over a link that drops every sync, or in an application given a few seconds at a time, each
-/// sync still reads some of a long log. Only syncs that got no further lengthen the wait.
+/// Over a link that drops every sync, each still reads some of a long log and applies it as it
+/// fails, whether the application then records the failure or drops the run first. Only syncs that
+/// got no further lengthen the wait.
 #[tokio::test]
 async fn a_failed_sync_that_got_further_in_the_log_waits_as_after_a_first_failure() {
     async fn position(d: &mut Synced) -> u64 {
@@ -358,7 +359,7 @@ async fn a_failed_sync_that_got_further_in_the_log_waits_as_after_a_first_failur
             .await
             .unwrap()
     }
-    for cancelled in [false, true] {
+    for dropped in [false, true] {
         let server = TestServer::new();
         let t = base();
         let mut d = opened_and_synced(&server, "further", t).await;
@@ -400,15 +401,15 @@ async fn a_failed_sync_that_got_further_in_the_log_waits_as_after_a_first_failur
                     fongo_sync_client::sync(conn, replica, &server, credentials, || server.time())
                         .await;
                 failed.notify_one();
-                if cancelled {
+                if dropped {
                     std::future::pending::<()>().await;
                 }
                 result
             });
             tokio::select! {
                 biased;
-                result = sync => assert!(!cancelled && result.is_err(), "{result:?}"),
-                () = failed.notified(), if cancelled => {}
+                result = sync => assert!(!dropped && result.is_err(), "{result:?}"),
+                () = failed.notified(), if dropped => {}
             }
             assert_eq!(position(&mut d).await > before, further, "sync {n}");
             if n % 2 == 1 {
@@ -419,7 +420,7 @@ async fn a_failed_sync_that_got_further_in_the_log_waits_as_after_a_first_failur
             assert_eq!(
                 (schedule.next_at, schedule.why),
                 (due, Some(Due::Retry)),
-                "sync {n}, cancelled: {cancelled}"
+                "sync {n}, dropped after it failed: {dropped}"
             );
             assert_eq!(d.not_due(&server).await, (due, Due::Retry));
             assert_eq!(d.status(), Status::Failing(schedule.backoff.unwrap()));
@@ -532,6 +533,44 @@ async fn syncs_that_read_on_but_never_send_wait_longer_each_time() {
             &waits[..10]
         );
         assert_eq!(waits.len(), 53, "{append:?}");
+    }
+}
+
+/// What a sync read and had not applied yet is lost where it is cut off, so nothing was got done.
+#[tokio::test]
+async fn a_sync_cut_off_with_what_it_read_not_yet_applied_lengthens_the_wait() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "cut-off", t).await;
+    let joined = join(&server, &d.device.credentials).await.unwrap();
+    let mut other = Device::in_memory(SCHEMA, replica(), joined).await.unwrap();
+    for n in 0..6 {
+        other
+            .execute(&format!("INSERT INTO books (title) VALUES ('Volume {n}')"))
+            .await
+            .unwrap();
+        other.sync(&server).await.unwrap();
+    }
+    server.page_batches(1);
+    let library = d.library();
+    let before = fongo_sync_client::cursor(&mut d.device.conn, library)
+        .await
+        .unwrap();
+    let mut now = t + ms(SchedulePolicy::default().interval);
+    for wait in [30, 60, 120] {
+        d.set_clock(now);
+        server.hold_nth_on(Endpoint::Read, 4);
+        tokio::select! {
+            result = d.if_due(&server) => panic!("{result:?}"),
+            () = server.held() => {}
+        }
+        server.release();
+        let after = fongo_sync_client::cursor(&mut d.device.conn, library)
+            .await
+            .unwrap();
+        assert_eq!(after, before);
+        now += wait * 1000;
+        assert_eq!(d.not_due(&server).await, (Some(now), Due::Retry));
     }
 }
 

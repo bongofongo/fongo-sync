@@ -96,8 +96,10 @@ pub struct SchedulePolicy {
     pub interval: Duration,
     /// The wait after the first failure in a row; it doubles with each, up to `max_backoff`.
     /// A sync that got further in the server's log before it failed starts the count again, so
-    /// that a long log is read in short waits over a link that drops every sync: reading it or
-    /// adding to it both count. While an envelope waits that was
+    /// that a long log is read in short waits over a link that drops every sync: one that had an
+    /// envelope accepted, or that applied some of what it read. A sync that fails applies what it
+    /// read first; one cut off loses what it had not applied, up to
+    /// [`Pace::apply`](fongo_sync_client::Pace::apply) changes. While an envelope waits that was
     /// sent in vain, only having one accepted counts, so that it does not go up again and again
     /// because other devices write. Default 30 s.
     pub first_backoff: Duration,
