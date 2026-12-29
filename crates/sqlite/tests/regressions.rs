@@ -4705,6 +4705,50 @@ async fn new_rows_take_values_other_rows_follow_while_a_swap_of_them_waits() {
     assert_eq!(pairs, ["ac", "bd", "ef", "fe"], "{applied:?}");
 }
 
+/// A shelf that is to have no code can let go of the one it has first, whatever follows it: that
+/// NULL is its own and stays, so the shelf that takes the code and gives up its name can go next.
+#[tokio::test]
+async fn a_row_that_ends_without_a_value_other_rows_follow_gives_it_up_first() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE labels (body TEXT, code TEXT REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("code")
+                .field("name")
+                .identity(&["code"])
+                .identity(&["name"]),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run("INSERT INTO shelves VALUES (1, 'x', 'p'), (2, 'y', 'q')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("INSERT INTO labels SELECT name, code FROM shelves")
+        .await;
+    later();
+    for sql in [
+        "UPDATE shelves SET code = NULL WHERE id = 1",
+        "UPDATE shelves SET code = 'x', name = 'r' WHERE id = 2",
+        "UPDATE shelves SET name = 'q' WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.waiting, 0, "{applied:?}");
+    let shelves = "SELECT coalesce(code, 'none') || name FROM shelves ORDER BY 1";
+    assert_eq!(peers[1].lines(shelves).await, ["noneq", "xr"]);
+    let labels = "SELECT body || coalesce(code, ' none') FROM labels ORDER BY 1";
+    assert_eq!(peers[1].lines(labels).await, ["p none", "qx"]);
+}
+
 /// Where nothing need hold a value for a while, the rows are written in turn, and those that
 /// name them follow.
 #[tokio::test]

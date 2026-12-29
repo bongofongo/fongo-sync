@@ -160,6 +160,11 @@ fn stand_in(i: usize, like: &Value) -> Value {
     }
 }
 
+/// Whether row `i` is to hold NULL in field `f` in the end. A row to be deleted has no target.
+fn ends_null(targets: &HashMap<usize, Row>, i: usize, f: &str) -> bool {
+    targets.get(&i).and_then(|t| t.get(f)) == Some(&Value::Null)
+}
+
 /// Whether a write was refused for a value another row holds, as far as `reason` says.
 fn taken(reason: Option<&HeldReason>) -> bool {
     use libsqlite3_sys as ffi;
@@ -575,7 +580,8 @@ impl Replica {
         let failed = loop {
             let plan = loop {
                 let plan = plan::order(&self.schema, &columns, &planned);
-                let clears = self.clears_followed(db, &rows, &plan.steps, &mut followed)?;
+                let clears =
+                    self.clears_followed(db, &rows, &targets, &plan.steps, &mut followed)?;
                 if clears.is_empty() {
                     break plan;
                 }
@@ -587,7 +593,9 @@ impl Replica {
                         continue;
                     }
                     for f in &followed[&rows.slots[i].idx] {
-                        if image.get(f).is_some_and(|v| *v != Value::Null) {
+                        if image.get(f).is_some_and(|v| *v != Value::Null)
+                            && !ends_null(&targets, i, f)
+                        {
                             columns = columns.row_not_null(&p.collection, p.gid, f);
                         }
                     }
@@ -740,13 +748,15 @@ impl Replica {
 
     /// The collections in which `steps` set to NULL for a while a value that a row in the table
     /// holds and rows of any table follow by an ON UPDATE action. SQLite would carry the NULL
-    /// into those, and a NULL there names nothing that would bring them back. What is followed is
+    /// into those, and a NULL there names nothing that would bring them back. A NULL the row is to
+    /// end with is not for a while: the rows that follow it end with it too. What is followed is
     /// read into `followed`, with one statement for each collection, only where a plan clears
     /// a value of it: most applies clear none.
     fn clears_followed(
         &self,
         db: &Db,
         rows: &Rows,
+        targets: &HashMap<usize, Row>,
         steps: &[Step],
         followed: &mut BTreeMap<usize, Vec<String>>,
     ) -> Result<BTreeSet<usize>> {
@@ -764,7 +774,8 @@ impl Replica {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => new.insert(tables::followed(db, self.collection(idx))?),
             };
-            if names.iter().any(|f| fields.contains_key(f)) {
+            let cleared = |f: &String| fields.contains_key(f) && !ends_null(targets, i, f);
+            if names.iter().any(cleared) {
                 clears.insert(idx);
             }
         }
