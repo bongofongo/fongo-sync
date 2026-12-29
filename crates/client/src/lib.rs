@@ -21,7 +21,7 @@
 //! it appended landed in the log and digests of them, where its pull stopped at an envelope it
 //! cannot read, a [`LogFault`] found in the log, the conflicts no sync has returned yet, what it
 //! must claim and may retire of files, its queues of files to upload and download, the libraries it
-//! moved from, and the layout of those tables. A build refuses tables of a later layout with
+//! moved from, the public keys of the library's devices, and the layout of those tables. A build refuses tables of a later layout with
 //! [`Error::NewerClientTables`].
 //!
 //! # Files

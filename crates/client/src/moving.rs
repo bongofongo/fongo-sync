@@ -45,8 +45,8 @@ use crate::sync::in_transaction;
 /// devices, including changes to collections its registry lacks and which entities are one, is
 /// put in its outbox, as [`Replica::resend`] does and [`crate::resend_all`] describes; the record
 /// of `from` is dropped, with its position in the log, the envelope being sent, where its appends
-/// landed, the files it was to claim and to retire, its upload queue and the contents the state
-/// refers to as last walked; its download queue moves
+/// landed, the files it was to claim and to retire, its upload queue, the contents the state
+/// refers to as last walked and its devices' keys; its download queue moves
 /// to `to`, each file from its start, as do the conflicts and the
 /// refusals ([`crate::SyncReport::refused`]) no sync has returned yet, which the next sync of `to`
 /// returns, each refusal with its place in `from`'s log; a record of `to` is made, its position 0, where a sync of `to` had not

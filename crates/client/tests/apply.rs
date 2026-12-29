@@ -1563,8 +1563,11 @@ async fn exchanged(
     [a, b]: &[Credentials; 2],
 ) -> (Vec<String>, Vec<String>, Vec<Vec<String>>) {
     let server = copy_of(server);
-    let mut a = Peer::open(&dir.join("a.db"), a.clone()).await;
-    let mut b = Peer::open(&dir.join("b.db"), b.clone()).await;
+    // As a process that starts would: a clone would know the devices another run listed, and this
+    // run's databases would keep no list.
+    let restarted = |c: &Credentials| Credentials::from_bytes(&c.to_bytes()).unwrap();
+    let mut a = Peer::open(&dir.join("a.db"), restarted(a)).await;
+    let mut b = Peer::open(&dir.join("b.db"), restarted(b)).await;
     let mut conflicts = Vec::new();
     let mut applies = Vec::new();
     for n in 0..4 {

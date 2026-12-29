@@ -988,6 +988,7 @@ async fn run<T: Transport, A: Apply>(
         committed: false,
         turned: false,
         named_files: false,
+        listed: None,
         failed: false,
         held,
         conflicts: Vec::new(),
@@ -1463,6 +1464,9 @@ pub(crate) struct Steps<'a, A> {
     /// An envelope this sync read names a file, which the state may have given up since:
     /// recorded in the transaction that moves the cursor past it.
     named_files: bool,
+    /// The devices of the library, as the server listed them to this one during this sync, until
+    /// the next commit of the pull keeps them.
+    listed: Option<(DeviceId, Vec<VerifyingKey>)>,
     /// Something in this sync failed: no turn is given after that.
     failed: bool,
     /// How long this sync held the write lock since it last paused.
@@ -1783,6 +1787,9 @@ impl Pull {
             if steps.named_files {
                 files::record_file(&mut tx, library).await?;
             }
+            if let Some((device, keys)) = &steps.listed {
+                state::keep_listed(&mut tx, library, *device, keys).await?;
+            }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
             if let Some((through, envelope)) = &self.landed {
                 replica.acknowledge(&mut tx, *through).await?;
@@ -1809,6 +1816,7 @@ impl Pull {
         };
         tx.commit().await?;
         steps.committed(began);
+        steps.listed = None;
         self.landed = None;
         self.moved.clear();
         if !self.refused.is_empty() {
@@ -1930,7 +1938,11 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             let landed = pull
                 .sending
                 .take_if(|sending| sending.envelope == batch.envelope);
-            let opened = match keys.open(rpc, batch).await? {
+            let opened = keys.open(rpc, conn, batch).await?;
+            if let Some(listed) = keys.fetched.take() {
+                steps.listed = Some((me, listed));
+            }
+            let opened = match opened {
                 Opened::Newer(newer) if pull.passing == Some((newer.seq, newer.digest)) => {
                     Opened::Refused(Refused {
                         seq: batch.seq,
@@ -2280,8 +2292,8 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
 }
 
 /// The keys envelopes may be signed with: this device's own, and those of the library's device
-/// list, which the credentials keep from sync to sync and which is fetched again on meeting each
-/// device it lacks. The recovery key is known from the library's secret, never from the list's flag,
+/// list, which the credentials keep from sync to sync, and the database through a restart, and which
+/// is fetched again on meeting each device it lacks. The recovery key is known from the library's secret, never from the list's flag,
 /// which only the server vouches for: a server that marked a device as recovery in some lists and
 /// not in others would otherwise have devices disagree about its envelopes for good.
 ///
@@ -2289,10 +2301,19 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
 /// the key, and a server lists a device for good, marking it when it is removed. The mark decides
 /// nothing here. The server keeps a removed device's appends out of the log, and what it does place
 /// there is applied, by every device alike, whenever each read the list.
+///
+/// So neither does the age of a list kept in the database matter. It holds the keys alone, each
+/// under the id its hash gives, so that no row there, whoever wrote it, passes one device's
+/// envelopes off as another's; a signer it lacks waits, as before, until the server lists it; and an
+/// envelope from any other must still be sealed under the library's secret.
 struct Keys<'a> {
     credentials: &'a Credentials,
     recovery: DeviceId,
     looked_for: HashSet<DeviceId>,
+    /// The list kept in the database was read.
+    read: bool,
+    /// The list fetched last, until the next commit keeps it in the database.
+    fetched: Option<Vec<VerifyingKey>>,
 }
 
 enum Opened {
@@ -2317,6 +2338,8 @@ impl<'a> Keys<'a> {
             credentials,
             recovery: DeviceId::of(&recovery),
             looked_for: HashSet::new(),
+            read: false,
+            fetched: None,
         }
     }
 
@@ -2325,6 +2348,7 @@ impl<'a> Keys<'a> {
     async fn open<T: Transport, N: Fn() -> u64 + Sync>(
         &mut self,
         rpc: &Rpc<'_, T, N>,
+        conn: &mut SqliteConnection,
         batch: &StoredBatch,
     ) -> Result<Opened, Error> {
         let refuse = |device, reason| {
@@ -2353,7 +2377,7 @@ impl<'a> Keys<'a> {
         if envelope.library != self.credentials.library_id() {
             return refuse(Some(device), Refusal::WrongLibrary);
         }
-        let key = match self.signer(rpc, device).await? {
+        let key = match self.signer(rpc, conn, device).await? {
             Signer::Key(key) => key,
             Signer::Refused(reason) => return refuse(Some(device), reason),
             Signer::Unlisted => return Ok(Opened::Unlisted(device)),
@@ -2370,6 +2394,7 @@ impl<'a> Keys<'a> {
     async fn signer<T: Transport, N: Fn() -> u64 + Sync>(
         &mut self,
         rpc: &Rpc<'_, T, N>,
+        conn: &mut SqliteConnection,
         device: DeviceId,
     ) -> Result<Signer, Error> {
         if device == self.recovery {
@@ -2380,6 +2405,14 @@ impl<'a> Keys<'a> {
         }
         if let Some(key) = self.credentials.listed(device) {
             return Ok(Signer::Key(key));
+        }
+        if !std::mem::replace(&mut self.read, true) {
+            let (library, me) = (self.credentials.library_id(), self.credentials.device_id());
+            let kept = state::listed(conn, library, me).await?;
+            self.credentials.keep_listed(&kept);
+            if let Some(key) = self.credentials.listed(device) {
+                return Ok(Signer::Key(key));
+            }
         }
         if self.looked_for.insert(device) {
             // Fetched after this device's envelope was read, so it is as fresh as a second would be.
@@ -2392,7 +2425,7 @@ impl<'a> Keys<'a> {
     }
 
     async fn fetch<T: Transport, N: Fn() -> u64 + Sync>(
-        &self,
+        &mut self,
         rpc: &Rpc<'_, T, N>,
     ) -> Result<(), Error> {
         let body = rpc
@@ -2404,8 +2437,9 @@ impl<'a> Keys<'a> {
             )
             .await?;
         let devices: Devices = json(&body, "the device list is not the documented JSON")?;
-        self.credentials
-            .keep_listed(devices.devices.into_iter().map(|d| d.public_key));
+        let keys: Vec<VerifyingKey> = devices.devices.iter().map(|d| d.public_key).collect();
+        self.credentials.keep_listed(&keys);
+        self.fetched = Some(keys);
         Ok(())
     }
 }

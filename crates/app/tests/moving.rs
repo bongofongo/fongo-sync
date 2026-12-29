@@ -524,12 +524,14 @@ impl<S: CredentialStore> Shelf<S> {
     }
 
     /// Puts the copy `saved` in the database's place and stores `identity`, as a restore of both
-    /// while the library stays open would.
+    /// while the library stays open would, without the devices' keys that copy kept: what the next
+    /// sync knows of them is then what the open library kept in memory.
     async fn put_back(&self, saved: &Path, identity: &Identity) {
         for beside in ["library.db-wal", "library.db-shm"] {
             let _ = std::fs::remove_file(self.dir.join(beside));
         }
         std::fs::copy(saved, self.dir.join("library.db")).unwrap();
+        self.exec("DELETE FROM fongo_client_listed").await;
         self.store.store(identity).await.unwrap();
     }
 }
@@ -2627,7 +2629,8 @@ async fn a_stored_sync_asks_for_the_device_list_only_for_a_device_not_met_before
     let server = Server::default();
     let (a, b) = pair(&server, "lists").await;
     send(&a, &server, "Romola").await;
-    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    // The sync that made them a pair, though not as the stored identity, left it in the database.
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
     send(&a, &server, "Felix Holt").await;
     assert_eq!(lists_to_receive(&b, &server).await, 0);
 
@@ -2665,6 +2668,43 @@ async fn a_stored_sync_asks_for_the_device_list_only_for_a_device_not_met_before
             "Theophrastus Such"
         ]
     );
+}
+
+/// The devices of the library are kept in the database too, so that the first sync that receives
+/// something after a restart asks for no list either, where no device is new.
+#[tokio::test]
+async fn a_stored_sync_after_a_restart_asks_for_no_device_list() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-restart").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let b = b.reopen().await;
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+
+    // The scheduler's syncs go by it as well.
+    let b = b.reopen().await;
+    send(&a, &server, "Adam Bede").await;
+    let asked = server.count(Endpoint::Devices);
+    let scheduler = fongo_sync_app::Scheduler::new(&b.dir, b.on().await, "1");
+    let ran = b
+        .library
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&ran, fongo_sync_app::IfDue::Ran(synced) if synced.received() > 0),
+        "{ran:?}"
+    );
+    assert_eq!(server.count(Endpoint::Devices) - asked, 0);
+
+    let c = shelf("lists-restart-c", &[]).await;
+    c.join(&server, &a.identity().await.credentials.recovery_code())
+        .await;
+    c.sync(&server).await.unwrap();
+    send(&c, &server, "Silas Marner").await;
+    let b = b.reopen().await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
 }
 
 /// What was learned of one library's devices is not carried into the library a device moves to,

@@ -1205,8 +1205,8 @@ async fn columns_of(peer: &mut Peer, tables: &[&str]) -> Vec<String> {
 
 /// Tables of layout 4 are upgraded in place to layout 9: the state gains `rescan`, set, and
 /// `fetch_digest`, and the file queues, the contents the state refers to, the conflicts and
-/// the refusals no sync has returned and the record of the libraries moved from are made, as
-/// pinned here. A fresh install starts with nothing to walk.
+/// the refusals no sync has returned, the record of the libraries moved from and the keys of the
+/// library's devices are made, as pinned here. A fresh install starts with nothing to walk.
 #[tokio::test]
 async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
     let server = Server::new();
@@ -1237,6 +1237,7 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         "named: library BLOB NOT NULL PK1, hash BLOB NOT NULL PK2, size INTEGER NOT NULL PK3, \
          checked_at INTEGER NOT NULL DEFAULT 0",
         "moved: library BLOB NOT NULL PK1, moved_to BLOB NOT NULL",
+        "listed: library BLOB NOT NULL PK1, device BLOB NOT NULL PK2, key BLOB NOT NULL PK3",
     ];
     let tables = [
         "uploads",
@@ -1245,6 +1246,7 @@ async fn tables_of_layout_four_are_upgraded_in_place_and_walk_the_references() {
         "refused",
         "named",
         "moved",
+        "listed",
     ];
     assert_eq!(columns_of(&mut a, &tables).await, pinned);
     let state = columns_of(&mut a, &["state"]).await;

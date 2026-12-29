@@ -245,7 +245,9 @@ impl<H: Hooks> Library<H> {
     /// reads the same ones need not ask the server for the device list again. They are dropped by
     /// [`Library::leave`], by a call that finds no identity or cannot read it or that finishes a
     /// move, by a [`Self::sync_stored_if_due`] that finds sync uninstalled or the library changed,
-    /// and with the library.
+    /// and with the library. What they learned of the devices, public keys alone, the database
+    /// keeps as well, so that the first sync after a restart need not ask either; a device that
+    /// leaves, moves or joins again learns it afresh.
     pub async fn sync_stored<T: Transport, S: CredentialStore, A: Apply>(
         &self,
         transport: &T,

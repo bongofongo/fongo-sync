@@ -1797,6 +1797,7 @@ pub async fn as_layout_eight(conn: &mut SqliteConnection) {
           WHERE none_named = 1",
         "ALTER TABLE fongo_client_state DROP COLUMN none_named",
         "ALTER TABLE fongo_client_state DROP COLUMN unreported_since",
+        "DROP TABLE fongo_client_listed",
         "UPDATE fongo_client_meta SET layout = 8",
     ] {
         sqlx::query(sql).execute(&mut *conn).await.unwrap();

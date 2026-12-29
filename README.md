@@ -1353,7 +1353,9 @@ after its cursor, refuses envelopes it cannot trust, waits at one from a signer 
 does not hold yet, stops at one a later version of the protocol may have written and reports it,
 so that the application can ask for an update and nothing is skipped, applies the rest, then seals
 and appends the outbox. It knows the library's recovery key, whose envelopes it refuses, from the
-library's secret, never from the device list's flag, which only the server vouches for. `step_past` lets an application give up one such envelope that no build
+library's secret, never from the device list's flag, which only the server vouches for. It keeps the
+devices' public keys in its tables and asks for the list again only for a signer it does not know,
+also after a restart. `step_past` lets an application give up one such envelope that no build
 will read, on the user's say. A sync refuses, before reading or writing anything, a database whose
 capture is suspended or whose kernel tables are missing or of another layout. Each sync also
 checks that the server still holds the log it read and wrote: it reads the envelope at its cursor

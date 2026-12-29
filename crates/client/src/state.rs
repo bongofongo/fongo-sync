@@ -13,8 +13,8 @@
 //! last walked under, and the contents the state refers to with when the server was last asked
 //! whether it holds each. And the conflicts applies, and [`crate::Apply::caught_up`] where a sync
 //! keeps them, found that no sync has returned yet; the envelopes skipped that no sync has returned
-//! yet; and the libraries the database moved from, which it syncs no more. No secret is stored
-//! here.
+//! yet; the libraries the database moved from, which it syncs no more; and the public keys of the
+//! library's devices, as the server last listed them. No secret is stored here.
 //!
 //! The tables are of layout 9, recorded in `fongo_client_meta`. Layouts 1 to 8 are upgraded in
 //! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
@@ -31,7 +31,7 @@
 //! layout, as below, so none syncs such a library; layout 8 adds the envelopes skipped that no sync
 //! has returned, and what an earlier layout's sync skipped and never returned is not known; layout
 //! 9 gives a column each to three facts layout 8 packed into `blobs_seen`, which
-//! [`unpack_blobs_seen`] takes apart. Layout 1 kept no record of its layout: a sync of a layout-1
+//! [`unpack_blobs_seen`] takes apart, and adds the keys of the library's devices. Layout 1 kept no record of its layout: a sync of a layout-1
 //! build on these tables asks the server for its capabilities, adds a row with cursor 0 for a
 //! library that has none, and then fails reading the column `through`, which layout 2 renamed,
 //! before it reads the log or writes anything else. A build of layout 2 or later reads the layout
@@ -54,7 +54,7 @@
 //! answered at such a position is then read back before it is taken for reuse. It does not see a
 //! stored fault, and goes on applying and sending until it ends.
 
-use fongo_sync_protocol::{BlobId, LibraryId};
+use fongo_sync_protocol::{BlobId, DeviceId, LibraryId, VerifyingKey};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
@@ -246,6 +246,15 @@ const MOVED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_moved (
     library BLOB PRIMARY KEY,
     moved_to BLOB NOT NULL) WITHOUT ROWID";
 
+/// The public keys of the library's devices, as the server listed them to `device`, this database's
+/// at the time, when it last asked: a sync of that device asks again only on meeting a signer they
+/// lack. Keys alone, as the id of each is its hash.
+const LISTED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_listed (
+    library BLOB NOT NULL,
+    device BLOB NOT NULL,
+    key BLOB NOT NULL,
+    PRIMARY KEY (library, device, key)) WITHOUT ROWID";
+
 /// What layout 2 adds to layout 1's `fongo_client_state`, after renaming two of its columns.
 const ADDED_IN_TWO: [(&str, &str); 5] = [
     ("sending_after", "INTEGER"),
@@ -428,14 +437,25 @@ pub(crate) async fn has_column(
 
 /// The layout of the client's tables, refusing a later one or a record that is not one layout.
 async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
-    if !exists(conn, "fongo_client_meta").await? {
-        let any = exists(conn, "fongo_client_state").await?
-            || exists(conn, "fongo_client_appended").await?;
-        return Ok(if any { Layout::One } else { Layout::None });
-    }
-    let found: Vec<i64> = sqlx::query_scalar("SELECT layout FROM main.fongo_client_meta")
+    // Read before asking whether the table is there, which looks through the whole schema: nearly
+    // every read finds it.
+    let read = sqlx::query_scalar("SELECT layout FROM main.fongo_client_meta")
         .fetch_all(&mut *conn)
-        .await?;
+        .await;
+    let found: Vec<i64> = match read {
+        Ok(found) => found,
+        Err(_) if !exists(conn, "fongo_client_meta").await? => {
+            let any = exists(conn, "fongo_client_state").await?
+                || exists(conn, "fongo_client_appended").await?;
+            return Ok(if any { Layout::One } else { Layout::None });
+        }
+        // Another connection may have made the tables since the read; any other error comes again.
+        Err(_) => {
+            sqlx::query_scalar("SELECT layout FROM main.fongo_client_meta")
+                .fetch_all(&mut *conn)
+                .await?
+        }
+    };
     match found[..] {
         [] => Ok(Layout::None),
         [2] => Ok(Layout::Two),
@@ -654,6 +674,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             CONFLICTS,
             REFUSED,
             MOVED,
+            LISTED,
         ] {
             sqlx::query(sql).execute(&mut *tx).await?;
         }
@@ -1526,6 +1547,51 @@ pub(crate) async fn resend_all(
     Ok(sent)
 }
 
+/// The keys of the library's devices that the server last listed to `device`. What is no key, as in
+/// a damaged database, is passed over.
+pub(crate) async fn listed(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    device: DeviceId,
+) -> Result<Vec<VerifyingKey>, Error> {
+    let keys: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT CAST(key AS BLOB) FROM main.fongo_client_listed WHERE library = ? AND device = ?",
+    )
+    .bind(&library.0[..])
+    .bind(&device.0[..])
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(keys
+        .iter()
+        .filter_map(|key| VerifyingKey::from_bytes(key.as_slice().try_into().ok()?).ok())
+        .collect())
+}
+
+/// Keeps `keys`, the devices of the library as the server listed them to `device`, in place of what
+/// it listed before, to this device or to another this database was.
+pub(crate) async fn keep_listed(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    device: DeviceId,
+    keys: &[VerifyingKey],
+) -> Result<(), Error> {
+    sqlx::query("DELETE FROM main.fongo_client_listed WHERE library = ?")
+        .bind(&library.0[..])
+        .execute(&mut *conn)
+        .await?;
+    for key in keys {
+        sqlx::query(
+            "INSERT OR IGNORE INTO main.fongo_client_listed (library, device, key) VALUES (?, ?, ?)",
+        )
+        .bind(&library.0[..])
+        .bind(&device.0[..])
+        .bind(&key.as_bytes()[..])
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Moves this database's record from library `from` to `to`, in one transaction, records that it
 /// moved from `from`, and puts every change the replica keeps in its outbox again; see
 /// [`crate::move_to_library`]. Changes nothing where no record of `from` is kept, where it moved
@@ -1597,6 +1663,7 @@ pub(crate) async fn move_library(
         "DELETE FROM main.fongo_client_uploads WHERE library = ?",
         "DELETE FROM main.fongo_client_downloads WHERE library = ?",
         "DELETE FROM main.fongo_client_named WHERE library = ?",
+        "DELETE FROM main.fongo_client_listed WHERE library = ?",
     ] {
         sqlx::query(sql).bind(from).execute(&mut *tx).await?;
     }

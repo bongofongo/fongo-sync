@@ -50,7 +50,11 @@ envelope, and the server's ordered list of a library's envelopes is its log.
   the device it names, which a failed signature leaves unverified ([sync.rs][sync], `Refused`). An
   application built on the app crate has it as a notice, kept in the same transaction
   ([notices.rs][notices], `Told::Refused`). One whose signer the server does not list stops the pull
-  and is reported in `SyncReport::blocked` ([sync.rs][sync]).
+  and is reported in `SyncReport::blocked` ([sync.rs][sync]). The devices the server listed are kept
+  in the database as their public keys. An old list there lets in nothing a new one would not: a
+  device's id is the hash of its key, a signer the list lacks still waits until the server lists it,
+  and no device ever went by the list's mark that one is removed, since the server alone keeps a
+  removed device out ([sync.rs][sync], `Keys`).
 - Changes in an envelope that was damaged before a device read it do not reach that device unless
   they are sent again, and the device has no way to ask for that. They are sent again when the same
   fields are edited on a device that has them, when such a device resolves a fault of the log it
