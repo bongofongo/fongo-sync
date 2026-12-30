@@ -1814,8 +1814,14 @@ impl Replica {
             return Ok(false);
         };
         let mut image = self.load_image(db, rows, i)?.unwrap_or_default();
+        let mut gave = Vec::new();
         for f in values.keys() {
             image::clear_stray(&mut image, f);
+            if let Some(clock) = image::gave_way_to(&image, f)? {
+                let found = image.get(f).cloned().unwrap_or(Value::Null);
+                gave.push((f.clone(), found, clock));
+                image::clear_gave(&mut image, f);
+            }
         }
         // Adopting, a field the application wrote since is left as it wrote it: the image takes
         // the target, so the collect after finds the application's value as its edit.
@@ -1951,6 +1957,9 @@ impl Replica {
             rows.existing.insert((idx, now.clone()), i);
         }
         self.write_image(db, &c.name, &now, &image)?;
+        // One the application wrote over since is its user's to have replaced.
+        gave.retain(|(f, ..)| values.contains_key(f));
+        self.saw_given_up(cx, idx, rows.slots[i].report, gave)?;
         let s = &mut rows.slots[i];
         s.key = Some(now.clone());
         s.image = Some(image);
@@ -2059,6 +2068,15 @@ impl Replica {
         if rows.pinning {
             self.unpin(cx, &c.name, &key, None)?;
         }
+        let mut gave = Vec::new();
+        if let Some(im) = &rows.slots[i].image {
+            for f in image::gave(im) {
+                if let (Some(found), Some(clock)) = (im.get(f), image::gave_way_to(im, f)?) {
+                    gave.push((f.to_string(), found.clone(), clock));
+                }
+            }
+        }
+        self.saw_given_up(cx, idx, rows.slots[i].report, gave)?;
         let s = &mut rows.slots[i];
         s.key = None;
         let report = s.report;

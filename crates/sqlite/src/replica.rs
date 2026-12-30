@@ -1346,6 +1346,8 @@ struct Upgrade {
     writes: Vec<(String, Vec<Change>)>,
     affected: BTreeSet<(String, Gid)>,
     waiting: BTreeSet<String>,
+    /// The fields of the sets recorded, by row, whose value came of a register, not of the row.
+    held: BTreeSet<(String, String)>,
 }
 
 /// Each kept entry of each field of each entity, as an inspection reads them.
@@ -3286,6 +3288,7 @@ impl Replica {
             } else {
                 target.live.clone()
             };
+            let mut gave = Vec::new();
             for &s in drawn {
                 let fields = &c.together[s];
                 let mut found = Vec::new();
@@ -3294,6 +3297,7 @@ impl Replica {
                 let mut fills = false;
                 for f in fields {
                     let mut held = facts.register(&self.schema, &c.name, &members, f)?;
+                    let mut registered = held.is_some();
                     if let Some(im) = &pending
                         && let Some((value, clock)) = image::pending(im, f)?
                         && wins(
@@ -3311,9 +3315,15 @@ impl Replica {
                             continue;
                         }
                         held = Some((value, clock));
+                        registered = image::held(im, f);
+                    }
+                    if registered {
+                        upgrade.held.insert((key.clone(), f.clone()));
                     }
                     // What a row holds of a field new to the registry gives way to what came of it
-                    // before, and nothing records it.
+                    // before, and nothing records it. The row shows it until a write takes its
+                    // place, and an edit of the set not yet collected, or made while the row
+                    // waits, sends it in place of the other: which it was is reported then.
                     if added.contains(f)
                         && let Some(found) = row.get(f).filter(|v| **v != Value::Null)
                     {
@@ -3324,8 +3334,9 @@ impl Replica {
                             value: self.shared(db, c, f, found)?,
                             clock: Hlc::zero(cx.node),
                         };
-                        let gave_way = self.met_unseen(cx, &found, found.gid, &held, None);
-                        cx.overwritten.extend(gave_way);
+                        if let Some(o) = self.met_unseen(cx, &found, found.gid, &held, None) {
+                            gave.push((o.field, o.clock));
+                        }
                     }
                     let unheld = held.is_none();
                     let value = match held {
@@ -3361,6 +3372,14 @@ impl Replica {
                     plan::record(&self.schema, &c.name, &found, Some(&target), None, clock),
                 ));
                 upgrade.affected.insert((c.name.clone(), gid));
+            }
+            if !gave.is_empty()
+                && let Some(mut m) = mapping(db, &c.name, &key)?
+            {
+                for (f, clock) in &gave {
+                    image::mark_gave(&mut m.image, f, clock);
+                }
+                self.write_image(db, &c.name, &key, &m.image)?;
             }
         }
         db.check()
@@ -3403,6 +3422,10 @@ impl Replica {
                 return Err(Error::Corrupt("an upgrade lost its row".into()));
             };
             image::defer(&mut m.image, &changes);
+            for ch in &changes {
+                let held = upgrade.held.contains(&(key.clone(), ch.field.clone()));
+                image::mark_held(&mut m.image, &ch.field, held);
+            }
             if let Some(seq) = self.leave_marked(db, &c.name, &key)? {
                 m.image.insert(image::RETRY.into(), Value::Int(seq));
             }

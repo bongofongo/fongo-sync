@@ -169,8 +169,48 @@ impl Replica {
         Ok(())
     }
 
+    /// Notes that a write took the place of each value of `gave`, found in a row of `gid` when the
+    /// registry gained its field, with the clock of the one from elsewhere it was to give way to.
+    /// That one may since have been recorded again by this replica, with the rest of its set.
+    pub(crate) fn saw_given_up(
+        &self,
+        cx: &mut Ctx,
+        idx: usize,
+        gid: Gid,
+        gave: Vec<(String, Value, Hlc)>,
+    ) -> Result<()> {
+        if gave.is_empty() {
+            return Ok(());
+        }
+        let c = self.collection(idx);
+        let facts = Facts { db: cx.db };
+        let ev = self.evaluator();
+        let Ok(t) = ev.target(&facts, &c.name, gid) else {
+            return Ok(());
+        };
+        let members = match t.live.is_empty() {
+            true => &t.members,
+            false => &t.live,
+        };
+        for (field, found, to) in gave {
+            let found = Change {
+                collection: c.name.clone(),
+                gid: t.canonical,
+                value: self.shared(cx.db, c, &field, &found)?,
+                field,
+                clock: Hlc::zero(cx.node),
+            };
+            let held = facts.register(&self.schema, &c.name, members, &found.field)?;
+            let held = held.map(|(v, at)| (v, if at.node == cx.node { to } else { at }));
+            let gave_way = self.met_unseen(cx, &found, t.canonical, &held, None);
+            cx.overwritten.extend(gave_way);
+        }
+        Ok(())
+    }
+
     /// Adds to what an apply reports what gave way in it, and what operations since the last apply
-    /// kept, `kept` saying whether they may have, but for what it reports already.
+    /// kept, `kept` saying whether they may have, but for what it reports already. Of two of one
+    /// pair of values the later says which now stands.
     pub(crate) fn report_overwritten(
         &self,
         cx: &mut Ctx,
@@ -203,6 +243,7 @@ impl Replica {
             let of = (c.collection.clone(), c.gid, c.field.clone());
             at.entry(of).or_default().push(i);
         }
+        let brought = conflicts.len();
         let ev = self.evaluator();
         let facts = Facts { db: cx.db };
         let mut session = ev.session(&facts);
@@ -211,11 +252,14 @@ impl Replica {
             let of = (o.collection.clone(), gid, o.field.clone());
             let two = (&o.local, &o.remote);
             let at = at.entry(of.clone()).or_default();
-            let told = at
+            let earlier = at
                 .iter()
-                .any(|&i| (&conflicts[i].local, &conflicts[i].remote) == two)
-                || told.get(&of).is_some_and(|told| told.contains(&two));
-            if !told {
+                .find(|&&i| (&conflicts[i].local, &conflicts[i].remote) == two);
+            if let Some(&i) = earlier {
+                if i >= brought {
+                    conflicts[i].remote_won = o.remote_won;
+                }
+            } else if !told.get(&of).is_some_and(|told| told.contains(&two)) {
                 at.push(conflicts.len());
                 conflicts.push(Conflict {
                     collection: o.collection,
@@ -238,7 +282,8 @@ impl Replica {
         let mut kept = Vec::new();
         let mut left = false;
         for r in db.query(
-            "SELECT gid, field, local, local_clock FROM main.fongo_bases WHERE collection = ?1",
+            "SELECT gid, field, local, local_clock FROM main.fongo_bases WHERE collection = ?1
+              ORDER BY rowid",
             &[Value::Text(OVERWRITTEN.into())],
         )? {
             let mut row = image::decode(as_blob(&r[2])?)?;

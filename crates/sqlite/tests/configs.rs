@@ -3121,6 +3121,19 @@ async fn found_later(
     large: bool,
     early: bool,
 ) -> (Vec<Peer>, Vec<Change>, Vec<Change>) {
+    found_beside(together, large, early, false, None).await
+}
+
+/// [`found_later`], the first having written the title in no set if `alone`, so that the second is
+/// to record the set whole itself, and the second having given the item the note `edited`, if any, uncollected when it
+/// declared the fields.
+async fn found_beside(
+    together: bool,
+    large: bool,
+    early: bool,
+    alone: bool,
+    edited: Option<&str>,
+) -> (Vec<Peer>, Vec<Change>, Vec<Change>) {
     let schema = &[
         "CREATE TABLE items (code TEXT NOT NULL PRIMARY KEY, title TEXT, note TEXT,
         link TEXT)",
@@ -3138,7 +3151,7 @@ async fn found_later(
     settle(&mut peers, &mut hub).await;
     release(&mut peers).await;
     world.later(5);
-    let wide = || {
+    let drawn = |together: bool| {
         let wide = items().field_reporting_conflicts("title").field("note");
         let wide = wide.field("link");
         Registry::new(vec![match together {
@@ -3147,10 +3160,14 @@ async fn found_later(
         }])
         .unwrap()
     };
+    let wide = || drawn(together);
     let from = hub.len();
-    peers[0].upgrade(wide()).await;
+    peers[0].upgrade(drawn(together && !alone)).await;
     peers[0].run("UPDATE items SET title = 'library'").await;
     peers[0].push(&mut hub).await;
+    if alone {
+        peers[0].upgrade(wide()).await;
+    }
     let brought = hub[from..].to_vec();
     let b = &mut peers[1];
     b.checking = false;
@@ -3162,6 +3179,10 @@ async fn found_later(
         b.apply(&brought).await;
     }
     world.later(5);
+    if let Some(note) = edited {
+        b.run(&format!("UPDATE items SET note = '{note}'")).await;
+        world.later(5);
+    }
     b.replica = Replica::new(wide()).with_max_envelope(Some(400));
     let installed = b.replica.install_reported(&mut b.conn).await.unwrap();
     assert_eq!(installed.too_large.len(), usize::from(large));
@@ -3208,6 +3229,120 @@ async fn a_found_value_sent_late_or_in_a_set_is_reported_where_it_loses() {
             "{case}"
         );
     }
+}
+
+/// Where the user edits its set while the row waits, or had before the upgrade, the found text goes
+/// with the edit in place of the library's: that one is reported, and the found one is not.
+#[tokio::test]
+async fn a_found_value_sent_with_an_edit_of_its_set_reports_the_librarys_text_alone() {
+    for (before, between) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("edited before the upgrade: {before}, an apply between: {between}");
+        let edited = before.then_some("edited");
+        let (mut peers, mut hub, brought) = found_beside(true, !before, true, true, edited).await;
+        let b = &mut peers[1];
+        let mut reports = Vec::new();
+        if between {
+            reports.extend(told(&b.apply(&[]).await));
+        }
+        assert_eq!(b.lines(FOUND_LATER).await[0][..7], *"a found", "{case}");
+        if !before {
+            b.run("UPDATE items SET note = 'edited'").await;
+        }
+        b.run("UPDATE items SET link = 'l'").await;
+        b.push(&mut hub).await;
+        for _ in 0..2 {
+            reports.extend(told(&b.apply(&brought).await));
+        }
+        assert_eq!(reports, lost("found", "library", false), "{case}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, FOUND_LATER).await,
+            ["a found edited l"],
+            "{case}"
+        );
+    }
+}
+
+/// Where nobody edits the set, the library's text takes the place of the found one once the row is
+/// sent, or a later one of the library's does: the found text is reported then, once.
+#[tokio::test]
+async fn a_found_value_whose_set_is_sent_as_the_library_wrote_it_is_reported_once() {
+    for (later, between) in [(false, false), (false, true), (true, true)] {
+        let (mut peers, mut hub, brought) = found_beside(true, true, true, true, None).await;
+        let mut remote = "library";
+        if later {
+            peers[0].run("UPDATE items SET title = 'later'").await;
+            remote = "later";
+        }
+        peers[0].push(&mut hub).await;
+        let b = &mut peers[1];
+        let mut reports = Vec::new();
+        if between {
+            let come = if later { &hub[..] } else { &brought[..] };
+            reports.extend(told(&b.apply(come).await));
+            assert_eq!(reports, [], "{later}");
+            assert_eq!(b.lines(FOUND_LATER).await[0][..7], *"a found");
+        }
+        b.run("UPDATE items SET link = 'l'").await;
+        b.push(&mut hub).await;
+        for _ in 0..2 {
+            reports.extend(told(&b.apply(&brought).await));
+        }
+        assert_eq!(reports, lost("found", remote, true), "{later}, {between}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, FOUND_LATER).await,
+            [format!("a {remote} n l")]
+        );
+    }
+}
+
+/// What a waiting set takes from the library is no text of this device: one the library writes over
+/// meanwhile is not reported here.
+#[tokio::test]
+async fn a_received_value_in_a_set_that_waits_is_not_reported_when_the_library_changes_it() {
+    let schema = &[
+        "CREATE TABLE items (code TEXT NOT NULL PRIMARY KEY, title TEXT, note TEXT,
+        link TEXT)",
+    ];
+    fn items() -> Collection {
+        Collection::natural("items", "items", &["code"]).field("code")
+    }
+    let narrow = || {
+        let narrow = items().field_reporting_conflicts("note");
+        Registry::new(vec![narrow]).unwrap()
+    };
+    let wide = || {
+        let wide = items().field_reporting_conflicts("title");
+        let wide = wide.field_reporting_conflicts("note").field("link");
+        Registry::new(vec![wide.together(&["title", "note"])]).unwrap()
+    };
+    let world = World::new(77);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, narrow).await;
+    peers[0]
+        .run("INSERT INTO items (code, note) VALUES ('a', 'n')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    release(&mut peers).await;
+    world.later(5);
+    let b = &mut peers[1];
+    b.checking = false;
+    b.run("UPDATE items SET title = 'found', link = printf('%500d', 1)")
+        .await;
+    b.replica = Replica::new(wide()).with_max_envelope(Some(400));
+    let installed = b.replica.install_reported(&mut b.conn).await.unwrap();
+    assert_eq!(installed.too_large.len(), 1);
+    world.later(5);
+    peers[0].run("UPDATE items SET note = 'n2'").await;
+    peers[0].push(&mut hub).await;
+    let b = &mut peers[1];
+    let mut reports = b.apply(&hub).await.conflicts;
+    b.run("UPDATE items SET link = 'l'").await;
+    b.push(&mut hub).await;
+    reports.extend(b.apply(&hub).await.conflicts);
+    let notes: Vec<_> = reports.iter().filter(|c| c.field == "note").collect();
+    assert_eq!(notes, Vec::<&Conflict>::new(), "{reports:?}");
 }
 
 /// So it is where the library's user had cleared the field, whose text here goes with it.

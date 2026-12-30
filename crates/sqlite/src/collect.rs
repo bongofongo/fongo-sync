@@ -748,6 +748,8 @@ impl Replica {
         let mut changes: Vec<Change> = Vec::new();
         let mut touched = BTreeSet::new();
         let mut done = Vec::new();
+        // The values found in rows, each to give way to one from elsewhere, sent in its place.
+        let mut sent: BTreeSet<(usize, String)> = BTreeSet::new();
         // The writes each went to the member of a group of several chosen before this step.
         let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
         let bases = cx.bases.len();
@@ -969,12 +971,26 @@ impl Replica {
                     let recorded =
                         plan::record(&self.schema, &name, &edits, Some(&target), None, clock);
                     written.extend(grouped(&mut session, &recorded, changes.len()));
-                    for ch in &recorded {
+                    // What came of a register is no one's here, though another may since have
+                    // taken its place there.
+                    for ch in recorded
+                        .iter()
+                        .filter(|ch| !image::held(&m.image, &ch.field))
+                    {
                         self.remember_found(cx, &facts, &mut session, &item.key, ch)?;
                     }
                     changes.extend(recorded);
                 }
                 touched.insert((name.clone(), gid));
+            }
+            if let (Some(_), Some(m), Some(row)) = (item.keeps, &item.mapped, &item.row) {
+                for f in image::gave(&m.image) {
+                    let value = self.shared(db, c, f, row.get(f).unwrap_or(&Value::Null))?;
+                    let sends = |e: &FieldEdit| matches!(e, FieldEdit::Set(g, v) if g == f && same(v, &value));
+                    if found.iter().any(sends) {
+                        sent.insert((i, f.to_string()));
+                    }
+                }
             }
             if !found.is_empty() {
                 let entity = item.keeps.or(item.old);
@@ -1143,6 +1159,10 @@ impl Replica {
                             if !t.live.is_empty()
                                 && let Some(shown) =
                                     self.shown_before(db, item, &stood, &ch.field)?
+                                // Found there, and sent as it was, it replaced nothing.
+                                && let shown = shown.filter(|v| {
+                                    !sent.contains(&(i, ch.field.clone())) || !same(v, &ch.value)
+                                })
                                 && let Some(gave_way) = self.met_unseen(cx, ch, gid, &base, shown)
                                 && !pinned(db, &name, &item.key, &ch.field)?
                             {
@@ -1240,6 +1260,15 @@ impl Replica {
                     if let (Some(_), Some(m)) = (item.keeps, item.mapped.as_ref()) {
                         for f in image::strays(&m.image, row) {
                             image::mark_stray(&mut image, f);
+                        }
+                    }
+                    if let (Some(_), Some(m)) = (item.keeps, item.mapped.as_ref()) {
+                        for f in image::gave(&m.image) {
+                            let of = |r: &Row| r.get(f).cloned().unwrap_or(Value::Null);
+                            if same(&of(&m.image), &of(row)) && !sent.contains(&(i, f.to_string()))
+                            {
+                                image::keep_gave(&mut image, &m.image, f);
+                            }
                         }
                     }
                     // A row a merge gave up stays given up.

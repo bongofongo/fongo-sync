@@ -19,6 +19,12 @@ const STRAY: &str = "$stray:";
 // What a field that reports conflicts showed where the image has gone on to a value the row does
 // not show, for a write of the application's that waits.
 const SHOWN: &str = "$shown:";
+// What the row holds of the field was found there when the registry gained the field, where a value
+// from elsewhere, written at the clock kept here, already stood for it: whichever is written next
+// takes the other's place.
+const GAVE: &str = "$gave:";
+// What a held upgrade is to record of the field came of a register, and was not found in the row.
+const HELD: &str = "$held:";
 // A trigger replaces the sequence number when the application edits the row.
 // Until then this mark only asks the kernel to retry an upgrade.
 pub(crate) const RETRY: &str = "$retry";
@@ -104,6 +110,48 @@ pub(crate) fn strays<'a>(image: &'a Row, now: &'a Row) -> impl Iterator<Item = &
                 .zip(now.get(*f))
                 .is_some_and(|(a, b)| same(a, b))
         })
+}
+
+/// Notes that the value found in `field` is to give way to one from elsewhere, written at `clock`.
+pub(crate) fn mark_gave(row: &mut Row, field: &str, clock: &Hlc) {
+    row.insert(format!("{GAVE}{field}"), Value::Text(clock.encode()));
+}
+
+/// The clock [`mark_gave`] noted of `field`.
+pub(crate) fn gave_way_to(row: &Row, field: &str) -> Result<Option<Hlc>> {
+    let clock = row.get(&format!("{GAVE}{field}"));
+    clock.map(crate::store::as_clock).transpose()
+}
+
+/// Forgets it, as the kernel writes the field.
+pub(crate) fn clear_gave(row: &mut Row, field: &str) {
+    row.remove(&format!("{GAVE}{field}"));
+}
+
+/// Has `row` note of `field` what [`mark_gave`] noted in `before`.
+pub(crate) fn keep_gave(row: &mut Row, before: &Row, field: &str) {
+    let name = format!("{GAVE}{field}");
+    if let Some(clock) = before.get(&name) {
+        row.insert(name, clock.clone());
+    }
+}
+
+/// The fields [`mark_gave`] noted.
+pub(crate) fn gave(row: &Row) -> impl Iterator<Item = &str> {
+    row.keys().filter_map(|k| k.strip_prefix(GAVE))
+}
+
+/// Notes whether what [`defer`] keeps of `field` came of a register.
+pub(crate) fn mark_held(row: &mut Row, field: &str, held: bool) {
+    if held {
+        row.insert(format!("{HELD}{field}"), Value::Null);
+    } else {
+        row.remove(&format!("{HELD}{field}"));
+    }
+}
+
+pub(crate) fn held(row: &Row, field: &str) -> bool {
+    row.contains_key(&format!("{HELD}{field}"))
 }
 
 /// The longest value of `row`, the row at `key` of `collection` or its image, and about how many
