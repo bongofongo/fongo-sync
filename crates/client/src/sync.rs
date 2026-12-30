@@ -23,7 +23,7 @@ use crate::conflicts;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::fault::LogFault;
-use crate::files::{self, FilesReport};
+use crate::files::{self, FilesReport, Unrecorded};
 use crate::queue::{self, Queue};
 use crate::refused;
 use crate::rpc::{Body, Rpc, json};
@@ -969,6 +969,7 @@ async fn run<T: Transport, A: Apply>(
         appended: saved.appended.iter().map(|&(seq, _)| seq).collect(),
         own,
         moved: Vec::new(),
+        unrecorded: Vec::new(),
         sending: saved.sending,
         landed: None,
         stopped_at: saved.stopped.map(|(seq, _)| seq),
@@ -1717,6 +1718,10 @@ struct Pull {
     own: HashMap<Digest32, Vec<u64>>,
     /// Appends found at an earlier copy than the one recorded, and where, to record so.
     moved: Vec<(Digest32, u64)>,
+    /// The files envelopes of this device's name that the database does not know of, as after it
+    /// was rebuilt: to claim, where the state still refers to them, from the commit that moves
+    /// the cursor past the envelope.
+    unrecorded: Vec<Unrecorded>,
     /// The envelope recorded before an append whose answer never came, until the pull finds it.
     sending: Option<Sending>,
     /// The outbox position and bytes of a recorded envelope, once found at `read`.
@@ -1802,6 +1807,7 @@ impl Pull {
                 let reported = applied.as_ref().map(|a| &a.files);
                 files::keep_read(&mut tx, library, &self.held, reported, steps.now).await?;
             }
+            files::claim_unrecorded(&mut tx, replica, library, &self.unrecorded).await?;
             if let Some((device, keys)) = &steps.listed {
                 state::keep_listed(&mut tx, library, *device, keys).await?;
             }
@@ -1841,6 +1847,7 @@ impl Pull {
         steps.listed = None;
         self.landed = None;
         self.moved.clear();
+        self.unrecorded.clear();
         if !self.refused.is_empty() {
             report.files.skipped = true;
             report.refused_total += std::mem::take(&mut self.refused_total);
@@ -2026,7 +2033,18 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                 && Envelope::decode(&batch.envelope).is_ok_and(|e| e.device == me)
                 && !pull.own.contains_key(&digest)
             {
-                match state::known(conn, library, digest, &batch.envelope).await? {
+                // Noted before the look, which may fail once the cursor is to move past them. An
+                // envelope the database does not know of may have been sent without its claims
+                // before the database was rebuilt, and landed since the rebuilt one claimed the
+                // ids it kept: a claim made then lies below it, and is made again.
+                let noted = pull.unrecorded.len();
+                let named = files::unrecorded(keys.credentials, &pull.held[before..], batch.seq);
+                pull.unrecorded.extend(named);
+                let known = state::known(conn, library, digest, &batch.envelope).await?;
+                if known.is_some() {
+                    pull.unrecorded.truncate(noted);
+                }
+                match known {
                     Some(state::Known::Appended(recorded)) => {
                         pull.appended.insert(batch.seq);
                         if recorded != [batch.seq] {

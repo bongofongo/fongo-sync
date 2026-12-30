@@ -220,7 +220,11 @@ pub async fn fingerprint(
 /// the log from its start: it fails with [`Error::ResolvedMeanwhile`], or, before a sync has begun
 /// since, with [`Error::Database`], or says so in [`crate::FilesReport::failed`] where only its
 /// requests about files were left. What it had given to the transport may still reach the server,
-/// and comes back as any other device's changes do.
+/// and comes back as any other device's changes do, its files claimed by the sync that reads it.
+/// So sync again once every request that was in flight has ended: one that lands after the rebuilt
+/// device settled can name a file another device retired in between, and the server deletes that
+/// file if the device then does not sync for as long as it waits
+/// ([`fongo_sync_protocol::api::Capabilities::blob_wait_days`]).
 pub async fn resend_all(
     conn: &mut SqliteConnection,
     replica: &Replica,

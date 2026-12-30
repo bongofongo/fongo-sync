@@ -10,7 +10,10 @@
 //!   no more than the server's [`Capabilities::max_query_ids`]. One sent to the plain append
 //!   instead, because the server does not offer files or refused the claiming append, has its
 //!   ids written to `fongo_client_unclaimed` before it is sent, and they are claimed before the
-//!   device next reports that it has settled.
+//!   device next reports that it has settled. A database rebuilt meanwhile has no record of the
+//!   envelope, which may land after those claims: the files an envelope of this device's names
+//!   that the database does not know of are claimed again once the pull reads it, from the
+//!   transaction that moves the cursor past it ([`claim_unrecorded`]).
 //! - Every operation of a sync that merges reports the contents its state stopped referring to,
 //!   which are kept as candidates in the transaction of that operation. An envelope refused or
 //!   stepped past is recorded as skipped in the transaction that moves the cursor past it; from
@@ -46,7 +49,7 @@
 //!   recording of the report counts as made after the report, so a file it names can be deleted if
 //!   it is sent without its claim.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fongo_sync_protocol::api::{
     Appended, BlobIds, Capabilities, ClaimingAppend, CompleteBlobs, ErrorCode, MissingBlobs,
@@ -516,6 +519,67 @@ pub(crate) async fn add_unclaimed(
         .await?;
     }
     Ok(())
+}
+
+/// A content an envelope of this device's names that the database does not know of.
+pub(crate) struct Unrecorded {
+    /// Where the envelope lies in the log.
+    seq: u64,
+    hash: ContentHash,
+    id: BlobId,
+}
+
+/// The contents `changes`, those of the envelope at `seq`, name in any field, once each.
+pub(crate) fn unrecorded(
+    credentials: &Credentials,
+    changes: &[Change],
+    seq: u64,
+) -> Vec<Unrecorded> {
+    let key = credentials.library().file_name_key();
+    let mut seen = HashSet::new();
+    named_by(changes)
+        .iter()
+        .filter(|file| seen.insert(file.hash))
+        .map(|file| Unrecorded {
+            seq,
+            hash: file.hash,
+            id: key.blob_id(&file.hash),
+        })
+        .collect()
+}
+
+/// Keeps the ids of `files` to claim before the next settled report, in the transaction that is
+/// about to move the cursor past the envelopes naming them. But not of an envelope another sync
+/// moved it past already, which knew the envelope or did this; nor of a content the state does not
+/// refer to, whose claim would only keep a file from being deleted that another device retired for
+/// good reason.
+pub(crate) async fn claim_unrecorded(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    library: LibraryId,
+    files: &[Unrecorded],
+) -> Result<(), Error> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let (position, cursor) = state::stored_position(conn, library).await?;
+    // What this build read, short of the cursor where an earlier build moved it, which claims
+    // nothing.
+    let read = position.map_or(0, |at| at.min(cursor));
+    let (hashes, ids): (Vec<_>, Vec<_>) = files
+        .iter()
+        .filter(|file| file.seq > read)
+        .map(|file| (file.hash, file.id))
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .unzip();
+    let referred = replica.refers(conn, &hashes).await?;
+    let ids: Vec<BlobId> = ids
+        .into_iter()
+        .zip(referred)
+        .filter_map(|(id, referred)| referred.then_some(id))
+        .collect();
+    add_unclaimed(conn, library, &ids).await
 }
 
 /// Takes from what an operation the application ran itself reports, such as

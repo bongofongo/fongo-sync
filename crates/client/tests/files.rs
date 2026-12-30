@@ -39,7 +39,7 @@ use fongo_sync_client::{
     sync, sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::Server;
 use support::blobs::DAY;
 use support::seeded::{Wall, control, splitmix};
@@ -3757,17 +3757,17 @@ async fn files_appended_without_their_claims_outlive_an_uninstall() {
     );
 }
 
-/// An envelope appended without its claims reaches the server only once the device that sent it was
-/// rebuilt and claimed its files, which it does before it settles: the claim is recorded short of
-/// where the envelope lands, and nothing claims the file there. Another device that let the file go
-/// has retired it in between.
-#[tokio::test]
-#[ignore = "data-loss risk: a plain append that lands after a rebuild claimed its files names one the server then deletes"]
-async fn a_file_of_a_plain_append_that_lands_after_a_rebuild_is_kept() {
-    let mut w = library(None, 1013).await;
+/// A library whose first device was rebuilt while an envelope naming content 3 it sent without its
+/// claims was in flight, and synced since: it claimed the file and settled. Another device that
+/// let the file go then retired it, and only after that did the envelope land, which the first
+/// device has not read. The server holds the file, sealed from its bytes. With `refusing` it
+/// offers files throughout, but has no room for the claims the envelope is sent with. Gives the
+/// file's id and where the envelope landed.
+async fn landed_after_a_rebuild(seed: u64, refusing: bool) -> (World, BlobId, u64) {
+    let mut w = library(None, seed).await;
     let server = w.server.clone();
     let id = w.keys.id;
-    let y = w.keys.file_name_key().blob_id(&content(3).hash);
+    let y = server.complete_with(id, &w.keys, &content_bytes(3));
     let (first, others) = w.devices.split_at_mut(1);
     let (a, z) = (&mut first[0], &mut others[0]);
     z.run(
@@ -3776,9 +3776,15 @@ async fn a_file_of_a_plain_append_that_lands_after_a_rebuild_is_kept() {
     )
     .await;
     z.sync(&server).await.unwrap();
-    server.complete_directly(id, y);
 
-    server.set_blobs(false);
+    if refusing {
+        server.respond(|r| {
+            let claiming = r.target.ends_with("/batches/claiming");
+            claiming.then(|| refusal(ErrorCode::LibraryFull))
+        });
+    } else {
+        server.set_blobs(false);
+    }
     a.run(
         "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
         Some(content(3)),
@@ -3797,6 +3803,7 @@ async fn a_file_of_a_plain_append_that_lands_after_a_rebuild_is_kept() {
         .await
         .unwrap();
     replica.install(&mut second).await.unwrap();
+    server.behave();
     server.set_blobs(true);
     let clock = || server.time();
     let since = sync(&mut second, &replica, &*server, &credentials, clock).await;
@@ -3809,15 +3816,236 @@ async fn a_file_of_a_plain_append_that_lands_after_a_rebuild_is_kept() {
     assert_eq!(z.sync(&server).await.unwrap().files.retired, 1);
     hold.release();
     assert!(old.await.is_err());
+    let at = server.log(id).len() as u64;
+    assert!(server.files(id).claimed_at(&y) < at);
+    (w, y, at)
+}
 
+fn refusal(code: ErrorCode) -> Response {
+    Response {
+        status: code.status(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&ErrorBody::new(code)).unwrap(),
+    }
+}
+
+/// Syncs every device and lets the server delete what it may, twice over: never `y`.
+async fn assert_kept(w: &mut World, y: BlobId) {
+    let server = w.server.clone();
     for _ in 0..2 {
         for device in &mut w.devices {
             device.sync(&server).await.unwrap();
         }
-        server.advance(8 * 86_400);
-        let deleted = server.sweep(id);
+        server.advance(8 * DAY);
+        let deleted = server.sweep(w.keys.id);
         assert!(!deleted.iter().any(|d| d.id == y), "{deleted:?}");
     }
+}
+
+/// The ids the device keeps to claim.
+async fn unclaimed(conn: &mut SqliteConnection) -> Vec<Vec<u8>> {
+    sqlx::query_scalar("SELECT id FROM fongo_client_unclaimed")
+        .fetch_all(conn)
+        .await
+        .unwrap()
+}
+
+/// An envelope appended without its claims reaches the server only once the device that sent it was
+/// rebuilt and claimed its files, which it does before it settles: the claim is recorded short of
+/// where the envelope lands. The device claims them there once it reads the envelope, though
+/// another that let the file go has retired it in between.
+#[tokio::test]
+async fn a_file_of_a_plain_append_that_lands_after_a_rebuild_is_kept() {
+    let (mut w, y, _) = landed_after_a_rebuild(1013, false).await;
+    assert_kept(&mut w, y).await;
+}
+
+/// So where the envelope went plainly because the server had no room for its claims.
+#[tokio::test]
+async fn a_file_whose_claims_were_refused_before_a_rebuild_is_kept() {
+    let (mut w, y, _) = landed_after_a_rebuild(1050, true).await;
+    assert_kept(&mut w, y).await;
+}
+
+/// So where the rebuilt device holds no copy, nor any other: it is told to let no copy go until
+/// the file is claimed, and gets this one back from the server.
+#[tokio::test]
+async fn a_file_a_rebuilt_device_let_go_of_is_kept_on_the_server() {
+    let (mut w, y, _) = landed_after_a_rebuild(1051, false).await;
+    let server = w.server.clone();
+    server.complete_directly(w.keys.id, w.keys.file_name_key().blob_id(&content(5).hash));
+    let other = [content(5).hash];
+    let clock = || server.time();
+    let a = &mut w.devices[0];
+    assert!(!a.store.holds(&content(3)));
+    server.respond(|r| {
+        let claim = r.target.ends_with("/blobs/claim");
+        claim.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.settled, None);
+    let advice = may_drop(
+        &mut a.conn,
+        &a.replica,
+        &*server,
+        &a.credentials,
+        clock,
+        &other,
+    )
+    .await;
+    assert_eq!(advice.unwrap(), [false]);
+    server.behave();
+    a.sync(&server).await.unwrap();
+    let advice = may_drop(
+        &mut a.conn,
+        &a.replica,
+        &*server,
+        &a.credentials,
+        clock,
+        &other,
+    )
+    .await;
+    assert_eq!(advice.unwrap(), [true]);
+    assert_kept(&mut w, y).await;
+    let a = &mut w.devices[0];
+    download(
+        &mut a.conn,
+        &a.replica,
+        &*server,
+        &a.credentials,
+        &a.store,
+        clock,
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.store.get(&content(3)), Some(content_bytes(3)));
+}
+
+/// Whichever commit or request of the sync that reads the envelope fails, between its pages too,
+/// the cursor is past the envelope only with its file kept to claim or claimed there, and the
+/// next sync claims it.
+#[tokio::test]
+async fn a_file_that_landed_after_a_rebuild_is_kept_whatever_fails_as_it_is_read() {
+    let mut kept_to_claim = 0;
+    for commits in [true, false] {
+        for n in 1.. {
+            let (mut w, y, at) = landed_after_a_rebuild(1052, false).await;
+            let server = w.server.clone();
+            let z = &mut w.devices[1];
+            // More than a page holds after the envelope, each an envelope of its own.
+            for _ in 0..6 {
+                z.run("INSERT INTO books (title) VALUES ('Villette')", None)
+                    .await;
+                z.sync(&server).await.unwrap();
+            }
+            let failed = Arc::new(AtomicBool::new(false));
+            let a = &mut w.devices[0];
+            if commits {
+                let (mut seen, failed) = (0, failed.clone());
+                a.conn.ping().await.unwrap();
+                let mut handle = a.conn.lock_handle().await.unwrap();
+                handle.set_commit_hook(move || {
+                    seen += 1;
+                    failed.fetch_or(seen == n, Ordering::SeqCst);
+                    seen != n
+                });
+            } else {
+                let (mut seen, failed) = (0, failed.clone());
+                server.fail_if(move |_| {
+                    seen += 1;
+                    failed.fetch_or(seen == n, Ordering::SeqCst);
+                    seen == n
+                });
+            }
+            let _ = a.sync(&server).await;
+            a.conn.ping().await.unwrap();
+            a.conn.lock_handle().await.unwrap().remove_commit_hook();
+            server.behave();
+            if a.cursor().await >= at {
+                let kept = unclaimed(&mut a.conn).await.contains(&y.0.to_vec());
+                kept_to_claim += usize::from(kept);
+                assert!(
+                    kept || server.files(w.keys.id).claimed_at(&y) >= at,
+                    "past the envelope without its file, {n}, commits: {commits}"
+                );
+            }
+            assert_kept(&mut w, y).await;
+            if !failed.load(Ordering::SeqCst) {
+                assert!(n > 4, "only {n}");
+                break;
+            }
+        }
+    }
+    assert!(kept_to_claim > 1, "{kept_to_claim}");
+}
+
+/// The log may hold the envelope twice, and a device reads it again after each rebuild: its file is
+/// kept to claim once, and one the state no longer refers to is not claimed.
+#[tokio::test]
+async fn an_envelope_the_database_does_not_know_read_twice_keeps_its_file_to_claim_once() {
+    let (mut w, y, at) = landed_after_a_rebuild(1053, false).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let envelope = server.log(id)[at as usize - 1].clone();
+    server.inject(id, envelope);
+    server.respond(|r| {
+        let claim = r.target.ends_with("/blobs/claim");
+        claim.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    let a = &mut w.devices[0];
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.cursor().await, at + 1);
+    assert_eq!(unclaimed(&mut a.conn).await, [y.0.to_vec()]);
+    server.behave();
+    assert_eq!(a.sync(&server).await.unwrap().files.claimed, 1);
+    assert!(unclaimed(&mut a.conn).await.is_empty());
+
+    a.run("UPDATE books SET cover = NULL", None).await;
+    a.sync(&server).await.unwrap();
+    a.replica.uninstall(&mut a.conn).await.unwrap();
+    a.run("DELETE FROM books", None).await;
+    a.replica.install(&mut a.conn).await.unwrap();
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.received > 0, report.files.claimed), (true, 0));
+}
+
+/// A device that was not rebuilt knows its own envelopes, one whose answer was lost and one
+/// another connection sent while a sync ran included, and claims nothing again on reading them.
+#[tokio::test]
+async fn an_envelope_the_database_knows_is_not_claimed_again_when_read() {
+    let mut w = library(None, 1054).await;
+    let server = w.server.clone();
+    let claims = format!("/v1/libraries/{}/blobs/claim", w.keys.id.to_hex());
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(1)),
+    )
+    .await;
+    server.lose_if(|r| r.target.ends_with("/batches/claiming"));
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    assert!(a.sync(&server).await.unwrap().sent > 0);
+
+    let (path, credentials) = (a.path.clone(), a.credentials.clone());
+    let hold = server.hold_if(support::is_read, false);
+    let mut first = Box::pin(a.sync(&server));
+    until_reached(&mut first, &hold).await;
+    let mut second = connect(&path).await;
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Persuasion', ?)")
+        .bind(content(2).encode())
+        .execute(&mut second)
+        .await
+        .unwrap();
+    let clock = || server.time();
+    let replica = Replica::new(registry(1));
+    let sent = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(sent.unwrap().files.claimed, 1);
+    hold.release();
+    first.await.unwrap();
+    assert_eq!(server.count(Method::Post, &claims), 0);
+    assert!(unclaimed(&mut second).await.is_empty());
 }
 
 /// Whichever request of a sync the application rebuilds the device during, those that claim files,

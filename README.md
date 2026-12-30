@@ -1447,7 +1447,10 @@ device holds back for a clash and values it kept as its own on resuming; applyin
 changes nothing. Near the library's storage limit the server refuses part of it, and each sync
 fails with that refusal, losing nothing, until it has room. The device can instead be rebuilt from
 the server, once its syncs and transfers are stopped, or left stopped. A sync still running then
-fails and writes nothing into the rebuilt database.
+fails and writes nothing into the rebuilt database. After a rebuild, sync again once requests in
+flight have ended: an append that lands later may name a file, sent without its claim, that another
+device has retired, and the server deletes it unless this device syncs, which claims it, within the
+server's wait.
 
 <a id="limits"></a>A row whose pending write holds a change that alone
 seals to an envelope larger than the server's largest, such as a very long text value, is held
