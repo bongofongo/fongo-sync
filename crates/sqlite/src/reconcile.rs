@@ -1169,17 +1169,28 @@ impl Replica {
         }
         let rehearsed = db.rehearse(sql, params, |db, before| {
             let mut found = BTreeMap::new();
+            // The rows found whose text no change can carry as it is written.
+            let mut unsendable = BTreeSet::new();
+            let mut known = true;
             for r in db.query(
                 "SELECT collection, CAST(key AS BLOB) FROM main.fongo_dirty WHERE seq > ?1",
                 &[Value::Int(before)],
             )? {
-                // A key that is not UTF-8 names no row the kernel maps.
-                if let Some(idx) = self.registry.index(as_text(&r[0])?)
-                    && let Ok(key) = std::str::from_utf8(as_blob(&r[1])?)
-                {
-                    let row = tables::read_row(db, self.collection(idx), key)?;
-                    found.insert((idx, key.to_string()), row);
+                let Some(idx) = self.registry.index(as_text(&r[0])?) else {
+                    continue;
+                };
+                // A key that is not UTF-8 names no row the kernel maps, and no edit of it can be
+                // sent: one held back would go with the row, and one made would stand for nothing.
+                let Ok(key) = std::str::from_utf8(as_blob(&r[1])?) else {
+                    known = false;
+                    continue;
+                };
+                let altered = db.altered();
+                let row = tables::read_row(db, self.collection(idx), key)?;
+                if db.altered() != altered {
+                    unsendable.insert((idx, key.to_string()));
                 }
+                found.insert((idx, key.to_string()), row);
             }
             let done = match &meant {
                 Meant::Row { idx, key, stays } => {
@@ -1187,15 +1198,30 @@ impl Replica {
                 }
                 _ => true,
             };
-            Ok((found, done))
+            Ok((found, unsendable, known, done))
         })?;
-        if let Some((_, false)) = rehearsed {
+        let Some((rehearsed, unsendable, known, done)) = rehearsed else {
+            // The database refuses the write, or the capture triggers do for a row it sets off
+            // that they cannot name, as at a key that is a blob: with capture paused it would be
+            // made, and what else it changed go unseen.
+            db.exec("SAVEPOINT fongo_unseen", &[])?;
+            let written = db.write_application(sql, params)?;
+            let unseen = !matches!(written, ApplicationWrite::Refused(_)) && db.strayed();
+            if unseen {
+                db.exec("ROLLBACK TO fongo_unseen", &[])?;
+            }
+            db.exec("RELEASE fongo_unseen", &[])?;
+            return Ok((!unseen).then_some(written));
+        };
+        if !done {
             return Ok(Some(ApplicationWrite::Changed(0)));
         }
-        let rehearsed = rehearsed.map(|(found, _)| found);
+        if !known {
+            return Ok(None);
+        }
         let mut strays = Vec::new();
         let mut made = Vec::new();
-        for ((idx, key), now) in rehearsed.iter().flatten() {
+        for ((idx, key), now) in &rehearsed {
             let (mut to, mut fields) = (key, None);
             let moved;
             match &meant {
@@ -1257,11 +1283,17 @@ impl Replica {
             let itself = |s: &Stray| s.meant.is_some() && s.idx == *idx && s.to == *key;
             !strays.iter().any(itself)
         });
+        // One that cannot be recorded could never be told from the user's.
+        let lost = |at: &(usize, String)| {
+            let row = rehearsed[at].as_ref();
+            unsendable.contains(at) && row.is_some_and(|row| self.shared_record(at.0, row))
+        };
+        if made.iter().any(lost) {
+            return Ok(None);
+        }
         for stray in &strays {
             cx.looked_at(&self.collection(stray.idx).name, &stray.key);
-            let now = rehearsed
-                .as_ref()
-                .and_then(|found| found.get(&(stray.idx, stray.to.clone())));
+            let now = rehearsed.get(&(stray.idx, stray.to.clone()));
             if self.overwrites(db, stray, now)? {
                 return Ok(None);
             }
@@ -1274,6 +1306,14 @@ impl Replica {
             cx.made.extend(made);
         }
         Ok(Some(written))
+    }
+
+    /// Whether `row` of collection `idx` is of a record another replica may have written: one known
+    /// by a natural key, or by an identity the row has.
+    fn shared_record(&self, idx: usize, row: &Row) -> bool {
+        let c = self.collection(idx);
+        let holds = |f: &String| row.get(f).is_some_and(|v| *v != Value::Null);
+        matches!(c.key, Key::Natural { .. }) || c.identity.iter().any(|set| set.iter().all(holds))
     }
 
     /// Records the rows a trigger of the application's made as rows found at a first install are,
@@ -1292,10 +1332,7 @@ impl Replica {
             let Some(row) = tables::read_row(db, c, &key)? else {
                 continue;
             };
-            let holds = |f: &String| row.get(f).is_some_and(|v| *v != Value::Null);
-            let shared = matches!(c.key, Key::Natural { .. })
-                || c.identity.iter().any(|set| set.iter().all(holds));
-            if !shared
+            if !self.shared_record(idx, &row)
                 || mapping(db, &c.name, &key)?.is_some()
                 || marked_at(db, &c.name, &key)?.is_some()
             {

@@ -1327,22 +1327,24 @@ another record, sent as the row then stands. The same holds of what an `ON UPDAT
 foreign key changes. A row a trigger deletes so comes back when its record, or that of a row
 naming it, next changes. Where a trigger would overwrite or delete a local edit that is held
 back, not yet collected, the kernel's write waits for that edit, reported in `Applied::held` as
-`SQLITE_CONSTRAINT_TRIGGER`. A write whose own row a trigger would take away at once, or put
-back once deleted, is not made either, and is reported as `NoRowsChanged`. A row a trigger makes
-so, of a record known by a natural key or by an identity the row has, is recorded and sent as
-the oldest write, as a row found at the first install is: it shows where no replica has written
-the record, and never replaces what one has. Any other row a trigger makes stays unsent, and is
-sent whole once the user edits it; where that edit gives it an identity another replica's record
-has, what it holds replaces what that one held. Finding what a trigger wrote takes the apply up
-to three runs, each write of the last made twice, but only where a write set off a trigger or
-action that may write a synced column. A trigger on a synced table may therefore write to synced
-tables only what the kernel writes there itself when it applies the same change. The case that
-arises is a trigger that, when a row is deleted, sets to NULL the references to it that the
-registry declares with `reference`: the kernel clears such a reference before it removes the
-row, on delivery of the deletion alone and in any order with the other replica's own clearing,
-and it moves references to a row it removes as one with another before removing it, so the
-trigger then finds nothing left to write. For the same reason anything else such a trigger does
-for the rows it matches, such as stamping a column that is not synced, happens only on the
+`SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
+blob or not UTF-8, or makes one of a record other replicas may write with text that is not,
+until the trigger no longer does. A write whose own row a trigger would take away at once, or
+put back once deleted, is not made either, and is reported as `NoRowsChanged`. A row a trigger
+makes so, of a record known by a natural key or by an identity the row has, is recorded and sent
+as the oldest write, as a row found at the first install is: it shows where no replica has
+written the record, and never replaces what one has. Any other row a trigger makes stays unsent,
+and is sent whole once the user edits it; where that edit gives it an identity another replica's
+record has, what it holds replaces what that one held. Finding what a trigger wrote takes the
+apply up to three runs, each write of the last made twice, but only where a write set off a
+trigger or action that may write a synced column. A trigger on a synced table may therefore
+write to synced tables only what the kernel writes there itself when it applies the same change.
+The case that arises is a trigger that, when a row is deleted, sets to NULL the references to it
+that the registry declares with `reference`: the kernel clears such a reference before it
+removes the row, on delivery of the deletion alone and in any order with the other replica's own
+clearing, and it moves references to a row it removes as one with another before removing it, so
+the trigger then finds nothing left to write. For the same reason anything else such a trigger
+does for the rows it matches, such as stamping a column that is not synced, happens only on the
 replica where the application made the deletion. A trigger that deletes rows of a synced table
 or sets a synced field in answer to a change is not supported.
 

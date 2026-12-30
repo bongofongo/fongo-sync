@@ -351,10 +351,13 @@ pub enum HeldReason {
     /// `SQLITE_CONSTRAINT_TRIGGER` is also the code of a write the kernel does not make because a
     /// trigger of the application's, or a foreign key's action, would answer it by overwriting or
     /// deleting a local edit that is not collected yet. It is made once that edit is collected.
+    /// So is a write that a trigger would answer with a synced row that cannot be recorded, made
+    /// once the trigger no longer does.
     /// The database's error message may contain application data and is omitted.
     Sqlite { code: i32 },
     /// The statement succeeded but changed no row, for example because of
-    /// `RAISE(IGNORE)` in a trigger or `ON CONFLICT IGNORE` on a constraint.
+    /// `RAISE(IGNORE)` in a trigger or `ON CONFLICT IGNORE` on a constraint, or a trigger would
+    /// undo it at once, deleting the row inserted or putting back the one deleted.
     NoRowsChanged,
 }
 

@@ -1712,6 +1712,57 @@ async fn an_edit_held_back_follows_a_row_a_merge_gives_another_key() {
     }
 }
 
+/// A write whose trigger makes a synced row the kernel cannot record, here at a key that is a blob
+/// or not UTF-8, or with other text that is not, is not made: what else the trigger does would go unseen, or the row could never
+/// be told from the user's.
+#[tokio::test]
+async fn a_write_whose_trigger_makes_a_row_that_cannot_be_recorded_waits() {
+    for key in [
+        "name) VALUES (x'00'",
+        "name) VALUES (CAST(x'6dff' AS TEXT)",
+        "name, colour) VALUES ('a', CAST(x'6dff' AS TEXT)",
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'one', NULL)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[1]
+            .run(&format!(
+                "CREATE TRIGGER tag AFTER INSERT ON items BEGIN
+                 UPDATE items SET title = 'closed' WHERE id = 1;
+                 INSERT INTO tags ({key}); END"
+            ))
+            .await;
+        world.later(5);
+        peers[0]
+            .run("INSERT INTO items VALUES (2, 'b', 'two', NULL)")
+            .await;
+        let sent = peers[0].push(&mut hub).await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        for _ in 0..2 {
+            let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+            assert_eq!(reasons_of(&applied), [ANSWERED], "{key}");
+            assert_eq!(other.lines(ITEM_ROWS).await, ["a one"], "{key}");
+            assert_eq!(other.int("SELECT count(*) FROM tags").await, 0, "{key}");
+        }
+        world.later(5);
+        other.run("UPDATE items SET note = 'n'").await;
+        let edited = sent_by(other).await;
+        assert_eq!(fields_of(&edited), ["note"], "{key}");
+        one.apply(&edited).await;
+        other.run("DROP TRIGGER tag").await;
+        let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+        assert!(applied.held.is_empty(), "{key}: {:?}", applied.held);
+        for peer in [one, other] {
+            assert_eq!(peer.lines(ITEM_ROWS).await, ["a one", "b two"], "{key}");
+        }
+    }
+}
+
 /// An insert whose row its trigger deletes, or gives another key, is not made, however often it is
 /// tried: what else the trigger does is not done.
 #[tokio::test]
