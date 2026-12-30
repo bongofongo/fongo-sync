@@ -365,7 +365,15 @@ impl Replica {
         let mut records = Vec::new();
         for r in &rows {
             let name = as_text(&r[0])?;
+            // Of a collection only another program's registry has, where the record of the registry
+            // the rows were recorded with is damaged: marked, as a whole install marks what it
+            // finds, for that program to collect.
             let Some(idx) = self.registry.index(name) else {
+                db.exec(
+                    "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
+                     VALUES (?1, ?2, 0, 0)",
+                    &[r[0].clone(), r[1].clone()],
+                )?;
                 db.exec(
                     "DELETE FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
                     &[r[0].clone(), r[1].clone()],

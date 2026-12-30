@@ -498,6 +498,35 @@ async fn the_last_write_to_each_row_stands_whatever_order_two_versions_of_a_prog
     }
 }
 
+/// Rows a first install in steps found, with the record of the registry it had lost: an older
+/// program that collects cannot adopt the shelves among them, and leaves them to be collected.
+#[tokio::test]
+async fn rows_found_of_a_new_collection_outlive_an_older_program_without_the_record_of_their_registry()
+ {
+    for lost in [
+        "DELETE FROM fongo_meta WHERE key = 'found_registry'",
+        "UPDATE fongo_meta SET value = 1 WHERE key = 'found_registry'",
+    ] {
+        for older_collects in [false, true] {
+            let mut a = Peer::bare(SCHEMA, newer_collection()).await;
+            a.checking = false;
+            a.run("INSERT INTO shelves (id, name) VALUES (1, 'x'), (2, 'y'), (3, 'z')")
+                .await;
+            let newer = a.replica.clone();
+            assert!(newer.install_step(&mut a.conn, 1).await.unwrap().more);
+            a.run(lost).await;
+            if older_collects {
+                let running = Replica::new(older());
+                running.collect(&mut a.conn).await.unwrap();
+                running.collect(&mut a.conn).await.unwrap();
+            }
+            let sent = a.push(&mut Vec::new()).await;
+            let names = sent.iter().filter(|c| c.field == "name").count();
+            assert_eq!(names, 3, "older: {older_collects}, {lost}: {sent:?}");
+        }
+    }
+}
+
 /// What a pin of an older layout shows is filled in by the first install whose registry has its
 /// collection, not forgotten by one before it that lacks it.
 #[tokio::test]
