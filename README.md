@@ -1317,29 +1317,34 @@ the replica. In that case the replica stops and returns the SQLite error.
 Discard the interrupted transaction and retry from its start.
 
 What a trigger writes to a synced table as part of the application's write is captured and sent
-with that write, once. What it writes while the kernel applies a change or removes a row found
-to be one with another is not captured and is never sent: it stays on that replica, which then
-shows something the others do not, until the kernel next writes the row. A later edit of the row
-sends the fields the user changed and none the trigger did, and what was received for those
-shows again. An edit of one field of a set that changes together sends the whole set, with what
-was received for the fields the trigger set. A row the user gives another natural key is another
-record, sent as the row then stands. The same holds of what an `ON UPDATE` action of a foreign
-key changes. A row a trigger deletes so comes back when its record, or that of a row naming it,
-next changes. Where a trigger would overwrite or delete a local edit that is held back, not yet
-collected, the kernel's write waits for that edit, reported in `Applied::held` as
-`SQLITE_CONSTRAINT_TRIGGER`. A row a trigger makes so is sent whole once the user edits it.
-Finding what a trigger wrote takes the apply up to three runs, each write of the last made
-twice, but only where a write set off a trigger or action that may write a synced column. A
-trigger on a synced table may therefore write to synced tables only what the kernel writes there
-itself when it applies the same change. The case that arises is a trigger that, when a row is
-deleted, sets to NULL the references to it that the registry declares with `reference`: the
-kernel clears such a reference before it removes the row, on delivery of the deletion alone and
-in any order with the other replica's own clearing, and it moves references to a row it removes
-as one with another before removing it, so the trigger then finds nothing left to write. For the
-same reason anything else such a trigger does for the rows it matches, such as stamping a column
-that is not synced, happens only on the replica where the application made the deletion. A
-trigger that deletes rows of a synced table or sets a synced field in answer to a change is not
-supported.
+with that write, once. What it writes in a row while the kernel applies a change or removes a
+row found to be one with another is not captured and is never sent: it stays on that replica,
+which then shows something the others do not, until the kernel next writes the row. A later edit
+of the row sends the fields the user changed and none the trigger did, and what was received for
+those shows again. An edit of one field of a set that changes together sends the whole set, with
+what was received for the fields the trigger set. A row the user gives another natural key is
+another record, sent as the row then stands. The same holds of what an `ON UPDATE` action of a
+foreign key changes. A row a trigger deletes so comes back when its record, or that of a row
+naming it, next changes. Where a trigger would overwrite or delete a local edit that is held
+back, not yet collected, the kernel's write waits for that edit, reported in `Applied::held` as
+`SQLITE_CONSTRAINT_TRIGGER`. A write whose own row a trigger would take away at once, or put
+back once deleted, is not made either, and is reported as `NoRowsChanged`. A row a trigger makes
+so, of a record known by a natural key or by an identity the row has, is recorded and sent as
+the oldest write, as a row found at the first install is: it shows where no replica has written
+the record, and never replaces what one has. Any other row a trigger makes stays unsent, and is
+sent whole once the user edits it; where that edit gives it an identity another replica's record
+has, what it holds replaces what that one held. Finding what a trigger wrote takes the apply up
+to three runs, each write of the last made twice, but only where a write set off a trigger or
+action that may write a synced column. A trigger on a synced table may therefore write to synced
+tables only what the kernel writes there itself when it applies the same change. The case that
+arises is a trigger that, when a row is deleted, sets to NULL the references to it that the
+registry declares with `reference`: the kernel clears such a reference before it removes the
+row, on delivery of the deletion alone and in any order with the other replica's own clearing,
+and it moves references to a row it removes as one with another before removing it, so the
+trigger then finds nothing left to write. For the same reason anything else such a trigger does
+for the rows it matches, such as stamping a column that is not synced, happens only on the
+replica where the application made the deletion. A trigger that deletes rows of a synced table
+or sets a synced field in answer to a change is not supported.
 
 Each call that writes, made with no transaction open, takes SQLite's write lock with its first
 statement and so waits for another connection's write in the busy handler; made inside the

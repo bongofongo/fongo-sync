@@ -1373,6 +1373,9 @@ pub(crate) struct Ctx<'d> {
     /// Whether what a write sets off may write synced rows ([`tables::others_write`]), read once
     /// one has changed more rows than its own.
     pub others: Option<bool>,
+    /// Rows a trigger of the application's made in answer to a write, by collection and key, to be
+    /// recorded once the rows are at their targets.
+    pub made: BTreeSet<(usize, String)>,
     /// What an apply brings that may cost this replica or another its work.
     pub met: Met,
 }
@@ -1457,6 +1460,7 @@ impl<'d> Ctx<'d> {
             sequence: None,
             cascades: None,
             others: None,
+            made: BTreeSet::new(),
             met: Met::default(),
         })
     }
@@ -2259,18 +2263,28 @@ impl Replica {
         // A write a table refuses for a constraint the plan does not know of, such as a unique
         // index on an expression, may succeed once others are written: what waits is tried
         // again while a round writes anything, up to a bound. What still waits then is tried by
-        // the next operation.
+        // the next operation. So is a row a trigger made that a round has just recorded, which the
+        // next brings to what its record holds from elsewhere.
         let mut wrote = self.reconcile(cx, set)?;
+        let mut made = self.record_made(cx)?;
         for _ in 1..RETRY_ROUNDS {
-            if wrote == 0
-                || cx
-                    .db
-                    .query("SELECT 1 FROM main.fongo_held LIMIT 1", &[])?
-                    .is_empty()
+            if made.is_empty()
+                && (wrote == 0
+                    || cx
+                        .db
+                        .query("SELECT 1 FROM main.fongo_held LIMIT 1", &[])?
+                        .is_empty())
             {
                 break;
             }
-            wrote = self.reconcile(cx, BTreeSet::new())?;
+            wrote = self.reconcile(cx, made)?;
+            made = self.record_made(cx)?;
+        }
+        for (collection, gid) in made {
+            cx.db.exec(
+                "INSERT OR IGNORE INTO main.fongo_held (collection, gid) VALUES (?1, ?2)",
+                &[Value::Text(collection), Value::Ref(gid)],
+            )?;
         }
         Ok(())
     }

@@ -10,7 +10,7 @@ use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
-use crate::collect::marked_at;
+use crate::collect::{Edits, Found, marked_at};
 use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::image;
@@ -70,8 +70,12 @@ impl Slot {
 
 /// The rows a write is meant to change, which leaves what else it changes to be found.
 enum Meant<'a> {
-    /// One row, which it inserts or removes.
-    Row { idx: usize, key: &'a str },
+    /// One row, which it inserts, so that it `stays`, or removes.
+    Row {
+        idx: usize,
+        key: &'a str,
+        stays: bool,
+    },
     /// These fields of one row, which may take it from the key `from` to the key `to`.
     Fields {
         idx: usize,
@@ -1116,7 +1120,11 @@ impl Replica {
     /// which wins over what this replica received. So the image takes it: a later edit sends what
     /// the user changed and no more, while what was merged stands in the facts, and shows again
     /// once the row is next brought to its target. A row so removed gives up its mapping, or
-    /// a row made later at the id it frees would be taken for its entity.
+    /// a row made later at the id it frees would be taken for its entity. A row so made is left
+    /// to [`Replica::record_made`].
+    ///
+    /// A write that would leave its own row otherwise than it means to, an insert whose row is
+    /// deleted at once or a delete whose row is put back, is not made, as one that is skipped.
     ///
     /// Where the change would overwrite or remove a local edit not collected yet, the write is
     /// refused instead, and its row waits until that edit is collected.
@@ -1161,14 +1169,25 @@ impl Replica {
                     found.insert((idx, key.to_string()), row);
                 }
             }
-            Ok(found)
+            let done = match &meant {
+                Meant::Row { idx, key, stays } => {
+                    tables::read_row(db, self.collection(*idx), key)?.is_some() == *stays
+                }
+                _ => true,
+            };
+            Ok((found, done))
         })?;
+        if let Some((_, false)) = rehearsed {
+            return Ok(ApplicationWrite::Changed(0));
+        }
+        let rehearsed = rehearsed.map(|(found, _)| found);
         let mut strays = Vec::new();
-        for (idx, key) in rehearsed.iter().flatten().map(|(at, _)| at) {
+        let mut made = Vec::new();
+        for ((idx, key), now) in rehearsed.iter().flatten() {
             let (mut to, mut fields) = (key, None);
             let moved;
             match &meant {
-                Meant::Row { idx: i, key: k } if i == idx && k == key => continue,
+                Meant::Row { idx: i, key: k, .. } if i == idx && k == key => continue,
                 Meant::Fields {
                     idx: i,
                     from,
@@ -1185,6 +1204,10 @@ impl Replica {
                 _ => {}
             }
             let Some(was) = tables::read_row(db, self.collection(*idx), key)? else {
+                if now.is_some() {
+                    cx.looked_at(&self.collection(*idx).name, key);
+                    made.push((*idx, key.clone()));
+                }
                 continue;
             };
             strays.push(Stray {
@@ -1211,8 +1234,56 @@ impl Replica {
             for stray in &strays {
                 self.take_stray(cx, rows, stray)?;
             }
+            cx.made.extend(made);
         }
         Ok(written)
+    }
+
+    /// Records the rows a trigger of the application's made as rows found at a first install are,
+    /// as the oldest writes. Nothing stands for such a row, so the user's first edit of it would
+    /// send it whole as made then, and what the trigger put in it would replace what another
+    /// replica wrote for the same record; the record could not show here either, its key being
+    /// taken. That can be of a record known by a natural key, or by an identity the row has: any
+    /// other row is no other replica's, and stays unsent until the user edits it. Returns the
+    /// entities recorded.
+    pub(crate) fn record_made(&self, cx: &mut Ctx) -> Result<BTreeSet<(String, Gid)>> {
+        let db = cx.db;
+        let mut records = Vec::new();
+        for (idx, key) in std::mem::take(&mut cx.made) {
+            let c = self.collection(idx);
+            // The write that made it may have been undone, or its row mapped or removed since.
+            let Some(row) = tables::read_row(db, c, &key)? else {
+                continue;
+            };
+            let holds = |f: &String| row.get(f).is_some_and(|v| *v != Value::Null);
+            let shared = matches!(c.key, Key::Natural { .. })
+                || c.identity.iter().any(|set| set.iter().all(holds));
+            if !shared
+                || mapping(db, &c.name, &key)?.is_some()
+                || marked_at(db, &c.name, &key)?.is_some()
+            {
+                continue;
+            }
+            records.push(Found {
+                idx,
+                key,
+                gid: None,
+                seq: cx.adoption_clock()?.counter,
+                row,
+            });
+        }
+        if records.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let Edits::Recorded(set, _) = self.adopt_edits(cx, &records)? else {
+            return Ok(BTreeSet::new());
+        };
+        for r in &records {
+            if let Some(m) = mapping(db, &self.collection(r.idx).name, &r.key)? {
+                cx.touch(r.idx, &r.key, m.gid, false);
+            }
+        }
+        Ok(set)
     }
 
     /// Whether a change to a row, which then holds `now`, takes away a local edit that is not
@@ -1371,15 +1442,13 @@ impl Replica {
                 marks.join(", ")
             )
         };
-        let meant = Meant::Row { idx, key: &key };
+        let meant = Meant::Row {
+            idx,
+            key: &key,
+            stays: true,
+        };
         let result = self.write(cx, rows, i, (&sql, &params), meant)?;
         if !rows.slots[i].written(cx, result) {
-            return Ok(false);
-        }
-        // A trigger of the application's deleted the row at once: with no row to stand for it, the
-        // entity waits.
-        if db.watching() && tables::read_row(db, c, &key)?.is_none() {
-            rows.slots[i].note_hold(cx, HeldReason::NoRowsChanged);
             return Ok(false);
         }
         let report = rows.slots[i].report;
@@ -1621,9 +1690,13 @@ impl Replica {
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
             let params = tables::key_params(db, c, &key)?;
-            let meant = Meant::Row { idx, key: &key };
+            let meant = Meant::Row {
+                idx,
+                key: &key,
+                stays: false,
+            };
             let result = self.write(cx, rows, i, (&sql, &params), meant)?;
-            // A trigger can skip the delete. Release the mapping if the row
+            // A trigger can skip the delete, or put the row back. Release the mapping if the row
             // was already gone, for example through a cascade.
             let gone = matches!(result, ApplicationWrite::Changed(0))
                 && tables::read_row(db, c, &key)?.is_none();
