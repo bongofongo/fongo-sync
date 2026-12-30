@@ -28,6 +28,7 @@ use crate::files::{FileChanges, FileWatch};
 use crate::follow::{Astray, Followers};
 use crate::image;
 use crate::lost::{Met, last_sent, not_work};
+use crate::overwritten::{self, OVERWRITTEN, Overwritten};
 use crate::registry::{Collection, Field, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
@@ -228,7 +229,8 @@ pub struct Applied {
     /// Fields flagged to report conflicts that were edited here and elsewhere concurrently. Every
     /// collect remembers the base of each local edit to such a field, and every apply compares
     /// the changes it receives with every base remembered until [`Replica::release_bases`]
-    /// forgets it, whether or not the edit has been sent. A field of a set that changes together
+    /// forgets it, whether or not the edit has been sent, so an application that does not sync
+    /// through `fongo-sync-client` must call that after sending. A field of a set that changes together
     /// is reported here only where its set is not reported in `set_conflicts`. After them come the
     /// rows whose work a deletion took, of any collection, by collection and entity; see
     /// [`Conflict`].
@@ -386,8 +388,18 @@ pub enum HeldReason {
 /// edit is a remote edit to the very value the local one gave not reported, as where two replicas
 /// make a record alike: nothing was replaced, and nothing is lost.
 ///
-/// A row found at a first install is the oldest write and no edit: where another replica holds the
-/// record too, its values stand without a report.
+/// A row found at a first install, or a value found in a field declared since, is the oldest write:
+/// where another replica holds the record too, its values stand, and the text found here is
+/// reported as that of an edit that replaced nothing.
+///
+/// Two more kinds of text are reported though the apply brings no edit of it, by the apply they
+/// give way in or, where another operation finds them, by the next:
+///
+/// - of two records found to be one, by an identity, a declaration or their parents, the value of
+///   each field that is not shown, on each replica that wrote it or the one shown, with `local`
+///   the one written there. One found at another replica's first install only that one reports;
+/// - a value from elsewhere that came while the row here waited, as one too large to send does,
+///   and that the row's write takes the place of once it is sent.
 ///
 /// Look first whether `field` is `$deleted`, before taking it for the name of a column: such a
 /// conflict has no column to write a merged value to, and arrives also where no field is declared
@@ -1356,6 +1368,8 @@ pub(crate) struct Ctx<'d> {
     pub hold_reasons: BTreeMap<(usize, Gid), HeldReason>,
     /// What local edits to fields that report conflicts replaced.
     pub bases: Vec<Base>,
+    /// Values of such fields that gave way with no incoming change to tell of it.
+    pub overwritten: Vec<Overwritten>,
     /// Marked rows collected.
     pub collected: usize,
     /// Marked rows taken by tries of a bounded step that were given up.
@@ -1424,6 +1438,7 @@ pub(crate) struct Saved {
     accepted: usize,
     touched: BTreeMap<(usize, String, Gid), (usize, bool)>,
     bases: usize,
+    overwritten: usize,
     too_large: usize,
     unsendable: usize,
     behind: usize,
@@ -1475,6 +1490,7 @@ impl<'d> Ctx<'d> {
             untouch: None,
             hold_reasons: BTreeMap::new(),
             bases: Vec::new(),
+            overwritten: Vec::new(),
             collected: 0,
             abandoned: 0,
             watch: None,
@@ -1565,6 +1581,7 @@ impl<'d> Ctx<'d> {
             accepted: self.accepted,
             touched: self.touched.clone(),
             bases: self.bases.len(),
+            overwritten: self.overwritten.len(),
             too_large: self.too_large.len(),
             unsendable: self.unsendable.len(),
             behind: self.behind.len(),
@@ -1580,6 +1597,7 @@ impl<'d> Ctx<'d> {
         self.accepted = saved.accepted;
         self.touched = saved.touched;
         self.bases.truncate(saved.bases);
+        self.overwritten.truncate(saved.overwritten);
         self.too_large.truncate(saved.too_large);
         self.unsendable.truncate(saved.unsendable);
         self.behind.truncate(saved.behind);
@@ -1594,8 +1612,10 @@ impl<'d> Ctx<'d> {
         }
     }
 
-    /// Records the clock where it moved, and has the capture triggers mark writes again.
+    /// Records the clock where it moved, keeps what gave way and is not reported, and has the
+    /// capture triggers mark writes again.
     pub(crate) fn finish(&self) -> Result<()> {
+        overwritten::keep(self.db, &self.overwritten)?;
         if !self.clock_kept || self.clock.last() != self.issued {
             meta_set(self.db, "clock", Value::Text(self.clock.last().encode()))?;
         }
@@ -2050,6 +2070,7 @@ impl Replica {
         // What the changes affect depends on the claims of every gid they name: each is read once,
         // and keeping the changes asks for none of them again.
         let affected = ev.affected(&before, changes);
+        let joining = self.groups_joining(&before, changes, affected.as_ref().ok());
         let mut known = before.known();
         let facts = Facts { db: cx.db };
         cx.db.check()?;
@@ -2092,6 +2113,9 @@ impl Replica {
             {
                 cx.shared_at(change.clock);
             }
+        }
+        if let Some(groups) = joining {
+            self.saw_joined(cx, &groups)?;
         }
         if local {
             for change in changes {
@@ -4486,7 +4510,8 @@ impl Replica {
     /// - Each field shows the latest write to it on either record, by the field's strategy: a
     ///   `Max` field the greater value, and a set written together the latest write to the set,
     ///   whole. To show what its user chose, the application writes those values afterwards, as
-    ///   ordinary edits; a `Max` field cannot be lowered that way.
+    ///   ordinary edits; a `Max` field cannot be lowered that way. A value not shown of a field that
+    ///   reports conflicts is reported by the next apply; see [`Conflict`].
     /// - Two rows that a unique index allows once per parent, one under each record, both now
     ///   name one row: one is written and the other waits, reported in [`Declared::held`] and
     ///   [`Applied::held`] on every replica, until the application settles it as it settles any
@@ -4764,20 +4789,27 @@ impl Replica {
     /// same group that is later than the value the edit replaced, and was made elsewhere. Where
     /// the fields so paired are of one set that changes together, and the latest of their
     /// changes is of a write to the set that this apply holds whole, with an edit remembered for
-    /// every field of the set, the set is reported once, with every field of that write.
+    /// every field of the set, the set is reported once, with every field of that write. After them
+    /// come the values that gave way with no such change to tell of it; see [`Overwritten`].
     fn conflicts(
         &self,
         cx: &mut Ctx,
         changes: &[Change],
     ) -> Result<(Vec<Conflict>, Vec<SetConflict>)> {
+        if !self.reports() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut session = ev.session(&facts);
         let mut latest: BTreeMap<(String, Gid, String), &Change> = BTreeMap::new();
-        // Whether any edit is remembered, asked before the first change that may meet one.
-        let mut remembered = None;
-        for change in changes {
+        let first = db.query("SELECT min(collection) FROM main.fongo_bases", &[])?;
+        let first = first.first().map_or(&Value::Null, |r| &r[0]);
+        // Whether any edit is remembered, and whether anything is kept for this apply to report.
+        let remembered = *first != Value::Null;
+        let kept = *first == Value::Text(OVERWRITTEN.into());
+        for change in changes.iter().take_while(|_| remembered) {
             if change.clock.node == cx.node {
                 continue;
             }
@@ -4794,16 +4826,6 @@ impl Replica {
                 .any(|f| f.name == change.field && f.reports_conflicts)
             {
                 continue;
-            }
-            let remembered = match remembered {
-                Some(any) => any,
-                None => *remembered.insert(
-                    !db.query("SELECT 1 FROM main.fongo_bases LIMIT 1", &[])?
-                        .is_empty(),
-                ),
-            };
-            if !remembered {
-                break;
             }
             let members = match session.target(&c.name, change.gid) {
                 Ok(t) if !t.members.is_empty() => t.members,
@@ -4966,12 +4988,15 @@ impl Replica {
             });
         }
         db.check()?;
+        drop(session);
+        self.report_overwritten(cx, kept, &mut conflicts, &set_conflicts)?;
+        db.check()?;
         Ok((conflicts, set_conflicts))
     }
 
     /// The id and the key of the row a conflict on `gid` is reported under: its group's
     /// canonical id, and the row holding the group, if one does.
-    fn reported_as<S: fongo_sync_core::source::Source>(
+    pub(crate) fn reported_as<S: fongo_sync_core::source::Source>(
         &self,
         db: &Db,
         session: &mut fongo_sync_core::eval::Session<'_, S>,
@@ -4988,7 +5013,10 @@ impl Replica {
 
     /// Forgets the bases of local edits sent through outbox sequence `through`. An application
     /// calls it once it has read the shared log past the changes it appended, after which any
-    /// change it meets was made knowing those edits, so is not a conflict with them.
+    /// change it meets was made knowing those edits, so is not a conflict with them. One that
+    /// syncs through `fongo-sync-client` need not; any other must, after sending: until it does,
+    /// each later remote edit to a value written or found here is reported as a conflict, and one
+    /// row is kept in `fongo_bases` for each such value of a field that reports conflicts.
     pub async fn release_bases(&self, conn: &mut SqliteConnection, through: i64) -> Result<()> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {

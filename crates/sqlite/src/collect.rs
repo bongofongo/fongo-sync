@@ -28,7 +28,7 @@ use fongo_sync_core::eval::Target;
 use fongo_sync_core::model::{FieldKind, Identity, Row};
 use fongo_sync_core::plan::{self, FieldEdit, NewEntity};
 use fongo_sync_core::source::{Overlay, Source};
-use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Strategy, Value};
+use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Strategy, Value, wins};
 
 use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
@@ -36,6 +36,8 @@ use crate::image;
 use crate::key_text;
 use crate::lost::{last_sent, not_work};
 use crate::marks;
+use crate::overwritten::{Overwritten, no_ones};
+use crate::reconcile::pinned;
 use crate::registry::{Collection, Field, Key, Kind};
 use crate::replica::{
     Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
@@ -697,6 +699,7 @@ impl Replica {
         if earlier {
             written.extend(grouped(&mut session, &cx.recorded, changes.len()));
             changes.extend(cx.recorded.iter().cloned());
+            self.remember_recorded(cx, &facts)?;
         }
         'rows: for i in order {
             let item = &items[i];
@@ -724,6 +727,8 @@ impl Replica {
                 None => (None, Vec::new()),
             };
             let mut hidden = !dangling.is_empty();
+            // What the row showed before the write, where it keeps its entity.
+            let mut stood = None;
             let found = match (item.keeps, item.mapped.as_ref()) {
                 (Some(gid), Some(m)) => {
                     let mut before = self.image_gids(db, c, &m.image)?;
@@ -817,7 +822,9 @@ impl Replica {
                             }
                         }
                     }
-                    plan::edits(&self.schema, &name, Some(&before), after.as_ref())
+                    let found = plan::edits(&self.schema, &name, Some(&before), after.as_ref());
+                    stood = Some(before);
+                    found
                 }
                 _ => {
                     let mut found = Vec::new();
@@ -1005,7 +1012,8 @@ impl Replica {
                 // Another replica may have made the record too, whose text and this one's then
                 // meet with neither told of the other, so a new row's values are remembered as an
                 // edit's are: they replaced nothing, or what the record held before it was
-                // removed. A row found is the oldest write, and stands for no edit.
+                // removed. So are a found row's, which any other's take the place of. What a
+                // trigger put in a row is no one's.
                 let made = item.new.filter(|_| item.keeps.is_none() && shown.is_none());
                 let replaced = match (made, &old) {
                     _ if shown.is_some() => shown,
@@ -1018,7 +1026,7 @@ impl Replica {
                 for ch in &recorded {
                     if made.is_none() && replaced.is_none()
                         || !c.remembers_edits(&ch.field)
-                        || made.is_some_and(|gid| ch.gid != gid || ch.clock.wall_ms == 0)
+                        || made.is_some_and(|gid| ch.gid != gid || no_ones(&ch.clock))
                     {
                         continue;
                     }
@@ -1034,6 +1042,21 @@ impl Replica {
                                 facts
                                     .facts
                                     .register(&self.schema, &name, members, &ch.field)?;
+                            // A value from elsewhere the row never showed came while the row or
+                            // its write waited. One it showed until this replica's own took its
+                            // place there is kept as a pin.
+                            if !t.live.is_empty()
+                                && let Some(shown) =
+                                    self.shown_before(db, item, &stood, &ch.field)?
+                                && let Some(gave_way) = self.met_unseen(cx, ch, gid, &base, shown)
+                                && !pinned(db, &name, &item.key, &ch.field)?
+                            {
+                                let remote_won = gave_way.remote_won;
+                                cx.overwritten.push(gave_way);
+                                if remote_won {
+                                    continue;
+                                }
+                            }
                             (gid, base, beside)
                         }
                         None => (ch.gid, None, Vec::new()),
@@ -1220,6 +1243,115 @@ impl Replica {
         Ok(Edits::Recorded(set, collected))
     }
 
+    /// Notes each value an install found in a field declared since its row was collected, as a
+    /// found row's is, or where another's value already takes its place, that it gave way.
+    fn remember_recorded(&self, cx: &mut Ctx, facts: &Remembered<'_>) -> Result<()> {
+        let ev = self.evaluator();
+        let mut session = ev.session(facts);
+        for i in 0..cx.recorded.len() {
+            let ch = &cx.recorded[i];
+            let remembers = |i| self.collection(i).remembers_edits(&ch.field);
+            // A set drawn anew is recorded again with what is held already, which is no edit.
+            if ch.clock.wall_ms != 0
+                || no_ones(&ch.clock)
+                || ch.value == Value::Null
+                || !self.registry.index(&ch.collection).is_some_and(remembers)
+            {
+                continue;
+            }
+            let Ok(t) = session.target(&ch.collection, ch.gid) else {
+                continue;
+            };
+            let members = if t.live.is_empty() {
+                &t.members
+            } else {
+                &t.live
+            };
+            let held = facts
+                .facts
+                .register(&self.schema, &ch.collection, members, &ch.field)?;
+            if let Some(gave_way) = self.met_unseen(cx, ch, t.canonical, &held, None)
+                && !t.live.is_empty()
+            {
+                let remote_won = gave_way.remote_won;
+                cx.overwritten.push(gave_way);
+                if remote_won {
+                    continue;
+                }
+            }
+            cx.bases.push(Base {
+                collection: ch.collection.clone(),
+                gid: t.canonical,
+                beside: Vec::new(),
+                key: String::new(),
+                base: None,
+                change: cx.recorded[i].clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The two values where `ch`, a write to a field that reports conflicts, meets another from
+    /// elsewhere, `held`, that its row never showed: nobody chose between them. The row showed
+    /// `shown` before the write.
+    fn met_unseen(
+        &self,
+        cx: &Ctx,
+        ch: &Change,
+        gid: Gid,
+        held: &Option<(Value, Hlc)>,
+        shown: Option<Value>,
+    ) -> Option<Overwritten> {
+        let (theirs, at) = held.as_ref()?;
+        let c = self.collection(self.registry.index(&ch.collection)?);
+        let reports = |f: &Field| f.name == ch.field && f.reports_conflicts;
+        if !c.fields.iter().any(reports)
+            || at.node == cx.node
+            || no_ones(at)
+            || *theirs == Value::Null
+            || same(theirs, &ch.value)
+            || shown.as_ref().is_some_and(|v| same(v, theirs))
+        {
+            return None;
+        }
+        // Such a field merges by clock.
+        let mine = Some((&ch.value, &ch.clock));
+        Some(Overwritten {
+            collection: ch.collection.clone(),
+            gid,
+            field: ch.field.clone(),
+            base: shown,
+            local: ch.value.clone(),
+            remote: theirs.clone(),
+            remote_won: wins(Strategy::Lww, mine, theirs, at),
+            clock: *at,
+            members: Vec::new(),
+        })
+    }
+
+    /// What `field` of the row of `item` showed before its write: `Some(None)` where it stood for
+    /// no entity, and `None` where it is not known. `stood` is what a row that keeps its entity
+    /// showed.
+    fn shown_before(
+        &self,
+        db: &Db,
+        item: &Item,
+        stood: &Option<Row>,
+        field: &str,
+    ) -> Result<Option<Option<Value>>> {
+        if let Some(stood) = stood {
+            return Ok(image::shown(stood, field).map(|v| Some(v.clone())));
+        }
+        match &item.mapped {
+            // Removed and made again.
+            Some(m) if item.old.is_some() && item.old == item.new => {
+                let shown = self.image_gids(db, self.collection(item.idx), &m.image)?;
+                Ok(image::shown(&shown, field).map(|v| Some(v.clone())))
+            }
+            _ => Ok(Some(None)),
+        }
+    }
+
     /// How far a prefix of the marked rows that takes at least the first `rows` of them, and
     /// reaches `to` if given, must reach so that collecting it reads no marked row past it: the
     /// rows `collect_edits` would find it needs, found without collecting anything. Each marked
@@ -1396,10 +1528,14 @@ impl Replica {
         let ev = self.evaluator();
         let written = grouped(&mut ev.session(&facts), &changes, 0);
         let bases = cx.bases.len();
+        cx.recorded = changes;
+        self.remember_recorded(cx, &facts)?;
+        changes = std::mem::take(&mut cx.recorded);
         self.write_to_the_living(cx, &facts, &mut changes, written, bases, false, true);
         drop(facts);
         let before = last_sent(cx.db)?;
         let set = self.merge(cx, &changes, true)?;
+        self.remember_bases(cx)?;
         not_work(cx.db, before, changes.len())?;
         Ok(set)
     }

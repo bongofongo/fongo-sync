@@ -16,6 +16,9 @@ const PINNED: &str = "$pinned:";
 // The field holds what a trigger of the application's, or a foreign key's action, put there while
 // the kernel applied: neither received nor the user's.
 const STRAY: &str = "$stray:";
+// What a field that reports conflicts showed where the image has gone on to a value the row does
+// not show, for a write of the application's that waits.
+const SHOWN: &str = "$shown:";
 // A trigger replaces the sequence number when the application edits the row.
 // Until then this mark only asks the kernel to retry an upgrade.
 pub(crate) const RETRY: &str = "$retry";
@@ -61,6 +64,23 @@ pub(crate) fn baseline(row: &mut Row, field: &str, shown: Value) -> Result<Optio
     }
     row.insert(field.into(), shown);
     Ok(pending)
+}
+
+/// Has the image hold `value` for `field`, which the row does not show, noting what it last did.
+pub(crate) fn pass_over(row: &mut Row, field: &str, value: Value) {
+    let shown = row.insert(field.into(), value).unwrap_or(Value::Null);
+    row.entry(format!("{SHOWN}{field}")).or_insert(shown);
+}
+
+/// Forgets what [`pass_over`] noted, as the kernel writes the field.
+pub(crate) fn clear_shown(row: &mut Row, field: &str) {
+    row.remove(&format!("{SHOWN}{field}"));
+}
+
+/// What the row showed of `field` before the application's write.
+pub(crate) fn shown<'a>(row: &'a Row, field: &str) -> Option<&'a Value> {
+    row.get(&format!("{SHOWN}{field}"))
+        .or_else(|| row.get(field))
 }
 
 /// Notes that what the image holds of `field` came of neither the user nor a merge.

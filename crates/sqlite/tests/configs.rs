@@ -2454,10 +2454,12 @@ async fn a_set_of_a_record_created_on_two_replicas_is_reported_whole() {
 }
 
 /// What a build that remembered nothing of a record made here left waiting to be sent has no
-/// report to give; the merge goes on as it did, and a later edit is remembered as any is.
+/// report to give of a value that comes for the same record; two records found to be one hold
+/// both values, and report them. The merge goes on as it did.
 #[tokio::test]
-async fn a_record_waiting_from_an_earlier_build_merges_without_a_report() {
-    for registry in BY_CODE {
+async fn a_record_waiting_from_an_earlier_build_reports_only_where_two_records_join() {
+    let reports = [Vec::new(), lost("two", "one", false)];
+    for (registry, expected) in BY_CODE.into_iter().zip(reports) {
         let world = World::new(48);
         let mut peers = made_apart(&world, registry, &["one", "two"]).await;
         let mut hub = Vec::new();
@@ -2466,22 +2468,615 @@ async fn a_record_waiting_from_an_earlier_build_merges_without_a_report() {
         c.replica.clone().collect(&mut c.conn).await.unwrap();
         c.run("DELETE FROM fongo_bases").await;
         c.install().await;
-        assert_eq!(told(&c.pull(&hub).await), []);
+        assert_eq!(told(&c.pull(&hub).await), expected);
         settle(&mut peers, &mut hub).await;
         assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a two"]);
     }
 }
 
-/// Rows found at a first install are the oldest writes, which any other fills in for without a
-/// report, and an install remembers nothing for them.
+/// A row found at a first install is remembered until it is read back, as one made here is, for
+/// each field that reports conflicts and holds a value.
 #[tokio::test]
-async fn rows_found_at_a_first_install_are_not_remembered_as_made() {
+async fn rows_found_at_a_first_install_are_remembered_until_released() {
     for registry in BY_CODE {
         let mut a = Peer::bare(TITLED_ITEMS, registry()).await;
-        a.run("INSERT INTO items (code, title) VALUES ('a', 'found'), ('b', 'found')")
+        a.run("INSERT INTO items (code, title, note) VALUES ('a', 'found', 'n'), ('b', NULL, 'n')")
             .await;
         a.install().await;
-        assert_eq!(a.int("SELECT count(*) FROM fongo_bases").await, 0);
+        let remembered = "SELECT count(*) FROM fongo_bases";
+        assert_eq!(a.int(remembered).await, 1);
+        a.push(&mut Vec::new()).await;
+        let mut peers = [a];
+        release(&mut peers).await;
+        assert_eq!(peers[0].int(remembered).await, 0);
+    }
+}
+
+// Text that gave way unseen: of a row found at a first install, of one of two records found to be
+// one later, and of a value that came while the row's own write waited.
+
+/// A peer of `world` whose tables hold what `rows` writes, and which has yet to install.
+async fn holding(world: &World, n: u64, registry: Registry, rows: &str) -> Peer {
+    let mut peer = Peer::bare(&[], registry).await;
+    peer.conn = world.connect(n).await;
+    for sql in TITLED_ITEMS {
+        peer.run(sql).await;
+    }
+    peer.run(rows).await;
+    peer
+}
+
+/// Forgets what every peer's edits so far replaced, as each does that has read them back.
+async fn release(peers: &mut [Peer]) {
+    for peer in peers {
+        let replica = peer.replica.clone();
+        replica
+            .release_bases(&mut peer.conn, i64::MAX - 1)
+            .await
+            .unwrap();
+    }
+}
+
+/// A row in a device's tables before its first install loses to what the library holds, and that
+/// device is told of the text it held, once, whichever way it installs.
+#[tokio::test]
+async fn a_row_found_at_a_first_install_that_loses_to_the_library_reports_its_text() {
+    for registry in BY_CODE {
+        for steps in [false, true] {
+            let world = World::new(61);
+            let mut hub = Vec::new();
+            let mut peers = made_apart(&world, registry, &["library"]).await;
+            peers[0]
+                .run("INSERT INTO items (code, title) VALUES ('b', 'alike'), ('c', NULL)")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            release(&mut peers).await;
+            world.later(5);
+            let rows = "INSERT INTO items (code, title, note)
+                VALUES ('b', 'alike', 'mine'), ('a', 'found', 'mine'), ('d', 'only', NULL)";
+            let mut joins = holding(&world, 7, registry(), rows).await;
+            match steps {
+                true => joins.upgrade_in_steps(registry(), 1).await,
+                false => joins.install().await,
+            }
+            assert_eq!(
+                told(&joins.pull(&hub).await),
+                lost("found", "library", true),
+                "in steps: {steps}"
+            );
+            assert_eq!(told(&joins.apply(&hub).await), []);
+            joins.push(&mut hub).await;
+            assert_eq!(told(&peers[0].pull(&hub).await), []);
+            peers.push(joins);
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, ITEM_ROWS).await,
+                ["a library", "b alike", "c -", "d only"]
+            );
+        }
+    }
+}
+
+const BOOKS: &[&str] =
+    &["CREATE TABLE books (id INTEGER PRIMARY KEY, isbn TEXT, title TEXT, note TEXT)"];
+
+fn books_by_isbn() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("isbn")
+            .field_reporting_conflicts("title")
+            .field("note")
+            .identity(&["isbn"]),
+    ])
+    .unwrap()
+}
+
+/// Two books every replica holds, one without its ISBN, are one once it is typed: each replica
+/// that wrote one of the titles is told of both, once, wherever the ISBN was typed and whichever
+/// title was the later.
+#[tokio::test]
+async fn two_records_found_to_be_one_later_report_the_text_that_lost() {
+    for typed_by in [0, 1, 2] {
+        for later in [0, 1] {
+            let world = World::new(62);
+            let mut hub = Vec::new();
+            let mut peers = peers_in(&world, 3, BOOKS, books_by_isbn).await;
+            for i in [1 - later, later] {
+                world.later(5);
+                let (isbn, title) = [("'1'", "one"), ("NULL", "two")][i];
+                peers[i]
+                    .run(&format!(
+                        "INSERT INTO books (isbn, title) VALUES ({isbn}, '{title}')"
+                    ))
+                    .await;
+            }
+            settle(&mut peers, &mut hub).await;
+            release(&mut peers).await;
+            world.later(5);
+            peers[typed_by]
+                .run("UPDATE books SET isbn = '1' WHERE isbn IS NULL")
+                .await;
+            let mut reports = [Vec::new(), Vec::new(), Vec::new()];
+            for _ in 0..3 {
+                for (peer, reports) in peers.iter_mut().zip(&mut reports) {
+                    reports.extend(told(&peer.sync(&mut hub).await));
+                }
+            }
+            for (peer, reports) in peers.iter_mut().zip(&mut reports) {
+                reports.extend(told(&peer.apply(&hub).await));
+            }
+            let expected = [
+                lost("one", "two", later == 1),
+                lost("two", "one", later == 0),
+                Vec::new(),
+            ];
+            assert_eq!(reports, expected, "typed by {typed_by}, later {later}");
+            settle(&mut peers, &mut hub).await;
+            let shown = same_everywhere(&mut peers, "SELECT title FROM books").await;
+            assert_eq!(shown, [["one", "two"][later]]);
+        }
+    }
+}
+
+/// A title too long to send keeps its row from being sent while another's comes for the same
+/// item. Shortened, it takes that one's place, which nobody here has seen: it is reported.
+#[tokio::test]
+async fn a_value_that_came_while_a_row_was_too_large_is_reported_when_the_row_is_sent() {
+    for registry in BY_CODE {
+        for collected in [false, true] {
+            let world = World::new(63);
+            let mut hub = Vec::new();
+            let mut peers = peers_in(&world, 2, TITLED_ITEMS, registry).await;
+            peers[0]
+                .run("INSERT INTO items (code, title) VALUES ('a', 'theirs')")
+                .await;
+            peers[0].push(&mut hub).await;
+            world.later(5);
+            let b = &mut peers[1];
+            b.replica = b.replica.clone().with_max_envelope(Some(400));
+            b.run("INSERT INTO items (code, title) VALUES ('a', printf('%500d', 1))")
+                .await;
+            let applied = b.pull(&hub).await;
+            assert_eq!(applied.too_large.len(), 1);
+            assert_eq!(told(&applied), []);
+            world.later(5);
+            b.run("UPDATE items SET title = 'short'").await;
+            if collected {
+                b.push(&mut hub).await;
+            }
+            let mut reports = told(&b.apply(&[]).await);
+            reports.extend(told(&b.apply(&hub).await));
+            assert_eq!(reports, lost("short", "theirs", false), "{collected}");
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a short"]);
+        }
+    }
+}
+
+/// The same of an edit too large to send to an item both hold.
+#[tokio::test]
+async fn a_value_that_came_while_an_edit_was_too_large_is_reported_when_the_edit_is_sent() {
+    for registry in BY_CODE {
+        let world = World::new(64);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, TITLED_ITEMS, registry).await;
+        peers[0]
+            .run("INSERT INTO items (code, title) VALUES ('a', 'base')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        release(&mut peers).await;
+        world.later(5);
+        peers[0].run("UPDATE items SET title = 'theirs'").await;
+        peers[0].push(&mut hub).await;
+        world.later(5);
+        let b = &mut peers[1];
+        b.replica = b.replica.clone().with_max_envelope(Some(400));
+        b.run("UPDATE items SET title = printf('%500d', 1)").await;
+        assert_eq!(b.pull(&hub).await.conflicts, []);
+        world.later(5);
+        b.run("UPDATE items SET title = 'short'").await;
+        b.push(&mut hub).await;
+        let mut reports = b.apply(&[]).await.conflicts;
+        reports.extend(b.apply(&hub).await.conflicts);
+        let reports: Vec<_> = reports
+            .into_iter()
+            .map(|c| (c.base, c.local, c.remote, c.remote_won))
+            .collect();
+        let text = |s: &str| Value::Text(s.into());
+        assert_eq!(
+            reports,
+            [(Some(text("base")), text("short"), text("theirs"), false)]
+        );
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a short"]);
+    }
+}
+
+/// Nothing is reported where no text was lost: the two records held the same title, or one held
+/// none, or the row too large took the title that came.
+#[tokio::test]
+async fn records_joined_or_sent_late_report_no_text_that_was_not_lost() {
+    for (one, two) in [("'same'", "'same'"), ("NULL", "'two'"), ("'one'", "NULL")] {
+        let world = World::new(65);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, BOOKS, books_by_isbn).await;
+        for (peer, (isbn, title)) in peers.iter_mut().zip([("'1'", one), ("NULL", two)]) {
+            world.later(5);
+            peer.run(&format!(
+                "INSERT INTO books (isbn, title) VALUES ({isbn}, {title})"
+            ))
+            .await;
+        }
+        settle(&mut peers, &mut hub).await;
+        release(&mut peers).await;
+        world.later(5);
+        peers[0].run("UPDATE books SET isbn = '1'").await;
+        for _ in 0..2 {
+            for peer in &mut peers {
+                assert_eq!(told(&peer.sync(&mut hub).await), [], "{one} {two}");
+            }
+        }
+        same_everywhere(&mut peers, "SELECT coalesce(title, '-') FROM books").await;
+    }
+    for registry in BY_CODE {
+        let world = World::new(66);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, TITLED_ITEMS, registry).await;
+        peers[0]
+            .run("INSERT INTO items (code, title) VALUES ('a', 'theirs')")
+            .await;
+        peers[0].push(&mut hub).await;
+        let b = &mut peers[1];
+        b.replica = b.replica.clone().with_max_envelope(Some(400));
+        b.run("INSERT INTO items (code, title) VALUES ('a', printf('%500d', 1))")
+            .await;
+        b.pull(&hub).await;
+        world.later(5);
+        b.run("UPDATE items SET title = 'theirs'").await;
+        assert_eq!(told(&b.sync(&mut hub).await), []);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a theirs"]);
+    }
+}
+
+/// What a collect found is kept whole until an apply reports it: a release forgets none of it,
+/// and an apply that fails leaves it.
+#[tokio::test]
+async fn a_text_that_gave_way_in_a_collect_waits_for_an_apply_to_report_it() {
+    let world = World::new(67);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, BOOKS, books_by_isbn).await;
+    for (peer, values) in peers.iter_mut().zip(["'1', 'one'", "NULL, 'two'"]) {
+        world.later(5);
+        peer.run(&format!(
+            "INSERT INTO books (isbn, title) VALUES ({values})"
+        ))
+        .await;
+    }
+    settle(&mut peers, &mut hub).await;
+    let b = &mut peers[1];
+    b.run("UPDATE books SET isbn = '1'").await;
+    b.push(&mut hub).await;
+    release(&mut peers).await;
+    let b = &mut peers[1];
+    b.install().await;
+    let replica = b.replica.clone();
+    let statements = Statements::watch(&mut b.conn).await;
+    let mut n = 1;
+    loop {
+        statements.stop_at(n);
+        let tried = replica.apply(&mut b.conn, &[]).await;
+        statements.stop_at(0);
+        match tried {
+            Ok(applied) => {
+                assert_eq!(told(&applied), lost("two", "one", false));
+                break;
+            }
+            Err(_) => n += 1,
+        }
+    }
+    assert!(n > 5, "{n} statements");
+    assert_eq!(told(&b.apply(&[]).await), []);
+    assert_eq!(b.int("SELECT count(*) FROM fongo_bases").await, 0);
+}
+
+/// Every operation that may find a text that gave way is ended at each of its statements and done
+/// again, an edit made between the two tries or not: the text is reported once.
+#[tokio::test]
+async fn a_text_that_gave_way_is_reported_once_though_the_work_is_stopped_at_any_statement() {
+    // A found row's install, the collect that finds two records one, and that of a row shortened;
+    // or, with `apply`, the apply that does the same work first.
+    for work in ["found", "joined", "shortened"] {
+        for apply in [false, true] {
+            let mut n = 1;
+            loop {
+                let world = World::new(68);
+                let mut hub = Vec::new();
+                let titles = |title: &str| {
+                    format!("INSERT INTO items (code, title) VALUES ('a', '{title}')")
+                };
+                let registry = match work {
+                    "joined" => books_by_isbn,
+                    _ => items_by_key,
+                };
+                let schema = if work == "joined" {
+                    BOOKS
+                } else {
+                    TITLED_ITEMS
+                };
+                let mut peers = peers_in(&world, 1, schema, registry).await;
+                match work {
+                    "joined" => {
+                        peers[0]
+                            .run("INSERT INTO books (isbn, title) VALUES ('1', 'theirs')")
+                            .await
+                    }
+                    _ => peers[0].run(&titles("theirs")).await,
+                }
+                peers[0].push(&mut hub).await;
+                world.later(5);
+                let mut b = match work {
+                    "found" => holding(&world, 7, registry(), &titles("mine")).await,
+                    _ => Peer::in_world(&world, 7, schema, registry()).await,
+                };
+                match work {
+                    "found" if apply => b.install().await,
+                    "found" => {}
+                    "joined" => {
+                        b.pull(&hub).await;
+                        b.run("INSERT INTO books (title) VALUES ('mine')").await;
+                        b.push(&mut hub).await;
+                        b.run("UPDATE books SET isbn = '1'").await;
+                    }
+                    _ => {
+                        b.replica = b.replica.clone().with_max_envelope(Some(400));
+                        b.run(&titles(&"x".repeat(500))).await;
+                        b.pull(&hub).await;
+                        world.later(5);
+                        b.run("UPDATE items SET title = 'mine'").await;
+                    }
+                }
+                let replica = b.replica.clone();
+                let statements = Statements::watch(&mut b.conn).await;
+                statements.stop_at(n);
+                let mut reports = Vec::new();
+                let whole = match (apply, work) {
+                    (true, _) => match replica.apply(&mut b.conn, &hub).await {
+                        Ok(applied) => {
+                            reports.extend(told(&applied));
+                            true
+                        }
+                        Err(_) => false,
+                    },
+                    (false, "found") => replica.install(&mut b.conn).await.is_ok(),
+                    (false, _) => replica.collect(&mut b.conn).await.is_ok(),
+                };
+                statements.stop_at(0);
+                let edited = !whole && n % 2 == 0 && work != "found";
+                world.later(5);
+                if edited {
+                    let table = if work == "joined" { "books" } else { "items" };
+                    b.run(&format!(
+                        "UPDATE {table} SET title = 'edited' WHERE title = 'mine'"
+                    ))
+                    .await;
+                }
+                if work == "found" && !apply {
+                    replica.install(&mut b.conn).await.unwrap();
+                }
+                for _ in 0..2 {
+                    let applied = replica.apply(&mut b.conn, &hub).await.unwrap();
+                    reports.extend(told(&applied));
+                }
+                let local = if edited { "edited" } else { "mine" };
+                let expected = lost(local, "theirs", work == "found");
+                assert_eq!(reports, expected, "{work}, in an apply: {apply}, at {n}");
+                if whole {
+                    break;
+                }
+                n += 1;
+            }
+            assert!(n > 10, "{n} statements");
+        }
+    }
+}
+
+/// Where the library's title was itself found at a first install, the row found here may take its
+/// place: the device it was found on is told of the title that lost.
+#[tokio::test]
+async fn a_found_row_that_wins_reports_the_librarys_text() {
+    for registry in BY_CODE {
+        let world = World::new(69);
+        let mut hub = Vec::new();
+        let row = "INSERT INTO items (code, title) VALUES ('a', 'library')";
+        let mut a = holding(&world, 0, registry(), row).await;
+        a.install().await;
+        a.push(&mut hub).await;
+        // Found after another row, it is the later of the two oldest writes.
+        let rows = "INSERT INTO items (code, title) VALUES ('0', NULL), ('a', 'found')";
+        let mut b = holding(&world, 1, registry(), rows).await;
+        b.install().await;
+        let mut peers = [a, b];
+        release(&mut peers[..1]).await;
+        assert_eq!(
+            told(&peers[1].pull(&hub).await),
+            lost("found", "library", false)
+        );
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, ITEM_ROWS).await,
+            ["0 -", "a found"]
+        );
+    }
+}
+
+/// Rows of a natural key that names a parent become one where their parents do.
+#[tokio::test]
+async fn rows_that_are_one_since_their_parents_are_report_the_text_that_lost() {
+    let schema = &[
+        BOOKS[0],
+        "CREATE TABLE pages (book_id INTEGER NOT NULL REFERENCES books (id), n INTEGER NOT NULL,
+            title TEXT, PRIMARY KEY (book_id, n))",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id")
+                .field("isbn")
+                .identity(&["isbn"]),
+            Collection::natural("pages", "pages", &["book_id", "n"])
+                .owner("book_id", "books")
+                .field("n")
+                .field_reporting_conflicts("title"),
+        ])
+        .unwrap()
+    };
+    for typed_by in [0, 1] {
+        let world = World::new(70);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, schema, registry).await;
+        for (peer, (isbn, title)) in peers.iter_mut().zip([("'1'", "one"), ("NULL", "two")]) {
+            world.later(5);
+            peer.run(&format!("INSERT INTO books (isbn) VALUES ({isbn})"))
+                .await;
+            peer.run(&format!("INSERT INTO pages VALUES (1, 1, '{title}')"))
+                .await;
+        }
+        settle(&mut peers, &mut hub).await;
+        release(&mut peers).await;
+        world.later(5);
+        peers[typed_by].run("UPDATE books SET isbn = '1'").await;
+        let mut reports = [Vec::new(), Vec::new()];
+        for _ in 0..3 {
+            for (peer, reports) in peers.iter_mut().zip(&mut reports) {
+                reports.extend(told(&peer.sync(&mut hub).await));
+            }
+        }
+        let expected = [lost("one", "two", true), lost("two", "one", false)];
+        assert_eq!(reports, expected, "typed by {typed_by}");
+        let shown = same_everywhere(&mut peers, "SELECT title FROM pages").await;
+        assert_eq!(shown, ["two"]);
+    }
+}
+
+/// A collection, or a field, declared once the application's tables hold it: what the library
+/// brought before then, or another device held too, takes the place of what is found, which is
+/// reported.
+#[tokio::test]
+async fn what_is_found_of_a_collection_or_field_declared_later_is_reported_where_it_loses() {
+    let nothing = || {
+        let other = Collection::minted("others", "others", "id").field("name");
+        Registry::new(vec![other]).unwrap()
+    };
+    let whole = || {
+        Registry::new(vec![
+            Collection::minted("others", "others", "id").field("name"),
+            Collection::natural("items", "items", &["code"])
+                .field("code")
+                .field_reporting_conflicts("title")
+                .field("note"),
+        ])
+        .unwrap()
+    };
+    let untitled = || {
+        let items = Collection::natural("items", "items", &["code"]).field("code");
+        Registry::new(vec![items.field("note")]).unwrap()
+    };
+    for steps in [false, true] {
+        let world = World::new(71);
+        let mut hub = Vec::new();
+        let others = "CREATE TABLE others (id INTEGER PRIMARY KEY, name TEXT)";
+        let schema = [TITLED_ITEMS[0], others];
+        let mut a = Peer::in_world(&world, 0, &schema, whole()).await;
+        a.run("INSERT INTO items (code, title) VALUES ('a', 'library')")
+            .await;
+        a.push(&mut hub).await;
+        let mut b = Peer::in_world(&world, 1, &schema, nothing()).await;
+        b.run("INSERT INTO items (code, title) VALUES ('a', 'found')")
+            .await;
+        b.checking = false;
+        b.pull(&hub).await;
+        match steps {
+            true => b.upgrade_in_steps(whole(), 1).await,
+            false => b.upgrade(whole()).await,
+        }
+        let mut reports = told(&b.apply(&[]).await);
+        reports.extend(told(&b.apply(&hub).await));
+        assert_eq!(reports, lost("found", "library", true), "in steps: {steps}");
+        assert_eq!(b.lines(ITEM_ROWS).await, ["a library"]);
+
+        let world = World::new(72);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, TITLED_ITEMS, untitled).await;
+        peers[0].run("INSERT INTO items (code) VALUES ('a')").await;
+        settle(&mut peers, &mut hub).await;
+        let mut reported = std::collections::BTreeSet::new();
+        for (peer, title) in peers.iter_mut().zip(["one", "two"]) {
+            peer.run(&format!("UPDATE items SET title = '{title}'"))
+                .await;
+            match steps {
+                true => peer.upgrade_in_steps(items_by_key(), 1).await,
+                false => peer.upgrade(items_by_key()).await,
+            }
+        }
+        for _ in 0..2 {
+            for peer in &mut peers {
+                for (local, remote, _) in told(&peer.sync(&mut hub).await) {
+                    reported.extend([local, remote]);
+                }
+            }
+        }
+        same_everywhere(&mut peers, ITEM_ROWS).await;
+        assert_eq!(
+            Vec::from_iter(reported),
+            ["one", "two"],
+            "in steps: {steps}"
+        );
+    }
+}
+
+/// Two records its user declares one report the title not shown, on each device that wrote one.
+#[tokio::test]
+async fn two_records_declared_one_report_the_text_that_lost() {
+    let world = World::new(73);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, BOOKS, books_by_isbn).await;
+    for (peer, title) in peers.iter_mut().zip(["one", "two"]) {
+        world.later(5);
+        peer.run(&format!("INSERT INTO books (title) VALUES ('{title}')"))
+            .await;
+    }
+    settle(&mut peers, &mut hub).await;
+    release(&mut peers).await;
+    world.later(5);
+    peers[0].declare("books", 1, 2).await.unwrap();
+    peers[0].push(&mut hub).await;
+    assert_eq!(told(&peers[1].pull(&hub).await), lost("two", "one", false));
+    assert_eq!(told(&peers[0].pull(&hub).await), lost("one", "two", true));
+    settle(&mut peers, &mut hub).await;
+    same_everywhere(&mut peers, "SELECT title FROM books").await;
+}
+
+/// An edit over a value this replica put in the row itself, while suspended, in place of one from
+/// elsewhere the row showed, is an edit over what the user had seen.
+#[tokio::test]
+async fn an_edit_over_this_replicas_own_baseline_reports_nothing() {
+    for registry in BY_CODE {
+        let world = World::new(74);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, TITLED_ITEMS, registry).await;
+        peers[0]
+            .run("INSERT INTO items (code, title) VALUES ('a', 'theirs')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        let b = &mut peers[1];
+        b.suspend().await;
+        b.run("UPDATE items SET title = 'baseline'").await;
+        b.resume(Resume::Baseline).await;
+        world.later(5);
+        b.run("UPDATE items SET title = 'mine'").await;
+        assert_eq!(b.sync(&mut hub).await.conflicts, []);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a mine"]);
     }
 }
 

@@ -1023,7 +1023,16 @@ row that comes back to its key after one is sent as a new record. A collection c
 - fields that report conflicts (`Collection::field_reporting_conflicts`), so an application can
   combine concurrent edits to text. Two devices that each make the same record while apart, by
   its natural key or an identity, have edited its fields concurrently: the conflict then has no
-  base, and none is reported where both gave the field the same value. Through `fongo-sync-client`, of two concurrent edits only the
+  base, and none is reported where both gave the field the same value. So have a row found at a
+  first install, or in a field declared since, and the library's record it turns out to be: the
+  device it was found on is told of its text that lost. Two records found to be one later, as when
+  a book's ISBN is typed, show one value of each field: the devices that wrote the other, or the
+  one shown, are told of both. So is a device whose row, held back as too large, takes the place
+  of a value that came meanwhile, once the row is sent. What a collect or an install finds so, the
+  next apply reports. An application that calls the kernel itself, without `fongo-sync-client`,
+  must call `Replica::release_bases` once it has read the log past what it sent: until then every
+  later remote edit to a value written or found here is reported as a conflict, though it was made
+  knowing it, and the kernel keeps a row in `fongo_bases` for each such value. Through `fongo-sync-client`, of two concurrent edits only the
   device whose envelope lands later in the log is told; the other takes the winning value without a
   report, even where its own edit lost. The notice `fongo-sync-app` stores (`Told::Conflict`) names
   the row and the field and says which side won, and holds neither value. One sync reports the

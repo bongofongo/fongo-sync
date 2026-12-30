@@ -42,8 +42,12 @@ const SCHEMA: &[&str] = &[
 /// Books, minted, with an identity; a note on a book, minted; a book's tag, keyed by its book.
 /// With `identity` false, books are declared without theirs.
 fn registry(identity: bool) -> Registry {
-    let books = Collection::minted("books", "books", "id")
-        .field("title")
+    registry_with(identity, Collection::field)
+}
+
+/// [`registry`], with a book's title and a note's body declared as `text` declares them.
+fn registry_with(identity: bool, text: fn(Collection, &str) -> Collection) -> Registry {
+    let books = text(Collection::minted("books", "books", "id"), "title")
         .field("isbn")
         .field("year");
     Registry::new(vec![
@@ -52,9 +56,10 @@ fn registry(identity: bool) -> Registry {
         } else {
             books
         },
-        Collection::minted("notes", "notes", "id")
-            .owner("book_id", "books")
-            .field("body"),
+        text(
+            Collection::minted("notes", "notes", "id").owner("book_id", "books"),
+            "body",
+        ),
         Collection::natural("tags", "tags", &["book_id", "tag"])
             .owner("book_id", "books")
             .field("tag"),
@@ -335,11 +340,11 @@ async fn an_identity_declared_over_rows_held_costs_in_proportion_to_them() {
 
 /// What a first install in steps over `books` books the application wrote before it cost: later
 /// steps adopt the rows the first one found.
-async fn first_install(books: u32) -> Tally {
+async fn first_install(books: u32, registry: Registry) -> Tally {
     let mut conn = database().await;
     write_books(&mut conn, 1, books).await;
-    let tally = installed_in_steps(&Replica::new(registry(true)), &mut conn).await;
-    let replica = Replica::new(registry(true));
+    let replica = Replica::new(registry);
+    let tally = installed_in_steps(&replica, &mut conn).await;
     let changes = drain(&replica, &mut conn).await;
     assert!(
         changes.len() >= 3 * books as usize,
@@ -352,9 +357,23 @@ async fn first_install(books: u32) -> Tally {
 #[tokio::test]
 #[ignore = "part of the speed suite: make speed"]
 async fn a_first_install_in_steps_costs_in_proportion_to_the_rows() {
-    let small = first_install(N).await;
-    let large = first_install(N * 10).await;
+    let small = first_install(N, registry(true)).await;
+    let large = first_install(N * 10, registry(true)).await;
     linear("a first install in steps", &small, &large);
+}
+
+/// Each text found in a field that reports conflicts is remembered until it is sent.
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn a_first_install_of_fields_that_report_conflicts_costs_in_proportion_to_the_rows() {
+    let reporting = || registry_with(true, Collection::field_reporting_conflicts);
+    let small = first_install(N, reporting()).await;
+    let large = first_install(N * 10, reporting()).await;
+    linear(
+        "a first install in steps, reporting conflicts",
+        &small,
+        &large,
+    );
 }
 
 /// What the application's own writes cost with the replica's capture on them: `books` books

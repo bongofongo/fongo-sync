@@ -173,6 +173,7 @@ mod image;
 mod key_text;
 mod lost;
 mod marks;
+mod overwritten;
 mod reconcile;
 mod registry;
 mod rekey;

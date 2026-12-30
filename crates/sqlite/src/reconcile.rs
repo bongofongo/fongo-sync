@@ -349,7 +349,7 @@ impl Rows {
 }
 
 /// Whether the row at `key` keeps field `f` as this replica's own value.
-fn pinned(db: &Db, collection: &str, key: &str, f: &str) -> Result<bool> {
+pub(crate) fn pinned(db: &Db, collection: &str, key: &str, f: &str) -> Result<bool> {
     let pins = db.query(
         "SELECT 1 FROM main.fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
         &[
@@ -1768,12 +1768,21 @@ impl Replica {
         // it can be sent.
         let holding = cx.keeps_write(&c.name, &key);
         let keeping = cx.adopting || holding;
+        // The image goes on to a value the row does not show.
+        let pass_over = |image: &mut Row, f: String, v: Value| {
+            if c.fields.iter().any(|k| k.name == f && k.reports_conflicts) {
+                image::pass_over(image, &f, v);
+            } else {
+                image.insert(f, v);
+            }
+        };
         // A row removed or made again since stands for no recorded entity: it is left to the
         // collect of its mark.
         let remade = keeping && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if remade {
-            image.extend(values.clone());
-            values.clear();
+            for (f, v) in std::mem::take(&mut values) {
+                pass_over(&mut image, f, v);
+            }
         } else if keeping && let Some(row) = tables::read_row(db, c, &key)? {
             let was = image.clone();
             let key_field = |f: &str| matches!(&c.key, Key::Natural { fields } if fields.iter().any(|k| k == f));
@@ -1788,21 +1797,23 @@ impl Replica {
                 })
                 .cloned()
                 .collect();
-            image.extend(values.clone());
             for f in kept {
                 // A target equal to a write held would make the image the row's, and the write lost.
                 if let Some(v) = values.remove(&f)
-                    && holding
-                    && same(row.get(&f).unwrap_or(&Value::Null), &v)
+                    && !(holding && same(row.get(&f).unwrap_or(&Value::Null), &v))
                 {
-                    match was.get(&f) {
-                        Some(held) => image.insert(f, held.clone()),
-                        None => image.remove(&f),
-                    };
+                    pass_over(&mut image, f, v);
                 }
             }
+            for (f, v) in &values {
+                image::clear_shown(&mut image, f);
+                image.insert(f.clone(), v.clone());
+            }
         } else {
-            image.extend(values.clone());
+            for (f, v) in &values {
+                image::clear_shown(&mut image, f);
+                image.insert(f.clone(), v.clone());
+            }
         }
         let mut now = key.clone();
         if let Key::Natural { fields: key_fields } = &c.key
