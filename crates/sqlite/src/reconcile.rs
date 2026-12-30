@@ -1150,8 +1150,8 @@ impl Replica {
     /// a row made later at the id it frees would be taken for its entity. A row so made is left
     /// to [`Replica::record_made`].
     ///
-    /// A write that would leave its own row otherwise than it means to, an insert whose row is
-    /// deleted at once or a delete whose row is put back, is not made, as one that is skipped.
+    /// A write that would leave its own row otherwise than it means to, one whose row is deleted at
+    /// once or a delete whose row is put back, is not made, as one that is skipped.
     ///
     /// Where the change would overwrite or remove a local edit not collected yet, the write is not
     /// made, and `None` returned: its row waits until that edit is collected.
@@ -1207,11 +1207,27 @@ impl Replica {
                 }
                 found.insert((idx, key.to_string()), row);
             }
+            let there = |idx: usize, key: &str| -> Result<bool> {
+                Ok(tables::read_row(db, self.collection(idx), key)?.is_some())
+            };
             let done = match &meant {
-                Meant::Row { idx, key, stays } => {
-                    tables::read_row(db, self.collection(*idx), key)?.is_some() == *stays
+                Meant::Row { idx, key, stays } => there(*idx, key)? == *stays,
+                // One a trigger moved to another key is still a row, of the record of that key.
+                Meant::Fields { idx, to, .. } => {
+                    let left = || {
+                        db.query(
+                            "SELECT 1 FROM main.fongo_dirty
+                              WHERE collection = ?1 AND key = ?2 AND gone = ?3",
+                            &[
+                                Value::Text(self.collection(*idx).name.clone()),
+                                Value::Text(to.to_string()),
+                                Value::Int(tables::MOVED),
+                            ],
+                        )
+                    };
+                    there(*idx, to)? || !left()?.is_empty()
                 }
-                _ => true,
+                Meant::Unmapped { .. } => true,
             };
             Ok((found, unsendable, known, done))
         })?;
@@ -1704,10 +1720,7 @@ impl Replica {
             // What the write set off in the row itself went into the image as stored, which the
             // one made here replaces.
             if let Some(before) = before {
-                let Some(after) = stored(rows)? else {
-                    // It deleted the row, whose mapping went with it.
-                    return Ok(true);
-                };
+                let after = stored(rows)?.unwrap_or_default();
                 image.extend(
                     after
                         .into_iter()

@@ -876,11 +876,11 @@ async fn a_row_made_where_an_application_trigger_deleted_one_during_an_apply_is_
     );
 }
 
-/// The trigger deletes the very row the kernel writes. One it updated is gone here until its
-/// record next changes; one it inserted waits, and is reported. Neither leaves its id standing for
-/// the record, for a row made there next to be taken for.
+/// The trigger deletes the very row the kernel writes. The write waits, and is reported: a row to
+/// be updated stays as it was, and goes on to its record's values once nothing deletes it, and one
+/// to be inserted leaves no id standing for the record, for a row made there next to be taken for.
 #[tokio::test]
-async fn a_row_made_where_an_application_trigger_deleted_the_row_written_is_new() {
+async fn a_row_an_application_trigger_deletes_as_it_is_written_waits() {
     for event in ["UPDATE OF archived", "INSERT"] {
         let world = World::new(5);
         let mut hub = Vec::new();
@@ -902,35 +902,32 @@ async fn a_row_made_where_an_application_trigger_deleted_the_row_written_is_new(
         let (one, other) = (&mut one[0], &mut other[0]);
         for _ in 0..2 {
             let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
-            let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
-            let waits = inserts.then_some(Some(HeldReason::NoRowsChanged));
-            assert_eq!(reasons, Vec::from_iter(waits), "{event}");
-            if !inserts {
-                break;
-            }
+            let reasons = reasons_of(&applied);
+            assert_eq!(reasons, [Some(HeldReason::NoRowsChanged)], "{event}");
+            let rows = ["book A on S - 0", "note n1 on A", "shelf S"];
+            assert_eq!(other.lines(LIBRARY_ROWS).await, rows, "{event}");
         }
         assert!(sent_by(other).await.is_empty());
-        let id = 1 + i64::from(inserts);
-        assert_eq!(
-            other
-                .int(&format!("SELECT count(*) FROM books WHERE id = {id}"))
-                .await,
-            0
-        );
         world.later(5);
-        other
-            .run(&format!(
-                "INSERT INTO books (id, shelf_id, title, archived) VALUES ({id}, 1, 'mine', 0)"
-            ))
-            .await;
-        let sent = sent_by(other).await;
-        one.apply(&sent).await;
-        let titles = "SELECT title FROM books ORDER BY 1";
-        let mut expected = vec!["A", "mine"];
         if inserts {
-            expected.insert(1, "Z");
+            other
+                .run("INSERT INTO books (id, shelf_id, title, archived) VALUES (2, 1, 'mine', 0)")
+                .await;
+        } else {
+            other.run("UPDATE books SET status = 'mine'").await;
         }
-        assert_eq!(one.lines(titles).await, expected, "{event}");
+        one.apply(&sent_by(other).await).await;
+        other.run("DROP TRIGGER drops").await;
+        let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+        assert!(applied.held.is_empty(), "{event}: {:?}", applied.held);
+        assert!(sent_by(other).await.is_empty());
+        let rows = match inserts {
+            true => "book A on S - 0,book Z on S - 1,book mine on S - 0,note n1 on A,shelf S",
+            false => "book A on S mine 1,note n1 on A,shelf S",
+        };
+        for peer in [one, other] {
+            assert_eq!(peer.lines(LIBRARY_ROWS).await.join(","), rows, "{event}");
+        }
     }
 }
 
@@ -1188,22 +1185,22 @@ async fn a_row_naming_one_an_application_trigger_deleted_takes_the_next_edit_of_
             settle(&mut peers, &mut hub).await;
             peers[1]
                 .run(
-                    "CREATE TRIGGER clears AFTER UPDATE OF archived ON books
-                     BEGIN DELETE FROM shelves WHERE id = OLD.shelf_id; END",
+                    "CREATE TRIGGER clears AFTER INSERT ON shelves WHEN NEW.name = 'Q'
+                     BEGIN DELETE FROM shelves WHERE name = 'S'; END",
                 )
                 .await;
-            peers[0].run("UPDATE books SET archived = 1").await;
-            let archived = peers[0].push(&mut hub).await;
+            peers[0].run("INSERT INTO shelves VALUES (2, 'Q')").await;
+            let other_shelf = peers[0].push(&mut hub).await;
             world.later(5);
             peers[0].run("UPDATE books SET title = 'B'").await;
             let titled = peers[0].push(&mut hub).await;
             let other = &mut peers[1];
             other
                 .replica
-                .apply(&mut other.conn, &archived)
+                .apply(&mut other.conn, &other_shelf)
                 .await
                 .unwrap();
-            assert_eq!(other.int("SELECT count(*) FROM shelves").await, 0);
+            assert_eq!(other.lines("SELECT name FROM shelves").await, ["Q"]);
             if refused {
                 other
                     .run(
@@ -1629,8 +1626,23 @@ async fn a_merge_whose_trigger_would_take_an_edit_held_back_waits_for_it() {
         other.run("UPDATE books SET status = 'mine'").await;
         other.run("UPDATE notes SET body = 'mine'").await;
         let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
-        assert!(applied.held.is_empty(), "{does}: {:?}", applied.held);
+        // Where the trigger deletes the note as it is moved, the move waits still.
+        let deletes = does.starts_with("DELETE");
+        assert_eq!(
+            applied.held.is_empty(),
+            !deletes,
+            "{does}: {:?}",
+            applied.held
+        );
         let sent = sent_by(other).await;
+        if deletes {
+            other.run("DROP TRIGGER moves").await;
+            let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+            assert!(applied.held.is_empty(), "{does}: {:?}", applied.held);
+            assert!(sent_by(other).await.is_empty());
+            let rows = ["book A on S mine 0", "note mine on A", "shelf S"];
+            assert_eq!(other.lines(LIBRARY_ROWS).await, rows, "{does}");
+        }
         let one = &mut peers[0];
         one.apply(&sent).await;
         assert_eq!(
