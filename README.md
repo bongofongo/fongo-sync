@@ -467,7 +467,11 @@ show that field, and edits made to it meanwhile would be lost. The newer program
 database as it was left. A registry that leaves out a whole collection is not refused: the
 changes it receives for that collection are kept for a registry that has it, and a later install
 of such a registry finds the collection's capture lost, refuses with `Error::Suspended`, and
-`Replica::resume` sends what was written meanwhile. A database whose kernel tables an older
+`Replica::resume` sends what was written meanwhile. An older program that goes on running once a
+newer one has installed leaves the edits made to such a collection for the newer one to collect;
+it does not count them among its own (`Replica::uncollected_rows`), but reports nothing settled
+while they wait (`Replica::nothing_pending`). Collected later, such an edit can be dated after
+others written later, as a row that waits is. A database whose kernel tables an older
 layout laid recorded only the fields of the registry it was last installed under, and is held
 to those.
 

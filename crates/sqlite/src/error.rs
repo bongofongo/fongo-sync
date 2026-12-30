@@ -46,8 +46,8 @@ pub enum Error {
     /// the registry refuses as it refuses [`Error::FileKind`], before changing anything; the newer
     /// version opens the database as it left it. A field is never left out of a registry: one an
     /// application no longer uses is retired with [`crate::Registry::retire`]. A collection a registry leaves out is not
-    /// refused: its changes are kept for a registry that has it, and a later install of that
-    /// registry finds the collection's capture lost and refuses with [`Error::Suspended`] until
+    /// refused: its changes, and the edits made to it that wait to be collected, are kept for a
+    /// registry that has it, and a later install of that registry finds the collection's capture lost and refuses with [`Error::Suspended`] until
     /// [`crate::Replica::resume`] compares its table with what the kernel last saw.
     #[error(
         "this database was used by a newer version of the application, whose registry declared `{collection}.{field}`; this registry lacks it"

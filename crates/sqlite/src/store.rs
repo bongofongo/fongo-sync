@@ -11,6 +11,7 @@ use fongo_sync_core::{Gid, Hlc, Value};
 
 use crate::db::{Db, as_gid, as_text, loaded, stored};
 use crate::error::{Error, Result};
+use crate::registry::Registry;
 use crate::tables::{KERNEL_VARIABLES, LEAVES};
 
 /// The kernel's own tables. Layout 9: facts as `source::admit` keeps them, a row image and the
@@ -347,6 +348,13 @@ pub(crate) struct Kernel {
 }
 
 impl Kernel {
+    /// Whether a collection ever adopted is not in `registry`: a program of another version of
+    /// the application, sharing the database, installed it, and what waits of it, a mark or a
+    /// row held back, waits for a registry that has it.
+    pub(crate) fn exceeds(&self, registry: &Registry) -> bool {
+        self.adopted.iter().any(|c| registry.index(c).is_none())
+    }
+
     /// Whether `collection` was adopted and lacks any of its capture triggers on `table`, the
     /// trigger for rows whose key changed among them where its update trigger leaves those: a
     /// suspend dropped them, or a build that recorded none, or the application rebuilt the

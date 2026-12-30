@@ -281,8 +281,9 @@ impl Replica {
                     &[r[0].clone(), r[1].clone()],
                 )
             };
+            // A program of a later version, sharing the database, installed this collection: the
+            // edit is kept for a registry that has the collection to collect.
             let Some(idx) = self.registry.index(name) else {
-                unmark()?;
                 continue;
             };
             // A key that is not UTF-8 names no row to anything that reads it as text: its row

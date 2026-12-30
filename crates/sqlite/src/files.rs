@@ -1018,8 +1018,8 @@ impl Replica {
     }
 
     /// Whether nothing of this replica's own is pending: capture is not suspended, no row is
-    /// written and not yet collected, no row a first install in steps found waits to be adopted,
-    /// and the outbox is empty. Rows held back and fields kept as this replica's own may remain:
+    /// written and not yet collected, whether or not this registry has its collection, no row a
+    /// first install in steps found waits to be adopted, and the outbox is empty. Rows held back and fields kept as this replica's own may remain:
     /// they are not changes, [`Replica::refers`] counts their files, and a device claims them
     /// ([`Replica::files_to_claim`]). A device may retire a file only while this holds, and only
     /// with a `through` such that it has merged every envelope at or before `through` and

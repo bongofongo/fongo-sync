@@ -13,6 +13,7 @@ use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
 use sqlx::SqliteConnection;
 use support::Counted;
 use support::peer::{Peer, later};
+use support::statements::Statements;
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, subtitle TEXT)",
@@ -221,7 +222,6 @@ async fn an_edit_to_a_new_collection_made_while_the_older_registry_is_installed_
 /// The older program was running when the newer one installed its registry, and goes on without
 /// installing again.
 #[tokio::test]
-#[ignore = "data-loss risk K2: a collect drops the marks of a collection its registry lacks"]
 async fn an_edit_to_a_new_collection_outlives_a_collect_by_an_older_program_still_running() {
     for older_collects in [false, true] {
         let mut hub = Vec::new();
@@ -242,6 +242,383 @@ async fn an_edit_to_a_new_collection_outlives_a_collect_by_an_older_program_stil
                 .any(|c| c.field == "name" && c.value == Value::Text("y".into())),
             "older program collected: {older_collects}; sent {sent:?}"
         );
+    }
+}
+
+/// A device whose older program runs on after the newer one has installed, and the older
+/// program's replica. Shelf 1 is named 'x', and sent.
+async fn both_running(hub: &mut Vec<Change>) -> (Peer, Replica) {
+    let mut a = Peer::new(SCHEMA, older()).await;
+    a.checking = false;
+    let running = a.replica.clone();
+    a.upgrade(newer_collection()).await;
+    a.run("INSERT INTO shelves (id, name) VALUES (1, 'x')")
+        .await;
+    a.run("INSERT INTO books (id, title) VALUES (1, 'Romola')")
+        .await;
+    a.push(hub).await;
+    (a, running)
+}
+
+const SHELVES: &str = "SELECT name FROM shelves ORDER BY id";
+
+/// What the older program does while a shelf waits to be sent, each more than once.
+#[derive(Clone, Copy, Debug)]
+enum Older {
+    Collects,
+    Steps,
+    Applies,
+}
+
+impl Older {
+    async fn acts(
+        self,
+        running: &Replica,
+        conn: &mut SqliteConnection,
+        incoming: &[Change],
+    ) -> Result<(), Error> {
+        match self {
+            Older::Collects => running.collect(conn).await.map(drop),
+            Older::Steps => running.collect_step(conn, 1).await.map(drop),
+            Older::Applies => running.apply(conn, incoming).await.map(drop),
+        }
+    }
+}
+
+/// The older program is ended at each statement of what it does, does it again, and again: the
+/// newer program sends its edits, made before and between, and the replicas agree.
+#[tokio::test]
+async fn an_edit_to_a_new_collection_outlives_an_older_program_stopped_at_any_statement() {
+    for act in [Older::Collects, Older::Steps, Older::Applies] {
+        let mut n = 1;
+        loop {
+            let mut hub = Vec::new();
+            let (mut a, running) = both_running(&mut hub).await;
+            let mut b = Peer::new(SCHEMA, newer_collection()).await;
+            b.checking = false;
+            b.pull(&hub).await;
+            b.run("UPDATE books SET title = 'Middlemarch'").await;
+            b.run("INSERT INTO shelves (id, name) VALUES (2, 'theirs')")
+                .await;
+            b.push(&mut hub).await;
+            let incoming = hub[a.taken.len()..].to_vec();
+            a.run("UPDATE shelves SET name = 'y' WHERE id = 1").await;
+            a.run("INSERT INTO books (id, title) VALUES (2, 'Felix Holt')")
+                .await;
+            let before = dump(&mut a.conn).await;
+            let statements = Statements::watch(&mut a.conn).await;
+            statements.stop_at(n);
+            let whole = act.acts(&running, &mut a.conn, &incoming).await.is_ok();
+            statements.stop_at(0);
+            if !whole {
+                assert_eq!(dump(&mut a.conn).await, before, "{act:?} stopped at {n}");
+                act.acts(&running, &mut a.conn, &incoming).await.unwrap();
+            }
+            a.run("INSERT INTO shelves (id, name) VALUES (3, 'z')")
+                .await;
+            act.acts(&running, &mut a.conn, &incoming).await.unwrap();
+            let sent = a.push(&mut hub).await;
+            for name in ["y", "z"] {
+                assert!(
+                    sent.iter().any(|c| c.value == Value::Text(name.into())),
+                    "{act:?} stopped at {n}: sent {sent:?}"
+                );
+            }
+            // The newer program opens again, which takes what the older one received for it.
+            a.install().await;
+            a.cursor = 0;
+            a.pull(&hub).await;
+            b.pull(&hub).await;
+            let mut shelves = a.lines(SHELVES).await;
+            shelves.sort();
+            assert_eq!(shelves, ["theirs", "y", "z"], "{act:?} stopped at {n}");
+            let mut theirs = b.lines(SHELVES).await;
+            theirs.sort();
+            assert_eq!(theirs, shelves, "{act:?} stopped at {n}");
+            let books = "SELECT title FROM books ORDER BY title";
+            assert_eq!(a.lines(books).await, ["Felix Holt", "Middlemarch"]);
+            assert_eq!(b.lines(books).await, ["Felix Holt", "Middlemarch"]);
+            if whole {
+                break;
+            }
+            n += 1;
+        }
+        assert!(n > 10, "{act:?} ran {n} statements");
+    }
+}
+
+/// The edits an older program leaves are none of its own to send: it counts none waiting, its
+/// steps end, and it asks for no sync, but answers that something is pending, as a file only a
+/// shelf not yet collected names must not be retired. The newer program counts them.
+#[tokio::test]
+async fn an_older_program_goes_idle_over_the_edits_it_leaves() {
+    let mut hub = Vec::new();
+    let (mut a, running) = both_running(&mut hub).await;
+    for i in 0..300 {
+        a.run(&format!("INSERT INTO shelves (name) VALUES ('s{i}')"))
+            .await;
+    }
+    a.run("UPDATE books SET title = 'Middlemarch'").await;
+    let c = &mut a.conn;
+    assert_eq!(running.uncollected_rows(c, usize::MAX).await.unwrap(), 1);
+    assert_eq!(running.uncollected_rows(c, 1).await.unwrap(), 1);
+    let start = running.mark(c).await.unwrap();
+    let step = running.collect_step(c, 1).await.unwrap();
+    assert!(!step.more, "{step:?}");
+    assert_eq!((step.rows, step.produced), (1, 1));
+    for _ in 0..2 {
+        let step = running.collect_step(c, 1).await.unwrap();
+        assert_eq!((step.rows, step.produced, step.more), (0, 0, false));
+    }
+    let through = running.outbox(c, 10).await.unwrap().through;
+    running.acknowledge(c, through).await.unwrap();
+    assert_eq!(running.uncollected_rows(c, usize::MAX).await.unwrap(), 0);
+    assert_eq!(running.unsent_since(c, &start).await.unwrap(), None);
+    assert_eq!(running.undelivered(c).await.unwrap(), None);
+    assert!(!running.nothing_pending(c).await.unwrap());
+
+    let newer = a.replica.clone();
+    let c = &mut a.conn;
+    assert_eq!(newer.uncollected_rows(c, usize::MAX).await.unwrap(), 300);
+    let sent = a.push(&mut hub).await;
+    assert_eq!(sent.iter().filter(|c| c.field == "name").count(), 300);
+    assert!(running.nothing_pending(&mut a.conn).await.unwrap());
+}
+
+/// An edit the older program left is dated when it was made: a later one made elsewhere, which
+/// the older program received meanwhile, wins over it everywhere once the newer program opens.
+#[tokio::test]
+async fn an_edit_an_older_program_left_loses_to_a_later_one_it_received() {
+    for older_applies in [false, true] {
+        let mut hub = Vec::new();
+        let (mut a, running) = both_running(&mut hub).await;
+        let mut b = Peer::new(SCHEMA, newer_collection()).await;
+        b.checking = false;
+        b.pull(&hub).await;
+        a.cursor = hub.len();
+        later();
+        a.run("UPDATE shelves SET name = 'earlier'").await;
+        later();
+        b.run("UPDATE shelves SET name = 'later'").await;
+        b.push(&mut hub).await;
+        if older_applies {
+            let incoming = &hub[a.cursor..];
+            running.apply(&mut a.conn, incoming).await.unwrap();
+            running.apply(&mut a.conn, incoming).await.unwrap();
+            a.install().await;
+        } else {
+            a.pull(&hub).await;
+        }
+        a.push(&mut hub).await;
+        b.pull(&hub).await;
+        let shown = (a.lines(SHELVES).await, b.lines(SHELVES).await);
+        let later = vec!["later".to_string()];
+        assert_eq!(shown, (later.clone(), later), "older: {older_applies}");
+    }
+}
+
+/// Two devices whose users write shelves and books in turn, one of them through a newer program
+/// beside an older one that goes on collecting, sending and receiving, in 30 random orders. The
+/// last write to each row stands on both devices once the newer program has opened again. Only
+/// where the shelf was written on both at once may the other write stand: one the older program
+/// left is collected, and dated, after books written later.
+#[tokio::test]
+async fn the_last_write_to_each_row_stands_whatever_order_two_versions_of_a_program_sync_in() {
+    for seed in 0..30u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) % below
+        };
+        let mut hub = Vec::new();
+        let (mut a, running) = both_running(&mut hub).await;
+        let newer = a.replica.clone();
+        let mut b = Peer::new(SCHEMA, newer_collection()).await;
+        b.checking = false;
+        b.pull(&hub).await;
+        a.cursor = hub.len();
+        let mut last = ["x".to_string(), "Romola".to_string()];
+        // The write to the shelf on `a` not collected when `b` last wrote it.
+        let (mut left, mut at_once) = (false, None);
+        let mut done = Vec::new();
+        for n in 0..40 {
+            let act = random(12);
+            done.push(act);
+            match act {
+                0..=4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    // Shelves more than books, and more on the device of the two programs.
+                    let book = random(3) == 0;
+                    let edit = if book {
+                        format!("UPDATE books SET title = '{n}'")
+                    } else {
+                        format!("UPDATE shelves SET name = '{n}'")
+                    };
+                    if !book {
+                        at_once = (left && act >= 3).then(|| at_once.unwrap_or(last[0].clone()));
+                        left |= act < 3;
+                    }
+                    last[usize::from(book)] = n.to_string();
+                    if act < 3 { &mut a } else { &mut b }.run(&edit).await;
+                }
+                5 => drop(running.collect(&mut a.conn).await.unwrap()),
+                6 => drop(running.collect_step(&mut a.conn, 1).await.unwrap()),
+                7 | 8 => {
+                    a.replica = if act == 7 { &running } else { &newer }.clone();
+                    a.push(&mut hub).await;
+                    a.pull(&hub).await;
+                    a.replica = newer.clone();
+                    left &= act == 7;
+                }
+                9 => {
+                    a.install().await;
+                    left = false;
+                }
+                _ => drop(b.sync(&mut hub).await),
+            }
+        }
+        a.install().await;
+        for _ in 0..2 {
+            a.sync(&mut hub).await;
+            b.sync(&mut hub).await;
+        }
+        if let Some(name) = at_once
+            && a.lines(SHELVES).await == [name.clone()]
+        {
+            last[0] = name;
+        }
+        for peer in [&mut a, &mut b] {
+            let rows = "SELECT name FROM shelves UNION ALL SELECT title FROM books";
+            assert_eq!(peer.lines(rows).await, last, "seed {seed}: {done:?}");
+            assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
+        }
+    }
+}
+
+/// What a pin of an older layout shows is filled in by the first install whose registry has its
+/// collection, not forgotten by one before it that lacks it.
+#[tokio::test]
+async fn a_pin_of_a_collection_an_upgrading_registry_leaves_out_is_shown_when_it_comes_back() {
+    let mut a = Peer::new(SCHEMA, newer_collection()).await;
+    a.checking = false;
+    a.run("INSERT INTO shelves (id, name) VALUES (1, 'x')")
+        .await;
+    a.push(&mut Vec::new()).await;
+    let replica = a.replica.clone();
+    replica.suspend(&mut a.conn).await.unwrap();
+    a.run("UPDATE shelves SET name = 'own'").await;
+    replica.resume(&mut a.conn, Resume::Baseline).await.unwrap();
+    support::unnumbered_marks(&mut a.conn).await;
+    for sql in [
+        "DROP INDEX fongo_shadow_files",
+        "DROP INDEX fongo_foreign_files",
+        "DROP INDEX fongo_pins_files",
+        "ALTER TABLE fongo_pins DROP COLUMN shown",
+        "UPDATE fongo_meta SET value = 4 WHERE key = 'layout'",
+    ] {
+        a.run(sql).await;
+    }
+    let older = Replica::new(older());
+    older.install(&mut a.conn).await.unwrap();
+    replica.resume(&mut a.conn, Resume::Send).await.unwrap();
+    let shown = a.lines("SELECT shown FROM fongo_pins").await;
+    assert_eq!(shown, ["own"]);
+}
+
+/// Shelves that name books, and books two of which an `isbn` may make one.
+const NAMING: &[&str] = &[
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, isbn TEXT)",
+    "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT,
+        book_id INTEGER REFERENCES books(id) ON DELETE SET NULL)",
+];
+
+fn naming() -> [Registry; 2] {
+    let books = Collection::minted("books", "books", "id")
+        .field("title")
+        .field("isbn")
+        .identity(&["isbn"]);
+    let shelves = Collection::minted("shelves", "shelves", "id")
+        .field("name")
+        .reference("book_id", "books");
+    [
+        Registry::new(vec![books.clone()]).unwrap(),
+        Registry::new(vec![books, shelves]).unwrap(),
+    ]
+}
+
+/// The title of the book each shelf names.
+const NAMED: &str = "SELECT coalesce((SELECT title FROM books WHERE id = book_id), 'none')
+                     FROM shelves ORDER BY shelves.id";
+
+/// A shelf names a book made at the id of one removed. The older program collects the books
+/// first, after which the shelf's id names what it named before as far as the kernel can tell.
+#[tokio::test]
+#[ignore = "data-loss risk: a program lacking a collection gives a row its rows name a new entity"]
+async fn a_shelf_naming_a_book_made_again_outlives_a_collect_by_an_older_program_still_running() {
+    for older_collects in [false, true] {
+        let [older, newer] = naming();
+        let mut hub = Vec::new();
+        let mut a = Peer::new(NAMING, older).await;
+        a.checking = false;
+        let running = a.replica.clone();
+        a.upgrade(newer.clone()).await;
+        let mut b = Peer::new(NAMING, newer).await;
+        b.checking = false;
+        a.run("INSERT INTO books (id, title) VALUES (1, 'Romola')")
+            .await;
+        a.run("INSERT INTO shelves (id, name, book_id) VALUES (1, 'x', 1)")
+            .await;
+        a.sync(&mut hub).await;
+        b.sync(&mut hub).await;
+        a.run("DELETE FROM books").await;
+        a.run("INSERT INTO books (id, title) VALUES (1, 'Middlemarch')")
+            .await;
+        a.run("UPDATE shelves SET book_id = 1").await;
+        if older_collects {
+            running.collect(&mut a.conn).await.unwrap();
+        }
+        a.sync(&mut hub).await;
+        b.sync(&mut hub).await;
+        let named = (a.lines(NAMED).await, b.lines(NAMED).await);
+        let made = vec!["Middlemarch".to_string()];
+        assert_eq!(named, (made.clone(), made), "older: {older_collects}");
+    }
+}
+
+/// Two books turn out to be one, and the row of one goes. The older program brings that about,
+/// and the database clears what a shelf named: a later edit of the shelf does not send that.
+#[tokio::test]
+async fn a_shelf_naming_a_book_found_to_be_another_outlives_an_older_program_still_running() {
+    for older_applies in [false, true] {
+        let [older, newer] = naming();
+        let mut hub = Vec::new();
+        let mut a = Peer::new(NAMING, older).await;
+        a.checking = false;
+        let running = a.replica.clone();
+        a.upgrade(newer.clone()).await;
+        let mut b = Peer::new(NAMING, newer).await;
+        b.checking = false;
+        a.run("INSERT INTO books (id, title, isbn) VALUES (1, 'Romola', '1'), (2, 'Romola', '2')")
+            .await;
+        a.run("INSERT INTO shelves (id, name, book_id) VALUES (1, 'x', 1), (2, 'y', 2)")
+            .await;
+        a.sync(&mut hub).await;
+        b.sync(&mut hub).await;
+        b.run("UPDATE books SET isbn = '1'").await;
+        b.sync(&mut hub).await;
+        if older_applies {
+            let incoming = &hub[a.cursor..];
+            running.apply(&mut a.conn, incoming).await.unwrap();
+        }
+        a.sync(&mut hub).await;
+        a.run("UPDATE shelves SET name = name || '2'").await;
+        a.sync(&mut hub).await;
+        b.sync(&mut hub).await;
+        let named = (a.lines(NAMED).await, b.lines(NAMED).await);
+        let one = vec!["Romola".to_string(); 2];
+        assert_eq!(named, (one.clone(), one), "older: {older_applies}");
     }
 }
 

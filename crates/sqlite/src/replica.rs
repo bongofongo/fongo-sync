@@ -2737,11 +2737,6 @@ impl Replica {
             }
             db.exec("DELETE FROM main.fongo_foreign WHERE collection = ?1", &at)?;
         }
-        for change in &foreign {
-            if !self.stamped(change) && admit(&self.schema, change).is_some() {
-                cx.clock.observe(&change.clock);
-            }
-        }
         set.extend(self.merge(&mut cx, &foreign, false)?);
         if let Some((how, only)) = resuming {
             // What was written while suspended is told apart from images, so every found row
@@ -2761,6 +2756,14 @@ impl Replica {
         if !cx.recorded.is_empty() {
             let set = self.merge_recorded(&mut cx)?;
             self.settle(&mut cx, set)?;
+        }
+        // Only now, as an apply collects before it takes in anything: an edit marked before this
+        // install, which a program lacking its collection left, is dated when it was written, and
+        // does not win over a later one that program received.
+        for change in &foreign {
+            if !self.stamped(change) && admit(&self.schema, change).is_some() {
+                cx.clock.observe(&change.clock);
+            }
         }
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
@@ -2872,14 +2875,17 @@ impl Replica {
     /// with the value its field holds in its row, reading only that column, and only where the
     /// registry's table holds it and the key's columns: a suspend fills them before the
     /// application's migration, whose tables may not match the registry yet. With `whole`, the
-    /// tables are known to match the registry, and the record is cleared.
+    /// tables are known to match the registry, and the record is cleared, unless a pin is of a
+    /// collection the registry lacks, which an install of one that has it fills.
     fn fill_pins(&self, db: &Db, whole: bool) -> Result<()> {
         if meta_get(db, PINS_UNSHOWN)?.is_none() {
             return Ok(());
         }
+        let mut left = false;
         for r in db.query("SELECT collection, key, field FROM main.fongo_pins", &[])? {
             let (name, key, field) = (as_text(&r[0])?, as_text(&r[1])?, as_text(&r[2])?);
             let Some(idx) = self.registry.index(name) else {
+                left = true;
                 continue;
             };
             let mut pinned = self.collection(idx).clone();
@@ -2907,7 +2913,7 @@ impl Replica {
                 )?;
             }
         }
-        if whole {
+        if whole && !left {
             db.exec(
                 "DELETE FROM main.fongo_meta WHERE key = ?1",
                 &[Value::Text(PINS_UNSHOWN.into())],
@@ -3621,7 +3627,9 @@ impl Replica {
     /// suspend, in no known order among themselves; a row captured before the suspend keeps its
     /// place, even if it was written again while suspended. A row that cannot be collected yet,
     /// such as one naming a row that has no entity, stays marked and is dated when it is
-    /// collected at last, so it can come after rows written later.
+    /// collected at last, so it can come after rows written later. So does a row of a collection
+    /// this registry lacks, which a program of a later version sharing the database wrote: it is
+    /// left for a registry that has the collection.
     ///
     /// It drops what it did to the files referred to; [`Replica::collect_reported`] reports it.
     pub async fn collect(&self, conn: &mut SqliteConnection) -> Result<usize> {
@@ -3747,9 +3755,10 @@ impl Replica {
 
     /// How many rows are still to be collected, counting at most `at_most`: those marked as
     /// written since the last collect, rows that cannot be collected yet among them, and rows a
-    /// first install in steps found and has not adopted yet. A read that writes nothing. 0 with
-    /// no kernel tables; refused while capture is suspended, when what was written meanwhile is
-    /// not known.
+    /// first install in steps found and has not adopted yet. Rows of a collection this registry
+    /// lacks, which a program of a later version sharing the database wrote, are left to a
+    /// registry that has it, and not counted. A read that writes nothing. 0 with no kernel
+    /// tables; refused while capture is suspended, when what was written meanwhile is not known.
     pub async fn uncollected_rows(
         &self,
         conn: &mut SqliteConnection,
@@ -3757,12 +3766,20 @@ impl Replica {
     ) -> Result<usize> {
         with_db(conn, |db| {
             db.reading(|db| {
-                if self.ready(db)?.state == State::Absent {
+                let kernel = self.ready(db)?;
+                if kernel.state == State::Absent {
                     return Ok(0);
                 }
                 let limit = i64::try_from(at_most).unwrap_or(i64::MAX);
+                let mine = if kernel.exceeds(&self.registry) {
+                    format!("WHERE {}", self.registry.among())
+                } else {
+                    String::new()
+                };
                 let rows = db.query(
-                    "SELECT count(*) FROM (SELECT 1 FROM main.fongo_dirty LIMIT ?1)",
+                    &format!(
+                        "SELECT count(*) FROM (SELECT 1 FROM main.fongo_dirty {mine} LIMIT ?1)"
+                    ),
                     &[Value::Int(limit)],
                 )?;
                 let marked = rows
