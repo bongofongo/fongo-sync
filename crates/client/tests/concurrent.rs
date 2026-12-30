@@ -1212,6 +1212,63 @@ async fn a_database_of_an_earlier_build_is_left_alone_once_rebuilt() {
     assert_eq!(assert_converged(&mut peers).await.len(), 5);
 }
 
+/// How many libraries the client's tables in the database at `path` have a record of, as another
+/// connection reads them now, or `None` where there are no such tables.
+fn records(path: &std::ffi::CStr) -> Option<i64> {
+    use libsqlite3_sys as ffi;
+    let sql = c"SELECT count(*) FROM fongo_client_state";
+    let mut found = None;
+    // SAFETY: the connection and the statement are opened, used and closed here alone; a statement
+    // that did not prepare is null, which `sqlite3_finalize` takes.
+    unsafe {
+        let mut conn = std::ptr::null_mut();
+        assert_eq!(ffi::sqlite3_open(path.as_ptr(), &mut conn), ffi::SQLITE_OK);
+        let mut read = std::ptr::null_mut();
+        let none = std::ptr::null_mut();
+        match ffi::sqlite3_prepare_v2(conn, sql.as_ptr(), -1, &mut read, none) {
+            ffi::SQLITE_OK => {
+                assert_eq!(ffi::sqlite3_step(read), ffi::SQLITE_ROW);
+                found = Some(ffi::sqlite3_column_int64(read, 0));
+            }
+            no_table => assert_eq!(no_table, ffi::SQLITE_ERROR),
+        }
+        ffi::sqlite3_finalize(read);
+        assert_eq!(ffi::sqlite3_close(conn), ffi::SQLITE_OK);
+    }
+    found
+}
+
+/// The first sync of a rebuilt database makes the client's tables with its record in them at once.
+/// One that began before the rebuild would take tables without it for those of a database moved
+/// out of the library, whose application is told never to sync it again.
+#[tokio::test]
+async fn no_other_connection_sees_the_clients_tables_without_the_librarys_record() {
+    let path = scratch("tables-with-their-record").join("x.db");
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let mut a = Peer::new_at(&path, made).await;
+    // So that a commit under way keeps no reader out.
+    a.run("PRAGMA journal_mode = WAL").await;
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // What the commit before each left, read as the next begins.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (reads, of) = (seen.clone(), path.clone());
+    a.conn
+        .lock_handle()
+        .await
+        .unwrap()
+        .set_commit_hook(move || {
+            reads.lock().unwrap().push(records(&of));
+            true
+        });
+    a.sync(&server).await.unwrap();
+    a.conn.lock_handle().await.unwrap().remove_commit_hook();
+    let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+    seen.push(records(&path));
+    assert_eq!((seen.first(), seen.last()), (Some(&None), Some(&Some(1))));
+    assert!(!seen.contains(&Some(0)), "{seen:?}");
+}
+
 /// What takes the place of the database a sync began on, whose record counts as many resolved
 /// faults as the one that sync loaded.
 #[derive(Clone, Copy, Debug, PartialEq)]

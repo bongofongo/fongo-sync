@@ -558,9 +558,21 @@ fn first_resets() -> Result<i64, Error> {
 /// Makes the client's tables of [`LAYOUT`] if they are of another, and a row for `library`;
 /// refuses a library the database moved from, making no row for it.
 pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
-    if !matches!(layout(conn).await?, Layout::Current) {
-        prepare(conn).await?;
+    if matches!(layout(conn).await?, Layout::Current) {
+        add_record(conn, library).await?;
+    } else {
+        // In one transaction with the row: a sync that began before the tables were dropped would
+        // take tables without it for those of a database moved out of the library.
+        let mut tx = writing(conn).await?;
+        prepare(&mut tx).await?;
+        add_record(&mut tx, library).await?;
+        tx.commit().await?;
     }
+    check_moved(conn, library).await
+}
+
+/// Makes a row for `library` unless there is one or the database moved from it.
+async fn add_record(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
     // One statement, so that a move committing on another connection comes wholly before or after
     // it, even outside a transaction: a row the move dropped is never made again.
     sqlx::query(
@@ -572,7 +584,7 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     .bind(first_resets()?)
     .execute(&mut *conn)
     .await?;
-    check_moved(conn, library).await
+    Ok(())
 }
 
 /// Layout six introduced partial files. Inspect them without migrating the database.
