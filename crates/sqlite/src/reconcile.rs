@@ -310,7 +310,8 @@ impl Rows {
 
 impl Replica {
     /// Brings every row of `set`'s entities, and of the entities held before, to its target.
-    /// Returns how many writes succeeded.
+    /// Returns how many writes succeeded. An entity held of a collection this registry lacks,
+    /// which a program of a later version sharing the database holds, stays held for that one.
     pub(crate) fn reconcile(
         &self,
         cx: &mut Ctx,
@@ -319,13 +320,23 @@ impl Replica {
         let db = cx.db;
         let ev = self.evaluator();
         let facts = Facts { db };
-        let waiting = db.query("SELECT collection, gid FROM main.fongo_held", &[])?;
-        for r in &waiting {
-            set.insert((as_text(&r[0])?.to_string(), as_gid(&r[1])?));
+        let mut waiting = false;
+        for r in db.query("SELECT collection, gid FROM main.fongo_held", &[])? {
+            let name = as_text(&r[0])?;
+            if self.registry.index(name).is_some() {
+                waiting = true;
+                set.insert((name.to_string(), as_gid(&r[1])?));
+            }
         }
         // Emptying a table writes its page, even one that is empty.
-        if !waiting.is_empty() {
-            db.exec("DELETE FROM main.fongo_held", &[])?;
+        if waiting {
+            db.exec(
+                &format!(
+                    "DELETE FROM main.fongo_held WHERE {}",
+                    self.registry.among()
+                ),
+                &[],
+            )?;
         }
         set.retain(|(c, _)| self.registry.index(c).is_some());
         let mut held: BTreeSet<(String, Gid)> = BTreeSet::new();

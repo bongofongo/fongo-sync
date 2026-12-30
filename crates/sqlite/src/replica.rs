@@ -235,7 +235,8 @@ pub struct Applied {
     /// elsewhere concurrently: each reported once, with every field of the set, where a field of
     /// it would be reported in `conflicts`; see [`SetConflict`].
     pub set_conflicts: Vec<SetConflict>,
-    /// The entities counted in `waiting`, by collection and id.
+    /// The entities counted in `waiting`, by collection and id. One of a collection this registry
+    /// lacks stays held, and is reported by an apply of a registry that has it.
     pub held: Vec<Held>,
     /// Nodes this apply found evidence that two databases write as, by node. Nothing is held
     /// back or refused for it; see [`SharedNode`].
@@ -4178,7 +4179,7 @@ impl Replica {
         })
     }
 
-    /// Every entity whose rows wait, by its group's id.
+    /// Every entity of this registry's collections whose rows wait, by its group's id.
     fn held(
         &self,
         db: &Db,
@@ -4194,6 +4195,10 @@ impl Replica {
             &[],
         )? {
             let collection = as_text(&r[0])?.to_string();
+            // Held by a program whose registry has the collection, which reports it.
+            let Some(idx) = self.registry.index(&collection) else {
+                continue;
+            };
             let gid = as_gid(&r[1])?;
             let canonical = session
                 .target(&collection, gid)
@@ -4208,14 +4213,12 @@ impl Replica {
                     .next()
                     .map(|(k, _)| k);
             }
-            let reason = self.registry.index(&collection).and_then(|idx| {
-                let needed = tables::row_variables(self.collection(idx));
-                if needed > allowed {
-                    Some(HeldReason::VariableLimit { needed, allowed })
-                } else {
-                    hold_reasons.get(&(idx, gid)).copied()
-                }
-            });
+            let needed = tables::row_variables(self.collection(idx));
+            let reason = if needed > allowed {
+                Some(HeldReason::VariableLimit { needed, allowed })
+            } else {
+                hold_reasons.get(&(idx, gid)).copied()
+            };
             held.push(Held {
                 collection,
                 gid: canonical,

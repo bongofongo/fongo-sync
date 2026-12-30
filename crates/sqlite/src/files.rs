@@ -1019,9 +1019,11 @@ impl Replica {
 
     /// Whether nothing of this replica's own is pending: capture is not suspended, no row is
     /// written and not yet collected, whether or not this registry has its collection, no row a
-    /// first install in steps found waits to be adopted, and the outbox is empty. Rows held back and fields kept as this replica's own may remain:
-    /// they are not changes, [`Replica::refers`] counts their files, and a device claims them
-    /// ([`Replica::files_to_claim`]). A device may retire a file only while this holds, and only
+    /// first install in steps found waits to be adopted, and the outbox is empty. Rows held back
+    /// and fields kept as this replica's own may remain: they are not changes,
+    /// [`Replica::refers`] counts their files, and a device claims them
+    /// ([`Replica::files_to_claim`]). But a row held back of a collection this registry lacks
+    /// counts as pending, as the files it shows cannot be read. A device may retire a file only while this holds, and only
     /// with a `through` such that it has merged every envelope at or before `through` and
     /// nothing past it: never while an envelope of its own lies past an envelope it has not
     /// merged, since this replica holds that envelope's changes and not the other's, so its
@@ -1033,11 +1035,19 @@ impl Replica {
     }
 
     fn pending(&self, db: &Db) -> Result<bool> {
-        if let Err(e) = self.ready(db).and_then(|s| s.state.current()) {
-            return match e {
-                Error::Suspended => Ok(true),
-                e => Err(e),
-            };
+        let kernel = match self.ready(db).and_then(|k| k.state.current().map(|_| k)) {
+            Ok(kernel) => kernel,
+            Err(Error::Suspended) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        // This registry cannot read which files a row held back of a collection it lacks shows,
+        // so it could not claim them.
+        let unread = format!(
+            "SELECT 1 FROM main.fongo_held WHERE NOT {} LIMIT 1",
+            self.registry.among()
+        );
+        if kernel.exceeds(&self.registry) && !db.query(&unread, &[])?.is_empty() {
+            return Ok(true);
         }
         for sql in [
             "SELECT 1 FROM main.fongo_dirty LIMIT 1",

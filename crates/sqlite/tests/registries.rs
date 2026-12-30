@@ -624,7 +624,6 @@ async fn a_shelf_naming_a_book_found_to_be_another_outlives_an_older_program_sti
 
 /// The same older program takes in changes while a shelf waits for what refuses it to go.
 #[tokio::test]
-#[ignore = "data-loss risk K4: an apply forgets the held rows of a collection its registry lacks"]
 async fn a_held_row_of_a_new_collection_outlives_an_apply_by_an_older_program_still_running() {
     for older_applies in [false, true] {
         let mut hub = Vec::new();
@@ -650,6 +649,110 @@ async fn a_held_row_of_a_new_collection_outlives_an_apply_by_an_older_program_st
         let shown = a.lines("SELECT name FROM shelves").await;
         assert_eq!(shown, ["x"], "older program applied: {older_applies}");
     }
+}
+
+/// Shelf 1 of `b` waits on `a` for a trigger that refuses it, and the older program on `a`.
+async fn one_held(hub: &mut Vec<Change>) -> (Peer, Peer, Replica) {
+    let mut b = Peer::new(SCHEMA, newer_collection()).await;
+    b.checking = false;
+    b.run("INSERT INTO shelves (id, name) VALUES (1, 'x')")
+        .await;
+    b.push(hub).await;
+    let mut a = Peer::new(SCHEMA, older()).await;
+    a.checking = false;
+    let running = a.replica.clone();
+    a.upgrade(newer_collection()).await;
+    a.run(
+        "CREATE TRIGGER refused BEFORE INSERT ON shelves WHEN NEW.name = 'x'
+         BEGIN SELECT RAISE(ABORT, 'no'); END",
+    )
+    .await;
+    assert_eq!(a.pull(hub).await.held.len(), 1);
+    (a, b, running)
+}
+
+/// The older program is ended at each statement of what it does, does it again, and again, taking
+/// the same changes twice, while the newer program's user writes another shelf. The row held is
+/// written once nothing refuses it, and the replicas agree.
+#[tokio::test]
+async fn a_held_row_of_a_new_collection_outlives_an_older_program_stopped_at_any_statement() {
+    for act in [Older::Collects, Older::Steps, Older::Applies] {
+        let mut n = 1;
+        loop {
+            let mut hub = Vec::new();
+            let (mut a, mut b, running) = one_held(&mut hub).await;
+            b.run("INSERT INTO books (id, title) VALUES (1, 'Romola')")
+                .await;
+            b.push(&mut hub).await;
+            a.run("INSERT INTO books (id, title) VALUES (1, 'Felix Holt')")
+                .await;
+            let before = dump(&mut a.conn).await;
+            let statements = Statements::watch(&mut a.conn).await;
+            statements.stop_at(n);
+            let whole = act.acts(&running, &mut a.conn, &hub).await.is_ok();
+            statements.stop_at(0);
+            if !whole {
+                assert_eq!(dump(&mut a.conn).await, before, "{act:?} stopped at {n}");
+                act.acts(&running, &mut a.conn, &hub).await.unwrap();
+            }
+            a.run("INSERT INTO shelves (id, name) VALUES (5, 'mine')")
+                .await;
+            act.acts(&running, &mut a.conn, &hub).await.unwrap();
+            // What waits is the newer program's to report, not the older one's.
+            let applied = running.apply(&mut a.conn, &[]).await.unwrap();
+            assert_eq!((applied.waiting, applied.held.len()), (0, 0));
+            let applied = a.apply(&[]).await;
+            assert_eq!((applied.waiting, applied.held.len()), (1, 1));
+            a.run("DROP TRIGGER refused").await;
+            a.sync(&mut hub).await;
+            b.sync(&mut hub).await;
+            for (sql, rows) in [
+                ("SELECT name FROM shelves ORDER BY name", ["mine", "x"]),
+                (
+                    "SELECT title FROM books ORDER BY title",
+                    ["Felix Holt", "Romola"],
+                ),
+            ] {
+                assert_eq!(a.lines(sql).await, rows, "{act:?} stopped at {n}");
+                assert_eq!(b.lines(sql).await, rows, "{act:?} stopped at {n}");
+            }
+            if whole {
+                break;
+            }
+            n += 1;
+        }
+        assert!(n > 10, "{act:?} ran {n} statements");
+    }
+}
+
+/// The older program opens again, which leaves the shelves without triggers, and applies: the row
+/// held is written when the newer one, finding capture lost, resumes.
+#[tokio::test]
+async fn a_held_row_of_a_new_collection_outlives_the_older_registry_installing() {
+    let mut hub = Vec::new();
+    let (mut a, _, running) = one_held(&mut hub).await;
+    running.install(&mut a.conn).await.unwrap();
+    running.apply(&mut a.conn, &[]).await.unwrap();
+    a.run("DROP TRIGGER refused").await;
+    let newer = a.replica.clone();
+    let refused = newer.install(&mut a.conn).await;
+    assert!(matches!(refused, Err(Error::Suspended)), "{refused:?}");
+    newer.resume(&mut a.conn, Resume::Send).await.unwrap();
+    assert_eq!(a.lines(SHELVES).await, ["x"]);
+}
+
+/// A row held back may show a file nothing else names, and an older program cannot read which: it
+/// never reports nothing pending, so that no device retires the file, while the newer one can.
+#[tokio::test]
+async fn a_held_row_of_a_new_collection_is_pending_to_an_older_program() {
+    let mut hub = Vec::new();
+    let (mut a, _, running) = one_held(&mut hub).await;
+    running.apply(&mut a.conn, &[]).await.unwrap();
+    assert!(!running.nothing_pending(&mut a.conn).await.unwrap());
+    assert!(a.replica.nothing_pending(&mut a.conn).await.unwrap());
+    a.run("DROP TRIGGER refused").await;
+    a.apply(&[]).await;
+    assert!(running.nothing_pending(&mut a.conn).await.unwrap());
 }
 
 /// Every operation that reads the registry refuses one lacking a field the database knows, and
