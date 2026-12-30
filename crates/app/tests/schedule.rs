@@ -4168,7 +4168,6 @@ async fn an_unreadable_setting_stops_automatic_sync_until_repaired() {
 /// after it must not record as the user's choice that automatic sync is off, which is only how
 /// the damaged file was read.
 #[tokio::test]
-#[ignore = "data-loss risk A3: a sync asked for saves a damaged schedule as automatic sync off"]
 async fn a_sync_asked_for_over_a_damaged_schedule_does_not_turn_automatic_sync_off_for_good() {
     let server = TestServer::new();
     let mut d = opened_and_synced(&server, "damaged-then-asked", base()).await;
@@ -4183,10 +4182,220 @@ async fn a_sync_asked_for_over_a_damaged_schedule_does_not_turn_automatic_sync_o
     d.reopen("1.0");
     let health = d.scheduler.health().borrow().clone();
     assert!(
-        health.automatic || health.file == FileState::Unreadable,
+        health.automatic,
         "automatic sync is off and nothing says why: {health:?}, {}",
         String::from_utf8_lossy(&d.file().unwrap())
     );
+}
+
+/// Ways a schedule can be damaged so that the setting in it cannot be read.
+const SETTING_LOST: [&[u8]; 5] = [
+    b"",
+    br#"{"layout":1,"only_wh"#,
+    &[0; 64],
+    br#"{"layout":1,"only_when_asked":null}"#,
+    br#"{"layout":"one"}"#,
+];
+
+/// Whatever first replaces a schedule damaged before the open, however it was damaged, saves
+/// automatic sync on, as with no file, and the edits made since then go out on their own.
+#[tokio::test]
+async fn whatever_replaces_a_damaged_schedule_leaves_automatic_sync_on() {
+    let server = TestServer::new();
+    let t = base();
+    let interval = ms(SchedulePolicy::default().interval);
+    for damaged in SETTING_LOST {
+        for change in ["synced", "failed", "dropped", "stopped", "anew"] {
+            let case = format!("{change} over {:?}", String::from_utf8_lossy(damaged));
+            let mut d = opened_and_synced(&server, "damaged-replaced", t).await;
+            std::fs::write(d.dir.join(SCHEDULE_FILE), damaged).unwrap();
+            d.reopen("1.0");
+            assert_eq!(d.idle_sync().await, IfDue::Off, "{case}");
+            let health = d.scheduler.health().borrow().clone();
+            assert_eq!(
+                (health.automatic, health.file),
+                (false, FileState::Unreadable),
+                "{case}"
+            );
+            let library = d.library();
+            let Device { conn, replica, .. } = &mut d.device;
+            match change {
+                "stopped" => d.scheduler.stop(Stop::LibraryLapsed).await,
+                "anew" => d.scheduler.anew(library).await,
+                _ => {
+                    let run = d.scheduler.begin(conn, replica).await.unwrap();
+                    match change {
+                        "synced" => run.end(&Ok::<_, Error>(())).await,
+                        "failed" => run.end(&Err::<(), _>(Chosen(Ended::Failed))).await,
+                        _ => drop(run),
+                    }
+                }
+            }
+            assert_eq!(kept(&d)["only_when_asked"], false, "{case}");
+            d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1)
+                .await;
+            for reopened in [false, true] {
+                if reopened {
+                    d.reopen("1.0");
+                }
+                let health = d.scheduler.health().borrow().clone();
+                assert_eq!(
+                    (health.automatic, health.file),
+                    (true, FileState::Written),
+                    "{case}"
+                );
+            }
+            d.set_clock(t + interval);
+            let IfDue::Ran(report) = d.if_due(&server).await.unwrap() else {
+                panic!("{case}: the edit was never sent");
+            };
+            assert!(report.sent > 0, "{case}");
+        }
+    }
+}
+
+/// A scheduler that read the setting before the file was damaged saves that one, on or off.
+#[tokio::test]
+async fn a_schedule_damaged_while_the_scheduler_runs_keeps_the_setting_known() {
+    let server = TestServer::new();
+    for damaged in SETTING_LOST {
+        for on in [true, false] {
+            let mut d = opened_and_synced(&server, "damaged-running", base()).await;
+            d.scheduler.set_automatic(on).await.unwrap();
+            std::fs::write(d.dir.join(SCHEDULE_FILE), damaged).unwrap();
+            assert_eq!(d.idle_sync().await, IfDue::Off);
+            assert_eq!(
+                d.scheduler.health().borrow().file,
+                FileState::Unreadable,
+                "the damage is told"
+            );
+            d.asked(&server).await.unwrap();
+            assert_eq!(kept(&d)["only_when_asked"], !on);
+            assert_eq!(d.scheduler.health().borrow().automatic, on);
+            d.reopen("1.0");
+            assert_eq!(d.scheduler.health().borrow().automatic, on);
+        }
+    }
+}
+
+/// An opt-out that can still be read is the user's, whatever else in the file is damaged.
+#[tokio::test]
+async fn an_opt_out_read_from_a_damaged_schedule_outlives_a_sync_asked_for() {
+    let server = TestServer::new();
+    for (field, value) in [
+        ("failures", serde_json::json!("x")),
+        ("library", serde_json::json!("1234")),
+        ("layout", serde_json::json!("one")),
+    ] {
+        let mut d = opened_and_synced(&server, "damaged-opt-out", base()).await;
+        d.scheduler.set_automatic(false).await.unwrap();
+        let mut damaged = kept(&d);
+        damaged[field] = value;
+        std::fs::write(d.dir.join(SCHEDULE_FILE), damaged.to_string()).unwrap();
+        d.reopen("1.0");
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+        d.asked(&server).await.unwrap();
+        assert_eq!(kept(&d)["only_when_asked"], true, "{field}");
+        d.reopen("1.0");
+        assert_eq!(d.idle_sync().await, IfDue::Off, "{field}");
+    }
+}
+
+/// While the sync asked for over a damaged schedule runs, the user turns automatic sync off in
+/// another process: the end of the sync takes that in.
+#[tokio::test]
+async fn an_opt_out_saved_elsewhere_during_a_sync_over_a_damaged_schedule_stands() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "damaged-off-elsewhere", base()).await;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), b"").unwrap();
+    d.reopen("1.0");
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    Other::start(&d).tell("off");
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(kept(&d)["only_when_asked"], true);
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+}
+
+/// A process killed before the rename leaves the damaged file and a cut temporary one: the next
+/// open still tells of the damage, and the next sync asked for replaces it. A write that fails
+/// is made again at the next ask.
+#[tokio::test]
+async fn a_damaged_schedule_not_replaced_is_told_again_and_replaced_later() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "damaged-killed", t).await;
+    let damaged = br#"{"layout":1,"only_wh"#;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), damaged).unwrap();
+    std::fs::write(d.dir.join(format!(".{SCHEDULE_FILE}.1.0")), b"{\"ended").unwrap();
+    d.reopen("1.0");
+    {
+        let _read_only = ReadOnly::new(&d.dir);
+        d.asked(&server).await.unwrap();
+        assert_eq!(d.file().unwrap(), damaged);
+        let health = d.scheduler.health().borrow().clone();
+        assert_eq!(
+            (health.automatic, health.file),
+            (true, FileState::NotWritten)
+        );
+        d.reopen("1.0");
+        let health = d.scheduler.health().borrow().clone();
+        assert_eq!(
+            (health.automatic, health.file),
+            (false, FileState::Unreadable)
+        );
+        d.asked(&server).await.unwrap();
+    }
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+    assert_eq!(kept(&d)["only_when_asked"], false);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+}
+
+/// Values no scheduler would write, in a schedule that reads whole or in part, put an edit off
+/// by no more than the longest wait.
+#[tokio::test]
+async fn absurd_values_in_a_schedule_never_hold_an_edit_for_good() {
+    let server = TestServer::new();
+    let t = base();
+    let lapsed = serde_json::json!({"stop":"library_lapsed"});
+    let cases = [
+        serde_json::json!({"ended_at": i64::MAX}),
+        serde_json::json!({"ended_at": i64::MIN}),
+        serde_json::json!({"failures": u32::MAX, "ended_at": i64::MAX, "failed_from": u64::MAX}),
+        serde_json::json!({"failures": u32::MAX, "ended_at": null}),
+        serde_json::json!({"failures": -1}),
+        serde_json::json!({"started": {"node": "0".repeat(32), "written": i64::MAX}}),
+        serde_json::json!({"started": {"node": "f".repeat(32), "written": i64::MAX,
+            "examined": i64::MAX}}),
+        serde_json::json!({"stopped": lapsed, "stopped_at": i64::MAX}),
+        serde_json::json!({"stopped": lapsed, "stopped_at": i64::MIN}),
+        serde_json::json!({"generation": (1_u64 << 62) - 1}),
+        serde_json::json!({"generation": u64::MAX}),
+        serde_json::json!({"cadence": "weekly", "next_at": i64::MAX}),
+    ];
+    for case in cases {
+        for reopened in [false, true] {
+            let mut d = opened_and_synced(&server, "absurd", t).await;
+            let mut absurd = kept(&d);
+            for (field, value) in case.as_object().unwrap() {
+                absurd[field] = value.clone();
+            }
+            std::fs::write(d.dir.join(SCHEDULE_FILE), absurd.to_string()).unwrap();
+            if reopened {
+                d.reopen("1.0");
+            }
+            d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1)
+                .await;
+            let mut sent = 0;
+            for at in [t + 2, t + 2 + ms(SchedulePolicy::default().max_backoff)] {
+                d.set_clock(at);
+                if let IfDue::Ran(report) = d.if_due(&server).await.unwrap() {
+                    sent += report.sent;
+                }
+            }
+            assert!(sent > 0, "{case}, reopened: {reopened}");
+        }
+    }
 }
 
 /// A partial file can advance the highest generation seen without ever

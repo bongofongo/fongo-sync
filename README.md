@@ -1793,6 +1793,9 @@ the settings and write count saved by the service. This leaves pending notificat
 and the schedule file untouched. `Scheduler::sync_if_due` applies the saved changes
 to the running scheduler and its health stream. If the scheduler cannot read the
 automatic sync setting, it pauses automatic runs and reports `FileState::Unreadable`.
+The next save, as after a sync the user asks for, replaces the damaged file and ends the
+pause. It records the setting the scheduler last knew or can still read in the file, and
+otherwise on, as with no file: a pause is never saved as the user's choice.
 If an I/O error prevents reading the file, the scheduler also refuses to
 replace it. A preference save or forget returns the read error kind.
 When access returns, the scheduler checks the file before retrying a
