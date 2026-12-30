@@ -892,6 +892,24 @@ enum Since {
     Collected,
 }
 
+/// What the sync that began before the rebuild meets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meets {
+    /// Envelopes to read and edits to send.
+    Edits,
+    /// The same, in a record an earlier build made, which began every count of resolved faults
+    /// at 0.
+    EarlierRecord,
+    /// No fingerprint of the log as far as the cursor, so that it hashes the log again.
+    NoFingerprint,
+    /// An envelope a sync cut off recorded as being sent, which it sends again.
+    Recorded,
+    /// That envelope, which the server now refuses for its size.
+    Refused,
+    /// An append answered with a place this device has read, which it reads back.
+    Misplaced,
+}
+
 /// The application rebuilds the device from the server, as [`fongo_sync_client::resend_all`]
 /// tells it can.
 async fn rebuild(peer: &mut Peer) {
@@ -913,10 +931,10 @@ async fn data_version(peer: &mut Peer) -> i64 {
 /// A sync with envelopes to read and changes to send waits at `waits` while the database is
 /// rebuilt, a book is added and `since` happens; then it goes on to its end. It must have written
 /// nothing. The connection it ran on then syncs again: the book is sent, once, and the database
-/// holds all the log does. `before` is run on the database before that first sync. Returns false,
-/// having checked nothing, where the sync ended before it came to wait.
-async fn rebuilt_while_waiting(waits: Waits, since: Since, before: &[&str]) -> bool {
-    let case = format!("{waits:?}, {since:?}");
+/// holds all the log does. Returns false, having checked nothing, where the sync ended before it
+/// came to wait.
+async fn rebuilt_while_waiting(waits: Waits, since: Since, meets: Meets) -> bool {
+    let case = format!("{waits:?}, {since:?}, {meets:?}");
     let dir = scratch("rebuilt-while-waiting");
     let server = Server::new();
     server.with(|s| s.caps.max_page_batches = Some(2));
@@ -937,8 +955,43 @@ async fn rebuilt_while_waiting(waits: Waits, since: Since, before: &[&str]) -> b
         a.run(&format!("INSERT INTO books (title) VALUES ('{title}')"))
             .await;
     }
-    for sql in before {
-        a.run(sql).await;
+    match meets {
+        Meets::Edits | Meets::Misplaced => {}
+        Meets::EarlierRecord => a.run("UPDATE fongo_client_state SET resets = 0").await,
+        Meets::NoFingerprint => {
+            a.run("UPDATE fongo_client_state SET chain_seq = 0, chain = NULL")
+                .await;
+        }
+        Meets::Recorded | Meets::Refused => {
+            let hold = server.hold_if(is_append, false);
+            {
+                let mut cut = Box::pin(a.sync(&server));
+                tokio::select! {
+                    _ = &mut cut => panic!("the append was never held"),
+                    () = hold.reached() => {}
+                }
+            }
+            server.behave();
+            a.run("INSERT INTO books (title) VALUES ('Shirley')").await;
+        }
+    }
+    let answer = match meets {
+        Meets::Refused => Some((
+            ErrorCode::TooLarge.status(),
+            serde_json::to_vec(&ErrorBody::new(ErrorCode::TooLarge)).unwrap(),
+        )),
+        Meets::Misplaced => Some((200, br#"{"seq":1}"#.to_vec())),
+        _ => None,
+    };
+    if let Some((status, body)) = answer {
+        let mut first = true;
+        server.respond(move |r| {
+            (is_append(r) && std::mem::take(&mut first)).then(|| Response {
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: body.clone(),
+            })
+        });
     }
 
     let (at_gap, at_request) = match waits {
@@ -971,7 +1024,7 @@ async fn rebuilt_while_waiting(waits: Waits, since: Since, before: &[&str]) -> b
     tokio::select! {
         biased;
         ended = &mut old => {
-            ended.unwrap();
+            assert!(ended.is_ok() || meets == Meets::Misplaced, "{case}: {ended:?}");
             return false;
         }
         () = waiting => {}
@@ -1051,10 +1104,10 @@ async fn rebuilt_while_waiting(waits: Waits, since: Since, before: &[&str]) -> b
 }
 
 /// How many places in a row, counted from 1, a sync came to wait at.
-async fn at_each(waits: impl Fn(usize) -> Waits, since: &[Since]) -> usize {
+async fn at_each(waits: impl Fn(usize) -> Waits, since: &[Since], meets: Meets) -> usize {
     for n in 1.. {
         for &since in since {
-            if !rebuilt_while_waiting(waits(n), since, &[]).await {
+            if !rebuilt_while_waiting(waits(n), since, meets).await {
                 return n - 1;
             }
         }
@@ -1069,7 +1122,9 @@ async fn at_each(waits: impl Fn(usize) -> Waits, since: &[Since]) -> usize {
 async fn a_page_that_comes_after_a_rebuild_does_not_move_the_rebuilt_cursor() {
     // The capabilities are the first request and the first page the second.
     for handled in [false, true] {
-        assert!(rebuilt_while_waiting(Waits::Request(2, handled), Since::Began, &[]).await);
+        assert!(
+            rebuilt_while_waiting(Waits::Request(2, handled), Since::Began, Meets::Edits).await
+        );
     }
 }
 
@@ -1079,7 +1134,7 @@ async fn a_page_that_comes_after_a_rebuild_does_not_move_the_rebuilt_cursor() {
 async fn a_rebuild_during_any_request_of_a_sync_is_left_alone_by_it() {
     for handled in [false, true] {
         let since = [Since::Began, Since::Collected];
-        let requests = at_each(|n| Waits::Request(n, handled), &since).await;
+        let requests = at_each(|n| Waits::Request(n, handled), &since, Meets::Edits).await;
         // The capabilities, two pages and two appends at the least.
         assert!(requests >= 5, "{requests}");
     }
@@ -1088,25 +1143,50 @@ async fn a_rebuild_during_any_request_of_a_sync_is_left_alone_by_it() {
 /// Nor whichever gap between two of its transactions, in which the application may write.
 #[tokio::test]
 async fn a_rebuild_between_any_two_transactions_of_a_sync_is_left_alone_by_it() {
-    let gaps = at_each(Waits::Gap, &[Since::Began, Since::Collected]).await;
+    let gaps = at_each(Waits::Gap, &[Since::Began, Since::Collected], Meets::Edits).await;
     assert!(gaps >= 5, "{gaps}");
 }
 
 /// Nor where no sync has begun since, so that the client's tables are gone.
 #[tokio::test]
 async fn a_rebuild_no_sync_has_followed_is_left_alone_by_one_that_began_before() {
-    at_each(|n| Waits::Request(n, true), &[Since::Nothing]).await;
-    at_each(Waits::Gap, &[Since::Nothing]).await;
+    let since = [Since::Nothing];
+    let requests = at_each(|n| Waits::Request(n, true), &since, Meets::Edits).await;
+    assert!(requests >= 5, "{requests}");
+    let gaps = at_each(Waits::Gap, &since, Meets::Edits).await;
+    assert!(gaps >= 5, "{gaps}");
+}
+
+/// Nor whatever that sync has to do besides: hash the log again, send again an envelope recorded
+/// before, seal afresh the edits of one the server refuses, or read back one the server says is
+/// where the device has read already.
+#[tokio::test]
+async fn a_rebuild_is_left_alone_by_a_sync_that_hashes_resends_or_reads_back() {
+    for (meets, at_least) in [
+        // The capabilities, two pages hashed and those read, and an append.
+        (Meets::NoFingerprint, 5),
+        // The capabilities, a page for the log's end, and two appends.
+        (Meets::Recorded, 4),
+        // One append more.
+        (Meets::Refused, 5),
+        // The capabilities, two pages, the append and the page it is looked for in.
+        (Meets::Misplaced, 5),
+    ] {
+        let since = [Since::Collected];
+        let requests = at_each(|n| Waits::Request(n, true), &since, meets).await;
+        assert!(requests >= at_least, "{meets:?}: {requests}");
+    }
 }
 
 /// A database whose record an earlier build made, which began every count of resolved faults at
 /// 0, syncs on, and once rebuilt is left alone by a sync that began before.
 #[tokio::test]
 async fn a_database_of_an_earlier_build_is_left_alone_once_rebuilt() {
-    let earlier = ["UPDATE fongo_client_state SET resets = 0"];
     for since in [Since::Began, Since::Collected] {
         for n in 1..=5 {
-            assert!(rebuilt_while_waiting(Waits::Request(n, true), since, &earlier).await);
+            assert!(
+                rebuilt_while_waiting(Waits::Request(n, true), since, Meets::EarlierRecord).await
+            );
         }
     }
 
@@ -1118,7 +1198,9 @@ async fn a_database_of_an_earlier_build_is_left_alone_once_rebuilt() {
     let mut peers = [Peer::new(made).await, Peer::new(joined).await];
     write_some(&mut peers[0]).await;
     peers[0].sync(&server).await.unwrap();
-    peers[0].run(earlier[0]).await;
+    peers[0]
+        .run("UPDATE fongo_client_state SET resets = 0")
+        .await;
     support::as_layout_eight(&mut peers[0].conn).await;
     peers[0]
         .run("UPDATE books SET year = 1872 WHERE year = 1871")

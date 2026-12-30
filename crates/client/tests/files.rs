@@ -3762,6 +3762,33 @@ async fn files_appended_without_their_claims_outlive_an_uninstall() {
 /// is not written into the rebuilt database, whose own file is claimed and settled past in turn.
 #[tokio::test]
 async fn a_rebuild_during_any_request_about_files_is_left_alone_by_the_sync() {
+    let during = rebuilt_during_requests_about_files(false).await;
+    for request in [
+        "capabilities",
+        "batches",
+        "claiming",
+        "claim",
+        "query",
+        "retire",
+        "settled",
+    ] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
+}
+
+/// So where the server has no room for the claims of the envelope being sent, which then goes
+/// without them once they are recorded to be made.
+#[tokio::test]
+async fn a_rebuild_while_an_envelopes_claims_are_refused_is_left_alone_by_the_sync() {
+    let during = rebuilt_during_requests_about_files(true).await;
+    for request in ["claiming", "batches", "claim"] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
+}
+
+/// The last parts of the requests a sync was held at, each held in turn while the device was
+/// rebuilt. With `refusing` the server refuses the claims that sync sends an envelope with.
+async fn rebuilt_during_requests_about_files(refusing: bool) -> BTreeSet<String> {
     let mut during = BTreeSet::new();
     for n in 1.. {
         let mut w = library(None, 1012).await;
@@ -3790,6 +3817,16 @@ async fn a_rebuild_during_any_request_about_files_is_left_alone_by_the_sync() {
         )
         .await;
 
+        if refusing {
+            server.respond(|r| {
+                let claiming = r.target.ends_with("/batches/claiming");
+                claiming.then(|| Response {
+                    status: ErrorCode::LibraryFull.status(),
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: serde_json::to_vec(&ErrorBody::new(ErrorCode::LibraryFull)).unwrap(),
+                })
+            });
+        }
         let mut seen = 0;
         let nth = move |_: &Request| {
             seen += 1;
@@ -3870,17 +3907,7 @@ async fn a_rebuild_during_any_request_about_files_is_left_alone_by_the_sync() {
         let files = server.files(w.keys.id);
         assert!(files.claims.contains_key(&key.blob_id(&content(3).hash)));
     }
-    for request in [
-        "capabilities",
-        "batches",
-        "claiming",
-        "claim",
-        "query",
-        "retire",
-        "settled",
-    ] {
-        assert!(during.contains(request), "{request} is not in {during:?}");
-    }
+    during
 }
 
 /// Carries a device's requests; before the first whose target ends with `at`, runs `sql` on a
