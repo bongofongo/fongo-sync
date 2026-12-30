@@ -1651,6 +1651,33 @@ async fn a_row_an_application_trigger_makes_without_an_identity_does_not_overwri
     assert_eq!(one.lines(ITEM_ROWS).await, ["z red"]);
 }
 
+/// A row a trigger makes without an identity has no record until the user edits it, so a row the
+/// user makes that names it cannot be sent, and nothing says so.
+#[tokio::test]
+#[ignore = "data-loss risk K1d: a row naming one a trigger made without an identity waits unsent and unreported"]
+async fn a_row_naming_one_an_application_trigger_makes_without_an_identity_is_sent() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = shelved(&world, &mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER copies AFTER UPDATE OF archived ON books BEGIN
+             INSERT INTO books (shelf_id, title) VALUES (NEW.shelf_id, 'made'); END",
+        )
+        .await;
+    peers[0].run("UPDATE books SET archived = 1").await;
+    let archived = peers[0].push(&mut hub).await;
+    let other = &mut peers[1];
+    let applied = other.replica.apply(&mut other.conn, &archived).await;
+    applied.unwrap();
+    assert!(sent_by(other).await.is_empty());
+    other
+        .run("INSERT INTO notes (book_id, body) SELECT id, 'mine' FROM books WHERE title = 'made'")
+        .await;
+    let sent = sent_by(other).await;
+    assert!(fields_of(&sent).contains(&"body"), "nothing sent: {sent:?}");
+}
+
 /// The record comes with the change whose trigger makes its row, before or after it, and shows as
 /// it was received.
 #[tokio::test]
