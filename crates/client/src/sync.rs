@@ -2013,12 +2013,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             let Some((at_cursor, rest)) = batches.split_first() else {
                 return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
             };
-            if pull
-                .anchor
-                .is_some_and(|anchor| state::digest(&at_cursor.envelope) != anchor)
-            {
-                return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
-            }
+            check_anchor(rpc, keys.credentials, pull, at_cursor).await?;
             batches = rest;
         }
         for batch in batches {
@@ -2033,7 +2028,13 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                     && *recorded != digest
                     && pull.own.contains_key(recorded)
                 {
-                    return Err(Error::LogFault(LogFault::AppendReplaced { seq: batch.seq }));
+                    // As at the cursor, one answer alone finds no fault.
+                    if refused.contains(&digest) || refused.len() + 1 == READS_TO_REFUSE {
+                        return Err(Error::LogFault(LogFault::AppendReplaced { seq: batch.seq }));
+                    }
+                    refused.push(digest);
+                    batch = Cow::Owned(read_again(rpc, keys.credentials, batch.seq).await?);
+                    continue;
                 }
                 let opened = keys.open(rpc, conn, &batch).await?;
                 if let Some(listed) = keys.fetched.take() {
@@ -2256,11 +2257,30 @@ async fn check_cursor<T: Transport, N: Fn() -> u64 + Sync>(
     let Some(at_cursor) = page.batches.first() else {
         return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
     };
-    if pull
-        .anchor
-        .is_some_and(|anchor| state::digest(&at_cursor.envelope) != anchor)
-    {
-        return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
+    check_anchor(rpc, credentials, pull, at_cursor).await
+}
+
+/// Fails where `at_cursor`, read at `pull.read`, is not the envelope recorded there. A fault stops
+/// every sync until the application resolves it, so one is found only once another read gave the
+/// same other bytes, or [`READS_TO_REFUSE`] reads all gave others: one answer may have been damaged
+/// on its way.
+async fn check_anchor<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    pull: &Pull,
+    at_cursor: &StoredBatch,
+) -> Result<(), Error> {
+    let Some(anchor) = pull.anchor else {
+        return Ok(());
+    };
+    let mut others = Vec::new();
+    let mut digest = state::digest(&at_cursor.envelope);
+    while digest != anchor {
+        if others.contains(&digest) || others.len() + 1 == READS_TO_REFUSE {
+            return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
+        }
+        others.push(digest);
+        digest = state::digest(&read_again(rpc, credentials, pull.read).await?.envelope);
     }
     Ok(())
 }

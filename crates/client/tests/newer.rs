@@ -794,6 +794,42 @@ async fn syncs_that_never_read_an_envelope_alike_are_counted_across_cuts_and_res
     }
 }
 
+/// One damaged answer for the envelope at the cursor, or for one this device appended and has not
+/// read back, is not taken for another log: the device goes on syncing with no fault stored. The
+/// same other bytes twice are, as before.
+#[tokio::test]
+async fn one_altered_answer_for_an_envelope_known_here_stores_no_fault() {
+    for appended in [false, true] {
+        let server = Server::new();
+        let [mut a, mut b] = pair(&server).await;
+        b.run("INSERT INTO settings VALUES ('s1', 'x')").await;
+        b.sync(&server).await.unwrap();
+        a.sync(&server).await.unwrap();
+        assert_eq!(a.cursor().await, 1);
+        if appended {
+            b.run("INSERT INTO settings VALUES ('s2', 'x')").await;
+            b.sync(&server).await.unwrap();
+            // It lands at 3, and is recorded there with the cursor at 1 or 2.
+            server.tamper(|mut page| {
+                page.batches.truncate(1);
+                page.more = false;
+                page.encode()
+            });
+            a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+            a.sync(&server).await.unwrap();
+            assert!(a.cursor().await < 3);
+        }
+        let known = if appended { 3 } else { 1 };
+        server.tamper(alter(known, 1, false));
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.refused_total, 0, "{appended}");
+        server.tamper(alter(known, 0, false));
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        assert_converged(&mut [a, b]).await;
+    }
+}
+
 #[tokio::test]
 async fn damaged_or_forged_envelopes_are_skipped_and_counted_and_never_stop_the_pull() {
     let server = Server::new();
