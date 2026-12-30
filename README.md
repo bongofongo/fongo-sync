@@ -583,6 +583,9 @@ declared reference, or by a foreign key on plain fields whose `ON DELETE` action
 would remove the row or change one of its fields. Only the latter can name a row
 synced by its natural key. It also points to one that such foreign keys lead to through
 tables outside the registry: the delete waits until your app takes the row out of there.
+Until then every apply starts over with each write tried first, and makes and undoes the
+delete's cascade, all under the write lock: N such deletes that reach M rows cost about N × M
+work an apply. A trigger in such a chain, in place of a foreign key, is not seen.
 
 For example, one device adds a child with a required, non-owning reference
 while another deletes the parent offline. The child cannot accept NULL
