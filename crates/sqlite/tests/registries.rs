@@ -218,6 +218,33 @@ async fn an_edit_to_a_new_collection_made_while_the_older_registry_is_installed_
     .await;
 }
 
+/// The older program was running when the newer one installed its registry, and goes on without
+/// installing again.
+#[tokio::test]
+#[ignore = "data-loss risk K2: a collect drops the marks of a collection its registry lacks"]
+async fn an_edit_to_a_new_collection_outlives_a_collect_by_an_older_program_still_running() {
+    for older_collects in [false, true] {
+        let mut hub = Vec::new();
+        let mut a = Peer::new(SCHEMA, older()).await;
+        a.checking = false;
+        let running = a.replica.clone();
+        a.upgrade(newer_collection()).await;
+        a.run("INSERT INTO shelves (id, name) VALUES (1, 'x')")
+            .await;
+        a.push(&mut hub).await;
+        a.run("UPDATE shelves SET name = 'y'").await;
+        if older_collects {
+            running.collect(&mut a.conn).await.unwrap();
+        }
+        let sent = a.push(&mut hub).await;
+        assert!(
+            sent.iter()
+                .any(|c| c.field == "name" && c.value == Value::Text("y".into())),
+            "older program collected: {older_collects}; sent {sent:?}"
+        );
+    }
+}
+
 /// Every operation that reads the registry refuses one lacking a field the database knows, and
 /// changes nothing, suspended or not; the newer registry then goes on as before.
 #[tokio::test]
