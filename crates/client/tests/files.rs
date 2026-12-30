@@ -795,11 +795,12 @@ impl World {
             _ => {}
         }
         // The store cannot serve one queued file throughout the run, or answers so at one
-        // operation.
-        let table = if up {
-            "fongo_client_uploads"
+        // operation. An upload refused as not on the server is none, but the record of a file
+        // found neither there nor in the store.
+        let (table, of) = if up {
+            ("fongo_client_uploads", "refusal IS NOT 5")
         } else {
-            "fongo_client_downloads"
+            ("fongo_client_downloads", "1")
         };
         let mut away = None;
         if faults && rng.one_in(4) {
@@ -811,7 +812,7 @@ impl World {
             .unwrap();
             let queued: Vec<QueuedRow> = match synced {
                 Some(_) => sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT hash, size, tries, retry_at, refusal, added FROM {table}"
+                    "SELECT hash, size, tries, retry_at, refusal, added FROM {table} WHERE {of}"
                 )))
                 .fetch_all(&mut device.conn)
                 .await
@@ -2293,7 +2294,7 @@ impl Device {
         };
         let rows: Vec<QueuedRow> = sqlx::query_as(
             "SELECT hash, size, tries, retry_at, refusal, added FROM fongo_client_uploads
-              WHERE retry_at > ?",
+              WHERE retry_at > ? AND refusal IS NOT 5",
         )
         .bind(now as i64)
         .fetch_all(&mut self.conn)
