@@ -1632,7 +1632,8 @@ async fn verified_bytes<P: PartialFile>(partial: &mut P, file: &FileRef) -> Resu
 /// One indexed upload lookup per hash, with one trip to SQLite per page.
 /// Bind a single buffer of fixed-width hashes to stay within SQLite's
 /// variable limit. The queue key starts with (library, hash), so any
-/// queued size excludes that content.
+/// queued size excludes that content. The look's record of a content it
+/// found nowhere, the only row refused so, is no upload.
 async fn unqueued(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -1648,12 +1649,14 @@ async fn unqueued(
              SELECT i FROM positions WHERE NOT EXISTS (
                 SELECT 1 FROM main.fongo_client_uploads
                  WHERE library = ?2 AND hash = substr(?3, 1 + i * ?4, ?4)
+                   AND refusal IS NOT ?5
              ) ORDER BY i",
         )
         .bind(page.len() as i64)
         .bind(&library.0[..])
         .bind(packed)
         .bind(page[0].0.len() as i64)
+        .bind(FileRefusal::NotOnServer.code())
         .fetch_all(&mut *conn)
         .await?;
         candidates.extend(positions.into_iter().map(|i| page[i as usize]));

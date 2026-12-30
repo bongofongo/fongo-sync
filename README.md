@@ -2375,7 +2375,12 @@ its bytes or was removed first, is not lost while this device holds it: the clie
 server about each content the state refers to the run after an operation names it anew and then
 once a day, in lists of at most `max_query_ids`, and queues for upload those the server lacks
 that the store holds, leaving a file queued already to its own wait and refusal, and forgetting
-one queued so once the store no longer holds it or the state no longer refers to it. Those lists
+one queued so once the store no longer holds it or the state no longer refers to it. A content
+that neither the server nor the store holds, as after the server lost a file every device had let
+go of, is reported once a look a day or more after the first still finds it so: the upload counts
+it once in `parked`, and `file_status` says it waits to be uploaded and is not on the server, until
+a look finds it on the server or in the store, when it goes up, or the state no longer refers to
+it. Only a device that still holds the file can bring it back. Those lists
 are the only questions an upload asks about which contents the server holds. A reply that the server holds
 a file clears only the upload the client saw when it asked. An upload queued or renewed
 meanwhile waits for the next run. One only the look queued whose content is due
@@ -2672,7 +2677,9 @@ live leases or no recorded progress that the queue can still need.
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
-2. calls `upload` after each sync, or on a timer, on a connection of its own;
+2. calls `upload` after each sync, or on a timer, on a connection of its own, and after a run that
+   counts files `parked` tells the user of those `file_status` says wait to be uploaded and are not
+   on the server: neither the server nor this device holds them;
 3. calls `download` on a timer and after a sync that reports automatic files, again 15 seconds
    after a run whose report counts files `parked`, which their sender may be uploading still, and
    `fetch` when the reader wants a file fetched on demand, or an automatic one before its turn;

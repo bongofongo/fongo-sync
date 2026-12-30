@@ -28,7 +28,7 @@ use crate::begin::writing;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
-use crate::queue::{self, FileRefusal, Leased, Queue, Queued, Retry, UploadEnd};
+use crate::queue::{self, FileRefusal, Leased, Queue, Queued, Retry};
 use crate::rpc::{Body, Rpc, json};
 use crate::state;
 use crate::store::{FileReader, FileStore};
@@ -57,7 +57,10 @@ pub struct TransferReport {
     pub done: usize,
     /// Stored bytes sent or received, chunks' nonces and tags included.
     pub bytes: u64,
-    /// Files set aside with a refusal of their own, to try again later.
+    /// Files set aside with a refusal of their own, to try again later. An upload counts among
+    /// them, once, each file the state names that it found neither on the server nor in the store
+    /// for a day or more: [`crate::file_status`] says which, as [`crate::FileStatus::ToUpload`]
+    /// with [`FileRefusal::NotOnServer`].
     pub parked: usize,
     /// Files the store could not serve now ([`crate::StoreError::not_now`]), left due as they
     /// were.
@@ -526,6 +529,13 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// store no longer holds its file or the state no longer refers to it, as it was not this device
 /// that named it.
 ///
+/// One the server lacks and the store does not hold either is lost unless another device holds it,
+/// as after the server lost a file every device had let go of. Found so again a day or more after
+/// it was first, by when the device that named it has likely uploaded it, it is counted once in
+/// [`TransferReport::parked`], and [`crate::file_status`] says so of it until it is found on the
+/// server or in the store or the state stops naming it. A file with a download waiting is left to
+/// that, which says the same.
+///
 /// Those lists are all it asks the server about which contents it holds, so that what it asks never
 /// depends on what the store holds or what waits in the queue. A positive reply clears only the upload
 /// seen when asking. A new or renewed upload for that content waits for the next run.
@@ -595,8 +605,9 @@ pub async fn upload<T: Transport, S: FileStore>(
     if !run.caps.blobs {
         return Ok(report);
     }
-    let (asked, done) = heal(&run, conn, store).await?;
+    let (asked, done, lost) = heal(&run, conn, store).await?;
     report.done += done;
+    report.parked += lost;
     let (library, token) = (run.library, &run.token);
     let (mut taken, mut after, mut read) = (0, None, max_files.min(READ_ON));
     'run: while taken < max_files {
@@ -674,13 +685,14 @@ pub async fn upload<T: Transport, S: FileStore>(
                     report.done += 1;
                     uploaded(&run, conn, row).await?;
                 }
-                // Queued for a content this device held when it looked; the next look queues it
-                // again where it holds it then.
+                // Queued for a content this device held when it looked, or whose copy is not what
+                // it names; the next look queues it again where it holds it then.
                 Outcome::Park(Some(FileRefusal::NotHeld), _) if row.heal => {
-                    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
-                        queue::finish_upload(tx, library, row, token, UploadEnd::Missing).await
+                    let lost = write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
+                        queue::upload_absent(tx, library, row, run.now(), token).await
                     })
                     .await?;
+                    report.parked += usize::from(lost);
                 }
                 Outcome::Park(refusal, retry) => {
                     report.parked += 1;
@@ -720,7 +732,8 @@ pub async fn upload<T: Transport, S: FileStore>(
 
 /// Makes sure the server holds what this device holds of the contents its state refers to, whoever
 /// named them, and answers, for each content it asked about, whether the server holds it complete,
-/// and how many uploads it dropped as done. Takes up to [`NAMED_LISTS`] lists of the contents due,
+/// how many uploads it dropped as done, and how many contents it is to report as held neither by
+/// the server nor by the store ([`queue::add_absent`]). Takes up to [`NAMED_LISTS`] lists of the contents due,
 /// in the order they came due: one named anew comes due as it is named, one asked about a day after
 /// it was asked, and one kept with a time past the clock, as it ran ahead then, at once, after
 /// those due already; one of those the lists leave out is kept as come due a day before the clock,
@@ -741,15 +754,22 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     run: &Run<'_, T, N>,
     conn: &mut SqliteConnection,
     store: &S,
-) -> Result<(HashMap<BlobId, bool>, usize), Error> {
+) -> Result<(HashMap<BlobId, bool>, usize, usize), Error> {
     let library = run.library;
     let clock = run.now();
     let limit = id_limit(&run.caps).saturating_mul(NAMED_LISTS);
     // Two bounded reads of the index, so the look never reads every content due.
-    let rows: Vec<(Vec<u8>, i64, i64, Option<i64>)> = sqlx::query_as(
+    // A content, when it was asked about, its row in the upload queue and that row's refusal, and
+    // whether a download of it waits.
+    type Named = (Vec<u8>, i64, i64, Option<i64>, Option<i64>, bool);
+    let rows: Vec<Named> = sqlx::query_as(
         "SELECT hash, size, checked_at,
                 (SELECT u.added FROM main.fongo_client_uploads u
-                         WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size)
+                         WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size),
+                (SELECT u.refusal FROM main.fongo_client_uploads u
+                         WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size),
+                EXISTS (SELECT 1 FROM main.fongo_client_downloads d
+                         WHERE d.library = ?1 AND d.hash = n.hash AND d.size = n.size)
            FROM (SELECT * FROM (SELECT hash, size, checked_at FROM main.fongo_client_named
                                  WHERE library = ?1 AND checked_at <= ?2
                                  ORDER BY checked_at, hash, size LIMIT ?4)
@@ -766,11 +786,21 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     .fetch_all(&mut *conn)
     .await?;
     if rows.is_empty() {
-        return Ok((HashMap::new(), 0));
+        return Ok((HashMap::new(), 0, 0));
     }
     let mut named = Vec::with_capacity(rows.len());
-    for (hash, size, checked_at, queued) in rows {
-        named.push((queue::file_of(hash, size)?, checked_at, queued));
+    let (mut recorded, mut coming) = (HashSet::new(), HashSet::new());
+    for (hash, size, checked_at, queued, refusal, download) in rows {
+        let file = queue::file_of(hash, size)?;
+        // No upload covers one a look before this found nowhere: only the record of that is there.
+        let absent = refusal.is_some() && refusal == FileRefusal::NotOnServer.code();
+        if absent {
+            recorded.insert(file);
+        }
+        if download {
+            coming.insert(file);
+        }
+        named.push((file, checked_at, queued.filter(|_| !absent)));
     }
     // Past the lists, only those kept with a time past the clock: placed after every content due,
     // they would wait for good while the look is behind.
@@ -792,20 +822,33 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let ids: Vec<BlobId> = looked.iter().map(|(f, ..)| run.id(f)).collect();
     let complete = run.complete(&ids).await?;
     let (mut missing, mut held) = (Vec::new(), Vec::new());
+    // Those held neither there nor here, and those whose record as such is to go.
+    let (mut nowhere, mut back) = (Vec::new(), Vec::new());
     for (&(file, _, queued), id) in looked.iter().zip(&ids) {
         if complete.contains(id) {
             if let Some(added) = queued {
                 held.push((file, added));
             }
+            if recorded.contains(&file) {
+                back.push(file);
+            }
+            continue;
+        }
+        if queued.is_some() {
             continue;
         }
         // One the store cannot answer for is left to the upload, which tries it again.
-        if queued.is_none() && !matches!(store.open(&file).await, Ok(None)) {
+        if !matches!(store.open(&file).await, Ok(None)) {
             missing.push(file);
+        } else if !coming.contains(&file) {
+            nowhere.push(file);
+        } else if recorded.contains(&file) {
+            // The download that waits for it says so instead.
+            back.push(file);
         }
     }
     let (replica, now) = (run.replica, run.now());
-    let done = write(conn, async |tx: &mut SqliteConnection| {
+    let (done, lost) = write(conn, async |tx: &mut SqliteConnection| {
         let hashes: Vec<ContentHash> = gone.iter().map(|f| f.hash).collect();
         for (file, referred) in gone.iter().zip(replica.refers(tx, &hashes).await?) {
             if !referred {
@@ -820,6 +863,7 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
                 .bind(queue::size_of(file)?)
                 .execute(&mut *tx)
                 .await?;
+                queue::forget_absent(tx, library, file).await?;
             }
         }
         let hashes: Vec<ContentHash> = missing.iter().map(|f| f.hash).collect();
@@ -830,6 +874,16 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .filter_map(|(file, referred)| referred.then_some(*file))
             .collect();
         queue::add_heals(tx, library, &missing, now).await?;
+        let hashes: Vec<ContentHash> = nowhere.iter().map(|f| f.hash).collect();
+        let mut lost = 0;
+        for (file, referred) in nowhere.iter().zip(replica.refers(tx, &hashes).await?) {
+            if referred && queue::add_absent(tx, library, file, now).await? {
+                lost += 1;
+            }
+        }
+        for file in &back {
+            queue::forget_absent(tx, library, file).await?;
+        }
         let mut done = Vec::new();
         for &(file, added) in &held {
             if queue::complete(tx, library, &file, added, now).await? {
@@ -877,14 +931,14 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .execute(&mut *tx)
             .await?;
         }
-        Ok(done.len())
+        Ok((done.len(), lost))
     })
     .await?;
     let answers = ids
         .into_iter()
         .map(|id| (id, complete.contains(&id)))
         .collect();
-    Ok((answers, done))
+    Ok((answers, done, lost))
 }
 
 /// Whether the look at the contents the state refers to is due to ask the server about `file`,
@@ -918,7 +972,7 @@ async fn uploaded<T: Transport, N: Fn() -> u64 + Sync>(
 ) -> Result<(), Error> {
     let (library, replica, now, token) = (run.library, run.replica, run.now(), &run.token);
     write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
-        queue::finish_upload(tx, library, row, token, UploadEnd::Complete).await?;
+        queue::finish_upload(tx, library, row, token).await?;
         if replica.refers(tx, &[row.file.hash]).await? == [false] {
             files::add_candidates(tx, library, &[row.file.hash], now).await?;
         }

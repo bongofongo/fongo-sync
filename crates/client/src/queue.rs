@@ -5,7 +5,7 @@
 //! `added` is what it read, so a file queued again meanwhile stays. A download row exists only for
 //! a content fetched automatically or one the application asked for with [`crate::fetch`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fongo_sync_protocol::api::BlobInfo;
 use fongo_sync_protocol::{ContentHash, FileRef, LibraryId};
@@ -14,6 +14,7 @@ use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 use crate::begin::reading;
 use crate::error::Error;
 use crate::state::{self, FileQueues, corrupt};
+use crate::transfer::DAY;
 
 /// Why a file waits, as [`FileStatus`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,9 @@ pub enum FileRefusal {
     LibraryFull,
     /// The file is larger than the server or the stream format allows.
     TooLarge,
-    /// The server holds no complete blob of the file: not uploaded yet, or rightly deleted.
+    /// The server holds no complete blob of the file: not uploaded yet, rightly deleted, or lost.
+    /// On a file waiting to be uploaded, this device's store does not hold it either, and has not
+    /// for a day or more: see [`FileStatus::ToUpload`].
     NotOnServer,
     /// What the server served for the file failed verification. It is never shown, and is tried
     /// again after a backoff of up to a week, or at once by [`crate::fetch`]. A blob completed
@@ -78,6 +81,13 @@ pub enum FileStatus {
     /// In no queue: held (the store says), not wanted, or fetched on demand and not asked for.
     Idle,
     /// Waiting to be uploaded, with the last refusal, if any.
+    ///
+    /// With [`FileRefusal::NotOnServer`], the state names a file that neither the server nor this
+    /// device's store holds: an [`upload`](crate::upload) found it so twice, a day or more apart.
+    /// Unless another device holds it, which then uploads it, or the server gets it back, the file
+    /// is lost: tell the user which. It is said until an upload finds the file on the server or in
+    /// the store, or the state stops naming it. A download of the file that waits is reported
+    /// instead.
     ToUpload { refused: Option<FileRefusal> },
     /// Waiting to be downloaded: `chunks_done` of `chunks` are written and durable, whether
     /// [`crate::fetch`] asked for it, and the last refusal, if any.
@@ -157,6 +167,16 @@ pub(crate) fn at(now: u64) -> i64 {
     i64::try_from(now).unwrap_or(i64::MAX)
 }
 
+/// What tells a row of the upload queue that is no upload, but the record that the look at the
+/// contents the state refers to found one neither on the server nor in the store: no upload is
+/// ever refused so. `queued_at` is when it was first found so and `tries` is 1 once that was
+/// reported. It comes due a day after each look, when the next look takes it up again, so that a
+/// build that knows no such record tries it as an upload.
+fn absent_sql() -> String {
+    let absent = FileRefusal::NotOnServer.code().expect("stored refusal");
+    format!("(heal = 1 AND refusal IS {absent})")
+}
+
 /// Queues `files` in `queue`, in the caller's transaction; `requested` marks a download asked for,
 /// and never unmarks one. An upload queued so is kept until the server holds its file, whoever
 /// queued it before.
@@ -171,22 +191,25 @@ pub(crate) async fn add(
     // Start each upload at a fresh version. Deleting and recreating a row within
     // one clock tick must not reuse the version seen by a pending server query.
     // Keep the high bits clear for subsequent increments.
+    let absent = absent_sql();
     let sql = match queue {
-        Queue::Uploads => {
+        Queue::Uploads => format!(
             "INSERT INTO main.fongo_client_uploads (library, hash, size, queued_at, added)
              VALUES (?, ?, ?, ?, random() & 0x3fffffffffffffff)
              ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
-                heal = 0"
-        }
+                heal = 0, tries = CASE WHEN {absent} THEN 0 ELSE tries END,
+                refusal = CASE WHEN {absent} THEN NULL ELSE refusal END"
+        ),
         Queue::Downloads => {
             "INSERT INTO main.fongo_client_downloads (library, hash, size, queued_at, requested)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
                 requested = max(requested, excluded.requested)"
+                .to_owned()
         }
     };
     for file in files {
-        let mut q = sqlx::query(sql)
+        let mut q = sqlx::query(AssertSqlSafe(sql.as_str()))
             .bind(&library.0[..])
             .bind(&file.hash.0[..])
             .bind(size_of(file)?)
@@ -201,26 +224,137 @@ pub(crate) async fn add(
 
 /// Queues for upload, as only the look at the contents the state refers to does, those of `files`
 /// not queued already, in the caller's transaction: a row queued already keeps its wait, its
-/// refusal and its mark.
+/// refusal and its mark. The record of one found nowhere before becomes its upload.
 pub(crate) async fn add_heals(
     conn: &mut SqliteConnection,
     library: LibraryId,
     files: &[FileRef],
     now: u64,
 ) -> Result<(), Error> {
+    // What the record says stays, as the store may turn out not to hold the bytes after all.
+    let sql = format!(
+        "INSERT INTO main.fongo_client_uploads (library, hash, size, queued_at, heal, added)
+         VALUES (?, ?, ?, ?, 1, random() & 0x3fffffffffffffff)
+         ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
+            refusal = NULL WHERE {}",
+        absent_sql()
+    );
     for file in files {
-        sqlx::query(
-            "INSERT OR IGNORE INTO main.fongo_client_uploads (library, hash, size, queued_at, heal, added)
-             VALUES (?, ?, ?, ?, 1, random() & 0x3fffffffffffffff)",
-        )
-        .bind(&library.0[..])
-        .bind(&file.hash.0[..])
-        .bind(size_of(file)?)
-        .bind(at(now))
-        .execute(&mut *conn)
-        .await?;
+        sqlx::query(AssertSqlSafe(sql.as_str()))
+            .bind(&library.0[..])
+            .bind(&file.hash.0[..])
+            .bind(size_of(file)?)
+            .bind(at(now))
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
+}
+
+/// Records, in the caller's transaction, that the look at `now` found `file`, which the state
+/// refers to, neither on the server nor in the store. An upload queued meanwhile stands. Returns
+/// whether to report it: once, from a day after it was first found so, which leaves the device
+/// that named it a day to upload it.
+pub(crate) async fn add_absent(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    file: &FileRef,
+    now: u64,
+) -> Result<bool, Error> {
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO main.fongo_client_uploads
+                (library, hash, size, queued_at, retry_at, refusal, heal, added)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, random() & 0x3fffffffffffffff)
+         ON CONFLICT (library, hash, size) DO UPDATE SET retry_at = excluded.retry_at,
+            queued_at = min(queued_at, excluded.queued_at) WHERE {}",
+        absent_sql()
+    )))
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(at(now))
+    .bind(at(now.saturating_add(DAY)))
+    .bind(FileRefusal::NotOnServer.code())
+    .execute(&mut *conn)
+    .await?;
+    report_absent(conn, library, file, now).await
+}
+
+/// Whether the record of `file` as found nowhere, if there is one, is now to be reported, which it
+/// then counts as done.
+async fn report_absent(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    file: &FileRef,
+    now: u64,
+) -> Result<bool, Error> {
+    let reported = sqlx::query(AssertSqlSafe(format!(
+        "UPDATE main.fongo_client_uploads SET tries = 1
+          WHERE library = ? AND hash = ? AND size = ? AND tries = 0 AND queued_at <= ? AND {}",
+        absent_sql()
+    )))
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .bind(at(now.saturating_sub(DAY)))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(reported == 1)
+}
+
+/// Forgets, in the caller's transaction, that `file` was found nowhere: it is back, or the state
+/// no longer refers to it.
+pub(crate) async fn forget_absent(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    file: &FileRef,
+) -> Result<(), Error> {
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM main.fongo_client_uploads
+          WHERE library = ? AND hash = ? AND size = ? AND {}",
+        absent_sql()
+    )))
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Turns the upload of `row`, which only the look queued and whose bytes the store turned out not
+/// to hold, into the record [`add_absent`] makes, and lets go of `token`'s hold on it. One renewed
+/// or taken over meanwhile stands. Returns whether to report it, as [`add_absent`] does.
+pub(crate) async fn upload_absent(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    row: &Queued,
+    now: u64,
+    token: &[u8; 16],
+) -> Result<bool, Error> {
+    let turned = sqlx::query(
+        "UPDATE main.fongo_client_uploads
+            SET refusal = ?1, tries = min(tries, 1), retry_at = ?2, lease_owner = NULL,
+                lease_until = 0
+          WHERE library = ?3 AND hash = ?4 AND size = ?5 AND added = ?6 AND lease_owner IS ?7
+            AND heal = 1",
+    )
+    .bind(FileRefusal::NotOnServer.code())
+    .bind(at(now.saturating_add(DAY)))
+    .bind(&library.0[..])
+    .bind(&row.file.hash.0[..])
+    .bind(size_of(&row.file)?)
+    .bind(row.added)
+    .bind(&token[..])
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if turned == 0 {
+        release(conn, Queue::Uploads, library, &row.file, token).await?;
+        return Ok(false);
+    }
+    report_absent(conn, library, &row.file, now).await
 }
 
 /// A queued row, as a run reads it.
@@ -450,13 +584,7 @@ pub(crate) async fn row(
     found.as_ref().map(|r| row_of(queue, r)).transpose()
 }
 
-pub(crate) enum UploadEnd {
-    Complete,
-    /// Only an upload queued by the periodic server check can be
-    /// forgotten when the local copy disappears.
-    Missing,
-}
-
+/// Deletes the upload of `row`, which is done, and otherwise lets go of `token`'s hold on it.
 /// A stalled run can return after another run has claimed the same file,
 /// even without a change to `added`. Only remove or release our own row.
 pub(crate) async fn finish_upload(
@@ -464,19 +592,16 @@ pub(crate) async fn finish_upload(
     library: LibraryId,
     row: &Queued,
     token: &[u8; 16],
-    end: UploadEnd,
 ) -> Result<(), Error> {
     let removed = sqlx::query(
         "DELETE FROM main.fongo_client_uploads
-          WHERE library = ? AND hash = ? AND size = ? AND added = ?
-            AND lease_owner IS ? AND (heal = 1 OR ?)",
+          WHERE library = ? AND hash = ? AND size = ? AND added = ? AND lease_owner IS ?",
     )
     .bind(&library.0[..])
     .bind(&row.file.hash.0[..])
     .bind(size_of(&row.file)?)
     .bind(row.added)
     .bind(&token[..])
-    .bind(matches!(end, UploadEnd::Complete))
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -899,7 +1024,8 @@ pub async fn recoverable_downloads(
 
 /// The contents still to be uploaded to `library` from this device, queued or parked after a
 /// failure or a refusal, each once, in order: bytes the client has yet to send, which the
-/// application keeps for as long as they are listed. A read in one transaction; empty where the
+/// application keeps for as long as they are listed. A file this device holds no bytes of, which
+/// [`file_status`] says is not on the server, is not among them. A read in one transaction; empty where the
 /// client's tables do not exist yet, and refusing tables of a later layout
 /// ([`Error::NewerClientTables`]).
 pub async fn queued_uploads(
@@ -932,12 +1058,14 @@ pub async fn queued_uploads_page(
         // pages can seek past earlier uploads, including every size of a hash.
         let sql = if after.is_some() {
             "SELECT DISTINCT hash FROM main.fongo_client_uploads
-             WHERE library = ? AND hash > ? ORDER BY hash LIMIT ?"
+             WHERE library = ? AND refusal IS NOT ? AND hash > ? ORDER BY hash LIMIT ?"
         } else {
             "SELECT DISTINCT hash FROM main.fongo_client_uploads
-             WHERE library = ? ORDER BY hash LIMIT ?"
+             WHERE library = ? AND refusal IS NOT ? ORDER BY hash LIMIT ?"
         };
-        let mut query = sqlx::query_scalar(sql).bind(&library.0[..]);
+        let mut query = sqlx::query_scalar(sql)
+            .bind(&library.0[..])
+            .bind(FileRefusal::NotOnServer.code());
         if let Some(hash) = &after {
             query = query.bind(&hash.0[..]);
         }
@@ -1081,7 +1209,10 @@ pub async fn file_status(
         }
         let not_offered = files_not_offered(&mut tx, library).await?;
         let download_fields = download_status_columns(layout);
+        let absent = FileRefusal::NotOnServer.code().expect("stored refusal");
         let mut statuses = HashMap::new();
+        // Those only the look's record of a file found nowhere gives a status.
+        let mut recorded = HashSet::new();
         let distinct: Vec<_> = files
             .iter()
             .filter(|&file| statuses.insert(file, FileStatus::Idle).is_none())
@@ -1102,6 +1233,11 @@ pub async fn file_status(
                     Queue::Uploads => "hash, size, queued_at, added, refusal, 0 AS heal",
                     Queue::Downloads => download_fields.as_str(),
                 };
+                // One found nowhere for less than a day may only not be uploaded yet.
+                let told = match queue {
+                    Queue::Uploads => format!("AND (q.refusal IS NOT {absent} OR q.tries > 0)"),
+                    Queue::Downloads => String::new(),
+                };
                 let rows = sqlx::query(AssertSqlSafe(format!(
                     "WITH RECURSIVE wanted(i) AS (
                          VALUES(0) UNION ALL SELECT i + 1 FROM wanted WHERE i + 1 < ?4
@@ -1109,7 +1245,7 @@ pub async fn file_status(
                      SELECT {fields}, i AS position
                      FROM wanted CROSS JOIN main.{} AS q
                      WHERE q.library = ?2 AND q.hash = substr(?3, 1 + i * 32, 32)
-                       AND q.size = json_extract(?1, '$[' || i || ']')",
+                       AND q.size = json_extract(?1, '$[' || i || ']') {told}",
                     queue.name()
                 )))
                 .bind(&sizes)
@@ -1121,10 +1257,13 @@ pub async fn file_status(
                 for row in rows {
                     let file = page[row.try_get::<i64, _>("position")? as usize];
                     // As in a single-file lookup, an upload hides any download.
-                    if statuses[file] != FileStatus::Idle {
+                    if statuses[file] != FileStatus::Idle && !recorded.contains(file) {
                         continue;
                     }
                     let r = status_row(queue, &row)?;
+                    if queue == Queue::Uploads && r.refusal == Some(FileRefusal::NotOnServer) {
+                        recorded.insert(file);
+                    }
                     let status = r.status(queue, not_offered);
                     statuses.insert(file, status);
                 }
