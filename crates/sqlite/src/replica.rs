@@ -3677,6 +3677,7 @@ impl Replica {
                             let against = image::baseline(&mut image, f, row[f].clone())?
                                 .or_else(|| target.as_ref()?.row.as_ref()?.get(f).cloned())
                                 .unwrap_or(Value::Null);
+                            image::clear_stray(&mut image, f);
                             let (against, kind) = stored(&against);
                             self.saw_unpinned(cx, &c.name, &key, Some(f))?;
                             db.exec(

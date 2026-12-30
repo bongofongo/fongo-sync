@@ -1357,9 +1357,10 @@ set is dated by that stamp, or by the time of the edit if later. A row the user 
 another record, sent as the row then stands. A synced column with an `ON UPDATE` action is given
 what was received for it in the same apply, whether the action or a trigger wrote it, or the
 write that set that off waits as `HeldReason::StillReferenced`. A row a trigger deletes so comes
-back when its record, or that of a row naming it, next changes. Where a trigger would overwrite or
-delete a local edit that is held back, not yet collected, the kernel's write waits for that edit, reported in `Applied::held` as
-`SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
+back when its record, or that of a row naming it, next changes. Where a trigger would overwrite,
+delete or replace a local edit that is held back, not yet collected, or a value `Resume::Baseline`
+kept as this replica's own, the kernel's write waits for that edit, or until the value is given
+up, reported in `Applied::held` as `SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
 blob or not UTF-8, or makes one of a record other replicas may write with text that is not,
 until the trigger no longer does. A write whose own row a trigger would take away at once, or
 put back once deleted, is not made either, and is reported as `NoRowsChanged`. A row a trigger

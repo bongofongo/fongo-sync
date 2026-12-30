@@ -1178,8 +1178,10 @@ impl Replica {
     /// A write that would leave its own row otherwise than it means to, one whose row is deleted at
     /// once or a delete whose row is put back, is not made, as one that is skipped.
     ///
-    /// Where the change would overwrite or remove a local edit not collected yet, the write is not
-    /// made, and `None` returned: its row waits until that edit is collected.
+    /// Where the change would overwrite or remove a local edit not collected yet, or a value kept
+    /// as this replica's own ([`Resume::Baseline`](crate::Resume::Baseline)), which are nowhere
+    /// else, the write is not made, and `None` returned: its row waits until that edit is
+    /// collected, or the value given up.
     ///
     /// Which rows changed is found by rehearsing the write with the capture triggers marking. Only
     /// an operation in which a write was seen to change more rows than its own does so, and only
@@ -1381,7 +1383,7 @@ impl Replica {
         };
         for stray in &strays {
             let now = rehearsed.get(&(stray.idx, stray.to.clone()));
-            if self.overwrites(db, stray, now)? {
+            if self.overwrites(db, stray, now, rows.pinning)? {
                 return Ok(None);
             }
         }
@@ -1451,8 +1453,14 @@ impl Replica {
     }
 
     /// Whether a change to a row, which then holds `now`, takes away a local edit that is not
-    /// collected.
-    fn overwrites(&self, db: &Db, stray: &Stray, now: Option<&Option<Row>>) -> Result<bool> {
+    /// collected, or where any row is `pinning` one, a value kept as this replica's own.
+    fn overwrites(
+        &self,
+        db: &Db,
+        stray: &Stray,
+        now: Option<&Option<Row>>,
+        pinning: bool,
+    ) -> Result<bool> {
         let name = &self.collection(stray.idx).name;
         let changed = match now {
             Some(Some(now)) => stray.changed(now),
@@ -1461,6 +1469,17 @@ impl Replica {
         };
         if changed.is_empty() && matches!(now, Some(Some(_))) {
             return Ok(false);
+        }
+        if pinning {
+            for r in db.query(
+                "SELECT field FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+                &[Value::Text(name.clone()), Value::Text(stray.key.clone())],
+            )? {
+                let field = as_text(&r[0])?;
+                if changed.iter().any(|f| f == field) {
+                    return Ok(true);
+                }
+            }
         }
         let Some((_, gone)) = marked_at(db, name, &stray.key)? else {
             return Ok(false);
@@ -1485,9 +1504,6 @@ impl Replica {
         let Some(now) = tables::read_row(db, c, &stray.to)? else {
             // The collect of its mark deals with a marked one.
             if marked.is_none() {
-                if rows.pinning {
-                    self.unpin(cx, &c.name, &stray.key, None)?;
-                }
                 db.exec(
                     "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
                     &[Value::Text(c.name.clone()), Value::Text(stray.key.clone())],
@@ -1507,9 +1523,6 @@ impl Replica {
             }
             image::baseline(&mut image, &f, now[&f].clone())?;
             image::mark_stray(&mut image, &f);
-            if rows.pinning {
-                self.unpin(cx, &c.name, &stray.key, Some(&f))?;
-            }
             took = true;
         }
         if took {

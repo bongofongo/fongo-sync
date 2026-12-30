@@ -1064,6 +1064,49 @@ async fn a_row_an_application_trigger_deleted_is_not_named_by_what_the_apply_wri
     assert_eq!(one.lines(named).await, ["T", "T"]);
 }
 
+/// What a replica resumed with a baseline keeps as its own is nowhere but in its row, and is sent
+/// to no one. A write whose trigger would overwrite it, or delete the row, waits.
+#[tokio::test]
+async fn a_write_whose_trigger_would_take_a_value_kept_as_a_baseline_waits() {
+    for does in [
+        "UPDATE tags SET note = 'grey', colour = 'grey'",
+        "DELETE FROM tags",
+        "INSERT OR REPLACE INTO tags (name, colour) VALUES ('t', 'grey')",
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+        peers[0]
+            .run("INSERT INTO tags VALUES ('t', 'red', NULL)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'one', NULL)")
+            .await;
+        let item = peers[0].push(&mut hub).await;
+        let other = &mut peers[1];
+        other.suspend().await;
+        other.run("UPDATE tags SET note = 'own'").await;
+        other.resume(Resume::Baseline).await;
+        other
+            .run(&format!(
+                "CREATE TRIGGER tag AFTER INSERT ON items BEGIN {does}; END"
+            ))
+            .await;
+        for _ in 0..2 {
+            let applied = other.replica.apply(&mut other.conn, &item).await.unwrap();
+            assert_eq!(reasons_of(&applied), [ANSWERED], "{does}");
+            assert_eq!(other.lines(TAG_ROWS).await, ["t red own"], "{does}");
+        }
+        assert!(sent_by(other).await.is_empty());
+        other.run("DROP TRIGGER tag").await;
+        let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+        assert!(applied.held.is_empty(), "{does}: {:?}", applied.held);
+        assert_eq!(other.lines(TAG_ROWS).await, ["t red own"], "{does}");
+        assert_eq!(other.lines(ITEM_ROWS).await, ["a one"], "{does}");
+    }
+}
+
 /// An edit held back, here for text that is not UTF-8, is nowhere but in its row. A write that
 /// would have a trigger overwrite it, or delete the row, waits until it is collected.
 #[tokio::test]
@@ -1288,6 +1331,59 @@ fn reasons_of(applied: &Applied) -> Vec<Option<HeldReason>> {
 const ANSWERED: Option<HeldReason> = Some(HeldReason::Sqlite {
     code: ffi::SQLITE_CONSTRAINT_TRIGGER,
 });
+
+/// A value kept as a baseline in a field a trigger had put one in is this replica's own: an edit of
+/// another field of its set sends it with the set, not what was received for it before.
+#[tokio::test]
+async fn a_baseline_kept_over_what_a_trigger_put_in_a_set_goes_with_the_set() {
+    let schema = &[
+        "CREATE TABLE tasks (name TEXT NOT NULL PRIMARY KEY, status TEXT, finished TEXT,
+             archived INTEGER)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("tasks", "tasks", &["name"])
+                .field("name")
+                .field("status")
+                .field("finished")
+                .field("archived")
+                .together(&["status", "finished"]),
+        ])
+        .unwrap()
+    };
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, registry).await;
+    peers[0]
+        .run("INSERT INTO tasks VALUES ('a', 'reading', NULL, 0)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[0].run("UPDATE tasks SET archived = 1").await;
+    let archived = peers[0].push(&mut hub).await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    other
+        .run(
+            "CREATE TRIGGER closes AFTER UPDATE OF archived ON tasks
+             BEGIN UPDATE tasks SET status = 'closed'; END",
+        )
+        .await;
+    other
+        .replica
+        .apply(&mut other.conn, &archived)
+        .await
+        .unwrap();
+    other.replica.suspend(&mut other.conn).await.unwrap();
+    other.run("UPDATE tasks SET status = 'own'").await;
+    let resumed = other.replica.resume(&mut other.conn, Resume::Baseline);
+    resumed.await.unwrap();
+    world.later(5);
+    other.run("UPDATE tasks SET finished = '2020'").await;
+    one.apply(&sent_by(other).await).await;
+    let rows = "SELECT status || ' ' || finished FROM tasks";
+    assert_eq!(one.lines(rows).await, ["own 2020"]);
+    assert_eq!(other.lines(rows).await, ["own 2020"]);
+}
 
 /// A row a trigger deleted is still named by rows that show, once their records change: it is put
 /// back for them, not waited for. Where the table refuses it, that is reported, and both rows go
