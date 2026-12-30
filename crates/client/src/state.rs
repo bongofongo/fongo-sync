@@ -145,12 +145,18 @@ const PASSED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_passed (
 
 /// Ids of files appended without their claims, at the batch path, and not claimed since: each is
 /// claimed before the device next reports that it has settled. `added` counts the times an id
-/// was recorded, so that a claim forgets only what it read.
+/// was recorded, so that a claim forgets only what it read, and in steps of [`READ`] those it was
+/// for an envelope read from the log.
 const UNCLAIMED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_unclaimed (
     library BLOB NOT NULL,
     id BLOB NOT NULL,
     added INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, id)) WITHOUT ROWID";
+
+/// What an id kept to claim for an envelope the pull read counts in `added`, where one kept for an
+/// envelope about to be sent counts one: whether an envelope in the log names it for certain. An
+/// earlier build adds one to it, and claims it as any other.
+pub(crate) const READ: i64 = 1 << 32;
 
 /// Contents the state stopped referring to, to retire once a settled state says nothing refers to
 /// them: since when, when and through what position a retirement or a query was last sent, and
@@ -408,6 +414,8 @@ pub(crate) struct State {
     pub(crate) resets: i64,
     /// An envelope was skipped that no sync has returned.
     pub(crate) refused: bool,
+    /// A file of an envelope read from the log is kept to claim ([`READ`]).
+    pub(crate) read_unclaimed: bool,
 }
 
 /// An envelope recorded before it was appended, with the outbox position it covers and the head
@@ -838,10 +846,13 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
         "SELECT cursor, sending_through, sending_envelope, sending_after, stopped_seq,
                 stopped_digest, passing_seq, passing_digest, anchor, chain_seq, chain,
                 fault_kind, fault_seq, fault_other, resets, anchor_seq, sending_claims,
-                EXISTS (SELECT 1 FROM main.fongo_client_refused r WHERE r.library = s.library)
-         FROM main.fongo_client_state s WHERE library = ?",
+                EXISTS (SELECT 1 FROM main.fongo_client_refused r WHERE r.library = s.library),
+                EXISTS (SELECT 1 FROM main.fongo_client_unclaimed u
+                         WHERE u.library = s.library AND u.added >= ?2)
+         FROM main.fongo_client_state s WHERE library = ?1",
     )
     .bind(&library.0[..])
+    .bind(READ)
     .fetch_optional(&mut *conn)
     .await?
     // Only a move committed on another connection since `ensure` drops the row.
@@ -899,6 +910,7 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
         stopped,
         passing,
         refused: row.try_get(17)?,
+        read_unclaimed: row.try_get(18)?,
     })
 }
 

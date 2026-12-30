@@ -996,6 +996,7 @@ async fn run<T: Transport, A: Apply>(
         committed: false,
         turned: false,
         named_files: false,
+        read_unclaimed: saved.read_unclaimed,
         listed: None,
         failed: false,
         held,
@@ -1051,17 +1052,36 @@ async fn run<T: Transport, A: Apply>(
     .await;
     steps.failed |= pulled.is_err();
     let collect = !pull.applied;
-    let committed = if matches!(
-        pulled,
-        Err(Error::ConnectionUnsound { .. }
-            | Error::LogFault(_)
-            | Error::ResolvedMeanwhile
-            | Error::MovedMeanwhile)
-    ) {
+    let ended = |result: &Result<(), Error>| {
+        matches!(
+            result,
+            Err(Error::ConnectionUnsound { .. }
+                | Error::LogFault(_)
+                | Error::ResolvedMeanwhile
+                | Error::MovedMeanwhile)
+        )
+    };
+    let committed = if ended(&pulled) {
         Ok(())
     } else {
         pull.commit(conn, &mut steps, library, &mut report, collect)
             .await
+    };
+    steps.failed |= committed.is_err();
+    // Before anything else can fail, since the server may delete these files however long this
+    // device then fails to send, or to read on.
+    let claimed = if caps.blobs && steps.read_unclaimed && !ended(&pulled) && !ended(&committed) {
+        files::claim_read(
+            &rpc,
+            conn,
+            &mut steps,
+            credentials,
+            &caps,
+            &mut report.files,
+        )
+        .await
+    } else {
+        Ok(())
     };
     let unreadable = matches!(
         pulled,
@@ -1070,7 +1090,7 @@ async fn run<T: Transport, A: Apply>(
             ..
         })
     );
-    if unreadable && committed.is_ok() {
+    if unreadable && committed.is_ok() && claimed.is_ok() {
         let files = &mut report.files;
         let sent =
             send_unanswered(&rpc, conn, &mut steps, credentials, &caps, &mut pull, files).await;
@@ -1079,7 +1099,7 @@ async fn run<T: Transport, A: Apply>(
             return Err(error);
         }
     }
-    pulled.and(committed)?;
+    pulled.and(committed).and(claimed)?;
     // Until the log is hashed to the cursor, what the device read is not known whole, so it
     // neither settles nor sends.
     let hashing = pull.chain.is_none();
@@ -1477,6 +1497,9 @@ pub(crate) struct Steps<'a, A> {
     /// An envelope this sync read names a file, which the state may have given up since:
     /// recorded in the transaction that moves the cursor past it.
     named_files: bool,
+    /// Files of envelopes read from the log were kept to claim ([`files::claim_read`]) when the
+    /// sync began, or since.
+    pub(crate) read_unclaimed: bool,
     /// The devices of the library, as the server listed them to this one during this sync, until
     /// the next commit of the pull keeps them.
     listed: Option<(DeviceId, Vec<VerifyingKey>)>,
@@ -1725,8 +1748,7 @@ struct Pull {
     /// Appends found at an earlier copy than the one recorded, and where, to record so.
     moved: Vec<(Digest32, u64)>,
     /// The files envelopes of this device's name that the database does not know of, as after it
-    /// was rebuilt: to claim, where the state still refers to them, from the commit that moves
-    /// the cursor past the envelope.
+    /// was rebuilt: kept to claim by the commit that moves the cursor past the envelope.
     unrecorded: Vec<Unrecorded>,
     /// The envelope recorded before an append whose answer never came, until the pull finds it.
     sending: Option<Sending>,
@@ -1816,7 +1838,7 @@ impl Pull {
                 let reported = applied.as_ref().map(|a| &a.files);
                 files::keep_read(&mut tx, library, &self.held, reported, steps.now).await?;
             }
-            files::claim_unrecorded(&mut tx, replica, library, &self.unrecorded).await?;
+            files::keep_unrecorded(&mut tx, replica, library, &self.unrecorded).await?;
             if let Some((device, keys)) = &steps.listed {
                 state::keep_listed(&mut tx, library, *device, keys).await?;
             }
@@ -1853,6 +1875,7 @@ impl Pull {
         tx.commit().await?;
         steps.committed(began);
         *steps.least = self.read.max(*steps.least);
+        steps.read_unclaimed |= !self.unrecorded.is_empty();
         steps.listed = None;
         self.landed = None;
         self.moved.clear();

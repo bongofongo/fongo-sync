@@ -10,10 +10,12 @@
 //!   no more than the server's [`Capabilities::max_query_ids`]. One sent to the plain append
 //!   instead, because the server does not offer files or refused the claiming append, has its
 //!   ids written to `fongo_client_unclaimed` before it is sent, and they are claimed before the
-//!   device next reports that it has settled. A database rebuilt meanwhile has no record of the
-//!   envelope, which may land after those claims: the files an envelope of this device's names
-//!   that the database does not know of are claimed again once the pull reads it, from the
-//!   transaction that moves the cursor past it ([`claim_unrecorded`]).
+//!   device next reports that it has settled.
+//! - A database rebuilt meanwhile has no record of the envelope, which may land after those claims,
+//!   and after the device settled past a retirement of a file it names. So the files an envelope of
+//!   this device's names that the database does not know of are kept to claim in the transaction
+//!   that moves the cursor past it ([`keep_unrecorded`]), where the state refers to them. They are claimed as soon as the pull ends, before anything is
+//!   sent ([`claim_read`]), as a device that settled already is waited for no longer.
 //! - Every operation of a sync that merges reports the contents its state stopped referring to,
 //!   which are kept as candidates in the transaction of that operation. An envelope refused or
 //!   stepped past is recorded as skipped in the transaction that moves the cursor past it; from
@@ -22,8 +24,9 @@
 //!   whether an envelope is being sent or one of this device's lies in the log past the cursor,
 //!   whether anything is pending and which files rows held back name
 //!   ([`Replica::settling`]), and which candidates the state refers to
-//!   ([`Replica::refers`]). The retirements go before anything else is written. No claim is made
-//!   while an envelope is recorded as being sent, since its plain append may not have landed. A
+//!   ([`Replica::refers`]). The retirements go before anything else is written. While an
+//!   envelope is recorded as being sent, only files an envelope read from the log names are claimed,
+//!   and one both name stays to claim, since the plain append of the other may not have landed. A
 //!   stored or resolved fault in the log stops every request of this phase.
 //! - A settled report only ever lets the server delete a file, so a device leaves it out while
 //!   nothing it read or holds ever named one in the library ([`owes_a_report`]), and reports only
@@ -65,7 +68,7 @@ use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::queue::{self, Queue};
 use crate::rpc::{Body, Rpc, json};
-use crate::state::{self, as_i64, seq_of};
+use crate::state::{self, READ, as_i64, seq_of};
 use crate::sync::{Apply, Steps, abandon};
 use crate::transfer::DAY;
 use crate::transport::{Method, Transport};
@@ -508,13 +511,26 @@ pub(crate) async fn add_unclaimed(
     library: LibraryId,
     ids: &[BlobId],
 ) -> Result<(), Error> {
+    keep_to_claim(conn, library, ids, (0, 1)).await
+}
+
+/// Keeps `ids` to claim: each counted as `added.0` where it was not kept, and `added.1` more where
+/// it was.
+async fn keep_to_claim(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    ids: &[BlobId],
+    added: (i64, i64),
+) -> Result<(), Error> {
     for id in ids {
         sqlx::query(
-            "INSERT INTO main.fongo_client_unclaimed (library, id) VALUES (?, ?)
-             ON CONFLICT (library, id) DO UPDATE SET added = added + 1",
+            "INSERT INTO main.fongo_client_unclaimed (library, id, added) VALUES (?1, ?2, ?3)
+             ON CONFLICT (library, id) DO UPDATE SET added = added + ?4",
         )
         .bind(&library.0[..])
         .bind(&id.0[..])
+        .bind(added.0)
+        .bind(added.1)
         .execute(&mut *conn)
         .await?;
     }
@@ -548,12 +564,11 @@ pub(crate) fn unrecorded(
         .collect()
 }
 
-/// Keeps the ids of `files` to claim before the next settled report, in the transaction that is
-/// about to move the cursor past the envelopes naming them. But not of an envelope another sync
-/// moved it past already, which knew the envelope or did this; nor of a content the state does not
-/// refer to, whose claim would only keep a file from being deleted that another device retired for
-/// good reason.
-pub(crate) async fn claim_unrecorded(
+/// Keeps the ids of `files` to claim, in the transaction that is about to move the cursor past the
+/// envelopes naming them. But not of an envelope another sync moved it past already, which knew the
+/// envelope or did this; nor of a content the state does not refer to, whose claim would only keep
+/// a file from being deleted that another device retired for good reason.
+pub(crate) async fn keep_unrecorded(
     conn: &mut SqliteConnection,
     replica: &Replica,
     library: LibraryId,
@@ -579,7 +594,7 @@ pub(crate) async fn claim_unrecorded(
         .zip(referred)
         .filter_map(|(id, referred)| referred.then_some(id))
         .collect();
-    add_unclaimed(conn, library, &ids).await
+    keep_to_claim(conn, library, &ids, (READ, READ)).await
 }
 
 /// Takes from what an operation the application ran itself reports, such as
@@ -1020,7 +1035,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     .execute(&mut *conn)
     .await?;
     let max = id_limit(caps);
-    let claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
+    claim_unclaimed(rpc, conn, steps, credentials, max, false, report).await?;
     let resets = steps.resets;
     steps.turned = false;
     let snap = snapshot(conn, steps.replica, resets, library, max * DUE_LISTS, now).await?;
@@ -1029,11 +1044,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     if quiet && !snap.skipped && !snap.past && snap.cursor > 0 && !snap.due.is_empty() {
         retire(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
-    if claimed
-        && quiet
-        && !snap.unclaimed
-        && owes_a_report(conn, steps, &snap, read_from, now).await?
-    {
+    if quiet && !snap.unclaimed && owes_a_report(conn, steps, &snap, read_from, now).await? {
         settle(rpc, conn, steps, credentials, max, &snap, now, report).await?;
     }
     Ok(())
@@ -1062,69 +1073,123 @@ async fn unchanged(
     Ok(fault == Some(false))
 }
 
-/// Claims every id appended without its claim, forgetting each list once claimed. Returns
-/// whether all were.
+/// Claims the files that envelopes the pull read name and that the database did not know of, as
+/// soon as the pull has ended: the server may be waiting for nothing else before it deletes one,
+/// and what the sync does next may fail each time. A request that fails or is refused leaves its
+/// files kept to claim, for the end of this sync or the next one, and does not fail this one.
+pub(crate) async fn claim_read<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    credentials: &Credentials,
+    caps: &Capabilities,
+    report: &mut FilesReport,
+) -> Result<(), Error> {
+    let max = id_limit(caps);
+    match claim_unclaimed(rpc, conn, steps, credentials, max, true, report).await {
+        Err(
+            Error::Transport(_)
+            | Error::Server { .. }
+            | Error::ClockSkew
+            | Error::MalformedResponse(_),
+        ) => Ok(()),
+        claimed => claimed,
+    }
+}
+
+/// Forgets `id` as one to claim, unless it was kept again since it was read counted as `added`.
+async fn forget_unclaimed(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    id: &BlobId,
+    added: i64,
+) -> Result<(), Error> {
+    sqlx::query(
+        "DELETE FROM main.fongo_client_unclaimed WHERE library = ? AND id = ? AND added = ?",
+    )
+    .bind(&library.0[..])
+    .bind(&id.0[..])
+    .bind(added)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Claims the ids kept to claim, each list forgotten once claimed: with `read` those of envelopes
+/// read from the log, whether or not one is being sent, and otherwise all, where none is. A refusal
+/// ends it. It goes through the ids once.
 async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     credentials: &Credentials,
     max: usize,
+    read: bool,
     report: &mut FilesReport,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let library = credentials.library_id();
+    let mut after = Vec::new();
     loop {
         // An id is recorded before its plain append is sent, so while an envelope is recorded as
         // being sent its append may not have landed yet, and a claim now would be recorded below
         // it. The rows and that record are read in one transaction.
         let mut tx = reading(conn).await?;
-        let read = async {
-            let sending: bool = sqlx::query_scalar(
-                "SELECT sending_envelope IS NOT NULL FROM main.fongo_client_state WHERE library = ?",
+        let found = async {
+            let row = sqlx::query(
+                "SELECT sending_envelope IS NOT NULL, sending_claims
+                   FROM main.fongo_client_state WHERE library = ?",
             )
             .bind(&library.0[..])
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(Error::MovedMeanwhile)?;
+            let sent = state::ids_of(row.try_get(1)?)?;
             let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-                "SELECT id, added FROM main.fongo_client_unclaimed WHERE library = ? ORDER BY id LIMIT ?",
+                "SELECT id, added FROM main.fongo_client_unclaimed
+                  WHERE library = ? AND id > ? AND added >= ? ORDER BY id LIMIT ?",
             )
             .bind(&library.0[..])
+            .bind(&after)
+            .bind(if read { READ } else { 0 })
             .bind(i64::try_from(max).unwrap_or(i64::MAX))
             .fetch_all(&mut *tx)
             .await?;
-            Ok::<_, Error>((sending, rows))
+            Ok::<_, Error>((row.try_get::<bool, _>(0)?, sent, rows))
         }
         .await;
         tx.rollback().await?;
-        let (sending, rows) = read?;
-        if rows.is_empty() {
-            return Ok(true);
+        let (sending, sent, rows) = found?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        if sending && !read {
+            return Ok(());
         }
-        if sending {
-            return Ok(false);
-        }
+        after.clone_from(last);
         let bytes: Vec<u8> = rows.iter().flat_map(|(id, _)| id.clone()).collect();
         let ids = state::ids_of(Some(bytes))?.unwrap_or_default();
-        let added: Vec<i64> = rows.iter().map(|(_, added)| *added).collect();
-        let claimed = post(
-            rpc,
-            credentials,
-            Route::BlobsClaim(library),
-            &BlobIds { ids: ids.clone() },
-        )
-        .await;
-        let Some(body) = refused(claimed, report)? else {
-            return Ok(false);
-        };
-        let _: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
-        report.claimed += ids.len();
+        let kept: Vec<(BlobId, i64)> = ids
+            .into_iter()
+            .zip(rows.iter().map(|(_, added)| *added))
+            .collect();
+        let ids: Vec<BlobId> = kept.iter().map(|(id, _)| *id).collect();
+        if !claim_list(rpc, credentials, &ids, report).await? {
+            return Ok(());
+        }
+        let sent: HashSet<BlobId> = sent.unwrap_or_default().into_iter().collect();
         // An id recorded again since it was read may name an envelope appended after the claim.
         write(conn, steps, async |tx: &mut SqliteConnection| {
-            for (id, added) in ids.iter().zip(&added) {
+            for (id, added) in &kept {
+                if !sending || !sent.contains(id) {
+                    forget_unclaimed(tx, library, id, *added).await?;
+                    continue;
+                }
+                // The envelope being sent may land past this claim: kept for it alone.
                 sqlx::query(
-                    "DELETE FROM main.fongo_client_unclaimed WHERE library = ? AND id = ? AND added = ?",
+                    "UPDATE main.fongo_client_unclaimed SET added = added % ?
+                      WHERE library = ? AND id = ? AND added = ?",
                 )
+                .bind(READ)
                 .bind(&library.0[..])
                 .bind(&id.0[..])
                 .bind(added)
@@ -1135,6 +1200,23 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         })
         .await?;
     }
+}
+
+/// Claims `ids` in one request; `false`, noted in the report, where the server refused it.
+async fn claim_list<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    ids: &[BlobId],
+    report: &mut FilesReport,
+) -> Result<bool, Error> {
+    let route = Route::BlobsClaim(credentials.library_id());
+    let claimed = post(rpc, credentials, route, &BlobIds { ids: ids.to_vec() }).await;
+    let Some(body) = refused(claimed, report)? else {
+        return Ok(false);
+    };
+    let _: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
+    report.claimed += ids.len();
+    Ok(true)
 }
 
 /// Keep each file with the request that claims its content. Several
