@@ -464,7 +464,14 @@ database whose capture is suspended, an install answers `Error::Suspended` first
 changes nothing and succeeds, as for any registry; a resume refuses it. That is a program of an older version
 of the application opening a database a newer one used: had it run, it would neither capture nor
 show that field, and edits made to it meanwhile would be lost. The newer program opens the
-database as it was left. A registry that leaves out a whole collection is not refused: the
+database as it was left. So it is with a registry that lacks a whole collection whose rows name
+rows of a collection it has, by a field declared as a reference or through a foreign key with an
+`ON DELETE` or `ON UPDATE` action: what that program did to the rows named would reach the others
+unseen, and take their unsent edits with it. It is refused with the same error, naming the
+reference, whether it opens the database or was running when the newer program installed, as long
+as the collection's table is there: an application that no longer has such a collection drops its
+table too. A trigger of the application's that writes one collection's rows as another's change is
+not looked for. A registry that leaves out any other collection is not refused: the
 changes it receives for that collection are kept for a registry that has it, and a later install
 of such a registry finds the collection's capture lost, refuses with `Error::Suspended`, and
 `Replica::resume` sends what was written meanwhile. An older program that goes on running once a

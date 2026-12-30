@@ -1417,6 +1417,52 @@ pub(crate) fn cascades(db: &Db, registry: &Registry) -> Result<Vec<Cascade>> {
     Ok(found)
 }
 
+/// A foreign key through whose action a write to a table of `registry` reaches one of `beyond`,
+/// tables in lower case that it does not name, directly or through other tables: which of those
+/// it reaches, and the column that names what is written. None where SQLite enforces no foreign
+/// keys. Two statements.
+pub(crate) fn reaches_beyond(
+    db: &Db,
+    registry: &Registry,
+    beyond: &BTreeSet<String>,
+) -> Result<Option<(String, String)>> {
+    let mut keys = Vec::new();
+    for r in db.query(
+        r#"SELECT m.name, k."from", k."table"
+             FROM main.sqlite_master AS m
+             CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+            WHERE m.type = 'table' AND instr(lower(m.sql), 'references')
+              AND (k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                   OR k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT'))"#,
+        &[],
+    )? {
+        let text = |i: usize| as_text(&r[i]).map(str::to_ascii_lowercase);
+        keys.push((text(0)?, as_text(&r[1])?.to_string(), text(2)?));
+    }
+    if keys.is_empty() || db.query("PRAGMA foreign_keys", &[])? != [[Value::Int(1)]] {
+        return Ok(None);
+    }
+    let mut written: BTreeSet<String> = registry
+        .collections()
+        .iter()
+        .map(|c| c.table.to_ascii_lowercase())
+        .collect();
+    loop {
+        let known = written.len();
+        for (from, column, to) in &keys {
+            if written.contains(to) {
+                if beyond.contains(from) {
+                    return Ok(Some((from.clone(), column.clone())));
+                }
+                written.insert(from.clone());
+            }
+        }
+        if written.len() == known {
+            return Ok(None);
+        }
+    }
+}
+
 /// Which synced columns never hold NULL, read from the tables' definitions: those declared
 /// `NOT NULL` and a rowid alias. Refuses a registry whose tables lack a column it names, or whose
 /// natural keys accept NULL: two rows with NULL in the key would be one entity, which no unique

@@ -45,12 +45,20 @@ pub enum Error {
     /// wrote there, so the edits made to it meanwhile would be lost. Every operation that reads
     /// the registry refuses as it refuses [`Error::FileKind`], before changing anything; the newer
     /// version opens the database as it left it. A field is never left out of a registry: one an
-    /// application no longer uses is retired with [`crate::Registry::retire`]. A collection a registry leaves out is not
-    /// refused: its changes, and the edits made to it that wait to be collected, are kept for a
-    /// registry that has it, and a later install of that registry finds the collection's capture lost and refuses with [`Error::Suspended`] until
-    /// [`crate::Replica::resume`] compares its table with what the kernel last saw.
+    /// application no longer uses is retired with [`crate::Registry::retire`].
+    ///
+    /// The same error refuses a registry that lacks a whole collection whose rows name rows of a
+    /// collection it has, by a field declared as a reference to it or through a foreign key with
+    /// an `ON DELETE` or `ON UPDATE` action, as long as the collection's table is there: what a
+    /// program with this registry did to the rows named would remove or change the others unseen,
+    /// their unsent edits with them. An application that no longer has such a collection drops its
+    /// table too. Any other collection a registry leaves out is not refused: its changes, and the
+    /// edits made to it that wait to be collected, are kept for a registry that has it, and a
+    /// later install of that registry finds the collection's capture lost and refuses with
+    /// [`Error::Suspended`] until [`crate::Replica::resume`] compares its table with what the
+    /// kernel last saw.
     #[error(
-        "this database was used by a newer version of the application, whose registry declared `{collection}.{field}`; this registry lacks it"
+        "this database was used by a newer version of the application, which has `{collection}.{field}`; this registry lacks it"
     )]
     NewerRegistry { collection: String, field: String },
     #[error("sync state is corrupt: {0}")]

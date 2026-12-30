@@ -352,7 +352,22 @@ impl Kernel {
     /// the application, sharing the database, installed it, and what waits of it, a mark or a
     /// row held back, waits for a registry that has it.
     pub(crate) fn exceeds(&self, registry: &Registry) -> bool {
-        self.adopted.iter().any(|c| registry.index(c).is_none())
+        self.beyond(registry).next().is_some()
+    }
+
+    /// The collections ever adopted that are not in `registry`.
+    pub(crate) fn beyond<'a>(&'a self, registry: &'a Registry) -> impl Iterator<Item = &'a str> {
+        let adopted = self.adopted.iter().map(String::as_str);
+        adopted.filter(|c| registry.index(c).is_none())
+    }
+
+    /// The tables, in lower case, that any capture trigger of `collection` is on.
+    pub(crate) fn captured(&self, collection: &str) -> BTreeSet<String> {
+        CAPTURE
+            .iter()
+            .filter_map(|suffix| self.triggers.get(&format!("fongo_{collection}_{suffix}")))
+            .map(|table| table.to_ascii_lowercase())
+            .collect()
     }
 
     /// Whether `collection` was adopted and lacks any of its capture triggers on `table`, the

@@ -1197,13 +1197,13 @@ impl Replica {
     pub async fn installed(&self, conn: &mut SqliteConnection) -> Result<bool> {
         with_db(conn, |db| {
             db.reading(|db| {
-                let layout = state(db)?;
-                match layout {
+                let kernel = read(db)?;
+                match kernel.state {
                     State::Absent => return Ok(false),
-                    State::Current { .. } | State::Older(_) => self.kinds_kept(db)?,
+                    State::Current { .. } | State::Older(_) => self.kinds_kept(db, &kernel)?,
                     _ => {}
                 }
-                layout.current().map(|_| true)
+                kernel.state.current().map(|_| true)
             })
         })
         .await
@@ -2528,7 +2528,7 @@ impl Replica {
         let (only_capture, triggers) = capture_names_free(db, &self.registry)?;
         let plan = tables::check(db, &self.registry, &kernel.definitions)?;
         if kernel.state != State::Absent {
-            self.kinds_kept(db)?;
+            self.kinds_kept(db, &kernel)?;
         }
         // The client's tables, left without the kernel's, describe a state that is gone.
         if kernel.state == State::Absent {
@@ -2817,9 +2817,11 @@ impl Replica {
 
     /// Refuses a registry that declares as naming files a field a registry this database was
     /// installed under declared otherwise, or the reverse, and one that lacks a field such a
-    /// registry declared for a collection it declares, unless it retires it.
-    fn kinds_kept(&self, db: &Db) -> Result<()> {
+    /// registry declared for a collection it declares, unless it retires it, or a collection
+    /// whose rows go with its own ([`Replica::none_beyond`]).
+    fn kinds_kept(&self, db: &Db, kernel: &Kernel) -> Result<()> {
         db.hold_settings()?;
+        self.none_beyond(db, kernel)?;
         for c in self.registry.collections() {
             let (files, other) = declared_before(db, &c.name)?;
             if let Some(field) = files.iter().chain(&other).find(|name| {
@@ -2873,6 +2875,85 @@ impl Replica {
             }
         }
         Ok(())
+    }
+
+    /// Refuses a registry lacking a collection this database adopted whose rows name rows of a
+    /// collection it has: by a field a registry declared as such a reference, or through a
+    /// foreign key that has SQLite change or delete them as the rows named are. What a program
+    /// with this registry did to the rows named would reach those that name them, which it does
+    /// not know of: a removal would take them along unseen, their unsent edits with them, and a
+    /// row made at an id let go would be taken for what they named before.
+    ///
+    /// A collection whose table is gone is let be: the application dropped it, and nothing there
+    /// can be lost. A reference it no longer declared when last installed counts only as a
+    /// foreign key.
+    fn none_beyond(&self, db: &Db, kernel: &Kernel) -> Result<()> {
+        let refused = |collection: &str, field: String| {
+            Err(Error::NewerRegistry {
+                collection: collection.into(),
+                field,
+            })
+        };
+        let mut beyond = BTreeMap::new();
+        for name in kernel.beyond(&self.registry) {
+            let mut captured = kernel.captured(name);
+            captured.retain(|table| !self.names_table(table));
+            let named = |kind: &str| {
+                let named = kind.strip_prefix("R\t").and_then(|k| k.split('\t').next());
+                named.is_some_and(|named| self.registry.index(named).is_some())
+            };
+            let fields = match meta_get(db, &format!("fields:{name}"))? {
+                Some(Value::Text(fields)) => fields,
+                _ => String::new(),
+            };
+            let shape = Shape::recorded(db, name)?.unwrap_or_default();
+            let naming = shape
+                .kinds
+                .into_iter()
+                .find(|(f, kind)| named(kind) && fields.split(',').any(|known| known == f));
+            if let Some((field, _)) = naming
+                && (!captured.is_empty() || self.held_elsewhere(db, kernel, &fields)?)
+            {
+                return refused(name, field);
+            }
+            beyond.extend(captured.into_iter().map(|table| (table, name)));
+        }
+        if beyond.is_empty() {
+            return Ok(());
+        }
+        let tables = beyond.keys().cloned().collect();
+        match tables::reaches_beyond(db, &self.registry, &tables)? {
+            Some((table, column)) => refused(beyond[&table], column),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a table the registry does not name has every column of `fields`, as the table of a
+    /// collection last installed with those fields has: which one it was is not recorded, and an
+    /// install of a registry without the collection left it no triggers to know it by. A virtual
+    /// table is no collection's, and its module may be missing here.
+    fn held_elsewhere(&self, db: &Db, kernel: &Kernel, fields: &str) -> Result<bool> {
+        for (table, sql) in &kernel.definitions {
+            if self.names_table(table) || sql.to_ascii_lowercase().starts_with("create virtual") {
+                continue;
+            }
+            let missing = db.query(
+                "SELECT 1 FROM json_each('[\"' || replace(?2, ',', '\",\"') || '\"]')
+                  WHERE value COLLATE NOCASE NOT IN
+                        (SELECT name FROM main.pragma_table_info(?1, 'main'))
+                  LIMIT 1",
+                &[Value::Text(table.clone()), Value::Text(fields.into())],
+            )?;
+            if missing.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn names_table(&self, table: &str) -> bool {
+        let mut all = self.registry.collections().iter();
+        all.any(|c| c.table.eq_ignore_ascii_case(table))
     }
 
     /// Gives the pins of an older layout the column layout 5 added, and records that it is still
@@ -3286,7 +3367,7 @@ impl Replica {
             db.atomically_writing(|db| {
                 let mut kernel = read(db)?;
                 if let State::Older(_) = kernel.state {
-                    self.kinds_kept(db)?;
+                    self.kinds_kept(db, &kernel)?;
                     self.lay_tables(db, kernel.state)?;
                     self.fill_pins(db, false)?;
                     kernel = read(db)?;
@@ -3296,7 +3377,7 @@ impl Replica {
                     other if other.current()? => return Ok(FileChanges::default()),
                     _ => {}
                 }
-                self.kinds_kept(db)?;
+                self.kinds_kept(db, &kernel)?;
                 let mut files = FileChanges::default();
                 if adopt::recorded(db)? {
                     let mut cx = Ctx::begin(db, &kernel)?;
@@ -3370,7 +3451,7 @@ impl Replica {
         if kernel.state.current()? || !self.lost(&kernel).is_empty() {
             return Err(Error::Suspended);
         }
-        self.kinds_kept(db)?;
+        self.kinds_kept(db, &kernel)?;
         Ok(kernel)
     }
 
