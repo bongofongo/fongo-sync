@@ -1305,9 +1305,10 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                     forget_unclaimed(tx, library, id, *added).await?;
                     continue;
                 }
-                // The envelope being sent may land past this claim: kept for it alone.
+                // The envelope being sent may land past this claim: kept for it alone, counted as
+                // it never was, or a claim still to be answered could take it for the row it read.
                 sqlx::query(
-                    "UPDATE main.fongo_client_unclaimed SET added = added % ?
+                    "UPDATE main.fongo_client_unclaimed SET added = added % ? + 1
                       WHERE library = ? AND id = ? AND added = ?",
                 )
                 .bind(READ)
