@@ -1617,6 +1617,25 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     Ok(columns)
 }
 
+/// Whether collection `c`'s table has a column the application writes that is not synced. One
+/// statement.
+pub(crate) fn keeps_unsynced(db: &Db, c: &Collection) -> Result<bool> {
+    let columns = db.query(
+        "SELECT name FROM main.pragma_table_info(?1, 'main')",
+        &[Value::Text(c.table.clone())],
+    )?;
+    for row in &columns {
+        let name = as_text(&row[0])?;
+        let mut synced = c.fields.iter().map(|f| f.name.as_str());
+        if !synced.any(|f| f.eq_ignore_ascii_case(name))
+            && !c.key_columns().iter().any(|k| k.eq_ignore_ascii_case(name))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The columns of table ?1 that a foreign key of any table names with an ON UPDATE action, by
 /// which SQLite changes the rows that name a value along with it, each with the table and column
 /// that name it. None while foreign keys are off.

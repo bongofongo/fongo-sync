@@ -581,9 +581,11 @@ label on the old one, the rename waits on the other device with `HeldReason::Sti
 does one whose labels' own changes have not come yet, and the label waits where the code is gone.
 Nothing that waits so is sent as an edit: where the code changes together with the shelf's name,
 an edit of the name meanwhile sends the code received, not the one the row still shows. The same
-holds for a row that waits for any other reason. The rename goes in once the labels name another code, or
-none, or a shelf has the old one again. It is the same where a table that is not synced stands
-between the two. While a rename waits, each apply reads all the rows that follow it again.
+holds for a row that waits for any other reason. The rename goes in once the labels name another
+code, or none, or a shelf has the old one again. It is the same where a table that is not synced
+stands between the two. A rename waits too where it would take a row known by the code, of a table
+with a column that is not synced, to where another record is to show other values: that column's
+value would be the other's. While a rename waits, each apply reads all the rows that follow it again.
 
 Keep foreign keys on for tables that rely on `ON DELETE CASCADE`. With cascades off,
 deleting an owner and moving its child to a new primary key can leave the new record with

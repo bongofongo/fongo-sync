@@ -1658,3 +1658,106 @@ async fn an_edit_beside_a_waiting_rename_stopped_at_any_statement_does_not_undo_
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A note known by its shelf's code, with a column that is not synced. Elsewhere the codes move,
+/// the note is put back on the code it had and another is made at the one its shelf took: the
+/// rename that would carry the note's row there, to stand for the new note, waits, or what is not
+/// synced would be the new note's. A table with no such column has nothing to lose.
+#[tokio::test]
+async fn a_column_not_synced_stays_with_its_row_where_a_new_record_takes_the_key() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("code")
+                .field("name"),
+            Collection::natural("notes", "notes", &["code"])
+                .field("code")
+                .field("body"),
+        ])
+        .unwrap()
+    };
+    let notes = "SELECT code || ' ' || body FROM notes ORDER BY code";
+    for pinned in [false, true] {
+        for twice in [false, true] {
+            let at = format!("pinned {pinned}, twice {twice}");
+            let table = format!(
+                "CREATE TABLE notes (code TEXT NOT NULL PRIMARY KEY REFERENCES shelves(code)
+                                         ON UPDATE CASCADE, body TEXT{})",
+                if pinned {
+                    ", pinned INTEGER DEFAULT 0"
+                } else {
+                    ""
+                }
+            );
+            let schema = [
+                "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT)",
+                table.as_str(),
+            ];
+            let mut hub = Vec::new();
+            let mut peers = make(2, &schema, registry).await;
+            peers[0]
+                .run("INSERT INTO shelves VALUES (1, 'x', 'one'), (2, 'y', 'two')")
+                .await;
+            peers[0]
+                .run("INSERT INTO notes (code, body) VALUES ('x', 'p')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            if pinned {
+                // They take a write to any column for one to be sent.
+                unwitnessed(&mut peers[1]).await;
+                peers[1].run("UPDATE notes SET pinned = 1").await;
+            }
+            later();
+            let from = hub.len();
+            move_codes(&mut peers[0]).await;
+            peers[0].push(&mut hub).await;
+            later();
+            peers[0]
+                .run("UPDATE notes SET code = 'x' WHERE code = 'z'")
+                .await;
+            peers[0]
+                .run("INSERT INTO notes (code, body) VALUES ('z', 'new')")
+                .await;
+            peers[0].push(&mut hub).await;
+            let mut applied = peers[1].pull(&hub).await;
+            if twice {
+                applied = peers[1].apply(&hub[from..]).await;
+            }
+            if pinned {
+                let kept = "SELECT code || ' ' || body FROM notes WHERE pinned = 1";
+                assert_eq!(peers[1].lines(kept).await, ["x p"], "{at}: {applied:?}");
+                assert!(
+                    applied.held.iter().any(|h| h.collection == "shelves"
+                        && h.reason == Some(HeldReason::StillReferenced)),
+                    "{at}: {applied:?}"
+                );
+                unchanged_unseen(
+                    &mut peers[1],
+                    &[("shelves", "name"), ("notes", "body")],
+                    &at,
+                )
+                .await;
+                // Put on a code that nothing moves, the note lets the rest go in, and keeps it.
+                later();
+                peers[1]
+                    .run("INSERT INTO shelves VALUES (9, 'w', 'three')")
+                    .await;
+                peers[1]
+                    .run("UPDATE notes SET code = 'w' WHERE code = 'x'")
+                    .await;
+                settle(&mut peers, &mut hub).await;
+                assert_eq!(peers[1].lines(kept).await, ["w p"], "{at}");
+            }
+            for peer in &mut peers {
+                assert_eq!(peer.apply(&[]).await.waiting, 0, "{at}");
+            }
+            let first = if pinned { "w p" } else { "x p" };
+            assert_eq!(
+                same_everywhere(&mut peers, notes).await,
+                [first, "z new"],
+                "{at}"
+            );
+            assert_eq!(peers[0].lines(SHELVES).await, peers[1].lines(SHELVES).await);
+        }
+    }
+}

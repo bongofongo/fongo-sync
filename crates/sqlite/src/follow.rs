@@ -347,9 +347,12 @@ impl Replica {
             }
             // A row of a record deleted may go from the key it is taken to, as it was to go from
             // its own. One of a record that shows may have columns that are not synced, which
-            // would go with it.
+            // would go with it, or stay with another record where that one holds other values.
             let lost = match due {
-                Some(_) => away.iter().any(|f| fields.contains(f)),
+                Some(_) => {
+                    away.iter().any(|f| fields.contains(f))
+                        || shows && !away.is_empty() && tables::keeps_unsynced(db, c)?
+                }
                 None => shows,
             };
             if lost || stays && !away.is_empty() || !rows_of(db, &c.name, gid)?.is_empty() {
