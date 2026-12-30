@@ -1474,7 +1474,8 @@ async fn marks_of_one_build_of_the_layout_lose_nothing_under_the_triggers_of_ano
 }
 
 /// Capture is intact where it was never laid: a first install in steps part of the way through,
-/// and a collection the registry gains or loses.
+/// and a collection the registry gains or loses. The one lost names no other: a registry lacking
+/// one whose rows name its own is refused.
 #[tokio::test]
 async fn capture_never_laid_is_not_taken_for_lost() {
     let world = World::new(13);
@@ -1506,6 +1507,27 @@ async fn capture_never_laid_is_not_taken_for_lost() {
     assert!(!both.suspended(&mut c).await.unwrap());
     both.install(&mut c).await.unwrap();
     both.collect(&mut c).await.unwrap();
+    let refused = books.install(&mut c).await;
+    assert!(
+        matches!(&refused, Err(Error::NewerRegistry { collection, .. }) if collection == "notes"),
+        "{refused:?}"
+    );
+    assert!(!books.suspended(&mut c).await.unwrap());
+
+    let mut c = database(&world, 1).await;
+    run(
+        &mut c,
+        "CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .await;
+    run(&mut c, "INSERT INTO books (title) VALUES ('Romola')").await;
+    run(&mut c, "INSERT INTO tags (name) VALUES ('novel')").await;
+    let mut tagged = books.registry().collections().to_vec();
+    tagged.push(Collection::minted("tags", "tags", "id").field("name"));
+    let tagged = Replica::new(Registry::new(tagged).unwrap());
+    books.install(&mut c).await.unwrap();
+    assert!(!tagged.suspended(&mut c).await.unwrap());
+    tagged.install(&mut c).await.unwrap();
     books.install(&mut c).await.unwrap();
     assert!(!books.suspended(&mut c).await.unwrap());
     books.collect(&mut c).await.unwrap();
