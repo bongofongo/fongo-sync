@@ -1024,6 +1024,46 @@ async fn an_apply_waiting_for_an_edit_held_back_stopped_at_any_statement_keeps_t
     }
 }
 
+/// A trigger deletes a row in answer to a write, and a later write of the same apply is to name it.
+/// The id it had is not written: a row made there next would be taken for the one named.
+#[tokio::test]
+async fn a_row_an_application_trigger_deleted_is_not_named_by_what_the_apply_writes_next() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = shelved(&world, &mut hub).await;
+    for sql in [
+        "INSERT INTO shelves VALUES (2, 'T')",
+        "INSERT INTO books (id, shelf_id, title) VALUES (2, 1, 'B')",
+    ] {
+        peers[0].run(sql).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    // With foreign keys enforced the database refuses such an id itself.
+    for sql in [
+        "PRAGMA foreign_keys = OFF",
+        "CREATE TABLE once (fired INTEGER)",
+        "CREATE TRIGGER clears AFTER UPDATE OF shelf_id ON books
+         WHEN NOT EXISTS (SELECT 1 FROM once)
+         BEGIN INSERT INTO once VALUES (1); DELETE FROM shelves WHERE name = 'T'; END",
+    ] {
+        peers[1].run(sql).await;
+    }
+    peers[0].run("UPDATE books SET shelf_id = 2").await;
+    let sent = peers[0].push(&mut hub).await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    let named = "SELECT s.name FROM books b JOIN shelves s ON s.id = b.shelf_id";
+    assert_eq!(other.lines(named).await, ["T", "T"]);
+    world.later(5);
+    other
+        .run("INSERT OR IGNORE INTO shelves VALUES (2, 'mine')")
+        .await;
+    one.apply(&sent_by(other).await).await;
+    assert_eq!(one.lines(named).await, ["T", "T"]);
+}
+
 /// An edit held back, here for text that is not UTF-8, is nowhere but in its row. A write that
 /// would have a trigger overwrite it, or delete the row, waits until it is collected.
 #[tokio::test]

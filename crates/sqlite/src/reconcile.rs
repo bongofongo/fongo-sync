@@ -130,6 +130,8 @@ struct Rows {
     fresh: HashMap<(usize, Gid), usize>,
     /// Whether any row is pinned: nothing pins one while rows are brought to their targets.
     pinning: bool,
+    /// The rows [`Rows::lose`] took from their keys while an [`Around`] stands, in order.
+    lost: Vec<(usize, String)>,
 }
 
 /// Writes made around a row that let go of a unique value for a while, for NULL or, in a column
@@ -179,6 +181,12 @@ impl Around {
                     Some(was) => cx.touched.insert(row, was),
                     None => cx.touched.remove(&row),
                 };
+            }
+            for (i, key) in std::mem::take(&mut rows.lost).into_iter().rev() {
+                let s = &mut rows.slots[i];
+                rows.existing.insert((s.idx, key.clone()), i);
+                s.key = Some(key);
+                s.image = None;
             }
             for (i, key, image) in self.before.into_iter().rev() {
                 let s = &mut rows.slots[i];
@@ -257,6 +265,17 @@ fn root(parent: &HashMap<(String, Gid), (String, Gid)>, n: (String, Gid)) -> (St
 }
 
 impl Rows {
+    /// Notes that a trigger of the application's deleted the row at `key`: no later step may write
+    /// its id, or write to it.
+    fn lose(&mut self, idx: usize, key: &str) {
+        if let Some(i) = self.existing.remove(&(idx, key.to_string())) {
+            self.slots[i].image = None;
+            if self.slots[i].key.take_if(|k| k == key).is_some() {
+                self.lost.push((i, key.to_string()));
+            }
+        }
+    }
+
     fn existing(&mut self, idx: usize, key: &str) -> usize {
         if let Some(&i) = self.existing.get(&(idx, key.to_string())) {
             return i;
@@ -732,6 +751,10 @@ impl Replica {
                         Some(now) => now,
                         None => Around::begin(cx, until, wrote)?,
                     };
+                    if now.given.is_empty() {
+                        // What was lost before it stays so if it is undone.
+                        rows.lost.clear();
+                    }
                     now.until = now.until.max(until);
                     now.given.insert(i);
                     around = Some(now);
@@ -740,7 +763,9 @@ impl Replica {
                 if !failed.contains(&i) {
                     if let Some(around) = &mut around {
                         let s = &rows.slots[i];
-                        around.before.push((i, s.key.clone(), s.image.clone()));
+                        let lost = rows.lost.iter().find(|(lost, _)| *lost == i);
+                        let key = s.key.as_ref().or(lost.map(|(_, key)| key));
+                        around.before.push((i, key.cloned(), s.image.clone()));
                     }
                     let ok = match action {
                         RowAction::Nothing => true,
@@ -1468,9 +1493,7 @@ impl Replica {
                     &[Value::Text(c.name.clone()), Value::Text(stray.key.clone())],
                 )?;
                 cx.touch(stray.idx, &stray.key, m.gid, true);
-                if let Some(i) = slot {
-                    rows.slots[i].image = None;
-                }
+                rows.lose(stray.idx, &stray.key);
             }
             return Ok(());
         };
@@ -1625,6 +1648,9 @@ impl Replica {
             self.to_local(rows, i, fields, None),
             rows.slots[i].key.clone(),
         ) else {
+            if rows.slots[i].key.is_none() {
+                rows.slots[i].note_hold(cx, HeldReason::NoRowsChanged);
+            }
             return Ok(false);
         };
         let mut image = self.load_image(db, rows, i)?.unwrap_or_default();
