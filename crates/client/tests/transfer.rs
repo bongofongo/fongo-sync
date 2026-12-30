@@ -6135,3 +6135,193 @@ async fn named_anew_while_the_look_asks(field: &str) {
     b.upload(&server).await.unwrap();
     assert_eq!(queries(&server) - before, 1, "{field}");
 }
+
+/// A second connection to the database at `path`, over the same store as `store`.
+async fn beside(path: &str, credentials: &Credentials, store: &MemStore) -> Dev {
+    Dev {
+        conn: SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .connect()
+            .await
+            .unwrap(),
+        replica: Replica::new(registry(Fetch::Automatic)),
+        credentials: credentials.clone(),
+        store: store.clone(),
+    }
+}
+
+/// The application rebuilds the device from the server, as [`fongo_sync_client::resend_all`]
+/// tells it can.
+async fn rebuild(dev: &mut Dev) {
+    dev.replica.uninstall(&mut dev.conn).await.unwrap();
+    sqlx::query("DELETE FROM books")
+        .execute(&mut dev.conn)
+        .await
+        .unwrap();
+    dev.replica.install(&mut dev.conn).await.unwrap();
+}
+
+/// What the rebuilt database has done before the run that began on the one before it goes on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Since {
+    /// No sync began, so the client has no tables.
+    Nothing,
+    /// A sync ran to its end.
+    Synced,
+    /// So did one, and a run like the first began and was cut off, having made its indexes.
+    Ran,
+}
+
+/// A transfer run of a device waits at its `n`-th request, before the server handles it or after,
+/// while the application rebuilds the database, writes a book with a file of its own and `since`
+/// happens; then the run goes on to its end. After the next sync and the next run every
+/// file the rebuilt rows name is where that run brings it, none waits in a queue, and the server
+/// deletes none of them. Returns the request, or `None` where the run made fewer.
+async fn rebuilt_during_a_transfer(
+    down: bool,
+    n: usize,
+    handled: bool,
+    since: Since,
+) -> Option<String> {
+    let dir = support::scratch("rebuilt-during-a-transfer");
+    let (server, [mut other, _]) = blob_server().await;
+    let made = join_library(&server, &other.credentials.recovery_code(), now)
+        .await
+        .unwrap();
+    let path = dir.join("x.db");
+    let path = path.to_str().unwrap();
+    let mut a = Dev::at(path, made).await;
+    let mut b = beside(path, &a.credentials, &a.store).await;
+    let contents = [bytes(61, 900), bytes(62, FILE_CHUNK_LEN + 40)];
+    let writer = if down { &mut other } else { &mut a };
+    let mut files = Vec::new();
+    for (title, bytes) in ["Middlemarch", "Romola"].into_iter().zip(&contents) {
+        files.push(writer.write(title, "cover", bytes).await);
+    }
+    writer.sync(&server).await.unwrap();
+    if down {
+        writer.upload(&server).await.unwrap();
+        a.sync(&server).await.unwrap();
+    }
+
+    let mut seen = 0;
+    let target = Arc::new(StdMutex::new(String::new()));
+    let last = target.clone();
+    let nth = move |r: &Request| {
+        seen += 1;
+        *last.lock().unwrap() = r.target.clone();
+        seen == n
+    };
+    let hold = server.hold_if(nth, handled);
+    let mut old = Box::pin(async {
+        match down {
+            true => a.download(&server).await,
+            false => a.upload(&server).await,
+        }
+    });
+    tokio::select! {
+        biased;
+        ended = &mut old => {
+            ended.unwrap();
+            return None;
+        }
+        () = hold.reached() => {}
+    }
+    server.behave();
+    let held = target.lock().unwrap().clone();
+    let case = format!("{held}, handled {handled}, {since:?}");
+
+    rebuild(&mut b).await;
+    let own = bytes(63, 700);
+    files.push(b.write("Emma", "cover", &own).await);
+    if since != Since::Nothing {
+        b.sync(&server).await.unwrap();
+    }
+    if since == Since::Ran {
+        let asking = server.hold_if(|_| true, false);
+        let mut cut = Box::pin(async {
+            match down {
+                true => b.download(&server).await,
+                false => b.upload(&server).await,
+            }
+        });
+        tokio::select! {
+            ended = &mut cut => panic!("{case}: the run since was never held: {ended:?}"),
+            () = asking.reached() => {}
+        }
+        drop(cut);
+        server.behave();
+    }
+    hold.release();
+    let ended = old.await;
+
+    // The same run again, on the same connection, in the very second.
+    a.sync(&server).await.unwrap();
+    let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+        .fetch_all(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(titles, ["Emma", "Middlemarch", "Romola"], "{case}");
+    let up = a.upload(&server).await.unwrap();
+    let got = a.download(&server).await.unwrap();
+    assert_eq!((up.parked, got.parked), (0, 0), "{case}");
+    for file in &files {
+        assert!(complete(&server, &a, file), "{case}: {file:?}, {ended:?}");
+        assert!(a.store.holds(file), "{case}: {file:?}, {ended:?}");
+    }
+    assert!(a.accepted().iter().all(|(_, right)| *right), "{case}");
+    for table in ["fongo_client_uploads", "fongo_client_downloads"] {
+        assert_eq!(a.queue(table).await, [], "{case}: {table}, {ended:?}");
+    }
+    // Nor is one retired, once every device has settled past it.
+    for _ in 0..3 {
+        for dev in [&mut a, &mut other] {
+            dev.sync(&server).await.unwrap();
+        }
+        server.advance(8 * DAY);
+        server.sweep(a.credentials.library_id());
+    }
+    for file in &files {
+        assert!(complete(&server, &a, file), "{case}: {file:?} was deleted");
+    }
+    Some(held)
+}
+
+/// Every request of a run, held before the server handles it and after, with a rebuild there.
+async fn rebuilt_at_each_request(down: bool) -> HashSet<String> {
+    let mut during = HashSet::new();
+    let after = [Since::Nothing, Since::Synced, Since::Ran];
+    for (handled, since) in [(false, &[Since::Ran][..]), (true, &after)] {
+        'requests: for n in 1.. {
+            for &since in since {
+                let Some(held) = rebuilt_during_a_transfer(down, n, handled, since).await else {
+                    break 'requests;
+                };
+                let last = held.split('?').next().unwrap().rsplit('/').next();
+                during.insert(last.unwrap().to_string());
+            }
+        }
+    }
+    during
+}
+
+/// Whichever request of an upload run the application rebuilds the device during, the look at what
+/// the server holds included, no file the rebuilt rows name is lost or left out of the queue, and
+/// the next run sends each the server lacks.
+#[tokio::test]
+async fn a_rebuild_during_any_request_of_an_upload_run_leaves_no_file_unsent() {
+    let during = rebuilt_at_each_request(false).await;
+    for request in ["capabilities", "query", "whole", "0", "1", "complete"] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
+}
+
+/// Nor is one lost to a rebuild during a download run: the next brings each the store lacks.
+#[tokio::test]
+async fn a_rebuild_during_any_request_of_a_download_run_leaves_no_file_unfetched() {
+    let during = rebuilt_at_each_request(true).await;
+    for request in ["capabilities", "0", "1"] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
+}

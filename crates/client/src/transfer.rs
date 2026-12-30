@@ -858,17 +858,22 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         }
         // Left due where an operation named it anew since the read, which moves its time, unless
         // one dropped it and named it anew in the very second it was named before, or a day to
-        // the second after it was last asked about.
-        for (file, checked_at, _) in &looked {
+        // the second after it was last asked about. Left due too where the server lacks it and the
+        // upload that covered it at the read is gone, as from a database rebuilt since, which names
+        // it anew: nothing else would queue it for a day.
+        for ((file, checked_at, queued), id) in looked.iter().zip(&ids) {
             sqlx::query(
-                "UPDATE main.fongo_client_named SET checked_at = ?
-                  WHERE library = ? AND hash = ? AND size = ? AND checked_at = ?",
+                "UPDATE main.fongo_client_named SET checked_at = ?1
+                  WHERE library = ?2 AND hash = ?3 AND size = ?4 AND checked_at = ?5
+                    AND (?6 OR EXISTS (SELECT 1 FROM main.fongo_client_uploads
+                                        WHERE library = ?2 AND hash = ?3 AND size = ?4))",
             )
             .bind(queue::at(now))
             .bind(&library.0[..])
             .bind(&file.hash.0[..])
             .bind(queue::size_of(file)?)
             .bind(checked_at)
+            .bind(queued.is_none() || complete.contains(id))
             .execute(&mut *tx)
             .await?;
         }
