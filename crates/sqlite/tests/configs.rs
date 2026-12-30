@@ -1558,6 +1558,160 @@ async fn a_row_an_application_trigger_moves_to_another_key_does_not_overwrite_th
     );
 }
 
+/// A row a merge gives up has the rows written here that name it moved to the row kept. Where a
+/// trigger answers that by writing over an edit held back, of the row kept or of the row moved, or
+/// by deleting either, the merge waits.
+#[tokio::test]
+async fn a_merge_whose_trigger_would_take_an_edit_held_back_waits_for_it() {
+    let bad = "CAST(x'6dff' AS TEXT)";
+    for (does, blocks) in [
+        (
+            "UPDATE books SET status = 'moved' WHERE id = NEW.book_id",
+            "status",
+        ),
+        ("DELETE FROM books WHERE id = NEW.book_id", "status"),
+        ("UPDATE notes SET body = 'moved' WHERE id = NEW.id", "body"),
+        ("DELETE FROM notes WHERE id = NEW.id", "body"),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = shelved(&world, &mut hub).await;
+        peers[0]
+            .run("INSERT INTO books (id, shelf_id, title, archived) VALUES (2, 1, 'A', 0)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        let (first, second) = (
+            peers[1].gid("books", 1).await,
+            peers[1].gid("books", 2).await,
+        );
+        let (kept, gone) = if first < second { (1, 2) } else { (2, 1) };
+        peers[0].run("DELETE FROM notes").await;
+        settle(&mut peers, &mut hub).await;
+        // Both replicas gave the books the same ids.
+        peers[0].declare("books", kept, gone).await.unwrap();
+        let joined = peers[0].push(&mut hub).await;
+        let other = &mut peers[1];
+        other
+            .run(&format!(
+                "CREATE TRIGGER moves AFTER UPDATE OF book_id ON notes BEGIN {does}; END"
+            ))
+            .await;
+        world.later(5);
+        if blocks == "status" {
+            other
+                .run(&format!(
+                    "UPDATE books SET status = {bad} WHERE id = {kept}"
+                ))
+                .await;
+        }
+        other
+            .run(&format!(
+                "INSERT INTO notes (id, book_id, body) VALUES (9, {gone}, {bad})"
+            ))
+            .await;
+        for _ in 0..2 {
+            let applied = other.replica.apply(&mut other.conn, &joined).await.unwrap();
+            assert_eq!(reasons_of(&applied), [ANSWERED], "{does}");
+            assert_eq!(
+                other
+                    .int(&format!("SELECT count(*) FROM notes WHERE body = {bad}"))
+                    .await,
+                1,
+                "{does}"
+            );
+            if blocks == "status" {
+                let held = format!("SELECT status = {bad} FROM books WHERE id = {kept}");
+                assert_eq!(other.int(&held).await, 1, "{does}");
+            }
+        }
+        // Collected, the edits are kept, and the merge is made.
+        world.later(5);
+        other.run("UPDATE books SET status = 'mine'").await;
+        other.run("UPDATE notes SET body = 'mine'").await;
+        let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+        assert!(applied.held.is_empty(), "{does}: {:?}", applied.held);
+        let sent = sent_by(other).await;
+        let one = &mut peers[0];
+        one.apply(&sent).await;
+        assert_eq!(
+            one.lines(LIBRARY_ROWS).await,
+            ["book A on S mine 0", "note mine on A", "shelf S"],
+            "{does}"
+        );
+    }
+}
+
+/// So is a row known by a key that names the one given up: its edit held back follows it to its new
+/// key, whether or not a trigger answers the move, and a trigger that deletes it there keeps the
+/// merge from being made.
+#[tokio::test]
+async fn an_edit_held_back_follows_a_row_a_merge_gives_another_key() {
+    let bad = "CAST(x'6dff' AS TEXT)";
+    let schema = &[
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+        "CREATE TABLE tags (book_id INTEGER NOT NULL REFERENCES books(id), tag TEXT NOT NULL,
+             note TEXT, PRIMARY KEY (book_id, tag))",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id").field("title"),
+            Collection::natural("tags", "tags", &["book_id", "tag"])
+                .owner("book_id", "books")
+                .field("tag")
+                .field("note"),
+        ])
+        .unwrap()
+    };
+    for does in ["", "UPDATE books SET title = 'moved'", "DELETE FROM tags"] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, schema, registry).await;
+        peers[0]
+            .run("INSERT INTO books VALUES (1, 'A'), (2, 'A')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        let (first, second) = (
+            peers[1].gid("books", 1).await,
+            peers[1].gid("books", 2).await,
+        );
+        let (kept, gone) = if first < second { (1, 2) } else { (2, 1) };
+        peers[0].declare("books", kept, gone).await.unwrap();
+        let joined = peers[0].push(&mut hub).await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        if !does.is_empty() {
+            other
+                .run(&format!(
+                    "CREATE TRIGGER moves AFTER UPDATE OF book_id ON tags BEGIN {does}; END"
+                ))
+                .await;
+        }
+        other
+            .run(&format!("INSERT INTO tags VALUES ({gone}, 't', {bad})"))
+            .await;
+        let applied = other.replica.apply(&mut other.conn, &joined).await.unwrap();
+        let waits = does.starts_with("DELETE");
+        assert_eq!(
+            reasons_of(&applied),
+            Vec::from_iter(waits.then_some(ANSWERED)),
+            "{does}"
+        );
+        assert_eq!(other.int("SELECT count(*) FROM tags").await, 1, "{does}");
+        // It is still reported as held back, and nothing of it is sent.
+        let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+        assert_eq!(applied.unsendable.len(), 1, "{does}");
+        assert!(sent_by(other).await.is_empty(), "{does}");
+        world.later(5);
+        other.run("UPDATE tags SET note = 'mine'").await;
+        one.apply(&sent_by(other).await).await;
+        assert_eq!(
+            one.lines("SELECT tag || ' ' || note FROM tags").await,
+            ["t mine"],
+            "{does}"
+        );
+    }
+}
+
 /// An insert whose row its trigger deletes, or gives another key, is not made, however often it is
 /// tried: what else the trigger does is not done.
 #[tokio::test]

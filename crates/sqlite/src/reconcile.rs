@@ -83,9 +83,19 @@ enum Meant<'a> {
         to: &'a str,
         fields: &'a Row,
     },
-    /// Rows that stand for no entity.
-    Unmapped,
+    /// This field, a reference taken to the row `to`, of rows that stand for no entity, of a
+    /// collection or of a table outside the registry.
+    Unmapped {
+        idx: Option<usize>,
+        field: &'a str,
+        to: i64,
+    },
 }
+
+/// What is said of a write not made because a trigger of the application's, or a foreign key's
+/// action, would answer it with a loss.
+const ANSWERED: ApplicationWrite =
+    ApplicationWrite::Refused(libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER);
 
 /// A row that a trigger of the application's or a foreign key changed in answer to a write of the
 /// kernel's: where it was, what it held, and where it is.
@@ -1108,8 +1118,10 @@ impl Replica {
         meant: Meant,
     ) -> Result<ApplicationWrite> {
         let at = rows.slots[i].named(&self.collection(rows.slots[i].idx).table);
-        self.write_apart(cx, rows, sql, params, meant)
-            .map_err(|e| ending(e, &format!("writing {at}")))
+        let written = self
+            .write_apart(cx, rows, sql, params, meant)
+            .map_err(|e| ending(e, &format!("writing {at}")))?;
+        Ok(written.unwrap_or(ANSWERED))
     }
 
     /// Makes a write to an application's table, and keeps what the database changes in answer to
@@ -1126,8 +1138,8 @@ impl Replica {
     /// A write that would leave its own row otherwise than it means to, an insert whose row is
     /// deleted at once or a delete whose row is put back, is not made, as one that is skipped.
     ///
-    /// Where the change would overwrite or remove a local edit not collected yet, the write is
-    /// refused instead, and its row waits until that edit is collected.
+    /// Where the change would overwrite or remove a local edit not collected yet, the write is not
+    /// made, and `None` returned: its row waits until that edit is collected.
     ///
     /// Which rows changed is found by rehearsing the write with the capture triggers marking. Only
     /// an operation in which a write was seen to change more rows than its own does so, and only
@@ -1140,7 +1152,7 @@ impl Replica {
         sql: &str,
         params: &[Value],
         meant: Meant,
-    ) -> Result<ApplicationWrite> {
+    ) -> Result<Option<ApplicationWrite>> {
         let db = cx.db;
         if !db.watching() {
             let written = db.write_application(sql, params)?;
@@ -1153,7 +1165,7 @@ impl Replica {
                     return Err(db.watch());
                 }
             }
-            return Ok(written);
+            return Ok(Some(written));
         }
         let rehearsed = db.rehearse(sql, params, |db, before| {
             let mut found = BTreeMap::new();
@@ -1178,7 +1190,7 @@ impl Replica {
             Ok((found, done))
         })?;
         if let Some((_, false)) = rehearsed {
-            return Ok(ApplicationWrite::Changed(0));
+            return Ok(Some(ApplicationWrite::Changed(0)));
         }
         let rehearsed = rehearsed.map(|(found, _)| found);
         let mut strays = Vec::new();
@@ -1201,6 +1213,28 @@ impl Replica {
                     to = &moved;
                     fields = Some(set.keys().cloned().collect());
                 }
+                Meant::Unmapped {
+                    idx: Some(i),
+                    field,
+                    to: local,
+                } if i == idx && mapping(db, &self.collection(*idx).name, key)?.is_none() => {
+                    fields = Some(BTreeSet::from([field.to_string()]));
+                    let c = self.collection(*idx);
+                    if let Key::Natural { fields: parts } = &c.key
+                        && parts.iter().any(|p| p == field)
+                        && let Some(was) = tables::read_row(db, c, key)?
+                    {
+                        let part = |p: &String| match p == field {
+                            true => Value::Int(*local),
+                            false => was[p].clone(),
+                        };
+                        let parts: Vec<Value> = parts.iter().map(part).collect();
+                        if let Some(key) = tables::natural_key(db, c, &parts)? {
+                            moved = key;
+                            to = &moved;
+                        }
+                    }
+                }
                 _ => {}
             }
             let Some(was) = tables::read_row(db, self.collection(*idx), key)? else {
@@ -1218,15 +1252,18 @@ impl Replica {
                 to: to.clone(),
             });
         }
+        // A row the write itself took to another key is no trigger's.
+        made.retain(|(idx, key)| {
+            let itself = |s: &Stray| s.meant.is_some() && s.idx == *idx && s.to == *key;
+            !strays.iter().any(itself)
+        });
         for stray in &strays {
             cx.looked_at(&self.collection(stray.idx).name, &stray.key);
             let now = rehearsed
                 .as_ref()
                 .and_then(|found| found.get(&(stray.idx, stray.to.clone())));
-            if !matches!(meant, Meant::Unmapped) && self.overwrites(db, stray, now)? {
-                return Ok(ApplicationWrite::Refused(
-                    libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER,
-                ));
+            if self.overwrites(db, stray, now)? {
+                return Ok(None);
             }
         }
         let written = db.write_application(sql, params)?;
@@ -1236,7 +1273,7 @@ impl Replica {
             }
             cx.made.extend(made);
         }
-        Ok(written)
+        Ok(Some(written))
     }
 
     /// Records the rows a trigger of the application's made as rows found at a first install are,
@@ -1639,10 +1676,9 @@ impl Replica {
         // collected onto its entity.
         if rows.slots[i].doomed
             && (cx.keeps_write(&c.name, &key)
-                || rows.slots[i]
-                    .image
-                    .as_ref()
-                    .is_some_and(|im| image::deferred(im).next().is_some()))
+                || self
+                    .load_image(db, rows, i)?
+                    .is_some_and(|im| image::deferred(&im).next().is_some()))
         {
             return Ok(false);
         }
@@ -1653,7 +1689,11 @@ impl Replica {
         if let (Some(kept), Some(gone), Key::Minted { .. }) =
             (kept.as_deref().and_then(local_of), local_of(&key), &c.key)
         {
-            self.repoint(cx, rows, idx, gone, kept, &rows.slots[i].named(&c.table))?;
+            let named = rows.slots[i].named(&c.table);
+            if !self.repoint(cx, rows, idx, gone, kept, &named)? {
+                rows.slots[i].written(cx, ANSWERED);
+                return Ok(false);
+            }
         }
         // A row still named by another waits with it: a table's ON DELETE action would otherwise
         // remove or change, behind the kernel, a row whose own write was refused. A reference
@@ -1766,7 +1806,8 @@ impl Replica {
     /// that the kernel does not map (written here and not yet collected), and the rows of tables
     /// outside the registry that the application declared, where their constraints allow. An
     /// error that ends the operation says which table it was at and that `given_up` is the row
-    /// they named: those moved have no sync ID, or none yet.
+    /// they named: those moved have no sync ID, or none yet. Returns whether each move was one the
+    /// kernel could make without a trigger taking a local edit, which the row given up waits for.
     fn repoint(
         &self,
         cx: &mut Ctx,
@@ -1775,11 +1816,13 @@ impl Replica {
         gone: i64,
         kept: i64,
         given_up: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let db = cx.db;
         let moving = |table: &str| format!("moving rows of `{table}` that name {given_up}");
         for (referrer, field) in self.referring(idx) {
             let c = self.collection(referrer);
-            self.write_apart(
+            let marked = self.marked_naming(db, c, &field, gone, kept)?;
+            let moved = self.write_apart(
                 cx,
                 rows,
                 &format!(
@@ -1794,12 +1837,41 @@ impl Replica {
                     Value::Int(gone),
                     Value::Text(c.name.clone()),
                 ],
-                Meant::Unmapped,
-            )
-            .map_err(|e| ending(e, &moving(&c.table)))?;
+                Meant::Unmapped {
+                    idx: Some(referrer),
+                    field: &field,
+                    to: kept,
+                },
+            );
+            if moved.map_err(|e| ending(e, &moving(&c.table)))?.is_none() {
+                return Ok(false);
+            }
+            for (from, to) in marked {
+                // Where the table has a row at the new key already, the row stayed.
+                if tables::holds_raw(db, c, &from)? || !tables::holds_raw(db, c, &to)? {
+                    continue;
+                }
+                let at = [
+                    Value::Text(c.name.clone()),
+                    Value::Blob(from),
+                    Value::Blob(to),
+                ];
+                db.exec(
+                    "INSERT INTO main.fongo_dirty (collection, key, at, seq)
+                     SELECT collection, CAST(?3 AS TEXT), at, seq FROM main.fongo_dirty
+                      WHERE collection = ?1 AND key = CAST(?2 AS TEXT)
+                     ON CONFLICT (collection, key) DO UPDATE
+                        SET at = max(at, excluded.at), seq = max(seq, excluded.seq)",
+                    &at,
+                )?;
+                db.exec(
+                    "DELETE FROM main.fongo_dirty WHERE collection = ?1 AND key = CAST(?2 AS TEXT)",
+                    &at[..2],
+                )?;
+            }
         }
         for (table, column) in &self.collection(idx).local_dependents {
-            self.write_apart(
+            let moved = self.write_apart(
                 cx,
                 rows,
                 &format!(
@@ -1808,10 +1880,54 @@ impl Replica {
                     col = quoted(column)
                 ),
                 &[Value::Int(kept), Value::Int(gone)],
-                Meant::Unmapped,
-            )
-            .map_err(|e| ending(e, &moving(table)))?;
+                Meant::Unmapped {
+                    idx: None,
+                    field: column,
+                    to: kept,
+                },
+            );
+            if moved.map_err(|e| ending(e, &moving(table)))?.is_none() {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// The keys, as the bytes their marks hold, of the marked rows of natural collection `c` that
+    /// stand for no entity and whose key names row `gone` by `field`, each with the key it has
+    /// once it names `kept`: a mark follows its row there, or the edit it stands for would never
+    /// be collected, nor reported as held back.
+    fn marked_naming(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        field: &str,
+        gone: i64,
+        kept: i64,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let Key::Natural { fields } = &c.key else {
+            return Ok(Vec::new());
+        };
+        let Some(at) = fields.iter().position(|f| f == field) else {
+            return Ok(Vec::new());
+        };
+        db.query(
+            &format!(
+                "SELECT CAST(key AS BLOB), CAST(json_replace(key, '$[{at}]', ?3) AS BLOB)
+                   FROM main.fongo_dirty AS d
+                  WHERE collection = ?1
+                    AND CASE WHEN json_valid(key) THEN json_extract(key, '$[{at}]') END = ?2
+                    AND NOT EXISTS (SELECT 1 FROM main.fongo_ids AS i
+                                     WHERE i.collection = d.collection AND i.key = d.key)"
+            ),
+            &[
+                Value::Text(c.name.clone()),
+                Value::Int(gone),
+                Value::Int(kept),
+            ],
+        )?
+        .iter()
+        .map(|r| Ok((as_blob(&r[0])?.to_vec(), as_blob(&r[1])?.to_vec())))
+        .collect()
     }
 }
