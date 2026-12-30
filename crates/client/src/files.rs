@@ -14,7 +14,8 @@
 //! - A database rebuilt meanwhile has no record of the envelope, which may land after those claims,
 //!   and after the device settled past a retirement of a file it names. So the files an envelope of
 //!   this device's names that the database does not know of are kept to claim in the transaction
-//!   that moves the cursor past it ([`keep_unrecorded`]), where the state refers to them. They are claimed as soon as the pull ends, before anything is
+//!   that moves the cursor past it ([`keep_unrecorded`]), every one, as an edit not sent yet may be
+//!   all that replaces its value. They are claimed as soon as the pull ends, before anything is
 //!   sent ([`claim_read`]), as a device that settled already is waited for no longer. Those a state
 //!   with nothing unsent does not refer to are forgotten instead ([`forget_replaced`]).
 //! - Every operation of a sync that merges reports the contents its state stopped referring to,
@@ -53,7 +54,7 @@
 //!   recording of the report counts as made after the report, so a file it names can be deleted if
 //!   it is sent without its claim.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fongo_sync_protocol::api::{
     Appended, BlobIds, Capabilities, ClaimingAppend, CompleteBlobs, ErrorCode, MissingBlobs,
@@ -542,7 +543,6 @@ async fn keep_to_claim(
 pub(crate) struct Unrecorded {
     /// Where the envelope lies in the log.
     seq: u64,
-    hash: ContentHash,
     id: BlobId,
 }
 
@@ -559,7 +559,6 @@ pub(crate) fn unrecorded(
         .filter(|file| seen.insert(file.hash))
         .map(|file| Unrecorded {
             seq,
-            hash: file.hash,
             id: key.blob_id(&file.hash),
         })
         .collect()
@@ -567,11 +566,9 @@ pub(crate) fn unrecorded(
 
 /// Keeps the ids of `files` to claim, in the transaction that is about to move the cursor past the
 /// envelopes naming them. But not of an envelope another sync moved it past already, which knew the
-/// envelope or did this; nor of a content the state does not refer to, whose claim would only keep
-/// a file from being deleted that another device retired for good reason.
+/// envelope or did this.
 pub(crate) async fn keep_unrecorded(
     conn: &mut SqliteConnection,
-    replica: &Replica,
     library: LibraryId,
     files: &[Unrecorded],
 ) -> Result<(), Error> {
@@ -582,20 +579,12 @@ pub(crate) async fn keep_unrecorded(
     // What this build read, short of the cursor where an earlier build moved it, which claims
     // nothing.
     let read = position.map_or(0, |at| at.min(cursor));
-    let (hashes, ids): (Vec<_>, Vec<_>) = files
+    let ids: BTreeSet<BlobId> = files
         .iter()
         .filter(|file| file.seq > read)
-        .map(|file| (file.hash, file.id))
-        .collect::<BTreeMap<_, _>>()
-        .into_iter()
-        .unzip();
-    let referred = replica.refers(conn, &hashes).await?;
-    let ids: Vec<BlobId> = ids
-        .into_iter()
-        .zip(referred)
-        .filter_map(|(id, referred)| referred.then_some(id))
+        .map(|file| file.id)
         .collect();
-    keep_to_claim(conn, library, &ids, (READ, READ)).await
+    keep_to_claim(conn, library, &Vec::from_iter(ids), (READ, READ)).await
 }
 
 /// Takes from what an operation the application ran itself reports, such as

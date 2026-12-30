@@ -1841,7 +1841,7 @@ impl Pull {
                 let reported = applied.as_ref().map(|a| &a.files);
                 files::keep_read(&mut tx, library, &self.held, reported, steps.now).await?;
             }
-            files::keep_unrecorded(&mut tx, replica, library, &self.unrecorded).await?;
+            files::keep_unrecorded(&mut tx, library, &self.unrecorded).await?;
             if let Some((device, keys)) = &steps.listed {
                 state::keep_listed(&mut tx, library, *device, keys).await?;
             }

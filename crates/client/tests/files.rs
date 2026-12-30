@@ -4286,6 +4286,28 @@ async fn a_file_sent_again_while_it_is_claimed_as_read_is_claimed_again() {
     assert!(server.files(w.keys.id).claimed_at(&y) >= landed);
 }
 
+/// An edit this device has not sent may never be: until it is, the log names the file it replaces,
+/// which is claimed as any other.
+#[tokio::test]
+async fn a_file_an_unsent_edit_replaces_is_kept_while_the_log_names_it() {
+    for stuck in [Stuck::Full, Stuck::TimesOut] {
+        let (mut w, y, _) = landed(1059, false, true, true).await;
+        let server = w.server.clone();
+        let a = &mut w.devices[0];
+        a.run(
+            "UPDATE books SET cover = ? WHERE title = 'Persuasion'",
+            Some(content(5)),
+        )
+        .await;
+        stuck.begin(&server, w.keys.id, 0);
+        assert_kept_while_stuck(&mut w, y, &format!("{stuck:?}")).await;
+        // Until the first device is lost with its edit.
+        let shown = w.devices[1].shown().await;
+        assert!(shown.contains(&content(3)), "{shown:?}");
+        stuck.end(&server);
+    }
+}
+
 /// Applies each envelope in a transaction of its own.
 struct OneByOne;
 
