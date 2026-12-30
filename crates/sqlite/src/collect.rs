@@ -674,7 +674,19 @@ impl Replica {
                         let strays: Vec<&str> = image::strays(&m.image, row)
                             .filter(|f| !key_fields(c).iter().any(|k| k == f))
                             .collect();
-                        if !strays.is_empty() {
+                        // A row a trigger made is stamped 0 by the kernel, not by the application,
+                        // which dates none of what the user chooses for it since either.
+                        let unclaimed: Vec<&str> = c
+                            .fields
+                            .iter()
+                            .filter_map(|f| f.stamp.as_deref())
+                            .filter(|s| !strays.contains(s))
+                            .filter(|s| {
+                                let zero = Some(&Value::Int(0));
+                                item.at > 0 && before.get(*s) == zero && after.get(*s) == zero
+                            })
+                            .collect();
+                        if !strays.is_empty() || !unclaimed.is_empty() {
                             let Ok(t) = session.target(&name, gid) else {
                                 items[i].waits = true;
                                 continue;
@@ -684,13 +696,16 @@ impl Replica {
                             } else {
                                 &t.live
                             };
+                            let held = |f: &str| {
+                                let facts = &facts.facts;
+                                facts.register(&self.schema, &name, members, f)
+                            };
                             for f in &strays {
-                                let held = facts.facts.register(&self.schema, &name, members, f)?;
-                                let held = held.map_or(Value::Null, |(v, _)| v);
+                                let held = held(f)?.map_or(Value::Null, |(v, _)| v);
                                 before.insert(f.to_string(), held.clone());
                                 after.insert(f.to_string(), held);
                             }
-                            let chosen = |stamp: &str| {
+                            let choosing = |stamp: &str| {
                                 let by = |f: &&Field| f.stamp.as_deref() == Some(stamp);
                                 let of =
                                     |r: &Row, f: &str| r.get(f).cloned().unwrap_or(Value::Null);
@@ -699,8 +714,14 @@ impl Replica {
                                 let mut dated = c.fields.iter().filter(by);
                                 dated.any(|f| moved || differ(&f.name))
                             };
-                            let chosen: Vec<&str> =
-                                strays.into_iter().filter(|f| chosen(f)).collect();
+                            let mut chosen: Vec<&str> =
+                                strays.into_iter().filter(|f| choosing(f)).collect();
+                            for f in unclaimed.into_iter().filter(|f| choosing(f)) {
+                                // The clock no write has but that of a row a trigger made.
+                                if held(f)?.is_some_and(|(_, k)| (k.wall_ms, k.counter) == (0, 0)) {
+                                    chosen.push(f);
+                                }
+                            }
                             for f in chosen {
                                 let stamp = stamp_of(row.get(f)).max(stamp_of(after.get(f)));
                                 let at = stamp.max(Some(item.at));

@@ -1014,3 +1014,101 @@ async fn an_apply_whose_triggers_stamp_rows_stopped_at_any_statement_sends_no_mo
         }
     }
 }
+
+/// A setting a trigger made during an apply is stamped 0, which dates nothing. The user's choice
+/// for it is dated when it was made even where the application leaves the stamp alone, and wins
+/// over one made before it on another replica, however often what set the trigger off arrives.
+#[tokio::test]
+async fn a_choice_made_for_a_row_a_trigger_made_is_dated_when_it_was_made_without_a_stamp() {
+    // The replica whose node wins a tie is the one that made the older choice, or not.
+    for (from, to) in [(0, 1), (1, 0)] {
+        for (red, sent_first) in [(true, false), (false, true), (true, true)] {
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let mut peers = two(&world).await;
+            peers[to]
+                .run(&format!(
+                    "CREATE TRIGGER defaults AFTER INSERT ON items BEGIN
+                     INSERT OR IGNORE INTO settings VALUES ('theme', 'grey', {NOW}, NULL, NULL);
+                     END"
+                ))
+                .await;
+            peers[from].run("INSERT INTO items VALUES ('a', 0)").await;
+            let item = peers[from].push(&mut hub).await;
+            let mut older = Vec::new();
+            world.later(5_000);
+            if red {
+                peers[from]
+                    .run(&format!(
+                        "INSERT INTO settings VALUES ('theme', 'red', {NOW}, 3, NULL)"
+                    ))
+                    .await;
+                older = peers[from].push(&mut hub).await;
+            }
+            world.later(5_000);
+            let other = &mut peers[to];
+            for _ in 0..2 {
+                other.replica.apply(&mut other.conn, &item).await.unwrap();
+            }
+            // What the trigger made has been sent, or is still to be.
+            let mut sent = Vec::new();
+            if sent_first {
+                sent = sent_by(other).await;
+            }
+            world.later(5_000);
+            other.run("UPDATE settings SET value = 'blue'").await;
+            other.replica.apply(&mut other.conn, &item).await.unwrap();
+            sent.extend(sent_by(other).await);
+            other.replica.apply(&mut other.conn, &older).await.unwrap();
+            peers[from].apply(&sent).await;
+            peers[from].apply(&sent).await;
+            let settled = if red {
+                "theme blue 3 -"
+            } else {
+                "theme blue - -"
+            };
+            for peer in &mut peers {
+                assert_eq!(peer.lines(SETTING_ROWS).await, [settled], "{sent:?}");
+            }
+            let stamp = "SELECT updated_at FROM settings";
+            assert_eq!(peers[0].int(stamp).await, peers[1].int(stamp).await);
+            // One made later still wins over it.
+            world.later(5_000);
+            peers[from]
+                .run(&format!(
+                    "UPDATE settings SET value = 'green', updated_at = {NOW}"
+                ))
+                .await;
+            let later = peers[from].push(&mut hub).await;
+            let other = &mut peers[to];
+            other.replica.apply(&mut other.conn, &later).await.unwrap();
+            let settled = settled.replace("blue", "green");
+            assert_eq!(other.lines(SETTING_ROWS).await, [settled]);
+        }
+    }
+}
+
+/// A stamp of 0 that the application wrote itself says that what it dates is the oldest there is: a
+/// default it changes without a stamp never wins over a choice.
+#[tokio::test]
+async fn a_default_an_application_stamped_0_still_loses_to_any_choice() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let [mut one, mut other] = two(&world).await;
+    other
+        .run("INSERT INTO settings VALUES ('theme', 'grey', 0, NULL, NULL)")
+        .await;
+    sent_by(&mut other).await;
+    one.run(&format!(
+        "INSERT INTO settings VALUES ('theme', 'red', {NOW}, NULL, NULL)"
+    ))
+    .await;
+    let chosen = one.push(&mut hub).await;
+    world.later(5_000);
+    other.run("UPDATE settings SET value = 'white'").await;
+    one.apply(&sent_by(&mut other).await).await;
+    other.apply(&chosen).await;
+    for peer in [&mut one, &mut other] {
+        assert_eq!(peer.lines(SETTING_ROWS).await, ["theme red - -"]);
+    }
+}
