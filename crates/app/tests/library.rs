@@ -287,6 +287,40 @@ async fn an_open_that_cannot_suspend_capture_migrates_nothing() {
         .unwrap();
 }
 
+/// Without a journal SQLite undoes nothing, so an open that has migrations to run and edits to
+/// collect stops before either writes, and says why; one with a journal does both.
+#[tokio::test]
+async fn an_open_without_a_journal_migrates_nothing_and_names_the_journal_mode() {
+    let (path, mut conn, _) = collected_middlemarch("no-journal").await;
+    exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+    let migrations = Upper::default();
+    let without = options(&path).journal_mode(SqliteJournalMode::Off);
+    let config = Config::new(without, registry(vec![books()]));
+    let refused = Library::open(config, (), &migrations).await.unwrap_err();
+    assert!(matches!(refused, OpenError::CannotPause(_)), "{refused:?}");
+    let mut why = String::new();
+    let mut error: Option<&dyn std::error::Error> = Some(&refused);
+    while let Some(e) = error {
+        why.push_str(&format!("{e}; "));
+        error = e.source();
+    }
+    assert!(why.contains("journal_mode=OFF"), "{why}");
+    assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
+    assert!(!exists(&mut conn, "table", "shelves").await);
+    assert!(capture_installed(&mut conn).await);
+    let marks: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_dirty")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(marks, 1);
+
+    let opened = open(&path, registry(vec![books()]), (), &migrations)
+        .await
+        .unwrap();
+    assert!(opened.migrated && opened.problem.is_none() && opened.collect_before.is_none());
+    assert_eq!(titles(&mut conn).await, ["MIDDLEMARCH", "ROMOLA"]);
+}
+
 #[tokio::test]
 async fn capture_left_suspended_resumes_at_the_next_open_and_sends_what_was_written() {
     let (path, mut conn, replica) = collected_middlemarch("suspended").await;

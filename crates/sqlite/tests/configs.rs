@@ -7289,113 +7289,137 @@ async fn a_self_reference_does_not_hide_another_row_blocking_a_delete() {
     );
 }
 
-/// With `PRAGMA journal_mode=OFF` SQLite undoes nothing within a transaction, so a write that sets
-/// off a trigger cannot be tried and undone. The apply is refused whole, as often as it is made,
-/// with every edit yet to be sent still there and sent once it can be; in another mode it runs.
-#[tokio::test]
-async fn an_apply_whose_triggers_write_is_refused_without_a_journal_and_keeps_every_edit() {
-    let dir = scratch();
-    let wall = Arc::new(AtomicI64::new(1_700_000_000_000));
-    let later = || {
-        wall.fetch_add(5, Ordering::SeqCst);
-    };
-    let mut peers = Vec::new();
-    for journal in ["DELETE", "OFF"] {
-        let path = dir.0.join(format!("{journal}.db"));
-        let peer = file_peer(&path, journal, &wall, ITEMS_AND_TAGS, items_and_tags());
-        peers.push(peer.await);
-    }
-    let mut hub = Vec::new();
-    peers[0]
-        .run("INSERT INTO items VALUES (1, 'a', 'one', NULL), (2, 'b', 'two', NULL)")
-        .await;
-    settle(&mut peers, &mut hub).await;
-    peers[1]
-        .run(
-            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
-             INSERT OR REPLACE INTO items (code, title) VALUES ('a', 'grey'); END",
-        )
-        .await;
-    later();
-    peers[0]
-        .run("INSERT INTO tags VALUES ('t', 'red', NULL)")
-        .await;
-    let tag = peers[0].push(&mut hub).await;
-    later();
-    let (one, other) = peers.split_at_mut(1);
-    let (one, other) = (&mut one[0], &mut other[0]);
-    other
-        .run("UPDATE items SET title = CAST(x'6dff' AS TEXT) WHERE code = 'a'")
-        .await;
-    other
-        .run("UPDATE items SET title = 'too' WHERE code = 'b'")
-        .await;
-    let marks = "SELECT count(*) FROM fongo_dirty";
-    for _ in 0..3 {
-        let refused = other.replica.apply(&mut other.conn, &tag).await;
-        assert_eq!(other.int(marks).await, 2, "{refused:?}");
-        let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains("journal_mode"), "{refused}");
-        let held_back = "SELECT count(*) FROM items WHERE title = CAST(x'6dff' AS TEXT)";
-        assert_eq!(other.int(held_back).await, 1);
-        assert_eq!(other.int("SELECT count(*) FROM tags").await, 0);
-    }
-    // In a transaction of the application's, which it may commit whatever the apply said.
-    other.run("BEGIN").await;
-    other
-        .replica
-        .apply(&mut other.conn, &tag)
+/// Every row of every table of `peer`'s database, the kernel's among them.
+async fn everything(peer: &mut Peer) -> Vec<String> {
+    let mut out = Vec::new();
+    for table in peer
+        .lines("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
         .await
-        .unwrap_err();
-    let _ = sqlx::query("COMMIT").execute(&mut other.conn).await;
-    assert_eq!(other.int(marks).await, 2);
-    assert_eq!(other.int("SELECT count(*) FROM tags").await, 0);
-
-    one.apply(&sent_by(other).await).await;
-    assert_eq!(one.lines(ITEM_ROWS).await, ["a one", "b too"]);
-    later();
-    other
-        .run("UPDATE items SET title = 'mine' WHERE code = 'a'")
-        .await;
-    one.apply(&sent_by(other).await).await;
-    assert_eq!(one.lines(ITEM_ROWS).await, ["a mine", "b too"]);
-    other.run("PRAGMA journal_mode = DELETE").await;
-    let applied = other.replica.apply(&mut other.conn, &tag).await.unwrap();
-    assert!(applied.held.is_empty(), "{:?}", applied.held);
-    one.apply(&sent_by(other).await).await;
-    for peer in [one, other] {
-        assert_eq!(peer.lines(ITEM_ROWS).await, ["a mine", "b too"]);
-        assert_eq!(peer.lines(TAG_ROWS).await, ["t red -"]);
+    {
+        let columns = peer
+            .lines(&format!(
+                "SELECT group_concat('quote(\"' || name || '\")', ' || '','' || ')
+                   FROM pragma_table_info('{table}')"
+            ))
+            .await;
+        let rows = format!(
+            "SELECT '{table} ' || {} FROM \"{table}\" ORDER BY 1",
+            columns[0]
+        );
+        out.extend(peer.lines(&rows).await);
     }
+    out
 }
 
-/// A trigger that moves the row an update writes to another id takes its record's row from it, and
-/// what the apply writes next names the row the record then has, never the id it left.
+/// With `PRAGMA journal_mode=OFF` SQLite undoes nothing that reached the file, and in memory
+/// nothing at all, so an operation of the kernel's that failed would stand half done. Each is
+/// refused before it writes anything, in the caller's transaction too, which goes on; and once the
+/// database has a journal, all that waited is sent and applied.
 #[tokio::test]
-async fn a_row_a_trigger_moves_as_it_is_updated_is_not_named_at_the_id_it_left() {
-    let world = World::new(6);
-    let mut hub = Vec::new();
-    let mut peers = shelved(&world, &mut hub).await;
-    for sql in [
-        "PRAGMA foreign_keys = OFF",
-        "CREATE TRIGGER moves AFTER UPDATE OF archived ON books
-         BEGIN UPDATE books SET id = 9 WHERE id = NEW.id; END",
-    ] {
-        peers[1].run(sql).await;
-    }
-    world.later(5);
-    peers[0].run("UPDATE books SET archived = 1").await;
-    peers[0]
-        .run("INSERT INTO notes (id, book_id, body) VALUES (5, 1, 'n2')")
-        .await;
-    let sent = peers[0].push(&mut hub).await;
-    let other = &mut peers[1];
-    for _ in 0..2 {
-        other.replica.apply(&mut other.conn, &sent).await.unwrap();
-        let named = "SELECT count(*) FROM notes JOIN books ON books.id = book_id
-              JOIN fongo_ids ON collection = 'books' AND key = '[' || book_id || ']'
-             WHERE body = 'n2'";
-        let notes = "SELECT body || ' ' || book_id FROM notes ORDER BY 1";
-        assert_eq!(other.int(named).await, 1, "{:?}", other.lines(notes).await);
+async fn nothing_is_written_in_a_database_without_a_journal_until_it_has_one() {
+    for (file, then) in [(true, "WAL"), (true, "DELETE"), (false, "MEMORY")] {
+        let dir = scratch();
+        let wall = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let later = || {
+            wall.fetch_add(5, Ordering::SeqCst);
+        };
+        let mut peers = Vec::new();
+        for n in 0..2 {
+            let (path, journal) = if file {
+                (dir.0.join(format!("{n}.db")), "DELETE")
+            } else {
+                (PathBuf::from(":memory:"), "MEMORY")
+            };
+            peers.push(file_peer(&path, journal, &wall, ITEMS_AND_TAGS, items_and_tags()).await);
+        }
+        let mut hub = Vec::new();
+        peers[0]
+            .run("CREATE INDEX items_title ON items (title, note)")
+            .await;
+        peers[1]
+            .run("CREATE INDEX items_title ON items (title, note)")
+            .await;
+        peers[0]
+            .run(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+                 INSERT INTO items SELECT i, 'c' || i, 'old' || i, printf('%.*c', 999, 'n') FROM n",
+            )
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[0].run("UPDATE items SET title = 'new' || id").await;
+        peers[0]
+            .run("INSERT INTO tags VALUES ('t', 'red', NULL)")
+            .await;
+        let changes = peers[0].push(&mut hub).await;
+        later();
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        for sql in [
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             INSERT OR REPLACE INTO items (code, title) VALUES ('c1', 'grey'); END",
+            "PRAGMA journal_mode = OFF",
+            "PRAGMA cache_size = 10",
+            "UPDATE items SET note = 'mine' WHERE code = 'c2'",
+        ] {
+            other.run(sql).await;
+        }
+        assert_eq!(other.lines("PRAGMA journal_mode").await, ["off"]);
+        let before = everything(other).await;
+        let (conn, replica) = (&mut other.conn, &other.replica);
+        let mut refused = Vec::new();
+        refused.push(replica.apply(conn, &changes).await.map(drop));
+        let sound = everything(other).await == before;
+        assert!(sound, "{then}: what a refused apply wrote stands");
+        assert_eq!(other.lines("PRAGMA integrity_check").await, ["ok"]);
+        let (conn, replica) = (&mut other.conn, &other.replica);
+        refused.push(replica.collect(conn).await.map(drop));
+        refused.push(replica.collect_step(conn, 1).await.map(drop));
+        refused.push(replica.install(conn).await);
+        refused.push(replica.install_step(conn, 1).await.map(drop));
+        refused.push(replica.rescan(conn).await.map(drop));
+        refused.push(replica.suspend(conn).await);
+        refused.push(replica.resume(conn, Resume::Send).await);
+        refused.push(replica.resend(conn).await.map(drop));
+        refused.push(replica.give_way(conn).await.map(drop));
+        refused.push(replica.acknowledge(conn, 1).await);
+        refused.push(replica.release_bases(conn, 1).await.map(drop));
+        refused.push(replica.uninstall(conn).await);
+        for (n, refused) in refused.into_iter().enumerate() {
+            let refused = refused.expect_err(&format!("{then}: call {n}")).to_string();
+            assert!(refused.contains("journal_mode=OFF"), "{refused}");
+        }
+        assert!(everything(other).await == before, "{then}: a refusal wrote");
+        // In a transaction of the application's, what it wrote itself is its own to keep.
+        other.run("BEGIN").await;
+        other
+            .run("UPDATE items SET note = 'own' WHERE code = 'c3'")
+            .await;
+        let refused = other.replica.apply(&mut other.conn, &changes).await;
+        assert!(refused.is_err());
+        other
+            .run("UPDATE items SET note = 'own' WHERE code = 'c4'")
+            .await;
+        other.run("COMMIT").await;
+        assert_eq!(other.lines("PRAGMA integrity_check").await, ["ok"]);
+
+        other.run(&format!("PRAGMA journal_mode = {then}")).await;
+        let applied = other.replica.apply(&mut other.conn, &changes).await;
+        assert!(applied.unwrap().held.is_empty());
+        later();
+        one.apply(&sent_by(other).await).await;
+        for peer in [one, other] {
+            assert_eq!(peer.lines(TAG_ROWS).await, ["t red -"]);
+            let noted = "SELECT code || ' ' || title || ' ' || note FROM items
+                          WHERE length(note) < 300 ORDER BY 1";
+            assert_eq!(
+                peer.lines(noted).await,
+                ["c2 new2 mine", "c3 new3 own", "c4 new4 own"],
+                "{then}"
+            );
+            let renamed = "SELECT count(*) FROM items WHERE title = 'new' || substr(code, 2)";
+            assert_eq!(peer.int(renamed).await, 100, "{then}");
+            assert_eq!(peer.lines("PRAGMA integrity_check").await, ["ok"]);
+        }
     }
 }

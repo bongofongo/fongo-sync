@@ -370,6 +370,10 @@ of the process's memory (RUSTSEC-2026-0459, CVE-2026-119375). An application mov
 - sqlx 0.9 takes SQL built at run time only inside `sqlx::AssertSqlSafe`, which says it holds no
   data from outside. Bind such data; a literal needs nothing.
 - A database written under SQLite 3.46.0 needs no conversion.
+- The database may use any `PRAGMA journal_mode` but `OFF`, in which SQLite cannot undo a write that
+  fails: every kernel call that writes then fails with an error naming the mode before it writes
+  anything, and what waits is synced once the application sets another. Prefer `WAL` or `DELETE`:
+  with `MEMORY` a crash during a commit, the application's or the kernel's, can damage the file.
 - An application that links a system's SQLite instead of the bundled one takes the fix from there:
   it is in SQLite 3.54.0 and later.
 - In sqlx 0.9.1, a `begin` inside a transaction that fails, or is dropped before it answers, rolls
@@ -1394,9 +1398,7 @@ which the stamp is then given. Any other row a trigger makes stays unsent,
 and is sent whole once the user edits it; where that edit gives it an identity another replica's
 record has, what it holds replaces what that one held. Finding what a trigger wrote takes the
 apply up to three runs, each write of the last made twice, but only where a write set off a
-trigger or action that may write a synced column. With `PRAGMA journal_mode=OFF` SQLite undoes
-nothing within a transaction, so there such an apply fails with `SQLITE_ABORT`, whole, and ends the
-transaction it runs in, the caller's included; it runs in any other mode. A trigger on a synced table may therefore
+trigger or action that may write a synced column. A trigger on a synced table may therefore
 write to synced tables only what the kernel writes there itself when it applies the same change.
 The case that arises is a trigger that, when a row is deleted, sets to NULL the references to it
 that the registry declares with `reference`: the kernel clears such a reference before it

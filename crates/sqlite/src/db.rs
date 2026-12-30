@@ -86,6 +86,8 @@ pub(crate) struct Db {
     /// written them since they were read whole; see [`Db::hold_settings`].
     settings: RefCell<Option<BTreeMap<String, Value>>>,
     capture: Cell<Capture>,
+    /// Whether the database was found to have a journal; see [`Db::journaled`].
+    journaled: Cell<bool>,
 }
 
 impl Db {
@@ -104,6 +106,7 @@ impl Db {
             spoiled: Cell::new(None),
             settings: RefCell::new(None),
             capture: Cell::new(Capture::On),
+            journaled: Cell::new(false),
         }
     }
 
@@ -496,14 +499,17 @@ impl Db {
     /// [`Db::atomically`], taking the write lock first when no transaction is open, so that while
     /// another connection writes it waits in the busy handler rather than fail at its first write.
     /// `work` may run three times, each run but the last undone; see [`Db::write_application`] and
-    /// [`Db::watch`].
+    /// [`Db::watch`]. A database that undoes nothing is refused before `work` runs at all, leaving
+    /// the caller's transaction as it was.
     pub(crate) fn atomically_writing<T>(&self, work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
         if self.in_transaction() {
+            self.journaled()?;
             return self.repeating(work);
         }
         self.exec("BEGIN IMMEDIATE", &[])?;
         let outcome = self
-            .repeating(work)
+            .journaled()
+            .and_then(|()| self.repeating(work))
             .and_then(|out| self.exec("COMMIT", &[]).map(|_| out));
         if outcome.is_err() {
             let _ = self.exec_unchecked("ROLLBACK");
@@ -539,11 +545,6 @@ impl Db {
             if outcome.is_ok() || !(apart || watch) || !self.in_transaction() {
                 break outcome;
             }
-            if watch && let Err(e) = self.journaled() {
-                // Undoing to the savepoint did nothing; ending the transaction does.
-                let _ = self.exec_unchecked("ROLLBACK");
-                break Err(e);
-            }
             if apart {
                 self.writes.set(Writes::Apart);
             }
@@ -556,22 +557,28 @@ impl Db {
         outcome
     }
 
-    /// Refuses a database without a journal, where `ROLLBACK TO` reports success and undoes
-    /// nothing: a rehearsal would stand, and the marks it clears, each an edit yet to be sent,
-    /// would be gone.
+    /// Refuses a database without a journal. There `ROLLBACK TO` reports success and undoes
+    /// nothing, and `ROLLBACK` only what has not reached the file, nothing in memory: an operation
+    /// that failed, or one to be run again, would stand half done, the marks of edits yet to be
+    /// sent gone and capture off. Every other mode undoes what a running program did; with MEMORY
+    /// one that dies as it commits can leave the file malformed, as a write of the application's
+    /// can. The mode is read once for as long as this has the connection to itself, since only a
+    /// statement of the application's changes it.
     fn journaled(&self) -> Result<()> {
+        if self.journaled.get() {
+            return Ok(());
+        }
         let mode = self.query("PRAGMA main.journal_mode", &[])?;
         let mode = mode.first().and_then(|r| r.first());
         if matches!(mode, Some(Value::Text(mode)) if !mode.eq_ignore_ascii_case("off")) {
+            self.journaled.set(true);
             return Ok(());
         }
         Err(Error::Sqlite {
             code: ffi::SQLITE_ABORT,
-            message:
-                "a write set off a trigger or foreign key action that may change synced rows, \
-                      which cannot be tried and undone with PRAGMA journal_mode=OFF; use another \
-                      journal mode"
-                    .into(),
+            message: "the sync kernel writes nothing to a database with PRAGMA journal_mode=OFF, \
+                      in which SQLite cannot undo a write that fails; use another journal mode"
+                .into(),
         })
     }
 
@@ -597,7 +604,7 @@ impl Db {
 
     /// Makes a write to an application's table with the capture triggers marking, has `seen` read
     /// what it did, given the number of the last write counted before it, and undoes it, which
-    /// [`Db::repeating`] has made sure the database can. `None` where it refuses the write.
+    /// [`Db::journaled`] has made sure the database can. `None` where it refuses the write.
     pub(crate) fn rehearse<T>(
         &self,
         sql: &str,

@@ -64,6 +64,9 @@
 //! inside the caller's transaction, it works in a savepoint of it and cannot take the lock
 //! itself: the caller begins that transaction with `BEGIN IMMEDIATE`, since a deferred one that
 //! has read fails with `SQLITE_BUSY` at its first write if another connection wrote meanwhile.
+//! With `PRAGMA journal_mode=OFF`, in which SQLite cannot undo a write that fails, every such call
+//! fails before it writes anything ([`Error::Sqlite`] with `SQLITE_ABORT`), leaving the caller's
+//! transaction as it was.
 //! Every read runs in a savepoint, so it answers from one state of the database; in
 //! rollback-journal mode, another connection's commit waits for it while it lasts.
 //!
