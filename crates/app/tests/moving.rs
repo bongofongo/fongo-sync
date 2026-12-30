@@ -811,7 +811,8 @@ async fn a_limited_stored_sync_is_due_again_and_resumes_after_restart() {
     drop(scheduler);
 
     // The in-memory notification is gone. An opening sync still resumes
-    // from the saved cursor, including the one-page verification read.
+    // from the saved cursor, including the one-page verification read and
+    // a second read of the last envelope, which does not open.
     let reopened = Scheduler::new(&b.dir, id, "1");
     let next = reopened
         .schedule(&mut conn, b.library.replica())
@@ -828,7 +829,7 @@ async fn a_limited_stored_sync_is_due_again_and_resumes_after_restart() {
         matches!(outcome, IfDue::Ran(ref synced) if !synced.needs_another_round()),
         "{outcome:?}"
     );
-    assert_eq!(server.count(Endpoint::Read) - reads, 2);
+    assert_eq!(server.count(Endpoint::Read) - reads, 3);
     let requests = server.requests();
     let outcome = limited
         .sync_stored_if_due(&reopened, &server, &b.store, || server.time(), &mut ())

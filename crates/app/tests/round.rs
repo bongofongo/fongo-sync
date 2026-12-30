@@ -1583,7 +1583,8 @@ async fn an_interrupted_long_pull_records_more_until_the_last_page_arrives() {
     a.exec("INSERT INTO books (title) VALUES ('Romola')").await;
     a.sync(&server).await.unwrap();
     server.page_batches(1);
-    server.drop_at(Endpoint::Read, 1_001);
+    // The first round reads a thousand pages, and each of the 999 unreadable envelopes once more.
+    server.drop_at(Endpoint::Read, 2_000);
     let failed = b.sync(&server).await;
     assert!(
         matches!(
@@ -1657,8 +1658,9 @@ async fn a_limited_sync_yields_between_rounds_and_resumes_on_a_growing_log() {
     let reads = server.count(Endpoint::Read);
     let done = b.sync(&server).await.unwrap();
     assert!(!done.needs_another_round());
-    // The cursor, the remaining envelope and the book added after yielding.
-    assert_eq!(server.count(Endpoint::Read) - reads, 3);
+    // The cursor, the remaining envelope, which is read once more as it does not open, and the
+    // book added after yielding.
+    assert_eq!(server.count(Endpoint::Read) - reads, 4);
     assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
     assert_eq!(
         background.found_for(id).await.unwrap().unwrap().more,
