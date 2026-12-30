@@ -16,12 +16,22 @@ use crate::db::{Db, as_blob, as_int, as_text};
 use crate::error::{Error, Result};
 use crate::image;
 use crate::registry::Collection;
-use crate::replica::{Conflict, Ctx, Replica, SetConflict, same};
+use crate::replica::{Conflict, Ctx, Replica, SetConflict, meta_get, meta_set, same};
 use crate::store::{Facts, Remembered};
 
 /// The collection the reports kept are filed under. No collection has the name, as each is a
 /// plain identifier, and every one sorts after it.
 pub(crate) const OVERWRITTEN: &str = "$overwritten";
+
+/// The `fongo_meta` key that is there while any report is kept, so that an apply that brings
+/// nothing to compare asks nothing.
+const KEPT: &str = "overwritten_kept";
+
+/// Whether any report is kept for an apply. No statement where the settings are held, as at the
+/// start of an operation.
+pub(crate) fn any_kept(db: &Db) -> Result<bool> {
+    Ok(meta_get(db, KEPT)?.is_some())
+}
 
 /// This replica's value of a field and one from elsewhere, one of which gave way to the other.
 #[derive(Clone, PartialEq)]
@@ -226,6 +236,7 @@ impl Replica {
     /// is a later program's to report.
     fn take_kept(&self, db: &Db) -> Result<Vec<Overwritten>> {
         let mut kept = Vec::new();
+        let mut left = false;
         for r in db.query(
             "SELECT gid, field, local, local_clock FROM main.fongo_bases WHERE collection = ?1",
             &[Value::Text(OVERWRITTEN.into())],
@@ -235,6 +246,7 @@ impl Replica {
             let missing = || Error::Corrupt("a kept conflict lacks a value".into());
             let collection = as_text(&take("collection").ok_or_else(missing)?)?.to_string();
             if self.registry.index(&collection).is_none() {
+                left = true;
                 continue;
             }
             let Some(Value::Ref(gid)) = take("gid") else {
@@ -254,6 +266,12 @@ impl Replica {
             db.exec(
                 "DELETE FROM main.fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
                 &[Value::Text(OVERWRITTEN.into()), r[0].clone(), r[1].clone()],
+            )?;
+        }
+        if !left {
+            db.exec(
+                "DELETE FROM main.fongo_meta WHERE key = ?1",
+                &[Value::Text(KEPT.into())],
             )?;
         }
         Ok(kept)
@@ -284,6 +302,9 @@ fn reported(db: &Db, o: &Overwritten) -> Result<()> {
 
 /// Keeps what an operation that reports no conflicts found, for the next apply to report.
 pub(crate) fn keep(db: &Db, found: &[Overwritten]) -> Result<()> {
+    if !found.is_empty() {
+        meta_set(db, KEPT, Value::Int(1))?;
+    }
     for o in found {
         reported(db, o)?;
         let mut row = Row::from([

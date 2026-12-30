@@ -4468,9 +4468,11 @@ impl Replica {
     fn apply_in(&self, db: &Db, changes: &[Change], kernel: &Kernel) -> Result<Applied> {
         let mut cx = Ctx::begin(db, kernel)?;
         self.watch_files(&mut cx)?;
+        // Asked while the settings are held: a write to an application's table drops them.
+        let kept = overwritten::any_kept(db)?;
         let limit = db.length_limit();
-        let mut waited = long::take(db, limit)?;
-        long::keep(db, changes, limit)?;
+        let (mut waited, left) = long::take(db, limit)?;
+        let long = long::keep(db, changes, limit)? || left;
         let changes = if waited.is_empty() {
             changes
         } else {
@@ -4478,11 +4480,11 @@ impl Replica {
             &waited
         };
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
-        let (mut conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
+        let (mut conflicts, set_conflicts) = self.conflicts(&mut cx, changes, kept)?;
         conflicts.extend(self.lost_work(&cx, &cx.met)?);
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
-        let held = self.held(db, &cx.hold_reasons)?;
+        let held = self.held(db, &cx.hold_reasons, long)?;
         let shared = cx
             .shared
             .iter()
@@ -4506,11 +4508,13 @@ impl Replica {
         })
     }
 
-    /// Every entity of this registry's collections whose rows wait, by its group's id.
+    /// Every entity of this registry's collections whose rows wait, by its group's id, with those a
+    /// value of which is kept in pieces, `long` saying whether any may be.
     fn held(
         &self,
         db: &Db,
         hold_reasons: &BTreeMap<(usize, Gid), HeldReason>,
+        long: bool,
     ) -> Result<Vec<Held>> {
         let ev = self.evaluator();
         let facts = Facts { db };
@@ -4553,7 +4557,8 @@ impl Replica {
                 reason,
             });
         }
-        for (collection, gid) in long::waiting(db)? {
+        let long = if long { long::waiting(db)? } else { Vec::new() };
+        for (collection, gid) in long {
             if self.registry.index(&collection).is_none() {
                 continue;
             }
@@ -4667,6 +4672,7 @@ impl Replica {
             .into());
         }
         let mut cx = Ctx::begin(db, kernel)?;
+        let long = long::any(db)?;
         self.watch_files(&mut cx)?;
         self.step(&mut cx, &[], BTreeSet::new(), None)?;
         for key in [keep, fold] {
@@ -4720,7 +4726,7 @@ impl Replica {
                         kept: stays.clone(),
                         removed: Some(went.clone()),
                         touched: self.touched_rows(cx.touched),
-                        held: self.held(db, &cx.hold_reasons)?,
+                        held: self.held(db, &cx.hold_reasons, long)?,
                         files,
                     });
                 }
@@ -4757,7 +4763,7 @@ impl Replica {
                 kept,
                 removed: None,
                 touched: self.touched_rows(cx.touched),
-                held: self.held(db, &cx.hold_reasons)?,
+                held: self.held(db, &cx.hold_reasons, long)?,
                 files,
             });
         }
@@ -4804,7 +4810,7 @@ impl Replica {
             kept,
             removed,
             touched: self.touched_rows(cx.touched),
-            held: self.held(db, &cx.hold_reasons)?,
+            held: self.held(db, &cx.hold_reasons, long)?,
             files,
         })
     }
@@ -4895,11 +4901,13 @@ impl Replica {
     /// the fields so paired are of one set that changes together, and the latest of their
     /// changes is of a write to the set that this apply holds whole, with an edit remembered for
     /// every field of the set, the set is reported once, with every field of that write. After them
-    /// come the values that gave way with no such change to tell of it; see [`Overwritten`].
+    /// come the values that gave way with no such change to tell of it, those `kept` for this apply
+    /// among them; see [`Overwritten`].
     fn conflicts(
         &self,
         cx: &mut Ctx,
         changes: &[Change],
+        mut kept: bool,
     ) -> Result<(Vec<Conflict>, Vec<SetConflict>)> {
         if !self.reports() {
             return Ok((Vec::new(), Vec::new()));
@@ -4909,12 +4917,9 @@ impl Replica {
         let facts = Facts { db };
         let mut session = ev.session(&facts);
         let mut latest: BTreeMap<(String, Gid, String), &Change> = BTreeMap::new();
-        let first = db.query("SELECT min(collection) FROM main.fongo_bases", &[])?;
-        let first = first.first().map_or(&Value::Null, |r| &r[0]);
-        // Whether any edit is remembered, and whether anything is kept for this apply to report.
-        let remembered = *first != Value::Null;
-        let kept = *first == Value::Text(OVERWRITTEN.into());
-        for change in changes.iter().take_while(|_| remembered) {
+        // Whether any edit is remembered, asked before the first change that may meet one.
+        let mut remembered = None;
+        for change in changes {
             if change.clock.node == cx.node {
                 continue;
             }
@@ -4931,6 +4936,18 @@ impl Replica {
                 .any(|f| f.name == change.field && f.reports_conflicts)
             {
                 continue;
+            }
+            let remembered = match remembered {
+                Some(any) => any,
+                None => {
+                    let first = db.query("SELECT min(collection) FROM main.fongo_bases", &[])?;
+                    let first = first.first().map_or(&Value::Null, |r| &r[0]);
+                    kept |= *first == Value::Text(OVERWRITTEN.into());
+                    *remembered.insert(*first != Value::Null)
+                }
+            };
+            if !remembered {
+                break;
             }
             let members = match session.target(&c.name, change.gid) {
                 Ok(t) if !t.members.is_empty() => t.members,

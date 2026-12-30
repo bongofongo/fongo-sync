@@ -2831,6 +2831,32 @@ async fn a_text_that_gave_way_in_a_collect_waits_for_an_apply_to_report_it() {
     assert_eq!(b.int("SELECT count(*) FROM fongo_bases").await, 0);
 }
 
+/// Whether anything is kept for an apply, a text to report or a value too long to store, is asked
+/// of the settings it reads as it begins: where nothing is, an apply runs no statement for it.
+#[tokio::test]
+async fn an_apply_runs_no_statement_to_ask_whether_anything_is_kept_for_it() {
+    let world = World::new(77);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, TITLED_ITEMS, items_by_key).await;
+    peers[0]
+        .run("INSERT INTO items (code, note) VALUES ('a', 'n'), ('b', 'n')")
+        .await;
+    peers[0].push(&mut hub).await;
+    let b = &mut peers[1];
+    let replica = b.replica.clone();
+    let statements = Statements::watch(&mut b.conn).await;
+    for changes in [&hub[..], &[]] {
+        statements.reset();
+        replica.apply(&mut b.conn, changes).await.unwrap();
+        let asked = [
+            "SELECT value FROM main.fongo_meta",
+            "SELECT min(collection) FROM main.fongo_bases",
+        ];
+        let asked = asked.map(|text| statements.started(text));
+        assert_eq!(asked, [0, 0], "{} changes", changes.len());
+    }
+}
+
 /// Every operation that may find a text that gave way is ended at each of its statements and done
 /// again, an edit made between the two tries or not: the text is reported once.
 #[tokio::test]

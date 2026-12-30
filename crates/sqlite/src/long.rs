@@ -28,9 +28,17 @@ const BESIDE: usize = 400;
 /// read it, or every apply on it would fail: only one that stores less than this does.
 const PIECE: usize = 8 << 10;
 
-/// Keeps in pieces each value of `changes` that is too long to store at `limit`. A statement to ask
-/// whether it is kept already, as one delivered again is, and one for each piece.
-pub(crate) fn keep(db: &Db, changes: &[Change], limit: usize) -> Result<()> {
+/// Whether any value is kept in pieces. No statement where the settings are held, as at the start
+/// of an operation.
+pub(crate) fn any(db: &Db) -> Result<bool> {
+    Ok(meta_get(db, LONG)?.is_some())
+}
+
+/// Keeps in pieces each value of `changes` that is too long to store at `limit`, and says whether
+/// there was one. A statement to ask whether it is kept already, as one delivered again is, and
+/// one for each piece.
+pub(crate) fn keep(db: &Db, changes: &[Change], limit: usize) -> Result<bool> {
+    let mut any = false;
     for change in changes.iter().filter(|c| !storable(c, limit)) {
         let (kind, bytes) = match &change.value {
             Value::Text(t) => (0, t.as_bytes()),
@@ -41,6 +49,7 @@ pub(crate) fn keep(db: &Db, changes: &[Change], limit: usize) -> Result<()> {
         if !well_formed(change) || bytes.len() < limit {
             continue;
         }
+        any = true;
         let kept = db.query(
             "SELECT 1 FROM main.fongo_found
               WHERE collection = ?1 AND key = json_object('long', json_array(?2, ?3, ?4, 0))",
@@ -76,15 +85,11 @@ pub(crate) fn keep(db: &Db, changes: &[Change], limit: usize) -> Result<()> {
             )?;
         }
     }
-    Ok(())
+    Ok(any)
 }
 
-/// The entities a value of which is kept in pieces, by collection. One statement, or none where
-/// no value is.
+/// The entities a value of which is kept in pieces, by collection. One statement.
 pub(crate) fn waiting(db: &Db) -> Result<Vec<(String, Gid)>> {
-    if meta_get(db, LONG)?.is_none() {
-        return Ok(Vec::new());
-    }
     db.query(
         "SELECT DISTINCT collection, gid FROM main.fongo_found WHERE batch = ?1",
         &[Value::Int(PIECES)],
@@ -95,11 +100,12 @@ pub(crate) fn waiting(db: &Db) -> Result<Vec<(String, Gid)>> {
 }
 
 /// Takes the changes kept in pieces that can be stored at `limit`, for the apply that is to take
-/// them in. Two statements for each, and one or two besides, or none where no value is kept.
-pub(crate) fn take(db: &Db, limit: usize) -> Result<Vec<Change>> {
+/// them in, and says whether any is left. Two statements for each, and one or two besides, or none
+/// where no value is kept and the settings are held.
+pub(crate) fn take(db: &Db, limit: usize) -> Result<(Vec<Change>, bool)> {
     let mut taken = Vec::new();
-    if meta_get(db, LONG)?.is_none() {
-        return Ok(taken);
+    if !any(db)? {
+        return Ok((taken, false));
     }
     let kept = db.query(
         "SELECT collection, gid, json_extract(key, '$.long[1]') AS clock,
@@ -156,5 +162,5 @@ pub(crate) fn take(db: &Db, limit: usize) -> Result<Vec<Change>> {
             &[Value::Text(LONG.into())],
         )?;
     }
-    Ok(taken)
+    Ok((taken, left))
 }
