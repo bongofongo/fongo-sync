@@ -402,6 +402,51 @@ pub(crate) fn rows_naming(
         .collect()
 }
 
+/// Whether the row at `key` holds in `field` what its column has by default. Says no of a default
+/// that cannot be read here. At most three statements.
+pub(crate) fn holds_default(db: &Db, c: &Collection, key: &str, field: &str) -> Result<bool> {
+    let found = db.query(
+        "SELECT dflt_value FROM main.pragma_table_info(?1, 'main') WHERE name = ?2",
+        &[Value::Text(c.table.clone()), Value::Text(field.into())],
+    )?;
+    let Some([Value::Text(default)]) = found.first().map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    // SQLite takes a name alone for the text it spells, where a query would look for a column.
+    let mut rest = default.as_str();
+    let name = sql_token(&mut rest).filter(|_| rest.trim().is_empty());
+    let default = match name {
+        Some(name) if spells_text(name) => format!("'{}'", unquoted(name).replace('\'', "''")),
+        _ => default.clone(),
+    };
+    let sql = format!(
+        "SELECT {} IS ({default}\n) COLLATE BINARY FROM {} WHERE {}",
+        quoted(field),
+        main_table(&c.table),
+        where_key(c)
+    );
+    if db.prepares(&sql).is_err() {
+        return Ok(false);
+    }
+    let held = db.query(&sql, &key_params(db, c, key)?)?;
+    Ok(held.first().is_some_and(|r| r[0] == Value::Int(1)))
+}
+
+/// Whether `token`, alone as a column's default, is a name, which SQLite takes for a text.
+fn spells_text(token: &str) -> bool {
+    let word = token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii());
+    let known = [
+        "null",
+        "true",
+        "false",
+        "current_time",
+        "current_date",
+        "current_timestamp",
+    ];
+    token.starts_with(['"', '`', '['])
+        || word && !known.iter().any(|k| token.eq_ignore_ascii_case(k))
+}
+
 /// The key the kernel records for a row of `c` holding these key values, [`key_text::write`], or
 /// `None` if it records none: JSON holds no blob and no real that is not a number, and SQLite
 /// stores no text longer than its limit. A real is refused where the SQLite
@@ -1935,6 +1980,11 @@ fn trigger_writes(mut sql: &str, written: impl Fn(&str, Option<&[String]>) -> bo
 
 /// The name a token spells, without its quotes, in lower case.
 fn plain_name(token: &str) -> String {
+    unquoted(token).to_ascii_lowercase()
+}
+
+/// The name a token spells, without its quotes.
+fn unquoted(token: &str) -> String {
     let inner = |close: char| {
         let inner = token[1..].strip_suffix(close).unwrap_or(&token[1..]);
         inner.replace(&format!("{close}{close}"), &close.to_string())
@@ -1944,7 +1994,6 @@ fn plain_name(token: &str) -> String {
         Some(&quote @ (b'"' | b'`' | b'\'')) => inner(char::from(quote)),
         _ => token.to_string(),
     }
-    .to_ascii_lowercase()
 }
 
 /// Read one SQL token, skipping comments and whitespace and leaving quoted

@@ -283,6 +283,28 @@ pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Has `was`, kept of the row at `key` that now holds `row`, hold what the row does of each field
+/// declared since that the row holds the default of its column in: no one chose that. What it holds
+/// otherwise the user may have written, and it differs from the nothing that was kept. A few
+/// statements for each such field.
+pub(crate) fn fill_made(
+    db: &Db,
+    c: &Collection,
+    key: &str,
+    was: &mut Row,
+    row: &Row,
+) -> Result<()> {
+    for f in &c.fields {
+        if let (None, Some(now)) = (was.get(&f.name), row.get(&f.name))
+            && *now != Value::Null
+            && tables::holds_default(db, c, key, &f.name)?
+        {
+            was.insert(f.name.clone(), now.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Marks a row [`Found::made`] as one that waits, unless it is marked already. One statement.
 pub(crate) fn mark_made(db: &Db, collection: &str, key: &str) -> Result<()> {
     db.exec(
@@ -437,7 +459,7 @@ impl Replica {
             item.cleared = as_int(&r[5])? != 0;
             item.made = (item.at, item.seq) == (MADE, 0) && item.mapped.is_none();
             if let Value::Blob(bytes) = &r[6] {
-                self.chosen_of(&mut item, image::decode(bytes)?);
+                self.chosen_of(db, &mut item, image::decode(bytes)?)?;
             }
             index.insert((idx, item.key.clone()), items.len());
             items.push(item);
@@ -2037,10 +2059,11 @@ impl Replica {
 
     /// Tells what the user changed in the row of `item`, which waited since a trigger made it as
     /// `was`, from what the trigger put there. A row removed and made again is the user's whole.
-    fn chosen_of(&self, item: &mut Item, was: Row) {
+    fn chosen_of(&self, db: &Db, item: &mut Item, mut was: Row) -> Result<()> {
         let c = self.collection(item.idx);
         let again = item.removed || item.gone && matches!(c.key, Key::Minted { .. });
         if let (Some(row), None, false) = (&item.row, &item.mapped, again) {
+            fill_made(db, c, &item.key, &mut was, row)?;
             // In local terms, as a row it names may be given an entity only now.
             let changed = plan::edits(&self.schema, &c.name, Some(&was), Some(row));
             if !changed.contains(&FieldEdit::Created) {
@@ -2056,6 +2079,7 @@ impl Replica {
             }
         }
         item.was = Some(was);
+        Ok(())
     }
 
     /// What every row decides alone: a row a merge gave up is forgotten once the application

@@ -19,8 +19,8 @@ use sqlx::{Connection, SqliteConnection};
 
 use crate::adopt;
 use crate::collect::{
-    Edits, Minted, Place, forget_made, keep_made, kept_made, last_adopted, mark_made, marked_at,
-    marked_past, marked_through, written_at,
+    Edits, Minted, Place, fill_made, forget_made, keep_made, kept_made, last_adopted, mark_made,
+    marked_at, marked_past, marked_through, written_at,
 };
 use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
 use crate::error::{Error, Refusal, Result};
@@ -3656,7 +3656,7 @@ impl Replica {
         // captured: its rows share one number, past every mark. A row a trigger marked keeps
         // its place among the writes captured, but may have been written otherwise since.
         let written = Value::Int(tables::next_write(db)?);
-        let made = kept_made(db, None)?;
+        let mut made = kept_made(db, None)?;
         let mark = |collection: &str, key: &str, removed: bool| {
             db.exec(
                 &format!(
@@ -3791,7 +3791,8 @@ impl Replica {
             // So does the row a trigger made that waits, which is no one's choice, unless it is
             // not as the trigger made it: then it was written meanwhile, or its mark set aside.
             for (key, row) in rows.iter().filter(|(k, _)| !known.contains(*k)) {
-                if let Some(was) = made.get(&(c.name.clone(), key.clone())) {
+                if let Some(was) = made.get_mut(&(c.name.clone(), key.clone())) {
+                    fill_made(db, c, key, was, row)?;
                     let differs = |f: &Field| {
                         let was = was.get(&f.name).unwrap_or(&Value::Null);
                         !same(was, row.get(&f.name).unwrap_or(&Value::Null))

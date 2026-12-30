@@ -1866,3 +1866,87 @@ async fn a_waiting_row_a_trigger_made_that_the_user_deletes_stays_deleted() {
         }
     }
 }
+
+/// A field an upgrade adds while a row a trigger made waits holds its column's default there, which
+/// is no edit of the user's, though the user edited the row before: what another replica chose for
+/// it stands. What the user writes in it since is the user's.
+#[tokio::test]
+async fn a_default_an_upgrade_adds_to_a_waiting_row_a_trigger_made_is_no_ones() {
+    let upgraded = || {
+        Registry::new(vec![
+            Collection::natural("items", "items", &["name"]).field("name"),
+            Collection::natural("settings", "settings", &["name"])
+                .field("name")
+                .field_reporting_conflicts("value")
+                .field("note")
+                .field("size")
+                .field("shape"),
+        ])
+        .unwrap()
+    };
+    for suspends in [true, false] {
+        for (does, size, shape) in [
+            ("SELECT 1", 7, "round"),
+            ("UPDATE settings SET size = 5", 5, "round"),
+            ("UPDATE settings SET shape = 'Light'", 7, "Light"),
+        ] {
+            for n in 0.. {
+                let context = format!("suspends: {suspends}, {does}, {n}");
+                let world = World::new(6);
+                let ([mut one, mut other], _) = made_plain(&world).await;
+                let mut chosen = Vec::new();
+                for peer in [&mut one, &mut other] {
+                    if !chosen.is_empty() {
+                        world.later(5_000);
+                        peer.run("UPDATE settings SET value = 'blue'").await;
+                    }
+                    if suspends {
+                        peer.replica.suspend(&mut peer.conn).await.unwrap();
+                    }
+                    peer.run("ALTER TABLE settings ADD COLUMN size INTEGER DEFAULT '3'")
+                        .await;
+                    peer.run(
+                        "ALTER TABLE settings ADD COLUMN shape TEXT COLLATE NOCASE DEFAULT light",
+                    )
+                    .await;
+                    peer.replica = Replica::new(upgraded());
+                    if chosen.is_empty() {
+                        let resumed = peer.replica.resume(&mut peer.conn, Resume::Send).await;
+                        resumed.unwrap();
+                        peer.run("UPDATE settings SET size = 7, shape = 'round'")
+                            .await;
+                        chosen = sent_by(peer).await;
+                    }
+                }
+                world.later(5_000);
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let resumed = other.replica.resume(&mut other.conn, Resume::Send).await;
+                statements.stop_at(0);
+                let stopped = resumed.is_err();
+                if stopped {
+                    let resumed = other.replica.resume(&mut other.conn, Resume::Send).await;
+                    resumed.unwrap();
+                }
+                other.run(does).await;
+                limit(&mut other, None).await;
+                let sent = sent_by(&mut other).await;
+                other.replica.apply(&mut other.conn, &chosen).await.unwrap();
+                for _ in 0..2 {
+                    one.replica.apply(&mut one.conn, &sent).await.unwrap();
+                }
+                for peer in [&mut one, &mut other] {
+                    let rows = "SELECT value || ' ' || size || ' ' || shape FROM settings";
+                    assert_eq!(
+                        peer.lines(rows).await,
+                        [format!("blue {size} {shape}")],
+                        "{context}: {sent:?}"
+                    );
+                }
+                if does != "SELECT 1" || n > 0 && !stopped {
+                    break;
+                }
+            }
+        }
+    }
+}
