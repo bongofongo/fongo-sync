@@ -376,6 +376,67 @@ async fn a_first_install_of_fields_that_report_conflicts_costs_in_proportion_to_
     );
 }
 
+/// What forgetting the texts a first install over `books` books found cost, each page of what it
+/// sends released as it is read back, as a client does, with a text of every tenth book edited
+/// after the install and `kept` reports waiting for an apply.
+async fn released(books: u32, kept: u32) -> Tally {
+    let mut conn = database().await;
+    write_books(&mut conn, 1, books).await;
+    let replica = Replica::new(registry_with(true, Collection::field_reporting_conflicts));
+    installed_in_steps(&replica, &mut conn).await;
+    run(
+        &mut conn,
+        "UPDATE books SET title = title || '!' WHERE id % 10 = 0",
+    )
+    .await;
+    collect_in_steps(&replica, &mut conn).await;
+    // As a report kept, whose values nothing here reads.
+    run(
+        &mut conn,
+        &format!(
+            "INSERT INTO fongo_bases (collection, gid, field, local, local_clock, seq)
+             SELECT '$overwritten', id, 'title', x'', '', {} FROM books WHERE id <= {kept}",
+            i64::MAX
+        ),
+    )
+    .await;
+    let mut all = Tally::default();
+    loop {
+        let outbox = replica.outbox(&mut conn, PAGE).await.unwrap();
+        if outbox.changes.is_empty() {
+            break;
+        }
+        replica
+            .acknowledge(&mut conn, outbox.through)
+            .await
+            .unwrap();
+        let visits = Visits::watch(&mut conn).await;
+        replica
+            .release_bases(&mut conn, outbox.through)
+            .await
+            .unwrap();
+        for (text, cost) in visits.take().0 {
+            *all.0.entry(text).or_default() += cost;
+        }
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_bases")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(left, i64::from(kept), "bases left once all is released");
+    all
+}
+
+/// A release passes over the texts it forgets and no other still remembered, so that what a first
+/// install found is forgotten in proportion to it, however many releases that takes.
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn releasing_what_a_first_install_found_costs_in_proportion_to_it() {
+    let small = released(N, 10).await;
+    let large = released(N * 10, 10).await;
+    linear("releases after a first install", &small, &large);
+}
+
 /// What the application's own writes cost with the replica's capture on them: `books` books
 /// written, each with a note and a tag, then each retitled, then each deleted.
 async fn captured(books: u32) -> Tally {

@@ -2492,6 +2492,57 @@ async fn rows_found_at_a_first_install_are_remembered_until_released() {
     }
 }
 
+/// A release forgets what was sent through it and nothing else, whatever was edited again since,
+/// whether what stood before it is released or not, and through a rebuild of the file.
+#[tokio::test]
+async fn a_release_forgets_every_edit_sent_through_it_and_no_other() {
+    let remembered = "SELECT code || ' ' || b.seq FROM items
+        JOIN fongo_ids f ON f.key = json_array(code) JOIN fongo_bases b ON b.gid = f.gid
+        ORDER BY 1";
+    let mut a = Peer::bare(TITLED_ITEMS, items_by_key()).await;
+    let rows: Vec<String> = (0..9).map(|i| format!("('{i}', 'found {i}')")).collect();
+    a.run(&format!(
+        "INSERT INTO items (code, title) VALUES {}",
+        rows.join(", ")
+    ))
+    .await;
+    a.upgrade_in_steps(items_by_key(), 2).await;
+    let replica = a.replica.clone();
+    let mut expected: std::collections::BTreeMap<String, i64> = Default::default();
+    let mut through = 0;
+    for round in 0..40 {
+        // Rows of every age are edited again, those just edited and the oldest among them.
+        for i in [round % 9, (round * 5 + 3) % 9] {
+            a.run(&format!(
+                "UPDATE items SET title = 'round {round}' WHERE code = '{i}'"
+            ))
+            .await;
+            replica.collect(&mut a.conn).await.unwrap();
+        }
+        if round % 7 == 0 {
+            a.run("VACUUM").await;
+        }
+        for line in a.lines(remembered).await {
+            let (code, seq) = line.split_once(' ').unwrap();
+            expected.insert(code.into(), seq.parse().unwrap());
+        }
+        // Some releases bring nothing, and some leave most of what is remembered.
+        let last = a.int("SELECT max(seq) FROM fongo_bases").await;
+        through += (last - through) * (round % 4) / 4;
+        replica.release_bases(&mut a.conn, through).await.unwrap();
+        expected.retain(|_, seq| *seq > through);
+        let left: Vec<String> = expected.iter().map(|(c, s)| format!("{c} {s}")).collect();
+        let held: Vec<String> = a.lines(remembered).await;
+        assert_eq!(held, left, "round {round}, through {through}");
+        assert_eq!(
+            a.int("SELECT count(*) FROM fongo_bases").await as usize,
+            left.len()
+        );
+    }
+    replica.release_bases(&mut a.conn, i64::MAX).await.unwrap();
+    assert_eq!(a.int("SELECT count(*) FROM fongo_bases").await, 0);
+}
+
 // Text that gave way unseen: of a row found at a first install, of one of two records found to be
 // one later, and of a value that came while the row's own write waited.
 

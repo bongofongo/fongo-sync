@@ -4812,7 +4812,8 @@ impl Replica {
     /// fields of their sets, replaced, until released. A later edit before then keeps the first
     /// base, since the other side has seen neither. Only one that replaced nothing, as of a
     /// record made here, gives way to a value from elsewhere a later edit replaces: that edit was
-    /// made against it.
+    /// made against it. An edit remembered again goes to the end of the table, whose rows so stand
+    /// in the order of their `seq`, which a release reads them by.
     pub(crate) fn remember_bases(&self, cx: &mut Ctx) -> Result<()> {
         if cx.bases.is_empty() {
             return Ok(());
@@ -4853,7 +4854,8 @@ impl Replica {
                     base_is_ref = iif(base_clock IS NULL AND {theirs}, excluded.base_is_ref, base_is_ref),
                     base_clock = iif(base_clock IS NULL AND {theirs}, excluded.base_clock, base_clock),
                     key = excluded.key, local = excluded.local, local_is_ref = excluded.local_is_ref,
-                    local_clock = excluded.local_clock, seq = excluded.seq"),
+                    local_clock = excluded.local_clock, seq = excluded.seq,
+                    rowid = (SELECT max(rowid) + 1 FROM main.fongo_bases)"),
                 &[
                     Value::Text(b.collection.clone()),
                     Value::Ref(b.gid),
@@ -5108,9 +5110,18 @@ impl Replica {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
+                // The table has no index by `seq`, and holds a row for each text a first install
+                // found while its envelopes are read back one by one: each release reads from its
+                // start the rows it forgets, and the first it does not. Rows an earlier build
+                // remembered again in place may stand out of order: what is past one of those is
+                // forgotten with it, once it is sent.
                 db.exec(
-                    "DELETE FROM main.fongo_bases WHERE seq <= ?1",
-                    &[Value::Int(through)],
+                    "DELETE FROM main.fongo_bases
+                      WHERE seq <= ?1 AND rowid < coalesce(
+                            (SELECT rowid FROM main.fongo_bases
+                              WHERE seq > ?1 AND collection <> ?2 ORDER BY rowid LIMIT 1),
+                            9223372036854775807)",
+                    &[Value::Int(through), Value::Text(OVERWRITTEN.into())],
                 )?;
                 Ok(())
             })
