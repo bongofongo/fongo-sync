@@ -169,10 +169,10 @@ pub(crate) fn at(now: u64) -> i64 {
 
 /// What tells a row of the upload queue that is no upload, but the record that the look at the
 /// contents the state refers to found one neither on the server nor in the store: no upload is
-/// ever refused so. `queued_at` is when it was first found so, and `tries` is [`ABSENT`] or
-/// [`LOST`], which it stays while the look takes it for an upload again. It comes due a day after
-/// each look, when the next look takes it up again, so that a build that knows no such record tries
-/// it as an upload.
+/// ever refused so. `queued_at` is when it was first found so, and `tries` is [`ABSENT`],
+/// [`LOST`] or [`TOLD`], which it stays while the look takes it for an upload again. It comes due a
+/// day after each look, when the next look takes it up again, so that a build that knows no such
+/// record tries it as an upload.
 fn absent_sql() -> String {
     let absent = FileRefusal::NotOnServer.code().expect("stored refusal");
     format!("(heal = 1 AND refusal IS {absent})")
@@ -182,8 +182,10 @@ fn absent_sql() -> String {
 /// 0, as no count of failures is, so that an upload that failed before its file was found nowhere
 /// is not taken for a file reported.
 const ABSENT: i64 = -1;
-/// That of one found so again a day or more later, and reported.
+/// That of one found so again a day or more later, and in no run's report yet.
 const LOST: i64 = -2;
+/// That of one a run reported.
+const TOLD: i64 = -3;
 
 /// Queues `files` in `queue`, in the caller's transaction; `requested` marks a download asked for,
 /// and never unmarks one. An upload queued so is kept until the server holds its file, whoever
@@ -260,15 +262,15 @@ pub(crate) async fn add_heals(
 }
 
 /// Records, in the caller's transaction, that the look at `now` found `file`, which the state
-/// refers to, neither on the server nor in the store. An upload queued meanwhile stands. Returns
-/// whether to report it: once, from a day after it was first found so, which leaves the device
-/// that named it a day to upload it.
+/// refers to, neither on the server nor in the store. An upload queued meanwhile stands. It is to be
+/// reported from a day after it was first found so, which leaves the device that named it a day to
+/// upload it.
 pub(crate) async fn add_absent(
     conn: &mut SqliteConnection,
     library: LibraryId,
     file: &FileRef,
     now: u64,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO main.fongo_client_uploads
                 (library, hash, size, queued_at, retry_at, refusal, tries, heal, added)
@@ -285,18 +287,18 @@ pub(crate) async fn add_absent(
     .bind(FileRefusal::NotOnServer.code())
     .execute(&mut *conn)
     .await?;
-    report_absent(conn, library, file, now).await
+    mark_lost(conn, library, file, now).await
 }
 
-/// Whether the record of `file` as found nowhere, if there is one, is now to be reported, which it
-/// then counts as done.
-async fn report_absent(
+/// Marks the record of `file` as found nowhere, if there is one, as [`LOST`] from a day after it was
+/// first found so, for [`tell_lost`] to report.
+async fn mark_lost(
     conn: &mut SqliteConnection,
     library: LibraryId,
     file: &FileRef,
     now: u64,
-) -> Result<bool, Error> {
-    let reported = sqlx::query(AssertSqlSafe(format!(
+) -> Result<(), Error> {
+    sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.fongo_client_uploads SET tries = {LOST}
           WHERE library = ? AND hash = ? AND size = ? AND tries = {ABSENT} AND queued_at <= ?
             AND {}",
@@ -307,9 +309,47 @@ async fn report_absent(
     .bind(size_of(file)?)
     .bind(at(now.saturating_sub(DAY)))
     .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The files found nowhere that no run reported yet.
+pub(crate) async fn lost(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<Vec<FileRef>, Error> {
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT hash, size FROM main.fongo_client_uploads
+          WHERE library = ? AND tries = {LOST} AND {}",
+        absent_sql()
+    )))
+    .bind(&library.0[..])
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.into_iter()
+        .map(|(hash, size)| file_of(hash, size))
+        .collect()
+}
+
+/// Counts `file`, one of [`lost`], as reported, in the caller's transaction. Returns whether it was
+/// still to be.
+pub(crate) async fn tell_lost(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    file: &FileRef,
+) -> Result<bool, Error> {
+    let told = sqlx::query(AssertSqlSafe(format!(
+        "UPDATE main.fongo_client_uploads SET tries = {TOLD}
+          WHERE library = ? AND hash = ? AND size = ? AND tries = {LOST} AND {}",
+        absent_sql()
+    )))
+    .bind(&library.0[..])
+    .bind(&file.hash.0[..])
+    .bind(size_of(file)?)
+    .execute(&mut *conn)
     .await?
     .rows_affected();
-    Ok(reported == 1)
+    Ok(told == 1)
 }
 
 /// Forgets, in the caller's transaction, that `file` was found nowhere: it is back, or the state
@@ -335,14 +375,14 @@ pub(crate) async fn forget_absent(
 /// Turns the upload of `row`, which only the look queued and whose bytes the store turned out not
 /// to hold, into the record [`add_absent`] makes, and lets go of `token`'s hold on it. One made of
 /// such a record goes on as that one; any other begins now, whatever it failed of before. One
-/// renewed or taken over meanwhile stands. Returns whether to report it, as [`add_absent`] does.
+/// renewed or taken over meanwhile stands.
 pub(crate) async fn upload_absent(
     conn: &mut SqliteConnection,
     library: LibraryId,
     row: &Queued,
     now: u64,
     token: &[u8; 16],
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let turned = sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.fongo_client_uploads
             SET refusal = ?1, queued_at = CASE WHEN tries < 0 THEN queued_at ELSE ?8 END,
@@ -364,9 +404,9 @@ pub(crate) async fn upload_absent(
     .rows_affected();
     if turned == 0 {
         release(conn, Queue::Uploads, library, &row.file, token).await?;
-        return Ok(false);
+        return Ok(());
     }
-    report_absent(conn, library, &row.file, now).await
+    mark_lost(conn, library, &row.file, now).await
 }
 
 /// A queued row, as a run reads it.
@@ -556,6 +596,26 @@ pub(crate) async fn due(
         .fetch_all(&mut *conn)
         .await?;
     rows.iter().map(|r| row_of(queue, r)).collect()
+}
+
+/// Rows due at `now` left in the upload queue, and whether it holds a record [`lost`] lists.
+pub(crate) async fn uploads_left(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    now: u64,
+) -> Result<(usize, bool), Error> {
+    let (due, lost): (i64, bool) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT (SELECT count(*) FROM main.fongo_client_uploads
+                  WHERE library = ?1 AND retry_at <= ?2),
+                EXISTS (SELECT 1 FROM main.fongo_client_uploads
+                         WHERE library = ?1 AND tries = {LOST} AND {})",
+        absent_sql()
+    )))
+    .bind(&library.0[..])
+    .bind(at(now))
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((usize::try_from(due).unwrap_or(0), lost))
 }
 
 /// Rows due at `now` left in `queue`.

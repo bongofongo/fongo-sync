@@ -5214,10 +5214,11 @@ async fn a_lost_file_whose_copy_here_is_damaged_is_reported_once() {
     assert_eq!(a.status(&[file]).await, [FileStatus::Idle]);
 }
 
-/// The look that would report a file, cut short at any request by a failure, a lost answer or the
-/// end of the process, leaves the report to the next run, which makes it once.
+/// The run that would report a file, cut short at any request by a failure, a lost answer or the
+/// end of the process, leaves the report to the next run, which makes it once: at a request of the
+/// look, and at one of an upload that comes after the look found the file lost.
 #[tokio::test]
-async fn a_lost_file_is_reported_once_though_the_look_is_cut_short() {
+async fn a_lost_file_is_reported_once_though_the_run_is_cut_short() {
     #[derive(Debug, Clone, Copy)]
     enum Cut {
         Fail,
@@ -5232,6 +5233,8 @@ async fn a_lost_file_is_reported_once_though_the_look_is_cut_short() {
             server.advance(DAY);
             a.upload(&server).await.unwrap();
             server.advance(DAY);
+            let sent = a.write("Romola", "text", &bytes(83, 300)).await;
+            a.sync(&server).await.unwrap();
             match cut {
                 Cut::Fail => server.fail_at(n),
                 Cut::Lose => server.lose_at(n),
@@ -5247,12 +5250,17 @@ async fn a_lost_file_is_reported_once_though_the_look_is_cut_short() {
             let parked = first.map_or(0, |r| r.parked) + again.parked;
             assert_eq!(parked, 1, "{cut:?} at {n}");
             assert_eq!(a.status(&[file]).await, [LOST], "{cut:?} at {n}");
+            // Past the hold of a run that hung on the other file.
+            server.advance(3_600);
+            assert_eq!(a.upload(&server).await.unwrap().parked, 0);
+            assert!(complete(&server, &a, &sent), "{cut:?} at {n}");
             if done {
                 break;
             }
             cuts += 1;
         }
-        assert!(cuts >= 2, "{cut:?}: {cuts}");
+        // The capabilities, the look's question and the upload.
+        assert!(cuts >= 3, "{cut:?}: {cuts}");
     }
 }
 
