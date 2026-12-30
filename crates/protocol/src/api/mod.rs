@@ -336,11 +336,14 @@
 //!   envelope it merged and those of its own envelopes in the log past it, so changes in the log
 //!   have replaced each value of its own that named the file. That they have is not enough where
 //!   the server holds the file: another device may have copied the reference before, and not have
-//!   sent the copy. A database rebuilt from the log under its old key has no record of how an
-//!   envelope of its own that it reads there was appended: before it next reports, it claims every
-//!   id the envelope sets, or forgets it so. A device cuts its envelopes so that none sets
-//!   references to more distinct files than [`Capabilities::max_query_ids`], where the server
-//!   states it, since a claiming append with more ids is refused as malformed.
+//!   sent the copy. That answer does not tell a file whose upload is under way from one not there
+//!   at all: should an upload complete after its id was forgotten, a retirement that the claim
+//!   would have voided can delete the file while such a copy is still unsent. A database rebuilt
+//!   from the log under its old key has no record of how an envelope of its own that it reads there
+//!   was appended: before it next reports, it claims every id the envelope sets, or forgets it so.
+//!   A device cuts its envelopes so that none sets references to more distinct files than
+//!   [`Capabilities::max_query_ids`], where the server states it, since a claiming append with more
+//!   ids is refused as malformed.
 //! - retires a file ([`RetireBlobs`]) with `through` only from a state that is exactly the changes
 //!   through `through`: it has merged every envelope through `through` and nothing beyond it, holds
 //!   nothing unsent but values it keeps as its own, has no envelope of its own in the log past the
