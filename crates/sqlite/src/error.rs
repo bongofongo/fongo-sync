@@ -52,9 +52,10 @@ pub enum Error {
     /// an `ON DELETE` or `ON UPDATE` action, as long as the collection's table is there: what a
     /// program with this registry did to the rows named would remove or change the others unseen,
     /// their unsent edits with them. An application that no longer has such a collection drops its
-    /// table too. Any other collection a registry leaves out is not refused: its changes, and the
-    /// edits made to it that wait to be collected, are kept for a registry that has it, and a
-    /// later install of that registry finds the collection's capture lost and refuses with
+    /// table too, in a migration between a [`crate::Replica::suspend`], which alone is not refused
+    /// so, and the resume. Any other collection a registry leaves out is not refused: its changes,
+    /// and the edits made to it that wait to be collected, are kept for a registry that has it, and
+    /// a later install of that registry finds the collection's capture lost and refuses with
     /// [`Error::Suspended`] until [`crate::Replica::resume`] compares its table with what the
     /// kernel last saw.
     #[error(

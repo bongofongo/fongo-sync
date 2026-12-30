@@ -340,7 +340,7 @@ pub(crate) struct Kernel {
     /// The text of each application table's definition, by its name in lower case.
     pub definitions: BTreeMap<String, String>,
     /// The collections ever adopted.
-    adopted: BTreeSet<String>,
+    pub adopted: BTreeSet<String>,
     /// The kernel's triggers, by name, with the table each is on.
     triggers: BTreeMap<String, String>,
     /// Triggers that rely on companion triggers for key moves or replacements.

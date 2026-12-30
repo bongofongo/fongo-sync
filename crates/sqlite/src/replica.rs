@@ -931,6 +931,13 @@ impl Shape {
     }
 }
 
+/// The `fongo_meta` key of the name of the table of `collection`, as last installed: empty once an
+/// install of a registry without the collection found that table gone, and missing where only
+/// builds that recorded none installed it. An earlier build passes the key over.
+fn table_key(collection: &str) -> String {
+    format!("table:{collection}")
+}
+
 /// Every field, as (collection, field), that a registry this database was installed under
 /// declared as naming files.
 pub(crate) fn files_ever_declared(db: &Db) -> Result<BTreeSet<(String, String)>> {
@@ -2574,6 +2581,7 @@ impl Replica {
             )?;
             db.hold_settings()?;
         }
+        self.forget_dropped(db, &kernel)?;
         // An operation sets it back itself; were it ever left at 1, no write would be captured.
         meta_set(db, APPLYING, Value::Int(0))?;
         tables::columns(db, &self.registry)?;
@@ -2667,6 +2675,7 @@ impl Replica {
             if was_shape.as_ref() != Some(&shape) {
                 shape.record(db, &c.name)?;
             }
+            meta_set(db, &table_key(&c.name), Value::Text(c.table.clone()))?;
             record_strategies(db, c)?;
             if meta_get(db, &adoption)?.is_none() {
                 tables::no_blob_in_key(db, c)?;
@@ -2848,11 +2857,17 @@ impl Replica {
 
     /// Refuses a registry that declares as naming files a field a registry this database was
     /// installed under declared otherwise, or the reverse, and one that lacks a field such a
-    /// registry declared for a collection it declares, unless it retires it, or a collection
-    /// whose rows go with its own ([`Replica::none_beyond`]).
+    /// registry declared for a collection it declares, unless it retires it, or, last, a
+    /// collection whose rows go with its own ([`Replica::none_beyond`]).
     fn kinds_kept(&self, db: &Db, kernel: &Kernel) -> Result<()> {
+        self.fields_kept(db)?;
+        self.none_beyond(db, kernel)
+    }
+
+    /// [`Replica::kinds_kept`] of the collections the registry has alone, for a suspend: the
+    /// migration it is for may drop the table of one it lacks, and the resume after looks.
+    fn fields_kept(&self, db: &Db) -> Result<()> {
         db.hold_settings()?;
-        self.none_beyond(db, kernel)?;
         for c in self.registry.collections() {
             let (files, other) = declared_before(db, &c.name)?;
             if let Some(field) = files.iter().chain(&other).find(|name| {
@@ -2927,8 +2942,15 @@ impl Replica {
         };
         let mut beyond = BTreeMap::new();
         for name in kernel.beyond(&self.registry) {
-            let mut captured = kernel.captured(name);
-            captured.retain(|table| !self.names_table(table));
+            let mut tables = kernel.captured(name);
+            let recorded = meta_get(db, &table_key(name))?;
+            if let Some(Value::Text(table)) = &recorded {
+                let table = table.to_ascii_lowercase();
+                if kernel.definitions.contains_key(&table) {
+                    tables.insert(table);
+                }
+            }
+            tables.retain(|table| !self.names_table(table));
             let named = |kind: &str| {
                 let named = kind.strip_prefix("R\t").and_then(|k| k.split('\t').next());
                 named.is_some_and(|named| self.registry.index(named).is_some())
@@ -2943,11 +2965,12 @@ impl Replica {
                 .into_iter()
                 .find(|(f, kind)| named(kind) && fields.split(',').any(|known| known == f));
             if let Some((field, _)) = naming
-                && (!captured.is_empty() || self.held_elsewhere(db, kernel, &fields)?)
+                && (!tables.is_empty()
+                    || recorded.is_none() && self.held_elsewhere(db, kernel, &fields)?)
             {
                 return refused(name, field);
             }
-            beyond.extend(captured.into_iter().map(|table| (table, name)));
+            beyond.extend(tables.into_iter().map(|table| (table, name)));
         }
         if beyond.is_empty() {
             return Ok(());
@@ -2960,9 +2983,9 @@ impl Replica {
     }
 
     /// Whether a table the registry does not name has every column of `fields`, as the table of a
-    /// collection last installed with those fields has: which one it was is not recorded, and an
-    /// install of a registry without the collection left it no triggers to know it by. A virtual
-    /// table is no collection's, and its module may be missing here.
+    /// collection last installed with those fields has: only earlier builds installed it, which
+    /// recorded no table ([`table_key`]), and one of them left it no triggers to know it by. A
+    /// virtual table is no collection's, and its module may be missing here.
     fn held_elsewhere(&self, db: &Db, kernel: &Kernel, fields: &str) -> Result<bool> {
         for (table, sql) in &kernel.definitions {
             if self.names_table(table) || sql.to_ascii_lowercase().starts_with("create virtual") {
@@ -2980,6 +3003,31 @@ impl Replica {
             }
         }
         Ok(false)
+    }
+
+    /// Records which table each collection ever adopted has, for [`Replica::none_beyond`], while
+    /// its triggers show it: a suspend drops them, and the database may be one that only earlier
+    /// builds, which recorded none, installed.
+    fn record_tables(&self, db: &Db, kernel: &Kernel) -> Result<()> {
+        for name in &kernel.adopted {
+            if let Some(table) = kernel.captured(name).pop_first() {
+                meta_set(db, &table_key(name), Value::Text(table))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records that a collection the registry lacks has no table, where the one recorded is gone:
+    /// one the application later makes of that name is not the collection's.
+    fn forget_dropped(&self, db: &Db, kernel: &Kernel) -> Result<()> {
+        for name in kernel.beyond(&self.registry) {
+            if let Some(Value::Text(table)) = meta_get(db, &table_key(name))?
+                && !kernel.definitions.contains_key(&table.to_ascii_lowercase())
+            {
+                meta_set(db, &table_key(name), Value::Text(String::new()))?;
+            }
+        }
+        Ok(())
     }
 
     fn names_table(&self, table: &str) -> bool {
@@ -3386,6 +3434,12 @@ impl Replica {
     /// migration on the first open after an update. An edit captured and not collected before a
     /// suspend, to a field the registry given to the resume drops or renames, is never sent.
     ///
+    /// A registry lacking a collection whose rows name its own, which every other operation
+    /// refuses with [`Error::NewerRegistry`], may suspend: a version of the application that no
+    /// longer has the collection drops its table in the migration that follows. The resume is
+    /// refused while that table is there. An edit to the collection captured and not collected
+    /// before goes with its table: collect with a registry that has it before dropping it.
+    ///
     /// It drops what it did to the files referred to; [`Replica::suspend_reported`] reports it.
     pub async fn suspend(&self, conn: &mut SqliteConnection) -> Result<()> {
         self.suspend_reported(conn).await.map(drop)
@@ -3398,7 +3452,7 @@ impl Replica {
             db.atomically_writing(|db| {
                 let mut kernel = read(db)?;
                 if let State::Older(_) = kernel.state {
-                    self.kinds_kept(db, &kernel)?;
+                    self.fields_kept(db)?;
                     self.lay_tables(db, kernel.state)?;
                     self.fill_pins(db, false)?;
                     kernel = read(db)?;
@@ -3408,12 +3462,17 @@ impl Replica {
                     other if other.current()? => return Ok(FileChanges::default()),
                     _ => {}
                 }
-                self.kinds_kept(db, &kernel)?;
+                self.fields_kept(db)?;
                 let mut files = FileChanges::default();
                 if adopt::recorded(db)? {
                     let mut cx = Ctx::begin(db, &kernel)?;
                     self.watch_files(&mut cx)?;
                     cx.collected += self.adopt_as_recorded(&mut cx)?;
+                    // Rows recorded with another registry were adopted under that one. Adopting
+                    // under this one writes to its tables, as an apply does, and is refused as one.
+                    if adopt::recorded(db)? {
+                        self.none_beyond(db, &kernel)?;
+                    }
                     cx.collected += self.adopt(&mut cx, None)?;
                     files = self.file_changes(&mut cx)?;
                     cx.finish()?;
@@ -3423,6 +3482,8 @@ impl Replica {
                 for idx in self.untrusted(&kernel) {
                     set_aside(db, &self.collection(idx).name)?;
                 }
+                db.hold_settings()?;
+                self.record_tables(db, &kernel)?;
                 drop_kernel(db, "trigger")?;
                 meta_set(db, SUSPENDED, Value::Int(1))?;
                 Ok(files)

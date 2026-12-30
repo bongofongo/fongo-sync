@@ -484,9 +484,21 @@ rows of a collection it has, by a field declared as a reference or through a for
 `ON DELETE` or `ON UPDATE` action: what that program did to the rows named would reach the others
 unseen, and take their unsent edits with it. It is refused with the same error, naming the
 reference, whether it opens the database or was running when the newer program installed, as long
-as the collection's table is there: an application that no longer has such a collection drops its
-table too. A trigger of the application's that writes one collection's rows as another's change is
-not looked for. A registry that leaves out any other collection is not refused: the
+as the collection's table is there. A trigger of the application's that writes one collection's rows
+as another's change is not looked for.
+
+An application that no longer has such a collection leaves it out of its registry and drops its
+table in a migration. Only `Replica::suspend` lets that registry by, so that the migration can run;
+the `resume` after it is refused while the table is there, and `Library::open` then keeps nothing of
+the migration and answers `OpenError::CannotResume`. The table is known by the name an install or a
+suspend recorded, so the migration may keep a copy under another name, but not make another table of
+the same name at once. What was collected of the dropped collection is still sent. An edit to it
+that no sync or collect had taken goes with its table, unsent: this version cannot collect it, so an
+application whose other devices still need it lets its earlier version sync first. Edits to the
+collections left that waited are sent after the migration, with what it made of them: none are
+collected before it, for which `Opened::collect_before` gives `Problem::NewerApplication`.
+
+A registry that leaves out any other collection is not refused: the
 changes it receives for that collection are kept for a registry that has it, and a later install
 of such a registry finds the collection's capture lost, refuses with `Error::Suspended`, and
 `Replica::resume` sends what was written meanwhile. An older program that goes on running once a

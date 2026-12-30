@@ -364,7 +364,9 @@ pub struct Opened<H: Hooks = ()> {
     pub more: bool,
     /// What the collecting before the migrations could not do. The rows it left, their writes
     /// captured, are sent when capture resumes after the migrations, as edits, with what the
-    /// migrations made of them.
+    /// migrations made of them. [`Problem::NewerApplication`] here, where [`Self::problem`] is
+    /// none, is of a collection this version lacks whose rows name those of one it has: nothing is
+    /// collected while its table is there, and the migrations dropped it.
     pub collect_before: Option<Problem>,
 }
 
@@ -470,11 +472,50 @@ async fn kernel_state(conn: &mut SqliteConnection, replica: &Replica) -> Result<
     }
 }
 
+/// [`kernel_state`] before the migrations, which may drop the table of a collection this version
+/// of the application no longer has. A registry refused for lacking a whole collection, which is
+/// looked at after all else, is let by to them: what suspends capture writes to no table of the
+/// application's, and the check after them refuses it, keeping nothing, if the table is there.
+async fn state_to_migrate(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+) -> Result<Kernel, Problem> {
+    let has = |name: &str| {
+        replica
+            .registry()
+            .collections()
+            .iter()
+            .any(|c| c.name == name)
+    };
+    match kernel_state(conn, replica).await {
+        Err(Problem::NewerApplication { collection, .. }) if !has(&collection) => {
+            match installed(conn).await {
+                Err(KernelError::OlderLayout { .. }) => Ok(Kernel::Older),
+                other => other
+                    .map(|there| {
+                        if there {
+                            Kernel::Current
+                        } else {
+                            Kernel::Absent
+                        }
+                    })
+                    .map_err(Problem::of_kernel),
+            }
+        }
+        state => state,
+    }
+}
+
 /// Check both layouts under the offline step's write lock. A migration can
 /// upgrade an older kernel during suspension without first collecting any
 /// rows, so checking only when there are files to queue would be too late.
 async fn offline_state(conn: &mut SqliteConnection, replica: &Replica) -> Result<Kernel, Problem> {
     let kernel = kernel_state(conn, replica).await?;
+    client_fits(conn, kernel).await
+}
+
+/// `kernel`, once the client's layout is one this build knows.
+async fn client_fits(conn: &mut SqliteConnection, kernel: Kernel) -> Result<Kernel, Problem> {
     if !matches!(kernel, Kernel::Absent) {
         fongo_sync_client::check_client_layout(conn)
             .await
@@ -672,6 +713,8 @@ impl<H: Hooks> Library<H> {
     ///   every device runs them for itself. A failure to suspend
     ///   ([`OpenError::CannotPause`]), migrate ([`OpenError::Migrations`])
     ///   or resume ([`OpenError::CannotResume`]) rolls back this transaction.
+    ///   Where the registry lacks a collection whose rows name another's, the migrations must
+    ///   drop its table, or the resume is refused.
     ///   Earlier steps keep their committed edits and hook writes, even
     ///   if the open is cancelled. After an interruption, reopen to check
     ///   which migrations remain. Problems collecting edits appear in
@@ -964,7 +1007,8 @@ impl<H: Hooks> Library<H> {
         tx: &mut SqliteConnection,
         opened: &mut Opened<H>,
     ) -> Result<(), Problem> {
-        let kernel = offline_state(tx, &self.replica).await?;
+        let kernel = state_to_migrate(tx, &self.replica).await?;
+        let kernel = client_fits(tx, kernel).await?;
         if self
             .replica
             .suspended(tx)
@@ -976,7 +1020,7 @@ impl<H: Hooks> Library<H> {
         // A schema refusal must stop the migration even when collection
         // can fail and be retried, or an older layout skips it entirely.
         self.hooks.check_schema(tx).await.map_err(Problem::Hook)?;
-        if matches!(kernel_state(tx, &self.replica).await?, Kernel::Current)
+        if matches!(state_to_migrate(tx, &self.replica).await?, Kernel::Current)
             && let Err(problem) = self.nested(tx, Step::CollectAll, Kernel::Current).await
         {
             // A migration must not replace a pending file edit after a failed queue write.

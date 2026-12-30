@@ -899,7 +899,8 @@ async fn an_older_program_is_refused_where_an_undeclared_key_reaches_a_row_it_do
 /// An application that no longer has a collection, and dropped its table, leaves nothing a
 /// registry without it could lose: that registry installs, whatever the collection named and
 /// whatever other table has a column of that name. Until the table is gone it is refused, also
-/// where an install by an earlier build, which refused nothing, took the triggers away.
+/// where an install by an earlier build, which refused nothing and recorded no table, took the
+/// triggers away.
 #[tokio::test]
 async fn a_registry_without_a_collection_whose_table_is_gone_installs() {
     for bare in [false, true] {
@@ -913,6 +914,8 @@ async fn a_registry_without_a_collection_whose_table_is_gone_installs() {
                 a.run(&format!("DROP TRIGGER IF EXISTS \"fongo_shelves_{kind}\""))
                     .await;
             }
+            a.run("DELETE FROM fongo_meta WHERE key LIKE 'table:%'")
+                .await;
         }
         let older = Replica::new(older);
         for outcome in [
@@ -930,6 +933,169 @@ async fn a_registry_without_a_collection_whose_table_is_gone_installs() {
         a.run("UPDATE books SET title = 'Middlemarch' WHERE id = 1")
             .await;
         assert_eq!(a.push(&mut hub).await.len(), 1, "bare: {bare}");
+    }
+}
+
+/// The table of a collection dropped is known from any other with its columns, such as a copy the
+/// application's migration kept: where an install recorded it, and where only an earlier build
+/// installed, which recorded none, from the suspend before the migration.
+#[tokio::test]
+async fn a_registry_without_a_collection_installs_beside_a_copy_of_its_table() {
+    const FORGET: &str = "DELETE FROM fongo_meta WHERE key LIKE 'table:%'";
+    for (recorded, suspends) in [(true, false), (true, true), (false, true)] {
+        let case = format!("recorded: {recorded}, suspends: {suspends}");
+        let [older, newer] = naming();
+        let mut hub = Vec::new();
+        let (mut a, _) = sharing(GOING, &newer, &mut hub).await;
+        let older = Replica::new(older);
+        if !recorded {
+            a.run(FORGET).await;
+        }
+        a.run("UPDATE books SET title = 'Middlemarch' WHERE id = 1")
+            .await;
+        if suspends {
+            older.suspend(&mut a.conn).await.unwrap();
+        }
+        a.run("CREATE TABLE shelves_archive AS SELECT * FROM shelves")
+            .await;
+        if suspends {
+            let refused = older.resume(&mut a.conn, Resume::Baseline).await;
+            assert!(
+                matches!(refused, Err(Error::NewerRegistry { .. })),
+                "{case}: {refused:?}"
+            );
+        }
+        a.run("DROP TABLE shelves").await;
+        if suspends {
+            older.resume(&mut a.conn, Resume::Baseline).await.unwrap();
+        }
+        a.replica = older;
+        a.install().await;
+        let sent = a.push(&mut hub).await;
+        assert_eq!(sent.len(), 1, "{case}: {sent:?}");
+        assert_eq!(sent[0].value, Value::Text("Middlemarch".into()), "{case}");
+        let kept = "SELECT name FROM shelves_archive";
+        assert_eq!(a.lines(kept).await, ["x"], "{case}");
+        // Nor is a table made later, under the name the dropped one had, the collection's.
+        for sql in [
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT,
+                book_id INTEGER REFERENCES books(id) ON DELETE CASCADE)",
+            "INSERT INTO shelves (name, book_id) VALUES ('own', 1)",
+            "UPDATE books SET title = 'Romola' WHERE id = 1",
+        ] {
+            a.run(sql).await;
+        }
+        a.install().await;
+        assert_eq!(a.push(&mut hub).await.len(), 1, "{case}");
+    }
+}
+
+/// While capture is suspended no trigger tells which table a collection had. An older program is
+/// refused a resume all the same where a foreign key no registry declares reaches it, whichever
+/// program suspended, and the newer one then sends what was written meanwhile.
+#[tokio::test]
+async fn an_older_program_is_refused_a_resume_where_an_undeclared_key_reaches_a_row() {
+    for older_suspends in [false, true] {
+        for recorded in [false, true] {
+            let case = format!("older suspends: {older_suspends}, recorded: {recorded}");
+            let mut hub = Vec::new();
+            let schema = [
+                "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+                "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT,
+                    book_id INTEGER REFERENCES books(id) ON DELETE CASCADE)",
+            ];
+            let mut a = Peer::new(&schema, newer_collection()).await;
+            a.checking = false;
+            a.run("INSERT INTO books (id, title) VALUES (1, 'Romola')")
+                .await;
+            a.run("INSERT INTO shelves (id, name, book_id) VALUES (1, 'x', 1)")
+                .await;
+            a.push(&mut hub).await;
+            if !recorded {
+                a.run("DELETE FROM fongo_meta WHERE key LIKE 'table:%'")
+                    .await;
+            }
+            let newer = a.replica.clone();
+            let older = Replica::new(older());
+            let suspends = if older_suspends { &older } else { &newer };
+            suspends.suspend(&mut a.conn).await.unwrap();
+            a.run("UPDATE shelves SET name = 'y'").await;
+            let before = dump(&mut a.conn).await;
+            for how in [Resume::Send, Resume::Baseline] {
+                let refused = older.resume(&mut a.conn, how).await;
+                assert!(
+                    matches!(&refused, Err(Error::NewerRegistry { collection, field })
+                        if (collection.as_str(), field.as_str()) == ("shelves", "book_id")),
+                    "{case}: {refused:?}"
+                );
+            }
+            assert_eq!(dump(&mut a.conn).await, before, "{case}");
+            newer.resume(&mut a.conn, Resume::Send).await.unwrap();
+            let sent = a.push(&mut hub).await;
+            assert_eq!(sent.len(), 1, "{case}: {sent:?}");
+            assert_eq!(sent[0].value, Value::Text("y".into()), "{case}");
+        }
+    }
+}
+
+/// A version of the application without the shelves suspends, drops their table and resumes, ended
+/// at each statement of the two and doing it again: the edits to the books that waited are sent,
+/// also one made between, and those of the shelves that were collected.
+#[tokio::test]
+async fn an_update_that_drops_a_collection_stopped_at_any_statement_loses_no_edit() {
+    for suspending in [true, false] {
+        let mut n = 1;
+        loop {
+            let case = format!("suspending: {suspending}, stopped at {n}");
+            let [without, newer] = naming();
+            let mut hub = Vec::new();
+            let (mut a, mut b) = sharing(GOING, &newer, &mut hub).await;
+            a.run("UPDATE shelves SET name = 'y'").await;
+            a.replica.collect(&mut a.conn).await.unwrap();
+            a.run("UPDATE books SET title = 'Middlemarch' WHERE id = 1")
+                .await;
+            let without = Replica::new(without);
+            let statements = Statements::watch(&mut a.conn).await;
+            let mut whole = true;
+            if suspending {
+                statements.stop_at(n);
+                whole = without.suspend(&mut a.conn).await.is_ok();
+                statements.stop_at(0);
+                a.run("UPDATE books SET title = 'Adam Bede' WHERE id = 2")
+                    .await;
+            }
+            without.suspend(&mut a.conn).await.unwrap();
+            a.run("DROP TABLE shelves").await;
+            if !suspending {
+                a.run("UPDATE books SET title = 'Adam Bede' WHERE id = 2")
+                    .await;
+                let before = dump(&mut a.conn).await;
+                statements.stop_at(n);
+                whole = without.resume(&mut a.conn, Resume::Send).await.is_ok();
+                statements.stop_at(0);
+                if !whole {
+                    assert_eq!(dump(&mut a.conn).await, before, "{case}");
+                }
+            }
+            without.resume(&mut a.conn, Resume::Send).await.unwrap();
+            a.replica = without;
+            a.push(&mut hub).await;
+            b.pull(&hub).await;
+            let titles = "SELECT title FROM books ORDER BY title";
+            for peer in [&mut a, &mut b] {
+                assert_eq!(
+                    peer.lines(titles).await,
+                    ["Adam Bede", "Middlemarch"],
+                    "{case}"
+                );
+            }
+            assert_eq!(b.lines(BY_NAME).await, ["y"], "{case}");
+            if whole {
+                break;
+            }
+            n += 1;
+        }
+        assert!(n > 5, "suspending: {suspending}: {n} statements");
     }
 }
 
