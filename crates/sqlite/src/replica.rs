@@ -3639,7 +3639,9 @@ impl Replica {
     /// row changed meanwhile is, by `how`, an edit to send, or the replica's own baseline. A row
     /// found at a first install and still waiting to be adopted that the application edits
     /// meanwhile is sent with the oldest clock, as found rows are: the kernel holds no image of a
-    /// waiting row to tell the edit by. Of a row that a trigger of the application's made during an
+    /// waiting row to tell the edit by. One whose natural key no row has at the resume is taken for
+    /// deleted, as a row already sent is, and its record, which this device may never have shown, is
+    /// then deleted everywhere. Of a row that a trigger of the application's made during an
     /// apply and that waits it keeps one: with [`Resume::Send`] the fields changed meanwhile are
     /// sent as edits, and the rest, as ever, as the oldest write; with [`Resume::Baseline`] the
     /// whole row still is. The order of writing meanwhile is not known: the rows
