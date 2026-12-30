@@ -39,7 +39,9 @@ const MAX_PAGES: usize = 1_000;
 const READS_TO_REFUSE: usize = 3;
 /// Syncs in which an envelope came to [`READS_TO_REFUSE`] such reads, after which it is refused.
 /// Two could both fall within one bad spell, the second following the first within seconds; an
-/// application that backs off waits longer before each one after it.
+/// application that backs off waits longer before each one after it. A sync that fails later on, as
+/// where the database is busy, has counted already, and one run again counts anew: under lock
+/// contention all three can fall within one call of the app crate's `Library::sync`.
 const SYNCS_TO_REFUSE: u8 = 3;
 /// Envelopes read to look for a recorded envelope whose append was not answered.
 const LOOK_FOR: u32 = 16;

@@ -197,6 +197,10 @@ F_s = H(D | 0x01 | F_(s-1) | s as 8 bytes | H(envelope bytes at s))
 All 32 bytes are sent. A server can insert junk envelopes, which readers refuse but still hash, so it
 can search for collisions of a shortened fingerprint offline.
 
+A device that refused an envelope because it never came twice alike chained a marker in the place of
+`H(envelope bytes at s)`, so its F differs from there on though the log is the same. Before F goes on
+the wire, such a device must state none past that position, or 2.5 finds a disagreement that is not one.
+
 ### 2.4 What the author states
 
 Read in the same transaction that seals the envelope (`Sealing::claim`):

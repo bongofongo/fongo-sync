@@ -79,8 +79,10 @@ envelope, and the server's ordered list of a library's envelopes is its log.
   [file.rs][file], `FileOpener`).
 
 A split, where the server keeps separate logs for different devices, is found only by comparing the
-devices' fingerprints at one position over some other channel. The library supplies the fingerprint;
-it does not compare them, and no call acts on a difference ([fault.rs][fault], `fingerprint`).
+devices' fingerprints at one position over some other channel. They differ on one log too, from an
+envelope on that one of the devices refused because it never came twice alike: a marker stands for
+its bytes there. The library supplies the fingerprint; it does not compare them, and no call acts on
+a difference ([fault.rs][fault], `fingerprint`).
 
 **Accepted (not protected in protocol version 1)**
 

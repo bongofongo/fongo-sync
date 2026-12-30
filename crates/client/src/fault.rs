@@ -124,15 +124,21 @@ impl std::fmt::Display for LogFault {
 
 /// The fingerprint of the server's log through position `seq`, as this device read it.
 ///
-/// It is defined by the log alone, whatever this device did with each envelope: applied it,
-/// refused it, stepped past it or found it to be its own. With `D` = `"fongo-sync/v1/log-chain\0"`
-/// and `H` = SHA-256, the fingerprint at 0 is `H(D ‖ 0x00 ‖ library id)` and the fingerprint at
-/// `s` is `H(D ‖ 0x01 ‖ fingerprint at s-1 ‖ s as 8 big-endian bytes ‖ H(envelope at s))`, over
-/// the envelope's bytes exactly as the server serves them. An envelope the pull stopped at is not
-/// counted until the pull reads past it.
+/// It is defined by the log alone, with one exception below, whatever this device did with each
+/// envelope: applied it, refused it, stepped past it or found it to be its own. With `D` =
+/// `"fongo-sync/v1/log-chain\0"` and `H` = SHA-256, the fingerprint at 0 is `H(D ‖ 0x00 ‖ library
+/// id)` and the fingerprint at `s` is `H(D ‖ 0x01 ‖ fingerprint at s-1 ‖ s as 8 big-endian bytes ‖
+/// H(envelope at s))`, over the envelope's bytes exactly as the server serves them. An envelope the
+/// pull stopped at is not counted until the pull reads past it.
 ///
-/// Two devices whose fingerprints at one `seq` are equal read the same log to that point. Devices
-/// read the log at different paces, so compare at a common `seq`: a device keeps only its latest.
+/// The exception is an envelope this device refused because three syncs each read it three times
+/// and never the same ([`crate::sync`]): with no bytes to go by, a fixed marker stands in the place
+/// of `H(envelope at s)`. From there on the fingerprint differs from that of every device that read
+/// the envelope, though the log is the same.
+///
+/// Two devices whose fingerprints at one `seq` are equal read the same log to that point, but for
+/// any envelope both refused so. Devices read the log at different paces, so compare at a common
+/// `seq`: a device keeps only its latest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Fingerprint {
@@ -156,13 +162,15 @@ pub async fn log_fault(
 /// they reached, 0 before the first. Fails where the client's tables are of a later layout than
 /// this build's.
 ///
-/// Two devices whose fingerprints at one position differ were shown different logs. Nothing in
-/// this crate acts on that: [`resend_all`] needs a fault this device found itself, and no call
-/// records one an application found by comparing fingerprints. What an application can do today
-/// is tell the user the server is not keeping one log, and stop using that server, or have it
-/// repaired, until it serves one log to every device: rebuilding a device helps only after that.
-/// Then choose the log to keep and rebuild each device that followed another, after an export, as
-/// [`resend_all`] describes; what only those devices held is lost unless entered again.
+/// Two devices whose fingerprints at one position differ were shown different logs, unless one of
+/// them refused an envelope at or before it that never came twice alike ([`Fingerprint`]), which
+/// [`crate::SyncReport::refused`] listed as it did any other. Nothing in this crate acts on that:
+/// [`resend_all`] needs a fault this device found itself, and no call records one an application
+/// found by comparing fingerprints. What an application can do today is tell the user the server is
+/// not keeping one log, and stop using that server, or have it repaired, until it serves one log to
+/// every device: rebuilding a device helps only after that. Then choose the log to keep and rebuild
+/// each device that followed another, after an export, as [`resend_all`] describes; what only those
+/// devices held is lost unless entered again.
 pub async fn fingerprint(
     conn: &mut SqliteConnection,
     library: LibraryId,

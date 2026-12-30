@@ -1586,17 +1586,17 @@ install, an application reads the limit the server states before it first instal
 installs with (`Replica::with_max_envelope`). That install records the limit in the database
 where none is recorded yet, so the application's later opens, with replicas given no limit,
 hold the row back too until the first sync records the server's.
-The client also keeps a fingerprint of the log it has read, a hash
-chained over every envelope in order, which two devices can compare at one position to find a
-server showing them different logs; nothing in this stage compares them by itself or acts on a
-difference, and a rollback to a point at or after everything a device read and wrote, a rewrite
-behind its cursor, or a server withholding the newest envelopes, is not detected. Credentials
-stay with the application; the client stores only its cursor, the digest of the envelope there
-and the fingerprint, the envelope it is sending, where its recent envelopes landed and where its
-pull stopped, a fault it found, the conflicts no sync has returned yet, and, for files, what is
-to upload and download, files appended without their claims, contents to retire, and the
-contents its state refers to with when it last asked the server about each, in tables of its
-own, which record their own layout.
+The client also keeps a fingerprint of the log it has read, a hash chained over every envelope in
+order, which two devices can compare at one position to find a server showing them different logs
+(it differs too, on one log, once one of them has refused an envelope that never came twice alike);
+nothing in this stage compares them by itself or acts on a difference, and a rollback to a point at
+or after everything a device read and wrote, a rewrite behind its cursor, or a server withholding
+the newest envelopes, is not detected. Credentials stay with the application; the client stores only
+its cursor, the digest of the envelope there and the fingerprint, the envelope it is sending, where
+its recent envelopes landed and where its pull stopped, a fault it found, the conflicts no sync has
+returned yet, and, for files, what is to upload and download, files appended without their claims,
+contents to retire, and the contents its state refers to with when it last asked the server about
+each, in tables of its own, which record their own layout.
 A device makes its credentials and stores them before creating or joining a library, so that a
 create or join whose response is lost can be repeated with the same result; each registers the
 device's wrap key and a membership proof, which shows the library's other devices that whoever
