@@ -3680,6 +3680,13 @@ async fn set_back(seed: u64, apart: bool) -> Vec<Vec<(String, String, String, bo
         .run("INSERT INTO books (title, status, note) VALUES ('one', 'reading', 'x')")
         .await;
     settle(&mut peers, &mut hub).await;
+    // As an application does once it has read the log past what it sent: the others have seen x.
+    let made = &mut peers[0];
+    let replica = made.replica.clone();
+    replica
+        .release_bases(&mut made.conn, i64::MAX)
+        .await
+        .unwrap();
     peers[2].run("UPDATE books SET note = 'z'").await;
     peers[2].push(&mut hub).await;
     peers[1].pull(&hub).await;

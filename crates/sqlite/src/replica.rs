@@ -4578,8 +4578,10 @@ impl Replica {
     }
 
     /// Remembers what this collect's edits to fields that report conflicts, and to the other
-    /// fields of their sets, replaced, until released. A later edit before then keeps the first base, since the other side has seen
-    /// neither.
+    /// fields of their sets, replaced, until released. A later edit before then keeps the first
+    /// base, since the other side has seen neither. Only one that replaced nothing, as of a
+    /// record made here, gives way to a value from elsewhere a later edit replaces: that edit was
+    /// made against it.
     pub(crate) fn remember_bases(&self, cx: &mut Ctx) -> Result<()> {
         if cx.bases.is_empty() {
             return Ok(());
@@ -4609,11 +4611,15 @@ impl Replica {
                 None => (Value::Null, Value::Int(0), Value::Null),
             };
             let (local, local_kind) = stored(&b.change.value);
+            let theirs = b.base.as_ref().is_some_and(|(_, c)| c.node != cx.node);
             cx.db.exec(
                 "INSERT INTO main.fongo_bases (collection, gid, field, key, base, base_is_ref, base_clock,
                                           local, local_is_ref, local_clock, seq)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (collection, gid, field) DO UPDATE SET
+                    base = iif(base_clock IS NULL AND ?12, excluded.base, base),
+                    base_is_ref = iif(base_clock IS NULL AND ?12, excluded.base_is_ref, base_is_ref),
+                    base_clock = iif(base_clock IS NULL AND ?12, excluded.base_clock, base_clock),
                     key = excluded.key, local = excluded.local, local_is_ref = excluded.local_is_ref,
                     local_clock = excluded.local_clock, seq = excluded.seq",
                 &[
@@ -4628,6 +4634,7 @@ impl Replica {
                     local_kind,
                     Value::Text(b.change.clock.encode()),
                     seq.clone(),
+                    Value::Int(i64::from(theirs)),
                 ],
             )?;
         }
