@@ -5114,10 +5114,11 @@ impl Replica {
                 // found while its envelopes are read back one by one: each release reads from its
                 // start the rows it forgets, and the first it does not. Rows an earlier build
                 // remembered again in place may stand out of order: what is past one of those is
-                // forgotten with it, once it is sent.
+                // forgotten with it, once it is sent. What is kept for an apply to report is no
+                // edit, and stays whatever is released.
                 db.exec(
                     "DELETE FROM main.fongo_bases
-                      WHERE seq <= ?1 AND rowid < coalesce(
+                      WHERE seq <= ?1 AND collection <> ?2 AND rowid < coalesce(
                             (SELECT rowid FROM main.fongo_bases
                               WHERE seq > ?1 AND collection <> ?2 ORDER BY rowid LIMIT 1),
                             9223372036854775807)",

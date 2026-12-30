@@ -2562,7 +2562,7 @@ async fn release(peers: &mut [Peer]) {
     for peer in peers {
         let replica = peer.replica.clone();
         replica
-            .release_bases(&mut peer.conn, i64::MAX - 1)
+            .release_bases(&mut peer.conn, i64::MAX)
             .await
             .unwrap();
     }
