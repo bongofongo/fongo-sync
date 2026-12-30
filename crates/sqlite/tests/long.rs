@@ -1,6 +1,6 @@
 //! Values longer than the connection stores (`SQLITE_LIMIT_LENGTH`, which an application may lower),
-//! received: whole sets wait for one, and no edit made beside one sends what the row holds for want
-//! of it.
+//! received and written: whole sets wait for one, no edit made beside one sends what the row holds
+//! for want of it, and one that fits the row but not the kernel's record of it stops nothing.
 
 use std::ffi::c_int;
 
@@ -254,6 +254,42 @@ async fn an_edit_not_collected_when_a_value_too_long_comes_waits_and_reports_wha
     }
 }
 
+/// An edit that replaces one long text with another is sent, though the record of what it replaced
+/// has no room for both, and every other row with it.
+#[tokio::test]
+async fn an_edit_whose_two_texts_are_too_long_for_one_record_is_sent() {
+    let telling = || {
+        Registry::new(vec![
+            Collection::minted("notes", "notes", "id")
+                .field("code")
+                .field_reporting_conflicts("body"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(5);
+    let mut one = Peer::in_world(&world, 1, NOTES, telling()).await;
+    let mut other = Peer::in_world(&world, 2, NOTES, telling()).await;
+    limit_length(&mut other.conn, LOW).await;
+    one.run("INSERT INTO notes (id, code, body) VALUES (1, 'a', printf('%.*c', 40000, 'x'))")
+        .await;
+    let first = to_send(&mut one).await;
+    apply(&mut other, &first).await;
+    for text in ["y", "z"] {
+        world.later(5);
+        other
+            .run(&format!(
+                "UPDATE notes SET body = printf('%.*c', 40000, '{text}')"
+            ))
+            .await;
+        other.replica.collect(&mut other.conn).await.unwrap();
+        let mine = to_send(&mut other).await;
+        apply(&mut one, &mine).await;
+        let shown = "SELECT substr(body, 1, 1) || length(body) FROM notes";
+        assert_eq!(one.lines(shown).await, [format!("{text}40000")]);
+        assert!(apply(&mut other, &first).await.conflicts.is_empty());
+    }
+}
+
 /// Where part of a write to a set came before the value too long, and shows, an edit of that part
 /// waits for the value too.
 #[tokio::test]
@@ -340,5 +376,107 @@ async fn a_row_replaced_under_its_key_does_not_clear_a_value_too_long_here() {
     for peer in [&mut one, &mut other] {
         apply(peer, &mine).await;
         assert_eq!(peer.lines(SHOWN).await, ["t blue 200000"]);
+    }
+}
+
+/// A received value that fits a row but not the kernel's own record of it, which names the
+/// field and more, waits as a longer one does; and so does a row whose values each fit where its
+/// record of them all does not. Nothing else waits for them.
+#[tokio::test]
+async fn a_received_value_just_under_the_longest_stored_stops_nothing() {
+    for (title, body) in (LOW as usize - 700..=LOW as usize + 1)
+        .step_by(23)
+        .chain(LOW as usize - 30..LOW as usize + 1)
+        .flat_map(|n| [(0, n), (n / 2, n - n / 2)])
+    {
+        let context = format!("{title} and {body}");
+        let world = World::new(5);
+        let mut one = Peer::in_world(&world, 1, NOTES, notes()).await;
+        let mut other = Peer::in_world(&world, 2, NOTES, notes()).await;
+        limit_length(&mut other.conn, LOW).await;
+        one.run(&format!(
+            "INSERT INTO notes VALUES (1, 'a', substr(printf('%.*c', {title} + 1, 'x'), 2),
+                                       printf('%.*c', {body}, 'x'), 'o'),
+                                      (2, 'b', 'b', 'b', 'b')"
+        ))
+        .await;
+        let sent = one.push(&mut Vec::new()).await;
+        for incoming in [&sent[..], &[]] {
+            let applied = apply(&mut other, incoming).await;
+            let whole = other
+                .int("SELECT count(*) FROM notes WHERE body <> 'b'")
+                .await;
+            let held: &[_] = if whole == 1 { &[] } else { &TOOBIG };
+            assert_eq!(reasons(&applied), held, "{context}");
+            assert_eq!(
+                other
+                    .int("SELECT count(*) FROM notes WHERE code = 'b'")
+                    .await,
+                1,
+                "{context}"
+            );
+        }
+        // One that stores little more.
+        for more in [1, 40, 200, 1_000] {
+            limit_length(&mut other.conn, LOW + more).await;
+            apply(&mut other, &[]).await;
+        }
+        let shown = "SELECT length(title) || ' ' || length(body) FROM notes WHERE code = 'a'";
+        assert_eq!(other.lines(shown).await, [format!("{title} {body}")]);
+        assert!(apply(&mut other, &[]).await.held.is_empty(), "{context}");
+        assert!(to_send(&mut other).await.is_empty(), "{context}");
+    }
+}
+
+/// A row written here that fits its table but not the kernel's record of it is held back and
+/// reported, and every other row is sent; so it is where an edit replaces one long value with
+/// another, and where the table is found at the install.
+#[tokio::test]
+async fn a_local_row_just_under_the_longest_stored_stops_no_other() {
+    for found in [false, true] {
+        for (title, body) in (LOW as usize - 700..LOW as usize - 20)
+            .step_by(37)
+            .flat_map(|n| [(0, n), (n / 2, n - n / 2)])
+        {
+            let context = format!("{title} and {body}, found: {found}");
+            let world = World::new(5);
+            let rows = format!(
+                "INSERT INTO notes VALUES (1, 'a', substr(printf('%.*c', {title} + 1, 'x'), 2),
+                                           printf('%.*c', {body}, 'x'), 'o'),
+                                          (2, 'b', 'b', 'b', 'b')"
+            );
+            let mut one = Peer::in_world(&world, 1, NOTES, notes()).await;
+            let mut other = if found {
+                let mut other = Peer::bare(NOTES, notes()).await;
+                limit_length(&mut other.conn, LOW).await;
+                other.run(&rows).await;
+                let installed = other.replica.install(&mut other.conn).await;
+                installed.unwrap_or_else(|e| panic!("{context}: {e}"));
+                other
+            } else {
+                let mut other = Peer::in_world(&world, 2, NOTES, notes()).await;
+                limit_length(&mut other.conn, LOW).await;
+                other.run(&rows).await;
+                other
+            };
+            let collected = other
+                .replica
+                .collect_step(&mut other.conn, usize::MAX)
+                .await;
+            let collected = collected.unwrap_or_else(|e| panic!("{context}: {e}"));
+            let mine = to_send(&mut other).await;
+            apply(&mut one, &mine).await;
+            let held = usize::from(one.int("SELECT count(*) FROM notes").await == 1);
+            assert_eq!(collected.too_large.len(), held, "{context}");
+            assert_eq!(
+                one.int("SELECT count(*) FROM notes WHERE code = 'b'").await,
+                1
+            );
+            limit_length(&mut other.conn, HIGH).await;
+            let mine = to_send(&mut other).await;
+            apply(&mut one, &mine).await;
+            let shown = "SELECT length(title) || ' ' || length(body) FROM notes WHERE code = 'a'";
+            assert_eq!(one.lines(shown).await, [format!("{title} {body}")]);
+        }
     }
 }

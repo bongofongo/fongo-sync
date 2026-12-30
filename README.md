@@ -691,7 +691,8 @@ that lowers `SQLITE_LIMIT_LENGTH` below a text or blob another device sent keeps
 with the other values of the same write to a set, writes the rest of its row, and has every apply
 report the row as held with `SQLITE_TOOBIG`, until an apply on a connection that stores it takes it
 in. An edit of another field of such a set waits meanwhile, reported in `too_large`, as sending it
-would clear the value everywhere. A resend does not carry a value kept so. The
+would clear the value everywhere. So does a row written on such a connection that the kernel's own
+record of it, somewhat longer than the row, does not fit. A resend does not carry a value kept so. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again.

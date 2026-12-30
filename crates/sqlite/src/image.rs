@@ -106,6 +106,27 @@ pub(crate) fn strays<'a>(image: &'a Row, now: &'a Row) -> impl Iterator<Item = &
         })
 }
 
+/// The longest value of `row`, the row at `key` of `collection` or its image, and about how many
+/// bytes the kernel's longest record of the row takes, where SQLite stores no more than `limit`: it
+/// holds the names, the key and what the kernel notes beside each field too, so the row itself may
+/// fit in its table.
+pub(crate) fn too_long(
+    collection: &str,
+    key: &str,
+    row: &Row,
+    limit: usize,
+) -> Option<(String, usize)> {
+    let long = |v: &Value| match v {
+        Value::Text(t) => t.len(),
+        Value::Blob(b) => b.len(),
+        _ => 0,
+    };
+    let each = row.iter().map(|(f, v)| long(v) + 2 * f.len() + 40);
+    let bytes = each.sum::<usize>() + collection.len() + key.len() + 500;
+    let longest = row.iter().rev().max_by_key(|(_, v)| long(v))?;
+    (bytes >= limit).then(|| (longest.0.clone(), bytes))
+}
+
 pub(crate) fn encode(row: &Row) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(row.len() as u32).to_be_bytes());

@@ -45,7 +45,7 @@ pub(crate) fn storable(change: &Change, limit: usize) -> bool {
 
 fn fits(collection: &str, field: &str, bytes: usize, limit: usize) -> bool {
     let names = collection.len() + field.len();
-    names < limit && (bytes == 0 || bytes < limit)
+    names < limit && (bytes == 0 || bytes + names + BESIDE < limit)
 }
 
 /// A change kept in pieces.

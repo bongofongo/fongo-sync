@@ -114,9 +114,10 @@ pub struct Collected {
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
 /// reported in [`Applied::held`], until the write fits. A delete then removes the row.
 /// A row is held so, too, where the connection is what stores too little (`SQLITE_LIMIT_LENGTH`,
-/// which the application may lower) for a value received for another field of a set, which a write
-/// to the set would go without ([`HeldReason::Sqlite`]). Then `max` is that limit, and `bytes` the
-/// length of the value.
+/// which the application may lower): for the kernel's record of the row, a few hundred bytes longer
+/// than the row and more with each field, or, where a write to a set would go without it, for a
+/// value received for another field of the set ([`HeldReason::Sqlite`]). Then `max` is that limit,
+/// and `bytes` the length of the record or of the value.
 /// An upgrade that declares new fields or regroups a set holds a row back by the same
 /// limit. The values it found retain their original clocks until sent or edited.
 /// A natural row moved to another key is two rows here. The removal at the old key is
@@ -375,7 +376,8 @@ pub enum HeldReason {
     /// rest of its row is written, but for the other fields of a set it changes with, and what is
     /// not is kept until an apply on a connection that stores it, which takes it in; the entity is
     /// reported until then, whatever is written to the field meanwhile. Meanwhile an edit of another field of the set, which would
-    /// send what the row holds in place of the value, waits as [`TooLarge`].
+    /// send what the row holds in place of the value, waits as [`TooLarge`]. The code is also that
+    /// of a row whose values this connection stores, but not the kernel's record of them all.
     /// The database's error message may contain application data and is omitted.
     Sqlite { code: i32 },
     /// The statement succeeded but changed no row, for example because of
@@ -4877,7 +4879,8 @@ impl Replica {
             let (local, local_kind) = stored(&b.change.value);
             // Written into the statement: it binds as many variables as any of the kernel's may.
             let theirs = u8::from(b.base.as_ref().is_some_and(|(_, c)| c.node != cx.node));
-            cx.db.exec(
+            let remember = |base: Value, base_kind: Value| {
+                cx.db.exec(
                 &format!("INSERT INTO main.fongo_bases (collection, gid, field, key, base, base_is_ref, base_clock,
                                           local, local_is_ref, local_clock, seq)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -4895,13 +4898,33 @@ impl Replica {
                     Value::Text(b.key.clone()),
                     base,
                     base_kind,
-                    base_clock,
-                    local,
-                    local_kind,
+                    base_clock.clone(),
+                    local.clone(),
+                    local_kind.clone(),
                     Value::Text(b.change.clock.encode()),
                     seq.clone(),
                 ],
-            )?;
+            )
+            };
+            let remembered = remember(base, base_kind);
+            if let Err(Error::Sqlite { code, .. }) = &remembered
+                && *code == libsqlite3_sys::SQLITE_TOOBIG
+            {
+                // Each fits, but not both in one row (`SQLITE_LIMIT_LENGTH`, lowered). What the
+                // edit replaced is only told of, so it is let go: it reads as NULL, at its clock.
+                cx.db.exec(
+                    "UPDATE main.fongo_bases SET base = NULL, base_is_ref = 0
+                      WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                    &[
+                        Value::Text(b.collection.clone()),
+                        Value::Ref(b.gid),
+                        Value::Text(b.change.field.clone()),
+                    ],
+                )?;
+                remember(Value::Null, Value::Int(0))?;
+            } else {
+                remembered?;
+            }
         }
         Ok(())
     }

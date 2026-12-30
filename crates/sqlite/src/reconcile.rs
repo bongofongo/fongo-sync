@@ -71,6 +71,11 @@ impl Slot {
     }
 }
 
+/// Why a row waits whose image this connection does not store, though the table may take the row.
+const TOO_LONG: HeldReason = HeldReason::Sqlite {
+    code: libsqlite3_sys::SQLITE_TOOBIG,
+};
+
 /// The rows a write is meant to change, which leaves what else it changes to be found.
 enum Meant<'a> {
     /// One row, which it inserts, so that it `stays`, or removes.
@@ -1741,6 +1746,10 @@ impl Replica {
                 LocalDefault::Sql(sql) => marks.push(format!("({sql})")),
             }
         }
+        if image::too_long(&c.name, &key, &values, db.length_limit()).is_some() {
+            rows.slots[i].note_hold(cx, TOO_LONG);
+            return Ok(false);
+        }
         let conflict = cx.conflict_clause(&c.table);
         let sql = if names.is_empty() {
             format!(
@@ -1875,6 +1884,10 @@ impl Replica {
                 Some(key) => now = key,
                 None => return Ok(false),
             }
+        }
+        if image::too_long(&c.name, &now, &image, db.length_limit()).is_some() {
+            rows.slots[i].note_hold(cx, TOO_LONG);
+            return Ok(false);
         }
         let mut params = tables::key_params(db, c, &key)?;
         let mut sets = Vec::new();

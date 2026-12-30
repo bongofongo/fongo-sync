@@ -565,6 +565,21 @@ impl Replica {
                 items[i].waits = true;
                 continue;
             }
+            let name = &self.collection(item.idx).name;
+            if !item.waits
+                && let Some(row) = &item.row
+                && let Some((field, bytes)) = image::too_long(name, &item.key, row, limit)
+            {
+                cx.too_large.push(TooLarge {
+                    collection: name.clone(),
+                    key: item.key.clone(),
+                    field,
+                    bytes,
+                    max: limit as u64,
+                });
+                items[i].waits = true;
+                continue;
+            }
             if !item.waits
                 && let Some(max) = max
                 && let Some(too) = self.too_large(item, max, |t, k| {
