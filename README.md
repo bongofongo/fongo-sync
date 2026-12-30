@@ -282,6 +282,21 @@ The scheduler decides when a sync is due and starts no task of its own, so the a
 few seconds. Here `move_files` is the code above and answers `received.parked > 0`.
 
 ```rust
+type Pause = (Status, FileState);
+
+/// What pauses automatic sync, to show the user, or `None` while it goes on. `off` is what the
+/// last ask answered, and `shown` what the user was shown last.
+fn pause(off: bool, health: &Health, shown: Option<Pause>) -> Option<Pause> {
+    // A sync the user asked for runs over a pause, and says how it stands once it ends.
+    if health.status == Status::Syncing && shown.is_some() {
+        return shown;
+    }
+    let paused = off || !health.automatic || matches!(health.status, Status::Stopped(_));
+    paused.then_some((health.status, health.file))
+}
+```
+
+```rust
 let mut files_at = 0;
 let mut shown = None;
 loop {
@@ -295,8 +310,7 @@ loop {
         Err(error) => eprintln!("sync failed: {error}"),
     }
     let health = scheduler.health().borrow().clone();
-    let paused = !health.automatic || matches!(health.status, Status::Stopped(_));
-    let state = paused.then_some((health.status, health.file));
+    let state = pause(off, &health, shown);
     if state != shown {
         match state {
             Some((status, file)) => eprintln!("automatic sync is paused: {status:?}, {file:?}"),
@@ -319,8 +333,9 @@ The loop goes on after `IfDue::Off` and after a stop, since either can end: the 
 automatic sync on again, a renewal is paid, a schedule file that could not be read is replaced. It
 shows the user what paused automatic sync, as edits stay on this device until it is put right.
 `FileState::Unreadable` there means that the setting may be lost: the app offers a sync, or asks
-for the setting and saves it with `Scheduler::set_automatic`. End the loop when the app closes the
-library or leaves it.
+for the setting and saves it with `Scheduler::set_automatic`. Neither replaces a file that an I/O
+error or its permissions keep from being read: the pause lasts until it can be read again. End the
+loop when the app closes the library or leaves it.
 
 By default a sync is due at the first ask, then 30 seconds after the last local write
 (`SchedulePolicy::settle`) but at most 5 minutes after the first one while writes go on

@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use fongo_sync_app::DirectoryStore;
 use fongo_sync_app::{
-    BoxError, Config, CredentialStore, Hooks, IdentityFile, IfDue, Library, Migrations,
-    NewerSchema, Scheduler, Status, Synced,
+    BoxError, Config, CredentialStore, FileState, Health, Hooks, IdentityFile, IfDue, Library,
+    Migrations, NewerSchema, Scheduler, Status, Synced,
 };
 use fongo_sync_client::FileStore;
 use fongo_sync_client::sqlite::{Collection, Registry};
@@ -158,6 +158,19 @@ async fn move_files<S: FileStore>(
     Ok(received.parked > 0)
 }
 
+type Pause = (Status, FileState);
+
+/// What pauses automatic sync, to show the user, or `None` while it goes on. `off` is what the
+/// last ask answered, and `shown` what the user was shown last.
+fn pause(off: bool, health: &Health, shown: Option<Pause>) -> Option<Pause> {
+    // A sync the user asked for runs over a pause, and says how it stands once it ends.
+    if health.status == Status::Syncing && shown.is_some() {
+        return shown;
+    }
+    let paused = off || !health.automatic || matches!(health.status, Status::Stopped(_));
+    paused.then_some((health.status, health.file))
+}
+
 /// Syncs whenever the scheduler says so, until it is dropped.
 async fn keep_synced<S: FileStore>(library: &Library<Schema>, joined: &Joined, store: &S) {
     let Joined {
@@ -179,8 +192,7 @@ async fn keep_synced<S: FileStore>(library: &Library<Schema>, joined: &Joined, s
             Err(error) => eprintln!("sync failed: {error}"),
         }
         let health = scheduler.health().borrow().clone();
-        let paused = !health.automatic || matches!(health.status, Status::Stopped(_));
-        let state = paused.then_some((health.status, health.file));
+        let state = pause(off, &health, shown);
         if state != shown {
             match state {
                 Some((status, file)) => eprintln!("automatic sync is paused: {status:?}, {file:?}"),
@@ -280,7 +292,7 @@ mod tests {
     #[tokio::test]
     async fn the_loop_outlives_a_schedule_it_could_not_read() {
         use super::*;
-        use fongo_sync_app::{FileState, SCHEDULE_FILE};
+        use fongo_sync_app::SCHEDULE_FILE;
 
         let dir = tempfile::tempdir().unwrap();
         let server = TestServer::new();
@@ -308,6 +320,60 @@ mod tests {
             () = keep_synced(&library, &joined, &covers) => panic!("the loop ended"),
             done = tokio::time::timeout(Duration::from_secs(60), repaired) => done.unwrap(),
         }
+    }
+
+    /// An ask that finds the kernel tables gone, as once another process left the library, answers
+    /// `Off` while the setting is still on: the user is told that nothing syncs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_library_left_elsewhere_is_shown_as_paused() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = TestServer::new();
+        let served = server.serve().unwrap();
+        let library = open(dir.path()).await.unwrap();
+        let joined = start(&library, dir.path(), &served.url(), None)
+            .await
+            .unwrap();
+        sync_now(&library, &joined).await.unwrap();
+        let mut db = library.connect().await.unwrap();
+        library.replica().uninstall(&mut db).await.unwrap();
+        let checked = library
+            .sync_stored_if_due(
+                &joined.scheduler,
+                &joined.http,
+                &joined.identity,
+                now,
+                &mut (),
+            )
+            .await;
+        assert!(matches!(checked, Ok(IfDue::Off)));
+        let health = joined.scheduler.health().borrow().clone();
+        assert!(health.automatic);
+        let paused = pause(true, &health, None);
+        assert_eq!(paused, Some((health.status, health.file)));
+    }
+
+    /// A sync the user asks for runs over a stop or a pause without ending it.
+    #[test]
+    fn a_sync_running_over_a_pause_leaves_it_shown() {
+        use super::*;
+
+        let running = Health {
+            status: Status::Syncing,
+            automatic: true,
+            ended_at: None,
+            file: FileState::Written,
+        };
+        let shown = Some((Status::Off, FileState::Written));
+        assert_eq!(pause(false, &running, shown), shown);
+        assert_eq!(pause(false, &running, None), None);
+        let ended = Health {
+            status: Status::Idle,
+            ..running
+        };
+        assert_eq!(pause(false, &ended, shown), None);
     }
 
     /// Every line but its indentation, since the README shows bodies without their functions.
