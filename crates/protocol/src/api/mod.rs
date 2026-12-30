@@ -327,15 +327,20 @@
 //!   number in the same step as the append. An envelope it appends at [`BATCHES_PATH`] instead,
 //!   because [`Capabilities::blobs`] was false when it sent it or because the claiming append was
 //!   refused with [`ErrorCode::LibraryFull`], has its ids claimed at [`BLOBS_CLAIM_PATH`], by a
-//!   claim that succeeds, before the device next reports [`Settled`]. It may instead forget such an
-//!   id while it holds nothing unsent and its state does not refer to the file: that state is the
-//!   changes through the last envelope it merged and those of its own envelopes in the log past it,
-//!   so changes in the log have replaced each value of its own that named the file. A database
-//!   rebuilt from the log under its old key has no record of how an envelope of its own that it
-//!   reads there was appended: before it next reports, it claims every id the envelope sets, or
-//!   forgets it so. A device cuts its envelopes so that none sets references to more distinct files
-//!   than [`Capabilities::max_query_ids`], where the server states it, since a claiming append with
-//!   more ids is refused as malformed.
+//!   claim that succeeds, before the device next reports [`Settled`]; it does better to claim them
+//!   as soon as it can, whatever keeps it from appending more, since where it settled before the
+//!   append the server may be waiting for nothing else. It may instead forget such an id only once
+//!   the server has refused to claim it with [`ErrorCode::LibraryFull`] and then answered at
+//!   [`BLOBS_QUERY_PATH`] that it does not hold the file complete, while the device holds nothing
+//!   unsent and its state does not refer to the file: that state is the changes through the last
+//!   envelope it merged and those of its own envelopes in the log past it, so changes in the log
+//!   have replaced each value of its own that named the file. That they have is not enough where
+//!   the server holds the file: another device may have copied the reference before, and not have
+//!   sent the copy. A database rebuilt from the log under its old key has no record of how an
+//!   envelope of its own that it reads there was appended: before it next reports, it claims every
+//!   id the envelope sets, or forgets it so. A device cuts its envelopes so that none sets
+//!   references to more distinct files than [`Capabilities::max_query_ids`], where the server
+//!   states it, since a claiming append with more ids is refused as malformed.
 //! - retires a file ([`RetireBlobs`]) with `through` only from a state that is exactly the changes
 //!   through `through`: it has merged every envelope through `through` and nothing beyond it, holds
 //!   nothing unsent but values it keeps as its own, has no envelope of its own in the log past the
@@ -437,13 +442,15 @@
 //! the record that held such a claim, the id counts as claimed at the forgotten-claims floor, at or
 //! above it, once it has a record again, and only then can a retirement of it be kept. If it was
 //! appended without its claim and claimed since at [`BLOBS_CLAIM_PATH`], that claim is at a head at
-//! or above the append's number, so above t. If its device forgot the id instead, a change in the
-//! log had replaced it by then, and one that lost by clock never wins again, whatever is added: the
-//! log from there on refers to the file, if at all, through another change past t, of which all
-//! this holds in turn, and only a device catching up passes through states before there, as its
-//! limit says. Otherwise it was appended without its claim and neither claimed nor forgotten since,
-//! or is not yet appended, and its device has not settled since making it: a device claims or
-//! forgets what it appended without claims before it next settles, and a device holding unsent
+//! or above the append's number, so above t. If its device forgot the id instead, the server did not
+//! hold the file complete then, so the file has been completed since and this retirement arrived
+//! after that, as one that arrives while the file is not complete is ignored. A change in the log
+//! had replaced the forgotten one by then, and one that lost by clock never wins again, whatever is
+//! added: the log from there on refers to the file, if at all, through another change past t, of
+//! which all this holds in turn, and only a device catching up passes through states before there,
+//! as its limit says. Otherwise it was appended without its claim and neither claimed nor forgotten
+//! since, or is not yet appended, and its device has not settled since making it: a device claims
+//! or forgets what it appended without claims before it next settles, and a device holding unsent
 //! changes does not settle. That device (the recovery key signs no envelope), unless it was
 //! removed, has settled at or above t, so it made the change after settling, which is the first
 //! limit. A removed device need not have settled at all, and a change it appended without its claim
@@ -504,10 +511,11 @@
 //!   device does not settle, and no retirement through a position above its last report can take
 //!   effect. The same holds for a device whose row held back or value kept as its own names a file
 //!   the server has no record for, and for a database rebuilt from the log that has such a file to
-//!   claim for an envelope of its own it read there, while its state refers to the file. Deletion stays safe but stops: it goes on only through
-//!   retirements judged at or below that device's last report, whenever they are sent, whose
-//!   deletions free records and so can let its claim succeed, or once the device is removed, with
-//!   the limit on removing a device.
+//!   claim for an envelope of its own it read there, while its state refers to the file or it holds
+//!   something unsent. Deletion stays safe but stops: it goes on only through retirements judged at
+//!   or below that device's last report, whenever they are sent, whose deletions free records and
+//!   so can let its claim succeed, or once the device is removed, with the limit on removing a
+//!   device.
 //! - if every device has skipped an envelope, none retires, and nothing is deleted until one has a
 //!   state that has merged every envelope, built as the obligations say. Where some envelope can be
 //!   merged by no device, such as one that is damaged or forged, no device ever retires again, so

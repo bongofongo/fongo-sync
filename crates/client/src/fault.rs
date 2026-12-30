@@ -222,10 +222,11 @@ pub async fn fingerprint(
 /// requests about files were left. What it had given to the transport may still reach the server,
 /// and comes back as any other device's changes do. The sync that reads such an envelope claims the
 /// files it names once it has read what it reads of the log, before it sends anything, so also
-/// where sending then fails, but for those that the device, with nothing unsent, no longer refers
-/// to. Where the server does not offer files, the claim fails or is refused, or what the sync read
-/// on shows a fault ([`Error::LogFault`]), they stay to be claimed by a later sync. So sync again once every request that was in
-/// flight has ended, until a sync has read the whole log: one that stops short of the envelope
+/// where sending then fails. Where the server does not offer files, the claim fails or is refused,
+/// or what the sync read on shows a fault ([`Error::LogFault`]), they stay to be claimed by a later
+/// sync, but for those the server has no room to record a claim of and does not hold, once the
+/// device, with nothing unsent, no longer refers to them. So sync again once every request that was
+/// in flight has ended, until a sync has read the whole log: one that stops short of the envelope
 /// ([`crate::SyncReport::more`], [`crate::SyncReport::blocked`], [`crate::SyncReport::newer`])
 /// claims nothing of it. An envelope that lands after the rebuilt device settled can name a file
 /// another device retired before, and the server deletes that file unless it is claimed before the

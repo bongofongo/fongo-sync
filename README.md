@@ -1512,9 +1512,9 @@ fails with that refusal, losing nothing, until it has room. The device can inste
 the server, once its syncs and transfers are stopped, or left stopped. A sync still running then
 fails and writes nothing into the rebuilt database. After a rebuild, sync again once requests in
 flight have ended: an append that lands later may name a file, sent without its claim, that another
-device has retired. A sync of this device that reads the log as far as that append claims the file,
-unless the device has nothing unsent and no longer refers to it. Without that claim before the
-server's wait, which began at the retirement, is over, the server deletes the file.
+device has retired. A sync of this device that reads the log as far as that append claims the file.
+Without that claim before the server's wait, which began at the retirement, is over, the server
+deletes the file.
 
 <a id="limits"></a>A row whose pending write holds a change that alone
 seals to an envelope larger than the server's largest, such as a very long text value, is held

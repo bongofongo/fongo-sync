@@ -4003,7 +4003,8 @@ async fn a_file_that_landed_after_a_rebuild_is_kept_whatever_fails_as_it_is_read
 }
 
 /// The log may hold the envelope twice, and a device reads it again after each rebuild: its file is
-/// kept to claim once, and one the state no longer refers to is not claimed.
+/// kept to claim once. It is claimed though the state no longer refers to it, as another device may
+/// have copied the reference meanwhile.
 #[tokio::test]
 async fn an_envelope_the_database_does_not_know_read_twice_keeps_its_file_to_claim_once() {
     let (mut w, y, at) = landed_after_a_rebuild(1053, false).await;
@@ -4029,7 +4030,8 @@ async fn an_envelope_the_database_does_not_know_read_twice_keeps_its_file_to_cla
     a.run("DELETE FROM books", None).await;
     a.replica.install(&mut a.conn).await.unwrap();
     let report = a.sync(&server).await.unwrap();
-    assert_eq!((report.received > 0, report.files.claimed), (true, 0));
+    assert_eq!((report.received > 0, report.files.claimed), (true, 1));
+    assert!(unclaimed(&mut a.conn).await.is_empty());
 }
 
 /// A device that was not rebuilt knows its own envelopes, one whose answer was lost and one
@@ -4155,6 +4157,40 @@ async fn a_file_that_landed_after_a_rebuild_is_kept_though_every_append_fails() 
                 assert!(w.devices[0].unsent().await.is_empty(), "{case}");
             }
         }
+    }
+}
+
+/// A file another device has just copied the reference of, from the envelope that landed, is claimed
+/// though a later envelope has replaced that reference by the time the rebuilt device reads both: the
+/// copy arrives only once the wait of the retirement every device settled past is over, by when each
+/// of them may have let its copy of the file go.
+#[tokio::test]
+async fn a_file_that_landed_after_a_rebuild_is_kept_though_it_was_replaced_since() {
+    let (mut w, y, at) = landed(1082, true, false, true).await;
+    let server = w.server.clone();
+    let b = &mut w.devices[2];
+    b.sync(&server).await.unwrap();
+    assert!(b.shown().await.contains(&content(3)));
+    let copied = "UPDATE books SET cover = (SELECT cover FROM books WHERE title = 'Persuasion')
+                   WHERE title = 'Emma'";
+    b.run(copied, None).await;
+    let c = &mut w.devices[1];
+    c.sync(&server).await.unwrap();
+    let replaced = "UPDATE books SET cover = NULL WHERE title = 'Persuasion'";
+    c.run(replaced, None).await;
+    c.sync(&server).await.unwrap();
+    for _ in 0..2 {
+        for device in &mut w.devices[..2] {
+            device.sync(&server).await.unwrap();
+        }
+        server.advance(8 * DAY);
+        let deleted = server.sweep(w.keys.id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{deleted:?}");
+    }
+    assert!(server.files(w.keys.id).claimed_at(&y) >= at);
+    assert_kept(&mut w, y).await;
+    for device in &mut w.devices {
+        assert!(device.shown().await.contains(&content(3)));
     }
 }
 
@@ -4347,37 +4383,44 @@ fn no_room_beside(server: &Server, library: LibraryId, y: BlobId) {
 }
 
 /// A rebuilt device reads again every envelope it sent, and passes through states that refer to
-/// files deleted long ago. They are not claimed, which a server with no room for their records
-/// would refuse for good: the device settles, and deleting goes on.
+/// files deleted long ago. A server with no room for their records would refuse to have them claimed
+/// for good: they are forgotten, so the device settles, and deleting goes on.
 #[tokio::test]
 async fn files_a_rebuilt_devices_history_no_longer_names_do_not_keep_it_from_settling() {
-    let mut w = library(None, 1060).await;
-    let server = w.server.clone();
-    let id = w.keys.id;
-    let y = server.complete_with(id, &w.keys, &content_bytes(3));
-    let a = &mut w.devices[0];
-    for title in ["Emma", "Persuasion"] {
-        let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
-        a.run(&sql, Some(content(3))).await;
+    for max_ids in [None, Some(1)] {
+        let mut w = library(max_ids, 1060).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let a = &mut w.devices[0];
+        for title in ["Emma", "Persuasion"] {
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, Some(content(3))).await;
+            a.sync(&server).await.unwrap();
+        }
+        for k in 20..26 {
+            let sql = "UPDATE books SET cover = ? WHERE title = 'Persuasion'";
+            a.run(sql, Some(content(k))).await;
+            a.sync(&server).await.unwrap();
+        }
+        a.run(
+            "UPDATE books SET cover = NULL WHERE title = 'Persuasion'",
+            None,
+        )
+        .await;
         a.sync(&server).await.unwrap();
+        no_room_beside(&server, id, y);
+        let report = rebuilt(&mut w).await;
+        let head = server.log(id).len() as u64;
+        assert_eq!(
+            report.files.settled,
+            Some(head),
+            "{max_ids:?}: {:?}",
+            report.files
+        );
+        assert_eq!(server.files(id).claimed_at(&y), head);
+        assert!(unclaimed(&mut w.devices[0].conn).await.is_empty());
     }
-    for k in 20..26 {
-        let sql = "UPDATE books SET cover = ? WHERE title = 'Persuasion'";
-        a.run(sql, Some(content(k))).await;
-        a.sync(&server).await.unwrap();
-    }
-    a.run(
-        "UPDATE books SET cover = NULL WHERE title = 'Persuasion'",
-        None,
-    )
-    .await;
-    a.sync(&server).await.unwrap();
-    no_room_beside(&server, id, y);
-    let report = rebuilt(&mut w).await;
-    let head = server.log(id).len() as u64;
-    assert_eq!(report.files.settled, Some(head), "{:?}", report.files);
-    assert_eq!(server.files(id).claimed_at(&y), head);
-    assert!(unclaimed(&mut w.devices[0].conn).await.is_empty());
 }
 
 /// Files the server has no room to record keep the device from settling, but not the others it has
