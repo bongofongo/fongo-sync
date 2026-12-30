@@ -58,7 +58,7 @@
 //! answered at such a position is then read back before it is taken for reuse. It does not see a
 //! stored fault, and goes on applying and sending until it ends.
 
-use fongo_sync_protocol::{BlobId, DeviceId, LibraryId, VerifyingKey};
+use fongo_sync_protocol::{BlobId, DeviceId, LibraryId, VerifyingKey, random_request_nonce};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
@@ -72,7 +72,11 @@ pub(crate) const LAYOUT: i64 = 9;
 pub(crate) const META: &str =
     "CREATE TABLE IF NOT EXISTS main.fongo_client_meta (layout INTEGER NOT NULL)";
 
-/// One row per library. Its columns about whether the device reports where it settled:
+/// One row per library. `resets` tells a sync that the record it loaded is still the one it writes
+/// to: it starts where [`first_resets`] says and counts up as a fault is resolved or the database
+/// moves into the library. In a row an earlier build made it started at 0.
+///
+/// Its columns about whether the device reports where it settled:
 ///
 /// - `blobs_seen`: whether the server offered files when a sync last looked, 1 or 0, or NULL while
 ///   it was never seen offering them.
@@ -400,7 +404,7 @@ pub(crate) struct State {
     /// An envelope the application chose to step past.
     pub(crate) passing: Option<(u64, Digest32)>,
     pub(crate) fault: Option<LogFault>,
-    /// How many times a fault was resolved; a sync that loaded another count writes nothing.
+    /// Which record this is; a sync that loaded another writes nothing. See [`first_resets`].
     pub(crate) resets: i64,
     /// An envelope was skipped that no sync has returned.
     pub(crate) refused: bool,
@@ -538,6 +542,19 @@ pub async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
     layout(conn).await.map(|_| ())
 }
 
+/// Where `resets` starts in a row made now: at random, so that a sync that loaded an earlier row of
+/// the library, which an uninstall or a move dropped, is told from one of this row. What such a
+/// sync has read and sent is not this row's: the outbox may count from 1 again since, and the
+/// cursor from 0. Two rows start alike once in 2^61. It is at least 2^61, which no row an earlier
+/// build made at 0 has counted to, and below 2^62, which leaves room to count up.
+fn first_resets() -> Result<i64, Error> {
+    const FROM: u64 = 1 << 61;
+    let random = random_request_nonce().map_err(|_| Error::Randomness)?;
+    let (half, _) = random.split_at(8);
+    let drawn = half.iter().fold(0, |n, &byte| n << 8 | u64::from(byte));
+    as_i64(FROM | (drawn & (FROM - 1)))
+}
+
 /// Makes the client's tables of [`LAYOUT`] if they are of another, and a row for `library`;
 /// refuses a library the database moved from, making no row for it.
 pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
@@ -547,10 +564,12 @@ pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> R
     // One statement, so that a move committing on another connection comes wholly before or after
     // it, even outside a transaction: a row the move dropped is never made again.
     sqlx::query(
-        "INSERT OR IGNORE INTO main.fongo_client_state (library, none_named, exact_at)
-         SELECT ?1, 1, 0 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
+        "INSERT OR IGNORE INTO main.fongo_client_state (library, none_named, exact_at, resets)
+         SELECT ?1, 1, 0, ?2
+          WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
     )
     .bind(&library.0[..])
+    .bind(first_resets()?)
     .execute(&mut *conn)
     .await?;
     check_moved(conn, library).await
@@ -1031,8 +1050,8 @@ pub(crate) async fn record_chain(
     Ok(())
 }
 
-/// Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault was resolved or the
-/// database moved into the library since the sync loaded `resets`, or with
+/// Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault was resolved, the
+/// database moved into the library or was rebuilt since the sync loaded `resets`, or with
 /// [`Error::MovedMeanwhile`] when it moved out of it.
 pub(crate) async fn check_turn(
     conn: &mut SqliteConnection,
@@ -1757,8 +1776,9 @@ pub(crate) async fn move_library(
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("INSERT OR IGNORE INTO main.fongo_client_state (library) VALUES (?)")
+    sqlx::query("INSERT OR IGNORE INTO main.fongo_client_state (library, resets) VALUES (?, ?)")
         .bind(to)
+        .bind(first_resets()?)
         .execute(&mut *tx)
         .await?;
     sqlx::query(

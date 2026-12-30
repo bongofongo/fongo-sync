@@ -3574,7 +3574,9 @@ impl Replica {
     /// tables (`fongo_client_...`), leaving the application's own, even those whose names begin
     /// `fongo_`. Installing again afterwards is a fresh join: every row becomes a new entity, so syncing
     /// with replicas that knew the old ones gives two copies of each row that has no identity.
-    /// Ends a suspension with the rest. Removes tables of an earlier layout too, whatever it
+    /// The outbox then counts from 1 again: a transport of the application's own must not
+    /// [`Replica::acknowledge`] afterwards what it read before, which would drop changes made since
+    /// and never sent. `fongo-sync-client` does not. Ends a suspension with the rest. Removes tables of an earlier layout too, whatever it
     /// was, but refuses those of a later one ([`Error::NewerLayout`]), which may hold what this
     /// build does not know to remove.
     pub async fn uninstall(&self, conn: &mut SqliteConnection) -> Result<()> {

@@ -213,8 +213,14 @@ pub async fn fingerprint(
 ///
 /// The other resolutions: leave the fault stored, and the device stays stopped while local edits
 /// gather; or rebuild the device from the server, giving up what it holds that the server lost:
-/// [`Replica::uninstall`] (which also drops the client's tables, and the fault with them), delete
-/// the rows of the synced tables, [`Replica::install`], and sync. Offer an export first.
+/// stop every sync, transfer and fetch on this database, [`Replica::uninstall`] (which also drops
+/// the client's tables, and the fault with them), delete the rows of the synced tables,
+/// [`Replica::install`], and sync. Offer an export first. A sync still running on another
+/// connection writes nothing into the rebuilt database, whose edits stay to be sent and which reads
+/// the log from its start: it fails with [`Error::ResolvedMeanwhile`], or, before a sync has begun
+/// since, with [`Error::Database`], or says so in [`crate::FilesReport::failed`] where only its
+/// requests about files were left. What it had given to the transport may still reach the server,
+/// and comes back as any other device's changes do.
 pub async fn resend_all(
     conn: &mut SqliteConnection,
     replica: &Replica,

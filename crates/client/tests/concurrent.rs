@@ -774,7 +774,6 @@ async fn a_sync_that_leaves_its_changes_to_another_says_so() {
 /// tells it can, while a sync's append is outstanding. The answer that then comes is of an outbox
 /// that is gone: the edits made since, collected but not yet sent, have taken its numbers.
 #[tokio::test]
-#[ignore = "data-loss risk C1: a sync that began before a rebuild acknowledges the edits made since"]
 async fn an_answer_that_comes_after_a_rebuild_leaves_the_edits_made_since_to_be_sent() {
     let mut lost = Vec::new();
     for handled in [false, true] {
@@ -789,11 +788,7 @@ async fn an_answer_that_comes_after_a_rebuild_leaves_the_edits_made_since_to_be_
             () = hold.reached() => {}
         }
 
-        b.replica.uninstall(&mut b.conn).await.unwrap();
-        for table in ["notes", "books", "settings"] {
-            b.run(&format!("DELETE FROM {table}")).await;
-        }
-        b.replica.install(&mut b.conn).await.unwrap();
+        rebuild(&mut b).await;
         b.run("INSERT INTO books (title, year) VALUES ('Romola', 1863)")
             .await;
 
@@ -830,6 +825,307 @@ async fn an_answer_that_comes_after_a_rebuild_leaves_the_edits_made_since_to_be_
         }
     }
     assert!(lost.is_empty(), "the new book was never sent: {lost:#?}");
+}
+
+/// Applies each envelope alone and seals few changes into one, so that a sync has many gaps, and
+/// waits at gap `at`, counted from 1, until told to go on.
+struct ParkAt {
+    at: usize,
+    seen: usize,
+    parked: Option<oneshot::Sender<()>>,
+    go: Option<oneshot::Receiver<()>>,
+}
+
+impl ParkAt {
+    fn new(at: usize) -> (ParkAt, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (parked, on_parked) = oneshot::channel();
+        let (go, on_go) = oneshot::channel();
+        let park = ParkAt {
+            at,
+            seen: 0,
+            parked: Some(parked),
+            go: Some(on_go),
+        };
+        (park, on_parked, go)
+    }
+}
+
+impl Apply for ParkAt {
+    async fn between(&mut self, _: &mut SqliteConnection) -> Result<(), Error> {
+        self.seen += 1;
+        if self.seen == self.at {
+            self.parked.take().unwrap().send(()).unwrap();
+            self.go.take().unwrap().await.unwrap();
+        }
+        Ok(())
+    }
+
+    fn pace(&self) -> Pace {
+        Pace {
+            apply: 1,
+            seal: 3,
+            ..Pace::default()
+        }
+    }
+}
+
+/// Where the sync that began before the rebuild waits while the database is rebuilt.
+#[derive(Clone, Copy, Debug)]
+enum Waits {
+    /// At its n-th request, before the server handles it or after.
+    Request(usize, bool),
+    /// At its n-th gap between two transactions.
+    Gap(usize),
+}
+
+/// What the rebuilt database has done before that sync goes on.
+#[derive(Clone, Copy, Debug)]
+enum Since {
+    /// No sync began, so the client has no tables.
+    Nothing,
+    /// A sync began and was cut off before it read the log.
+    Began,
+    /// A sync read the log and collected the edits made since, and was cut off before it sent
+    /// them.
+    Collected,
+}
+
+/// The application rebuilds the device from the server, as [`fongo_sync_client::resend_all`]
+/// tells it can.
+async fn rebuild(peer: &mut Peer) {
+    peer.replica.uninstall(&mut peer.conn).await.unwrap();
+    for table in ["notes", "books", "settings"] {
+        peer.run(&format!("DELETE FROM {table}")).await;
+    }
+    peer.replica.install(&mut peer.conn).await.unwrap();
+}
+
+/// Changes when another connection commits a change to the database, and only then.
+async fn data_version(peer: &mut Peer) -> i64 {
+    sqlx::query_scalar("PRAGMA main.data_version")
+        .fetch_one(&mut peer.conn)
+        .await
+        .unwrap()
+}
+
+/// A sync with envelopes to read and changes to send waits at `waits` while the database is
+/// rebuilt, a book is added and `since` happens; then it goes on to its end. It must have written
+/// nothing. The connection it ran on then syncs again: the book is sent, once, and the database
+/// holds all the log does. `before` is run on the database before that first sync. Returns false,
+/// having checked nothing, where the sync ended before it came to wait.
+async fn rebuilt_while_waiting(waits: Waits, since: Since, before: &[&str]) -> bool {
+    let case = format!("{waits:?}, {since:?}");
+    let dir = scratch("rebuilt-while-waiting");
+    let server = Server::new();
+    server.with(|s| s.caps.max_page_batches = Some(2));
+    let (mut a, mut b, mut z) = devices(&dir, &server).await;
+    for peer in [&mut a, &mut b] {
+        peer.run("PRAGMA synchronous = OFF").await;
+    }
+    write_some(&mut a).await;
+    a.sync(&server).await.unwrap();
+    for year in 1860..1863 {
+        z.run(&format!(
+            "INSERT INTO books (title, year) VALUES ('Of {year}', {year})"
+        ))
+        .await;
+        z.sync(&server).await.unwrap();
+    }
+    for title in ["Emma", "Lodore"] {
+        a.run(&format!("INSERT INTO books (title) VALUES ('{title}')"))
+            .await;
+    }
+    for sql in before {
+        a.run(sql).await;
+    }
+
+    let (at_gap, at_request) = match waits {
+        Waits::Request(n, handled) => (usize::MAX, Some((n, handled))),
+        Waits::Gap(n) => (n, None),
+    };
+    let (mut park, parked, go) = ParkAt::new(at_gap);
+    let hold = at_request.map(|(n, handled)| {
+        let mut seen = 0;
+        let nth = move |_: &Request| {
+            seen += 1;
+            seen == n
+        };
+        server.hold_if(nth, handled)
+    });
+    let mut old = Box::pin(sync_with(
+        &mut a.conn,
+        &a.replica,
+        &server,
+        &a.credentials,
+        now,
+        &mut park,
+    ));
+    let waiting = async {
+        match &hold {
+            Some(hold) => hold.reached().await,
+            None => parked.await.unwrap(),
+        }
+    };
+    tokio::select! {
+        biased;
+        ended = &mut old => {
+            ended.unwrap();
+            return false;
+        }
+        () = waiting => {}
+    }
+    server.behave();
+
+    rebuild(&mut b).await;
+    b.run("INSERT INTO books (title, year) VALUES ('Romola', 1863)")
+        .await;
+    match since {
+        Since::Nothing => {}
+        Since::Began => {
+            let reading = server.hold_if(is_read, false);
+            let mut cut = Box::pin(sync(&mut b.conn, &b.replica, &server, &b.credentials, now));
+            tokio::select! {
+                _ = &mut cut => panic!("the read was never held"),
+                () = reading.reached() => {}
+            }
+        }
+        Since::Collected => {
+            let (mut park, parked, _go) = Park::new();
+            let mut cut = Box::pin(sync_with(
+                &mut b.conn,
+                &b.replica,
+                &server,
+                &b.credentials,
+                now,
+                &mut park,
+            ));
+            tokio::select! {
+                _ = &mut cut => panic!("the sync never parked"),
+                _ = parked => {}
+            }
+        }
+    }
+    server.behave();
+    let (cursor, waiting) = (b.cursor().await, outbox_len(&mut b).await);
+    let version = data_version(&mut b).await;
+
+    match &hold {
+        Some(hold) => hold.release(),
+        None => go.send(()).unwrap(),
+    }
+    let ended = old.await;
+    let written = data_version(&mut b).await != version;
+    let after = (b.cursor().await, outbox_len(&mut b).await);
+
+    let again = a.sync(&server).await.unwrap();
+    let rest = b.sync(&server).await.unwrap();
+    let keys = b.credentials.library().clone();
+    assert_no_change_sent_twice(&server, &keys);
+    let romola = Value::Text("Romola".into());
+    let sent = server.changes(&keys);
+    let copies = sent.iter().filter(|c| c.value == romola).count();
+    assert_eq!(copies, 1, "{case}: Romola in the log");
+    settle(std::slice::from_mut(&mut z), &server).await;
+    let rows = b.dump().await;
+    for title in ["Middlemarch", "Of 1860", "Of 1861", "Of 1862", "Romola"] {
+        let copies = rows.iter().filter(|r| r.contains(title)).count();
+        assert_eq!(copies, 1, "{case}: {title} in {rows:#?}");
+    }
+    assert_converged(&mut [b, z]).await;
+    assert!(again.sent > 0 && rest.sent == 0, "{case}");
+    assert_eq!(after, (cursor, waiting), "{case}");
+    match since {
+        // Its next look at the client's tables fails, as they are gone.
+        Since::Nothing => assert!(ended.is_err(), "{case}: {ended:?}"),
+        Since::Began | Since::Collected => {
+            assert!(!written, "{case}");
+            assert!(
+                matches!(ended, Err(Error::ResolvedMeanwhile)),
+                "{case}: {ended:?}"
+            );
+        }
+    }
+    true
+}
+
+/// How many places in a row, counted from 1, a sync came to wait at.
+async fn at_each(waits: impl Fn(usize) -> Waits, since: &[Since]) -> usize {
+    for n in 1.. {
+        for &since in since {
+            if !rebuilt_while_waiting(waits(n), since, &[]).await {
+                return n - 1;
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// A page read before the rebuild lands after it: the rebuilt database, which has read nothing,
+/// must not take the place in the log that page ends at for its own, or it never reads what came
+/// before.
+#[tokio::test]
+async fn a_page_that_comes_after_a_rebuild_does_not_move_the_rebuilt_cursor() {
+    // The capabilities are the first request and the first page the second.
+    for handled in [false, true] {
+        assert!(rebuilt_while_waiting(Waits::Request(2, handled), Since::Began, &[]).await);
+    }
+}
+
+/// Whichever request of a sync the rebuild comes during, nothing the sync does after it reaches
+/// the rebuilt database.
+#[tokio::test]
+async fn a_rebuild_during_any_request_of_a_sync_is_left_alone_by_it() {
+    for handled in [false, true] {
+        let since = [Since::Began, Since::Collected];
+        let requests = at_each(|n| Waits::Request(n, handled), &since).await;
+        // The capabilities, two pages and two appends at the least.
+        assert!(requests >= 5, "{requests}");
+    }
+}
+
+/// Nor whichever gap between two of its transactions, in which the application may write.
+#[tokio::test]
+async fn a_rebuild_between_any_two_transactions_of_a_sync_is_left_alone_by_it() {
+    let gaps = at_each(Waits::Gap, &[Since::Began, Since::Collected]).await;
+    assert!(gaps >= 5, "{gaps}");
+}
+
+/// Nor where no sync has begun since, so that the client's tables are gone.
+#[tokio::test]
+async fn a_rebuild_no_sync_has_followed_is_left_alone_by_one_that_began_before() {
+    at_each(|n| Waits::Request(n, true), &[Since::Nothing]).await;
+    at_each(Waits::Gap, &[Since::Nothing]).await;
+}
+
+/// A database whose record an earlier build made, which began every count of resolved faults at
+/// 0, syncs on, and once rebuilt is left alone by a sync that began before.
+#[tokio::test]
+async fn a_database_of_an_earlier_build_is_left_alone_once_rebuilt() {
+    let earlier = ["UPDATE fongo_client_state SET resets = 0"];
+    for since in [Since::Began, Since::Collected] {
+        for n in 1..=5 {
+            assert!(rebuilt_while_waiting(Waits::Request(n, true), since, &earlier).await);
+        }
+    }
+
+    let server = Server::new();
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut peers = [Peer::new(made).await, Peer::new(joined).await];
+    write_some(&mut peers[0]).await;
+    peers[0].sync(&server).await.unwrap();
+    peers[0].run(earlier[0]).await;
+    support::as_layout_eight(&mut peers[0].conn).await;
+    peers[0]
+        .run("UPDATE books SET year = 1872 WHERE year = 1871")
+        .await;
+    peers[1]
+        .run("INSERT INTO books (title) VALUES ('Emma')")
+        .await;
+    settle(&mut peers, &server).await;
+    assert_eq!(assert_converged(&mut peers).await.len(), 5);
 }
 
 /// [`Park`], keeping its conflicts as `sync` does.

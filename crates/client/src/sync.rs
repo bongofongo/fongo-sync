@@ -903,7 +903,7 @@ async fn finish(
 }
 
 /// One sync; `settles` says whether to call [`Apply::caught_up`], which `()` leaves empty. Sets
-/// `resets` to the count of resolved faults it loaded.
+/// `resets` to the one it loaded.
 #[allow(clippy::too_many_arguments)]
 async fn run<T: Transport, A: Apply>(
     conn: &mut SqliteConnection,
@@ -1454,7 +1454,8 @@ impl Sealing<'_> {
 pub(crate) struct Steps<'a, A> {
     pub(crate) replica: &'a Replica,
     pub(crate) library: fongo_sync_protocol::LibraryId,
-    /// How many faults were resolved when this sync loaded its state.
+    /// Which record of the library this sync loaded, as [`State::resets`](state::State::resets)
+    /// tells it.
     pub(crate) resets: i64,
     apply: &'a mut A,
     pace: Pace,
@@ -1521,7 +1522,8 @@ impl<A: Apply> Steps<'_, A> {
 
     /// Takes a turn and begins a transaction that takes the write lock first ([`writing`]).
     ///
-    /// Fails, writing nothing, once a fault is stored or one was resolved since this sync began.
+    /// Fails, writing nothing, once a fault is stored, or one was resolved or the database rebuilt
+    /// since this sync began.
     pub(crate) async fn begin<'c>(
         &mut self,
         conn: &'c mut SqliteConnection,

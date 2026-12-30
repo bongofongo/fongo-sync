@@ -3757,6 +3757,132 @@ async fn files_appended_without_their_claims_outlive_an_uninstall() {
     );
 }
 
+/// Whichever request of a sync the application rebuilds the device during, those that claim files,
+/// retire one and report the position settled at included, what the sync learns from the answer
+/// is not written into the rebuilt database, whose own file is claimed and settled past in turn.
+#[tokio::test]
+async fn a_rebuild_during_any_request_about_files_is_left_alone_by_the_sync() {
+    let mut during = BTreeSet::new();
+    for n in 1.. {
+        let mut w = library(None, 1012).await;
+        let server = w.server.clone();
+        let key = w.keys.file_name_key();
+        let a = &mut w.devices[0];
+        a.run(
+            "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+            Some(content(1)),
+        )
+        .await;
+        a.sync(&server).await.unwrap();
+        server.complete_directly(w.keys.id, key.blob_id(&content(1).hash));
+        // Appended without its claim, so that the next sync claims it.
+        server.set_blobs(false);
+        a.run(
+            "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
+            Some(content(2)),
+        )
+        .await;
+        a.sync(&server).await.unwrap();
+        server.set_blobs(true);
+        a.run(
+            "UPDATE books SET cover = ? WHERE title = 'Middlemarch'",
+            Some(content(4)),
+        )
+        .await;
+
+        let mut seen = 0;
+        let nth = move |_: &Request| {
+            seen += 1;
+            seen == n
+        };
+        let hold = server.hold_if(nth, true);
+        let (path, credentials) = (a.path.clone(), a.credentials.clone());
+        let mut old = Box::pin(a.sync(&server));
+        let ended = tokio::select! {
+            biased;
+            ended = &mut old => Some(ended),
+            () = hold.reached() => None,
+        };
+        if let Some(ended) = ended {
+            ended.unwrap();
+            break;
+        }
+        let target = server.with(|s| s.requests.last().unwrap().1.clone());
+        let last = target.split('?').next().unwrap().rsplit('/').next();
+        during.insert(last.unwrap().to_string());
+        server.behave();
+
+        let mut second = connect(&path).await;
+        let replica = Replica::new(registry(1));
+        replica.uninstall(&mut second).await.unwrap();
+        sqlx::query("DELETE FROM books")
+            .execute(&mut second)
+            .await
+            .unwrap();
+        replica.install(&mut second).await.unwrap();
+        sqlx::query("INSERT INTO books (title, cover) VALUES ('Emma', ?)")
+            .bind(content(3).encode())
+            .execute(&mut second)
+            .await
+            .unwrap();
+        // A sync since records the new book as being sent, and is cut off before it is.
+        {
+            let appending = server.hold_if(|r| r.target.ends_with("/batches/claiming"), false);
+            let clock = || server.time();
+            let mut cut = Box::pin(sync(&mut second, &replica, &*server, &credentials, clock));
+            until_reached(&mut cut, &appending).await;
+        }
+        server.behave();
+        let version = "PRAGMA main.data_version";
+        let before: i64 = sqlx::query_scalar(version)
+            .fetch_one(&mut second)
+            .await
+            .unwrap();
+        hold.release();
+        // The rows went through before the requests about files, so a sync that fails there says
+        // so in its report.
+        match old.await {
+            Err(error) => assert!(matches!(error, Error::ResolvedMeanwhile), "{n}: {error:?}"),
+            Ok(report) => assert!(report.files.failed.is_some(), "{n}, {target}: {report:?}"),
+        }
+        let after: i64 = sqlx::query_scalar(version)
+            .fetch_one(&mut second)
+            .await
+            .unwrap();
+        assert_eq!(after, before, "written during {target}");
+
+        let a = &mut w.devices[0];
+        let report = a.sync(&server).await.unwrap();
+        let head = server.log(w.keys.id).len() as u64;
+        assert_eq!(a.cursor().await, head, "{target}");
+        assert_eq!(report.files.settled, Some(head), "{target}");
+        let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+            .fetch_all(&mut a.conn)
+            .await
+            .unwrap();
+        assert_eq!(titles, ["Emma", "Middlemarch", "Persuasion"], "{target}");
+        let emma = envelopes(&server, &w.keys)
+            .iter()
+            .flatten()
+            .filter(|c| reference(&c.value) == Some(content(3)))
+            .count();
+        assert_eq!(emma, 1, "{target}");
+        let files = server.files(w.keys.id);
+        assert!(files.claims.contains_key(&key.blob_id(&content(3).hash)));
+    }
+    for request in [
+        "capabilities",
+        "batches",
+        "claiming",
+        "claim",
+        "query",
+        "retire",
+        "settled",
+    ] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
+}
+
 /// Carries a device's requests; before the first whose target ends with `at`, runs `sql` on a
 /// second connection to the device's database.
 struct Hooked {

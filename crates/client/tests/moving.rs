@@ -17,7 +17,7 @@ use fongo_sync_client::{
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::store::MemStore;
-use support::{Server, is_append, now, scratch};
+use support::{Server, is_append, is_read, now, scratch};
 use tokio::sync::oneshot;
 
 const SCHEMA: &[&str] = &[
@@ -812,6 +812,47 @@ async fn a_sync_of_the_old_library_while_the_database_moves_writes_nothing_more(
 #[tokio::test]
 async fn a_sync_of_the_new_library_while_the_database_moves_into_it_writes_nothing_more() {
     synced_while_moving(true).await;
+}
+
+/// A sync of a library the database moved into, whose answer comes once the database has moved on
+/// and back again, writes nothing into the record made anew.
+#[tokio::test]
+async fn a_sync_of_a_library_the_database_left_and_came_back_to_writes_nothing_more() {
+    let path = scratch("moved-away-and-back").join("x.db");
+    let path = path.to_str().unwrap();
+    let server = Server::new();
+    let one = create_library(&server, now).await.unwrap();
+    let two = create_library(&server, now).await.unwrap();
+    let three = create_library(&server, now).await.unwrap();
+    let mut x = Dev::at(path, one.clone()).await;
+    let mut y = Dev::at(path, one).await;
+    x.book("Middlemarch", 1).await;
+    x.sync(&server).await.unwrap();
+    y.move_to(two.clone()).await;
+    x.credentials = two.clone();
+    x.sync(&server).await.unwrap();
+    let joined = join_library(&server, &two.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut b = Dev::new(joined).await;
+    b.book("Emma", 2).await;
+    b.sync(&server).await.unwrap();
+
+    let hold = server.hold_if(is_read, true);
+    let mut old = Box::pin(x.sync(&server));
+    tokio::select! {
+        _ = &mut old => panic!("the read was never held"),
+        () = hold.reached() => {}
+    }
+    y.move_to(three).await;
+    y.move_to(two.clone()).await;
+    hold.release();
+    let ended = old.await;
+    assert!(matches!(ended, Err(Error::ResolvedMeanwhile)), "{ended:?}");
+    assert_eq!(cursor(&mut y.conn, two.library_id()).await.unwrap(), 0);
+    y.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.rows().await, y.rows().await);
 }
 
 /// Keeps the conflicts a sync finds, as `sync` does when told to.
