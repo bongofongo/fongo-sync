@@ -3738,3 +3738,296 @@ mod directory_store {
         assert!(matches!(store.open(&first).await, Err(e) if e.is_not_now()));
     }
 }
+
+/// Leaving a library, or moving it to one made anew, gives up the device's credentials for it:
+/// what only its server holds is then out of this device's reach. Each test asks for what was
+/// there afterwards, whether the call went ahead or was refused.
+mod last_copy {
+    use super::*;
+    use fongo_sync_app::{MembershipError, Remake};
+
+    const SERVER: &str = "https://sync.example.org";
+
+    struct Device {
+        library: Library,
+        identity: IdentityFile,
+        files: MemStore,
+    }
+
+    fn serving_files() -> TestServer {
+        let server = TestServer::new();
+        server.offer_files(true);
+        server.set_time(Some(server.time()));
+        server
+    }
+
+    async fn device(name: &str) -> Device {
+        let dir = scratch(name);
+        let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+        sqlx::query("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        Device {
+            library: on_demand_reader(&dir).await,
+            identity: IdentityFile::new(&dir),
+            files: MemStore::new(),
+        }
+    }
+
+    /// Devices of one new library, which hold the book the first one added.
+    async fn devices<const N: usize>(server: &TestServer, name: &str) -> [Device; N] {
+        let mut all = Vec::new();
+        for n in 0..N {
+            all.push(device(&format!("{name}-{n}")).await);
+        }
+        let clock = || server.time();
+        let (first, others) = all.split_first().unwrap();
+        let made = first
+            .library
+            .create(server, SERVER, &first.identity, None, clock)
+            .await
+            .unwrap();
+        let code = made.credentials.recovery_code();
+        for other in others {
+            other
+                .library
+                .join(server, SERVER, &other.identity, &code, clock)
+                .await
+                .unwrap();
+        }
+        first.add("Middlemarch", None).await;
+        for d in &all {
+            d.sync(server).await.unwrap();
+        }
+        all.try_into().ok().unwrap()
+    }
+
+    impl Device {
+        async fn exec(&self, sql: &str) {
+            let mut conn = self.library.connect().await.unwrap();
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        async fn add(&self, title: &str, cover: Option<FileRef>) {
+            let mut conn = self.library.connect().await.unwrap();
+            sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
+                .bind(title)
+                .bind(cover.map(|file| file.encode()))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        async fn titles(&self) -> Vec<String> {
+            let mut conn = self.library.connect().await.unwrap();
+            sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap()
+        }
+
+        /// The device's credentials, of whichever library it now syncs with, if any.
+        async fn credentials(&self) -> Option<Credentials> {
+            let stored = self.identity.load().await.unwrap();
+            stored.map(|identity| identity.credentials)
+        }
+
+        async fn sync(&self, server: &TestServer) -> Result<Synced, SyncError> {
+            let credentials = self.credentials().await.ok_or(SyncError::Off)?;
+            self.library
+                .sync(server, &credentials, || server.time(), &mut ())
+                .await
+        }
+
+        /// The bytes of `file`, from the server where this device does not hold them.
+        async fn read(&self, server: &TestServer, file: FileRef) -> Option<Vec<u8>> {
+            let _ = self.sync(server).await;
+            if let Some(credentials) = self.credentials().await {
+                let clock = || server.time();
+                let _ = self
+                    .library
+                    .fetch(server, &credentials, &self.files, clock, file)
+                    .await;
+            }
+            self.files.get(&file)
+        }
+
+        /// Adds a book with a cover, uploads it, and lets go of the copy here, as the server
+        /// allows, which then holds the only one.
+        async fn add_evicted(&self, server: &TestServer) -> FileRef {
+            let clock = || server.time();
+            let file = self.files.put(b"the only copy");
+            self.add("Romola", Some(file)).await;
+            self.sync(server).await.unwrap();
+            let credentials = self.credentials().await.unwrap();
+            let sent = self
+                .library
+                .upload(server, &credentials, &self.files, clock, 1)
+                .await;
+            assert_eq!(sent.unwrap().done, 1);
+            for fetched in [false, true] {
+                let may = self
+                    .library
+                    .may_drop(server, &credentials, clock, &[file.hash])
+                    .await;
+                assert_eq!(may.unwrap(), [true]);
+                self.files.evict(&file);
+                if !fetched {
+                    let read = self.read(server, file).await;
+                    assert!(read.is_some(), "it can be fetched again");
+                }
+            }
+            assert!(!self.files.holds(&file));
+            file
+        }
+
+        /// Makes the library anew though its server still serves it.
+        async fn remake(&self, server: &TestServer) -> Result<Identity, MembershipError> {
+            let asked = Remake {
+                seen: self.credentials().await.unwrap().library_id(),
+                entitlement: None,
+                force: true,
+            };
+            let clock = || server.time();
+            self.library
+                .remake(server, server, SERVER, &self.identity, asked, clock)
+                .await
+        }
+
+        async fn follow(
+            &self,
+            server: &TestServer,
+            made: &Identity,
+        ) -> Result<Identity, MembershipError> {
+            let seen = self.credentials().await.unwrap().library_id();
+            let code = made.credentials.recovery_code();
+            let clock = || server.time();
+            self.library
+                .follow(server, SERVER, &self.identity, seen, &code, clock)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "data-loss risk A2: leaving on the last device gives up a file only the server holds"]
+    async fn a_last_device_that_leaves_does_not_give_up_a_file_only_the_server_holds() {
+        let server = serving_files();
+        let [a] = devices(&server, "leave-evicted").await;
+        let file = a.add_evicted(&server).await;
+        let left = a.library.leave(&a.identity).await;
+        let read = a.read(&server, file).await;
+        assert!(read.is_some(), "nobody can read the file; left: {left:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "data-loss risk A2: leaving drops the changes not sent yet and says nothing"]
+    async fn a_device_that_leaves_does_not_drop_what_it_has_not_sent() {
+        let server = serving_files();
+        let [a, b] = devices(&server, "leave-unsent").await;
+        a.add("Adam Bede", None).await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        a.exec("UPDATE books SET title = 'Middlemarch, revised' WHERE title = 'Middlemarch'")
+            .await;
+        a.exec("DELETE FROM books WHERE title = 'Adam Bede'").await;
+        let left = a.library.leave(&a.identity).await;
+        let _ = a.sync(&server).await;
+        b.sync(&server).await.unwrap();
+        assert_eq!(
+            b.titles().await,
+            ["Middlemarch, revised"],
+            "the edit and the deletion never reach the other device; left: {left:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "data-loss risk C3: a forced remake gives up a file only the old server holds"]
+    async fn a_forced_remake_does_not_give_up_a_file_only_the_old_server_holds() {
+        let server = serving_files();
+        let [a] = devices(&server, "remake-evicted").await;
+        let file = a.add_evicted(&server).await;
+        let made = a.remake(&server).await.map(drop);
+        let read = a.read(&server, file).await;
+        assert!(read.is_some(), "nobody can read the file; remade: {made:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "data-loss risk C3: a forced remake gives up the envelopes it has not read"]
+    async fn a_forced_remake_does_not_give_up_what_it_has_not_read() {
+        let server = serving_files();
+        let [a, lost] = devices(&server, "remake-unread").await;
+        lost.add("Romola", None).await;
+        lost.sync(&server).await.unwrap();
+        drop(lost);
+        let made = a.remake(&server).await.map(drop);
+        a.sync(&server).await.unwrap();
+        assert_eq!(
+            a.titles().await,
+            ["Middlemarch", "Romola"],
+            "a row the old library holds is out of reach; remade: {made:?}"
+        );
+    }
+
+    /// The file is named in the old library only after the other device left it.
+    #[tokio::test]
+    #[ignore = "data-loss risk C3: a follow gives up a file only the old server holds"]
+    async fn a_follow_does_not_give_up_a_file_only_the_old_server_holds() {
+        let server = serving_files();
+        let [a, b] = devices(&server, "follow-evicted").await;
+        let made = a.remake(&server).await.unwrap();
+        let file = b.add_evicted(&server).await;
+        let followed = b.follow(&server, &made).await.map(drop);
+        let read = b.read(&server, file).await;
+        assert!(
+            read.is_some(),
+            "nobody can read the file; followed: {followed:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "data-loss risk C3: a follow gives up the envelopes it has not read"]
+    async fn a_follow_does_not_give_up_what_it_has_not_read() {
+        let server = serving_files();
+        let [a, b, lost] = devices(&server, "follow-unread").await;
+        let made = a.remake(&server).await.unwrap();
+        lost.add("Romola", None).await;
+        lost.sync(&server).await.unwrap();
+        drop(lost);
+        let followed = b.follow(&server, &made).await.map(drop);
+        b.sync(&server).await.unwrap();
+        assert_eq!(
+            b.titles().await,
+            ["Middlemarch", "Romola"],
+            "a row the old library holds is out of reach; followed: {followed:?}"
+        );
+    }
+
+    /// Synced and with every file fetched first, a device that makes the library anew, or follows
+    /// it there, loses nothing.
+    #[tokio::test]
+    async fn a_move_made_once_all_is_read_and_fetched_keeps_every_row_and_file() {
+        let server = serving_files();
+        let clock = || server.time();
+        let [a, b] = devices(&server, "move-fetched").await;
+        let file = b.add_evicted(&server).await;
+        assert!(a.read(&server, file).await.is_some());
+        let made = a.remake(&server).await.unwrap();
+        b.follow(&server, &made).await.unwrap();
+        a.sync(&server).await.unwrap();
+        let credentials = a.credentials().await.unwrap();
+        let sent = a
+            .library
+            .upload(&server, &credentials, &a.files, clock, 1)
+            .await;
+        assert_eq!(sent.unwrap().done, 1);
+        for d in [&a, &b] {
+            assert!(d.read(&server, file).await.is_some());
+            assert_eq!(d.titles().await, ["Middlemarch", "Romola"]);
+        }
+    }
+}
