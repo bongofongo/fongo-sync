@@ -1999,6 +1999,7 @@ impl Replica {
     /// taken for edited in it.
     ///
     /// What the merge holds of a set by a later clock takes the place of what is kept.
+    #[allow(clippy::too_many_arguments)]
     fn beside_long<'k>(
         &self,
         facts: &Remembered<'_>,
