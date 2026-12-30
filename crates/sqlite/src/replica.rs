@@ -27,6 +27,7 @@ use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::follow::{Astray, Followers};
 use crate::image;
+use crate::long;
 use crate::lost::{Met, last_sent, not_work};
 use crate::overwritten::{self, OVERWRITTEN, Overwritten};
 use crate::registry::{Collection, Field, Key, Kind, Registry};
@@ -363,6 +364,11 @@ pub enum HeldReason {
     /// deleting a local edit that is not collected yet. It is made once that edit is collected.
     /// So is a write that a trigger would answer with a synced row that cannot be recorded, made
     /// once the trigger no longer does.
+    /// `SQLITE_TOOBIG` is the code of an entity a change of which holds a text or blob longer than
+    /// this connection stores (`SQLITE_LIMIT_LENGTH`), lowered below what other devices write. The
+    /// rest of its row is written, and the value is kept until an apply on a connection that
+    /// stores it, which takes it in; the entity is reported until then, whatever is written to the
+    /// field meanwhile.
     /// The database's error message may contain application data and is omitted.
     Sqlite { code: i32 },
     /// The statement succeeded but changed no row, for example because of
@@ -576,8 +582,8 @@ pub(crate) fn just_past(latest: Hlc) -> (u64, u32) {
     }
 }
 
-/// Whether SQLite can store a change: no text or blob in it is longer than its limit. One that
-/// is not is ignored, as `source::admit` ignores a change it cannot keep.
+/// Whether SQLite can store a change: no text or blob in it is longer than its limit. The merge
+/// passes over one that is not; an apply keeps its value for a connection that can ([`long`]).
 pub(crate) fn storable(change: &Change, limit: usize) -> bool {
     let long = match &change.value {
         Value::Text(t) => t.len(),
@@ -4431,6 +4437,15 @@ impl Replica {
     fn apply_in(&self, db: &Db, changes: &[Change], kernel: &Kernel) -> Result<Applied> {
         let mut cx = Ctx::begin(db, kernel)?;
         self.watch_files(&mut cx)?;
+        let limit = db.length_limit();
+        let mut waited = long::take(db, limit)?;
+        long::keep(db, changes, limit)?;
+        let changes = if waited.is_empty() {
+            changes
+        } else {
+            waited.extend_from_slice(changes);
+            &waited
+        };
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
         let (mut conflicts, set_conflicts) = self.conflicts(&mut cx, changes)?;
         conflicts.extend(self.lost_work(&cx, &cx.met)?);
@@ -4506,6 +4521,33 @@ impl Replica {
                 key,
                 reason,
             });
+        }
+        for (collection, gid) in long::waiting(db)? {
+            if self.registry.index(&collection).is_none() {
+                continue;
+            }
+            let canonical = session.target(&collection, gid);
+            let gid = canonical.map_or(gid, |t| t.canonical);
+            let reason = Some(HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_TOOBIG,
+            });
+            // A row held as well, as one that cannot be without the value is, waits for it.
+            let mut also = false;
+            for h in &mut held {
+                if h.collection == collection && h.gid == gid {
+                    h.reason = reason;
+                    also = true;
+                }
+            }
+            if !also {
+                let key = rows_of(db, &collection, gid)?.into_iter().next();
+                held.push(Held {
+                    key: key.map(|(k, _)| k),
+                    collection,
+                    gid,
+                    reason,
+                });
+            }
         }
         db.check()?;
         // The stored member ids can be in a different order from the reported

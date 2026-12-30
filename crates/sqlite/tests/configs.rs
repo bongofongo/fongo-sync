@@ -4287,6 +4287,153 @@ async fn limit_variables(conn: &mut SqliteConnection, variables: c_int) {
     };
 }
 
+/// Lowers, or raises, the longest text or blob `conn` stores to `bytes`.
+async fn limit_length(conn: &mut SqliteConnection, bytes: c_int) {
+    let mut handle = support::lock(conn).await;
+    // SAFETY: the handle is open and locked.
+    unsafe {
+        ffi::sqlite3_limit(
+            handle.as_raw_handle().as_ptr(),
+            ffi::SQLITE_LIMIT_LENGTH,
+            bytes,
+        )
+    };
+}
+
+/// A value another device sent that is longer than the application lets this connection store is
+/// held and reported by every apply, while the rest of its row applies, and goes in with the first
+/// apply on a connection that stores it, though nothing sends it again. So too where an apply is
+/// stopped at any of its statements and made again.
+#[tokio::test]
+async fn a_received_value_longer_than_the_connection_stores_is_held_until_it_can_be_stored() {
+    const ROWS: &str = "SELECT code || ' ' || COALESCE(length(title), '-') FROM items ORDER BY 1";
+    let toobig = Some(HeldReason::Sqlite {
+        code: ffi::SQLITE_TOOBIG,
+    });
+    for (raises, edits) in [(false, false), (false, true), (true, false)] {
+        for n in 0.. {
+            let context = format!(
+                "stops the {}, edits: {edits}, {n}",
+                ["first", "last"][usize::from(raises)]
+            );
+            let world = World::new(5);
+            let mut peers = peers_in(&world, 2, ITEMS, items).await;
+            for sql in [
+                "INSERT INTO items VALUES (1, 'a', printf('%.*c', 200000, 'x'))",
+                "INSERT INTO items VALUES (2, 'b', 'short')",
+            ] {
+                peers[0].run(sql).await;
+            }
+            let mut hub = Vec::new();
+            let sent = peers[0].push(&mut hub).await;
+            let other = &mut peers[1];
+            limit_length(&mut other.conn, 50_000).await;
+            let mut stopped = false;
+            if !raises {
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                stopped = other.replica.apply(&mut other.conn, &sent).await.is_err();
+                statements.stop_at(0);
+            }
+            for incoming in [&sent[..], &sent[..], &[]] {
+                let applied = other
+                    .replica
+                    .apply(&mut other.conn, incoming)
+                    .await
+                    .unwrap();
+                assert_eq!(other.lines(ROWS).await, ["a -", "b 5"], "{context}");
+                let held: Vec<_> = applied
+                    .held
+                    .iter()
+                    .map(|h| (h.collection.as_str(), h.key.as_deref(), h.reason))
+                    .collect();
+                let id = other.int("SELECT id FROM items WHERE code = 'a'").await;
+                let key = format!("[{id}]");
+                assert_eq!(held, [("items", Some(&key[..]), toobig)], "{context}");
+                assert_eq!(applied.waiting, 1, "{context}");
+            }
+            assert!(to_send(other).await.is_empty(), "{context}");
+            world.later(5);
+            if edits {
+                other
+                    .run("UPDATE items SET title = 'mine' WHERE code = 'a'")
+                    .await;
+            }
+            limit_length(&mut other.conn, 1_000_000).await;
+            if raises {
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                stopped = other.replica.apply(&mut other.conn, &[]).await.is_err();
+                statements.stop_at(0);
+            }
+            let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+            assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+            let title = if edits { "a 4" } else { "a 200000" };
+            assert_eq!(other.lines(ROWS).await, [title, "b 5"], "{context}");
+            assert_eq!(other.int("SELECT count(*) FROM fongo_found").await, 0);
+            let mine = to_send(other).await;
+            assert_eq!(mine.len(), usize::from(edits), "{context}");
+            peers[0].apply(&mine).await;
+            assert_eq!(peers[0].lines(ROWS).await, [title, "b 5"], "{context}");
+            if edits || n > 0 && !stopped {
+                assert!(edits || n > 20, "{n}");
+                break;
+            }
+        }
+    }
+}
+
+/// A row that cannot be without such a value waits whole, and says why; so it does where the value
+/// comes again on a connection that stores still less, and where a later registry is the first to
+/// declare its collection.
+#[tokio::test]
+async fn a_row_that_needs_a_value_longer_than_the_connection_stores_waits_for_it() {
+    const SCHEMA: &[&str] = &[
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE scans (id INTEGER PRIMARY KEY, name TEXT, page BLOB NOT NULL)",
+    ];
+    let notes = || Collection::minted("notes", "notes", "id").field("name");
+    let scans = || {
+        Collection::minted("scans", "scans", "id")
+            .field("name")
+            .field("page")
+    };
+    let both = || Registry::new(vec![notes(), scans()]).unwrap();
+    const ROWS: &str = "SELECT name || ' ' || hex(substr(page, 1, 2)) || length(page) FROM scans";
+    for declared in [true, false] {
+        let world = World::new(5);
+        let mut one = Peer::in_world(&world, 1, SCHEMA, both()).await;
+        let first = if declared {
+            both()
+        } else {
+            Registry::new(vec![notes()]).unwrap()
+        };
+        let mut other = Peer::in_world(&world, 2, SCHEMA, first).await;
+        one.run("INSERT INTO scans VALUES (1, 's', CAST(printf('%.*c', 200000, 'x') AS BLOB))")
+            .await;
+        let mut hub = Vec::new();
+        let sent = one.push(&mut hub).await;
+        for bytes in [50_000, 20_000, 100_000] {
+            limit_length(&mut other.conn, bytes).await;
+            let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+            let held: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+            let code = ffi::SQLITE_TOOBIG;
+            let expected = [Some(HeldReason::Sqlite { code })];
+            assert_eq!(held, expected[..usize::from(declared)], "{bytes}");
+            assert_eq!(other.int("SELECT count(*) FROM scans").await, 0);
+        }
+        limit_length(&mut other.conn, 1_000_000).await;
+        if !declared {
+            other.replica = Replica::new(both());
+            other.replica.install(&mut other.conn).await.unwrap();
+        }
+        let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+        assert!(applied.held.is_empty(), "{:?}", applied.held);
+        assert_eq!(other.lines(ROWS).await, ["s 7878200000"], "{declared}");
+        assert!(to_send(&mut other).await.is_empty());
+    }
+}
+
 /// A registry whose widest row takes more variables to write than the connection binds to a
 /// statement is refused at install, rather than failing the first apply that writes such a row.
 /// One at the limit installs, and an apply writes and rewrites its rows, every field at once.

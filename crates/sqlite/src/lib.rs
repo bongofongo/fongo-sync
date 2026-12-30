@@ -171,6 +171,7 @@ mod files;
 mod follow;
 mod image;
 mod key_text;
+mod long;
 mod lost;
 mod marks;
 mod overwritten;
