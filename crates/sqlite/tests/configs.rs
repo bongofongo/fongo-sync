@@ -610,6 +610,52 @@ async fn a_field_an_application_trigger_sets_during_an_apply_stays_on_that_repli
     );
 }
 
+/// The trigger's write leaves the row unlike its image, so the next collect of the row for any
+/// other reason takes it for an edit made then, newer than the one it hides.
+#[tokio::test]
+#[ignore = "data-loss risk K1: a trigger's write during an apply is sent with the row's next edit"]
+async fn a_field_an_application_trigger_sets_during_an_apply_is_not_sent_with_a_later_edit() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = shelved(&world, &mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER archive_closes AFTER UPDATE OF archived ON books
+             WHEN NEW.archived = 1 BEGIN UPDATE books SET status = 'closed' WHERE id = NEW.id; END",
+        )
+        .await;
+    peers[0].run("UPDATE books SET archived = 1").await;
+    let archived = peers[0].push(&mut hub).await;
+    world.later(5);
+    peers[1].run("UPDATE books SET status = 'reading'").await;
+    let reading = peers[1].push(&mut hub).await;
+    peers[0].apply(&reading).await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    other
+        .replica
+        .apply(&mut other.conn, &archived)
+        .await
+        .unwrap();
+    assert!(to_send(other).await.is_empty());
+
+    // The user of the replica whose trigger ran edits only the title.
+    world.later(5);
+    other.run("UPDATE books SET title = 'B'").await;
+    let sent = to_send(other).await;
+    one.apply(&sent).await;
+    let fields: Vec<&str> = sent.iter().map(|c| c.field.as_str()).collect();
+    assert_eq!(
+        (fields, one.lines(LIBRARY_ROWS).await),
+        (
+            vec!["title"],
+            ["book B on S reading 1", "note n1 on B", "shelf S"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+}
+
 // A field a replica's registry lacks, declared later.
 
 #[tokio::test]
