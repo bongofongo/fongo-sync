@@ -689,6 +689,11 @@ pub async fn upload<T: Transport, S: FileStore>(
                 // it names; the next look queues it again where it holds it then.
                 Outcome::Park(Some(FileRefusal::NotHeld), _) if row.heal => {
                     let lost = write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
+                        // The look that found it named no more left the upload to end here.
+                        if replica.refers(tx, &[row.file.hash]).await? == [false] {
+                            queue::finish_upload(tx, library, row, token).await?;
+                            return Ok(false);
+                        }
                         queue::upload_absent(tx, library, row, run.now(), token).await
                     })
                     .await?;

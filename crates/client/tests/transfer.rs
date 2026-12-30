@@ -5304,6 +5304,30 @@ async fn a_file_lost_after_its_upload_was_refused_is_reported_a_day_later() {
     );
 }
 
+/// An upload only the look queued, whose file the state stops naming and the store then lets go
+/// of, is forgotten: nothing names the file, so it is not lost.
+#[tokio::test]
+async fn an_upload_whose_file_nothing_names_any_more_is_not_reported_as_lost() {
+    let (server, mut b, file) = a_heal_refused_and_then_let_go().await;
+    sqlx::query("UPDATE books SET text = NULL")
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+    // Told to nobody, so that only the look finds it named no more.
+    b.replica.collect(&mut b.conn).await.unwrap();
+    for day in 1..=4 {
+        server.advance(DAY);
+        let report = b.upload(&server).await.unwrap();
+        assert_eq!(uploaded(&report), (0, 0, None), "{day}");
+        assert_eq!(b.status(&[file]).await, [FileStatus::Idle], "{day}");
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_client_uploads")
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
 /// While the look that would report a file waits for the server, another connection names the
 /// file anew with its bytes, or stops naming it: the upload it queued stands and goes up, and a
 /// file nothing names is not reported.
