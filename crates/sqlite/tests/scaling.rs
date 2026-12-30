@@ -437,6 +437,52 @@ async fn releasing_what_a_first_install_found_costs_in_proportion_to_it() {
     linear("releases after a first install", &small, &large);
 }
 
+/// What the apply cost that reports the title of each of `books` books that gave way to the
+/// library's, which came before the field was declared, as an install found; and how long it took.
+async fn reported(books: u32) -> (Tally, std::time::Duration) {
+    let wide = Replica::new(registry_with(true, Collection::field_reporting_conflicts));
+    let mut library = database().await;
+    wide.install(&mut library).await.unwrap();
+    write_books(&mut library, 1, books).await;
+    collect_in_steps(&wide, &mut library).await;
+    let changes = drain(&wide, &mut library).await;
+    let mut conn = database().await;
+    let nothing = Registry::new(vec![
+        Collection::minted("books", "books", "id").field("year"),
+    ]);
+    let narrow = Replica::new(nothing.unwrap());
+    narrow.install(&mut conn).await.unwrap();
+    apply_in_parts(&narrow, &mut conn, &changes).await;
+    run(&mut conn, "UPDATE books SET title = 'found ' || id").await;
+    wide.install(&mut conn).await.unwrap();
+    let visits = Visits::watch(&mut conn).await;
+    let began = std::time::Instant::now();
+    let applied = wide.apply(&mut conn, &[]).await.unwrap();
+    let took = began.elapsed();
+    let told: std::collections::BTreeSet<_> = applied
+        .conflicts
+        .iter()
+        .map(|c| (c.collection.clone(), c.gid, c.field.clone()))
+        .collect();
+    assert_eq!(
+        (applied.conflicts.len(), told.len()),
+        (books as usize, books as usize),
+        "each text once"
+    );
+    (visits.take(), took)
+}
+
+/// Each text that gave way is looked for once among what the apply reports already. The counts
+/// tell of the statements, and the times printed of the comparing, which no count here sees.
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn reporting_what_an_install_found_to_give_way_costs_in_proportion_to_it() {
+    let (small, took) = reported(N).await;
+    let (large, took_10) = reported(N * 10).await;
+    eprintln!("reporting {N} texts took {took:?}, and ten times as many {took_10:?}");
+    linear("reports of what gave way", &small, &large);
+}
+
 /// What the application's own writes cost with the replica's capture on them: `books` books
 /// written, each with a note and a tag, then each retitled, then each deleted.
 async fn captured(books: u32) -> Tally {

@@ -176,21 +176,37 @@ impl Replica {
             reported(cx.db, &o)?;
             found.push(o);
         }
+        if found.is_empty() {
+            return Ok(());
+        }
+        // The two values of each report, by what it is of: an install may find as many as it has
+        // rows, and each is looked for once among those of its own field.
+        let mut told: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for s in set_conflicts {
+            for f in &s.fields {
+                let of = (s.collection.clone(), s.gid, f.field.clone());
+                told.entry(of).or_default().push((&f.local, &f.remote));
+            }
+        }
+        let mut at: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+        for (i, c) in conflicts.iter().enumerate() {
+            let of = (c.collection.clone(), c.gid, c.field.clone());
+            at.entry(of).or_default().push(i);
+        }
         let ev = self.evaluator();
         let facts = Facts { db: cx.db };
         let mut session = ev.session(&facts);
         for o in found {
             let (gid, key) = self.reported_as(cx.db, &mut session, &o.collection, o.gid)?;
-            let told = conflicts.iter().any(|c| {
-                (&c.collection, c.gid, &c.field) == (&o.collection, gid, &o.field)
-                    && (&c.local, &c.remote) == (&o.local, &o.remote)
-            }) || set_conflicts.iter().any(|s| {
-                (&s.collection, s.gid) == (&o.collection, gid)
-                    && s.fields
-                        .iter()
-                        .any(|f| (&f.field, &f.local, &f.remote) == (&o.field, &o.local, &o.remote))
-            });
+            let of = (o.collection.clone(), gid, o.field.clone());
+            let two = (&o.local, &o.remote);
+            let at = at.entry(of.clone()).or_default();
+            let told = at
+                .iter()
+                .any(|&i| (&conflicts[i].local, &conflicts[i].remote) == two)
+                || told.get(&of).is_some_and(|told| told.contains(&two));
             if !told {
+                at.push(conflicts.len());
                 conflicts.push(Conflict {
                     collection: o.collection,
                     gid,
