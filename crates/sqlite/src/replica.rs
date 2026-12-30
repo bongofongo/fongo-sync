@@ -3573,7 +3573,7 @@ impl Replica {
                     "INSERT INTO main.fongo_dirty (collection, key, at, gone, seq)
                      VALUES (?1, ?2, {NOW}, ?3, ?4)
                      ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone),
-                        at = max(at, 0), cleared = NULL"
+                        cleared = NULL"
                 ),
                 &[
                     Value::Text(collection.into()),
@@ -3697,11 +3697,13 @@ impl Replica {
                 }
             }
             // A mark already there stays as it is: a found row waiting at the oldest time keeps it.
+            // The row a trigger made that waits may have been written since, so it is one found.
             for key in rows.keys().filter(|k| !known.contains(*k)) {
                 db.exec(
                     &format!(
-                        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
-                         VALUES (?1, ?2, {NOW}, ?3)"
+                        "INSERT INTO main.fongo_dirty (collection, key, at, seq)
+                         VALUES (?1, ?2, {NOW}, ?3)
+                         ON CONFLICT (collection, key) DO UPDATE SET at = 0 WHERE at < 0"
                     ),
                     &[
                         Value::Text(c.name.clone()),

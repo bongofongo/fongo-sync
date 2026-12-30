@@ -7,6 +7,7 @@ mod support;
 use fongo_sync_sqlite::core::{Change, Strategy as Merge, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use support::peer::{Peer, later, same_everywhere, settle};
+use support::statements::Statements;
 use support::world::World;
 
 const SCHEMA: &[&str] = &["CREATE TABLE choices (
@@ -874,6 +875,142 @@ async fn a_row_a_trigger_makes_during_an_apply_is_never_dated_by_its_stamp() {
                 ["theme blue 3 -"],
                 "{context}"
             );
+        }
+    }
+}
+
+/// A trigger stamps the row an apply writes. The user's choice, made within the same second, or
+/// without writing the stamp, is dated no earlier than it was made: it wins over one made before it
+/// on another replica, whether or not that one has arrived.
+#[tokio::test]
+async fn a_choice_made_after_a_trigger_stamped_its_row_is_dated_when_it_was_made() {
+    for stamps in [NOW, "0", "NULL"] {
+        for sets in [format!(", updated_at = {NOW}"), String::new()] {
+            // The replica whose node wins a tie is the one that made the older choice, or not.
+            for (from, to, meanwhile) in [(0, 1, false), (1, 0, false), (0, 1, true)] {
+                let world = World::new(6);
+                let mut hub = Vec::new();
+                let mut peers = two(&world).await;
+                peers[from]
+                    .run(&format!(
+                        "INSERT INTO settings VALUES ('theme', 'red', {NOW}, 3, NULL)"
+                    ))
+                    .await;
+                let sent = peers[from].push(&mut hub).await;
+                peers[to].apply(&sent).await;
+                peers[to]
+                    .run(&format!(
+                        "CREATE TRIGGER touched AFTER UPDATE OF note ON settings
+                         BEGIN UPDATE settings SET updated_at = {stamps}; END"
+                    ))
+                    .await;
+                world.later(5_000);
+                peers[from].run("UPDATE settings SET note = 'n'").await;
+                let noted = peers[from].push(&mut hub).await;
+                let other = &mut peers[to];
+                other.replica.apply(&mut other.conn, &noted).await.unwrap();
+                assert!(sent_by(other).await.is_empty());
+                let mut green = Vec::new();
+                if meanwhile {
+                    world.later(5_000);
+                    peers[from]
+                        .run(&format!(
+                            "UPDATE settings SET value = 'green', updated_at = {NOW}"
+                        ))
+                        .await;
+                    green = peers[from].push(&mut hub).await;
+                    world.later(5_000);
+                }
+                let other = &mut peers[to];
+                other
+                    .run(&format!("UPDATE settings SET value = 'blue'{sets}"))
+                    .await;
+                let sent = sent_by(other).await;
+                other.replica.apply(&mut other.conn, &green).await.unwrap();
+                peers[from].apply(&sent).await;
+                for peer in &mut peers {
+                    assert_eq!(
+                        peer.lines(SETTING_ROWS).await,
+                        ["theme blue 3 n"],
+                        "stamped {stamps}, then set{sets}: {sent:?}"
+                    );
+                }
+                let stamp = "SELECT updated_at FROM settings";
+                assert_eq!(peers[0].int(stamp).await, peers[1].int(stamp).await);
+            }
+        }
+    }
+}
+
+/// The apply whose triggers make one setting and stamp another is stopped at each of its statements
+/// in turn, made again, and delivered once more: what is sent then is what one apply would send.
+#[tokio::test]
+async fn an_apply_whose_triggers_stamp_rows_stopped_at_any_statement_sends_no_more_when_made_again()
+{
+    let mut n = 0;
+    loop {
+        n += 1;
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let [mut one, mut other] = two(&world).await;
+        one.run(&format!(
+            "INSERT INTO settings VALUES ('font', 'serif', {NOW}, 3, NULL)"
+        ))
+        .await;
+        other.apply(&one.push(&mut hub).await).await;
+        for (event, does) in [
+            (
+                "INSERT ON items",
+                format!("INSERT OR IGNORE INTO settings VALUES ('theme', 'grey', {NOW}, 9, NULL)"),
+            ),
+            (
+                "UPDATE OF note ON settings",
+                format!("UPDATE settings SET updated_at = {NOW}"),
+            ),
+        ] {
+            let name = &event[..6];
+            other
+                .run(&format!(
+                    "CREATE TRIGGER on_{name} AFTER {event} BEGIN {does}; END"
+                ))
+                .await;
+        }
+        world.later(5_000);
+        one.run("INSERT INTO items VALUES ('a', 0)").await;
+        one.run("UPDATE settings SET note = 'n'").await;
+        let batch = one.push(&mut hub).await;
+        one.run(&format!(
+            "INSERT INTO settings VALUES ('theme', 'red', {NOW}, 3, NULL)"
+        ))
+        .await;
+        one.push(&mut hub).await;
+        world.later(5_000);
+        let statements = Statements::watch(&mut other.conn).await;
+        statements.stop_at(n);
+        let stopped = other.replica.apply(&mut other.conn, &batch).await.is_err();
+        statements.stop_at(0);
+        for _ in 0..1 + usize::from(stopped) {
+            other.replica.apply(&mut other.conn, &batch).await.unwrap();
+        }
+        one.apply(&sent_by(&mut other).await).await;
+        assert_eq!(
+            one.lines(SETTING_ROWS).await,
+            ["font serif 3 n", "theme red 3 -"],
+            "stopped at {n}"
+        );
+        world.later(5_000);
+        other
+            .run("UPDATE settings SET value = 'mono' WHERE name = 'font'")
+            .await;
+        one.apply(&sent_by(&mut other).await).await;
+        assert_eq!(
+            one.lines(SETTING_ROWS).await,
+            ["font mono 3 n", "theme red 3 -"],
+            "stopped at {n}"
+        );
+        if !stopped {
+            assert!(n > 30, "{n}");
+            return;
         }
     }
 }

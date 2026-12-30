@@ -1352,7 +1352,8 @@ row found to be one with another is not captured and is never sent: it stays on 
 which then shows something the others do not, until the kernel next writes the row. A later edit
 of the row sends the fields the user changed and none the trigger did, and what was received for
 those shows again. An edit of one field of a set that changes together sends the whole set, with
-what was received for the fields the trigger set. A row the user gives another natural key is
+what was received for the fields the trigger set. An edit of a field dated by a stamp the trigger
+set is dated by that stamp, or by the time of the edit if later. A row the user gives another natural key is
 another record, sent as the row then stands. A synced column with an `ON UPDATE` action is given
 what was received for it in the same apply, whether the action or a trigger wrote it, or the
 write that set that off waits as `HeldReason::StillReferenced`. A row a trigger deletes so comes

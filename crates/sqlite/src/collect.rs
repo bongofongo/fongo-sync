@@ -240,6 +240,14 @@ fn unclaimed(c: &Collection, known: bool, changes: &mut Vec<Change>) {
     });
 }
 
+/// The stamp a field holds, if it holds one.
+fn stamp_of(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Int(ms)) => Some(*ms),
+        _ => None,
+    }
+}
+
 /// What a local id names, as the mapping will be.
 enum Named {
     Gid(Gid),
@@ -659,7 +667,9 @@ impl Replica {
                         }
                     }
                     // What a trigger put in a field while the kernel applied is no edit. A write
-                    // to a set sends it whole, and of such a field sends what was received.
+                    // to a set sends it whole, and of such a field sends what was received. A
+                    // stamp left as a trigger put it dates no choice of the user's: one made since
+                    // was made then, no earlier than the stamp, and takes both with it.
                     if let (Some(row), Some(after)) = (&item.row, &mut after) {
                         let strays: Vec<&str> = image::strays(&m.image, row)
                             .filter(|f| !key_fields(c).iter().any(|k| k == f))
@@ -674,11 +684,27 @@ impl Replica {
                             } else {
                                 &t.live
                             };
-                            for f in strays {
+                            for f in &strays {
                                 let held = facts.facts.register(&self.schema, &name, members, f)?;
                                 let held = held.map_or(Value::Null, |(v, _)| v);
                                 before.insert(f.to_string(), held.clone());
                                 after.insert(f.to_string(), held);
+                            }
+                            let chosen = |stamp: &str| {
+                                let by = |f: &&Field| f.stamp.as_deref() == Some(stamp);
+                                let of =
+                                    |r: &Row, f: &str| r.get(f).cloned().unwrap_or(Value::Null);
+                                let differ = |f: &str| !same(&of(&before, f), &of(after, f));
+                                let moved = key_fields(c).iter().any(|k| differ(k));
+                                let mut dated = c.fields.iter().filter(by);
+                                dated.any(|f| moved || differ(&f.name))
+                            };
+                            let chosen: Vec<&str> =
+                                strays.into_iter().filter(|f| chosen(f)).collect();
+                            for f in chosen {
+                                let stamp = stamp_of(row.get(f)).max(stamp_of(after.get(f)));
+                                let at = stamp.max(Some(item.at));
+                                after.insert(f.to_string(), at.map_or(Value::Null, Value::Int));
                             }
                         }
                     }
