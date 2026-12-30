@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{Change, DELETED, Strategy, Value};
 use fongo_sync_sqlite::{
-    Collection, Error, HeldReason, LocalDefault, Made, Registry, Replica, Resume,
+    Applied, Collection, Error, HeldReason, LocalDefault, Made, Registry, Replica, Resume,
 };
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -1147,6 +1147,94 @@ async fn an_apply_is_made_once_unless_a_trigger_may_have_written_a_synced_row() 
         let rehearsed = statements.started("SAVEPOINT fongo_rehearsal") > 0;
         assert_eq!(rehearsed, again, "{trigger}");
     }
+}
+
+/// Why each entity `applied` holds is held, in order.
+fn reasons_of(applied: &Applied) -> Vec<Option<HeldReason>> {
+    applied.held.iter().map(|h| h.reason).collect()
+}
+
+/// The reason of a write not made because a trigger would answer it with a loss.
+const ANSWERED: Option<HeldReason> = Some(HeldReason::Sqlite {
+    code: ffi::SQLITE_CONSTRAINT_TRIGGER,
+});
+
+/// A row a trigger deleted is still named by rows that show, once their records change: it is put
+/// back for them, not waited for. Where the table refuses it, that is reported, and both rows go
+/// in once it does not, though neither record has changed.
+#[tokio::test]
+async fn a_row_naming_one_an_application_trigger_deleted_takes_the_next_edit_of_its_record() {
+    for (action, owned) in [("SET NULL", false), ("CASCADE", true)] {
+        for refused in [false, true] {
+            let books = format!(
+                "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, archived INTEGER,
+                    shelf_id INTEGER REFERENCES shelves(id) ON DELETE {action})"
+            );
+            let schema = [
+                "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+                &books,
+            ];
+            let registry = match owned {
+                true => || shelves_and_books(|c| c.owner("shelf_id", "shelves")),
+                false => || shelves_and_books(|c| c.reference("shelf_id", "shelves")),
+            };
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let mut peers = peers_in(&world, 2, &schema, registry).await;
+            peers[0].run("INSERT INTO shelves VALUES (1, 'S')").await;
+            peers[0]
+                .run("INSERT INTO books VALUES (1, 'A', 0, 1)")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            peers[1]
+                .run(
+                    "CREATE TRIGGER clears AFTER UPDATE OF archived ON books
+                     BEGIN DELETE FROM shelves WHERE id = OLD.shelf_id; END",
+                )
+                .await;
+            peers[0].run("UPDATE books SET archived = 1").await;
+            let archived = peers[0].push(&mut hub).await;
+            world.later(5);
+            peers[0].run("UPDATE books SET title = 'B'").await;
+            let titled = peers[0].push(&mut hub).await;
+            let other = &mut peers[1];
+            other
+                .replica
+                .apply(&mut other.conn, &archived)
+                .await
+                .unwrap();
+            assert_eq!(other.int("SELECT count(*) FROM shelves").await, 0);
+            if refused {
+                other
+                    .run(
+                        "CREATE TRIGGER full BEFORE INSERT ON shelves
+                         BEGIN SELECT RAISE(ABORT, 'full'); END",
+                    )
+                    .await;
+                let applied = other.replica.apply(&mut other.conn, &titled).await.unwrap();
+                assert!(reasons_of(&applied).contains(&ANSWERED), "{applied:?}");
+                other.run("DROP TRIGGER full").await;
+            }
+            let again = if refused { &[][..] } else { &titled[..] };
+            let applied = other.replica.apply(&mut other.conn, again).await.unwrap();
+            assert!(applied.held.is_empty(), "{action}: {:?}", applied.held);
+            assert!(sent_by(other).await.is_empty());
+            let rows = "SELECT b.title || ' on ' || s.name FROM books b
+                          JOIN shelves s ON s.id = b.shelf_id";
+            assert_eq!(other.lines(rows).await, ["B on S"], "{action}");
+        }
+    }
+}
+
+fn shelves_and_books(names: fn(Collection) -> Collection) -> Registry {
+    let books = Collection::minted("books", "books", "id")
+        .field("title")
+        .field("archived");
+    Registry::new(vec![
+        Collection::minted("shelves", "shelves", "id").field("name"),
+        names(books),
+    ])
+    .unwrap()
 }
 
 /// A row a trigger makes during an apply is not sent, until the user edits it: then it is sent

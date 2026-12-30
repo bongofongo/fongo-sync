@@ -1322,7 +1322,7 @@ to be one with another is not captured and is never sent: it stays on that repli
 shows something the others do not, until the kernel next writes the row. A later edit of the row
 sends the fields the user changed and none the trigger did, and what was received for those
 shows again. The same holds of what an `ON UPDATE` action of a foreign key changes. A row a
-trigger deletes so comes back when its record next changes. Where a trigger would overwrite or
+trigger deletes so comes back when its record, or that of a row naming it, next changes. Where a trigger would overwrite or
 delete a local edit that is held back, not yet collected, the kernel's write waits for that
 edit, reported in `Applied::held` as `SQLITE_CONSTRAINT_TRIGGER`. A row a trigger makes so is
 sent whole once the user edits it. Finding what a trigger wrote takes the apply up to three

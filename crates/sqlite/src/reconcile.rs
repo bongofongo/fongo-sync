@@ -538,6 +538,8 @@ impl Replica {
         let mut planned = Vec::new();
         // The target of each planned slot; a row to be removed has none.
         let mut targets: HashMap<usize, Row> = HashMap::new();
+        // What rows are to name that has no row.
+        let mut missing: Vec<(usize, Gid)> = Vec::new();
         for ((idx, canon), (row, _)) in &wanted {
             let Some(row) = row else { continue };
             let i = row_for[&(*idx, *canon)];
@@ -550,7 +552,11 @@ impl Replica {
             for (f, value) in row {
                 let value = match (self.target_of(c, f), value) {
                     (Some(t), Value::Ref(g)) => {
-                        Value::Ref(self.row_for(db, &mut rows, &mut row_for, &doomed, t, *g)?)
+                        let named = self.row_for(db, &mut rows, &mut row_for, &doomed, t, *g)?;
+                        if named == MISSING {
+                            missing.push((t, *g));
+                        }
+                        Value::Ref(named)
                     }
                     _ => value.clone(),
                 };
@@ -595,6 +601,32 @@ impl Replica {
                 image: image_rids,
             });
             targets.insert(i, target);
+        }
+        // One that shows elsewhere lost its row to a trigger of the application's, and nothing has
+        // changed its record since: it is brought back with what names it, which would otherwise
+        // wait for that. Each start over adds an entity to the set, and takes with it all that the
+        // rows it brings back name in turn, so there is seldom more than one.
+        let mut found = false;
+        while let Some((t, g)) = missing.pop() {
+            let c = self.collection(t);
+            if !set.insert((c.name.clone(), g)) {
+                continue;
+            }
+            let Some(row) = session.target(&c.name, g).ok().and_then(|t| t.row) else {
+                continue;
+            };
+            found = true;
+            for (f, value) in &row {
+                if let (Some(t), Value::Ref(g)) = (self.target_of(c, f), value)
+                    && rows_of(db, &self.collection(t).name, *g)?.is_empty()
+                {
+                    missing.push((t, *g));
+                }
+            }
+        }
+        if found {
+            drop(session);
+            return self.reconcile(cx, set);
         }
         for (idx, key) in doomed.keys() {
             let i = rows.existing(*idx, key);
