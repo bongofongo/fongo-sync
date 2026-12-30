@@ -1207,8 +1207,10 @@ async fn forget_unclaimed(
 
 /// Claims the ids kept to claim, each list forgotten once claimed: with `read` those of envelopes
 /// read from the log, whether or not one is being sent, and otherwise all but those this sync was
-/// refused already, where none is. A refusal ends it without `read`; with it, the ids it was
-/// for are passed over, noted in [`Steps::refused_claims`]. It goes through the ids once.
+/// refused already, where none is. The ids a refusal was for are passed over, noted in
+/// [`Steps::refused_claims`], but for those the server holds ([`claim_held`]): it may be waiting
+/// for nothing else before it deletes one, whatever keeps this device from claiming the others. It
+/// goes through the ids once, in at most three requests a list.
 async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
@@ -1270,13 +1272,12 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         let ids: Vec<BlobId> = kept.iter().map(|(id, _)| *id).collect();
         let claimed = match claim_list(rpc, credentials, &ids, report).await? {
             true => ids.iter().copied().collect(),
-            false if read => {
+            false => {
                 let held = claim_held(rpc, credentials, &ids, report).await?;
                 let refused = ids.iter().filter(|id| !held.contains(id));
                 steps.refused_claims.extend(refused);
                 held
             }
-            false => return Ok(()),
         };
         if claimed.is_empty() {
             continue;

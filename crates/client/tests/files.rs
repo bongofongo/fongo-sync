@@ -4413,6 +4413,62 @@ async fn a_file_beside_ones_the_server_has_no_room_for_is_claimed() {
     }
 }
 
+/// A file every device settled past the retirement of, sent again plainly beside ones the server
+/// has no room to record, is claimed by itself, in the same list as theirs or in one after it:
+/// their refusal, sync after sync, would otherwise leave it to be deleted.
+#[tokio::test]
+async fn a_file_sent_plainly_beside_ones_the_server_has_no_room_for_is_claimed() {
+    for max_ids in [None, Some(2)] {
+        let mut w = library(max_ids, 1070).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let key = w.keys.file_name_key();
+        let before = (20..60).filter(|&k| key.blob_id(&content(k).hash) < y);
+        let unknown: Vec<u64> = before.take(2).chain(60..64).collect();
+        assert_eq!(unknown.len(), 6, "two of them in a list before its own");
+        let z = &mut w.devices[1];
+        z.run(
+            "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+            Some(content(3)),
+        )
+        .await;
+        z.sync(&server).await.unwrap();
+        z.run("UPDATE books SET cover = NULL", None).await;
+        for _ in 0..3 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+        }
+        server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+        let a = &mut w.devices[0];
+        for k in [3].iter().chain(&unknown) {
+            let sql = "INSERT INTO books (title, cover) VALUES ('Shirley', ?)";
+            a.run(sql, Some(content(*k))).await;
+        }
+        let report = a.sync(&server).await.unwrap();
+        assert!(report.files.plain > 0, "{max_ids:?}: {:?}", report.files);
+        assert_eq!(report.files.refused, Some(ErrorCode::LibraryFull));
+        assert_eq!(report.files.settled, None);
+        assert_eq!(unclaimed(&mut a.conn).await.len(), 6, "{max_ids:?}");
+        for _ in 0..2 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+            server.advance(2 * DAY);
+            let deleted = server.sweep(id);
+            assert!(
+                !deleted.iter().any(|d| d.id == y),
+                "{max_ids:?}: {deleted:?}"
+            );
+        }
+        server.with(|s| s.max_records = None);
+        let report = w.devices[0].sync(&server).await.unwrap();
+        assert!(report.files.settled.is_some(), "{:?}", report.files);
+        assert!(unclaimed(&mut w.devices[0].conn).await.is_empty());
+    }
+}
+
 /// Whichever request of a sync the application rebuilds the device during, those that claim files,
 /// retire one and report the position settled at included, what the sync learns from the answer
 /// is not written into the rebuilt database, whose own file is claimed and settled past in turn.
