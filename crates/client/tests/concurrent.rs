@@ -10,13 +10,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fongo_sync_client::protocol::api::{CAPABILITIES_PATH, ReadBatches, Route};
+use fongo_sync_client::protocol::api::{
+    CAPABILITIES_PATH, ErrorBody, ErrorCode, ReadBatches, Route,
+};
 use fongo_sync_client::protocol::{ENVELOPE_FORMAT, encode_batch, random_nonce};
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Applied, Replica};
 use fongo_sync_client::{
-    Apply, Error, Pace, Refusal, Request, SyncReport, create_library, join_library, step_past,
-    sync, sync_with,
+    Apply, Error, Pace, Refusal, Request, Response, SyncReport, create_library, join_library,
+    step_past, sync, sync_with,
 };
 use sqlx::SqliteConnection;
 use support::{
@@ -1126,6 +1128,323 @@ async fn a_database_of_an_earlier_build_is_left_alone_once_rebuilt() {
         .await;
     settle(&mut peers, &server).await;
     assert_eq!(assert_converged(&mut peers).await.len(), 5);
+}
+
+/// What takes the place of the database a sync began on, whose record counts as many resolved
+/// faults as the one that sync loaded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Replaced {
+    /// A backup made before it read what others sent, and before the edits now being sent.
+    Behind,
+    /// A backup made once it had read all the log held, and before the edits now being sent.
+    Level,
+    /// A backup made while an envelope of its edits was recorded as being sent, which this
+    /// sync sends again.
+    Sending,
+    /// What a build that began every count at 0 rebuilt, after such a build had made the first.
+    EarlierBuild,
+}
+
+/// What the database has done since it was replaced, before that sync goes on.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    /// The application collected the edit made since.
+    Edited,
+    /// A sync began and was cut off before it read the log.
+    Began,
+    /// A sync read the log, and was cut off before it sent the edit made since.
+    Read,
+    /// A sync sent the edit made since, and was cut off before the answer came.
+    Sent,
+}
+
+/// Puts the pages of the database at `backup` in the place of those of the live one, as SQLite's
+/// backup interface does, which every connection to it then reads.
+async fn restore(peer: &mut Peer, backup: &Path) {
+    use libsqlite3_sys as ffi;
+    let path = std::ffi::CString::new(backup.to_str().unwrap()).unwrap();
+    let mut live = peer.conn.lock_handle().await.unwrap();
+    let live = live.as_raw_handle().as_ptr();
+    // SAFETY: `live` is an open connection, locked for as long as it is used here; the other is
+    // opened and closed here, after the backup that reads it is finished.
+    unsafe {
+        let mut from = std::ptr::null_mut();
+        assert_eq!(ffi::sqlite3_open(path.as_ptr(), &mut from), ffi::SQLITE_OK);
+        let main = c"main".as_ptr();
+        let copy = ffi::sqlite3_backup_init(live, main, from, main);
+        assert!(!copy.is_null());
+        assert_eq!(ffi::sqlite3_backup_step(copy, -1), ffi::SQLITE_DONE);
+        assert_eq!(ffi::sqlite3_backup_finish(copy), ffi::SQLITE_OK);
+        assert_eq!(ffi::sqlite3_close(from), ffi::SQLITE_OK);
+    }
+}
+
+/// A sync with envelopes to read and edits to send waits at `waits` while the database is
+/// `replaced`, a book is added and `meanwhile` happens; then it goes on to its end. The book is
+/// sent, once, and the database holds all the log does. Returns what the sync ended with, or
+/// `None`, having checked nothing, where it ended before it came to wait.
+async fn replaced_while_waiting(
+    waits: Waits,
+    replaced: Replaced,
+    meanwhile: Meanwhile,
+) -> Option<Result<SyncReport, Error>> {
+    let case = format!("{waits:?}, {replaced:?}, {meanwhile:?}");
+    let dir = scratch("replaced-while-waiting");
+    let backup = dir.join("backup.db");
+    let server = Server::new();
+    server.with(|s| s.caps.max_page_batches = Some(2));
+    let (mut a, mut b, mut z) = devices(&dir, &server).await;
+    for peer in [&mut a, &mut b] {
+        peer.run("PRAGMA synchronous = OFF").await;
+    }
+    write_some(&mut a).await;
+    a.sync(&server).await.unwrap();
+    if replaced == Replaced::EarlierBuild {
+        a.run("UPDATE fongo_client_state SET resets = 0").await;
+    }
+    if replaced == Replaced::Behind {
+        a.back_up(&backup).await;
+    }
+    for year in 1860..1863 {
+        z.run(&format!(
+            "INSERT INTO books (title, year) VALUES ('Of {year}', {year})"
+        ))
+        .await;
+        z.sync(&server).await.unwrap();
+    }
+    if replaced == Replaced::Level {
+        a.sync(&server).await.unwrap();
+        a.back_up(&backup).await;
+    }
+    for title in ["Emma", "Lodore"] {
+        a.run(&format!("INSERT INTO books (title) VALUES ('{title}')"))
+            .await;
+    }
+    if replaced == Replaced::Sending {
+        let hold = server.hold_if(is_append, false);
+        {
+            let mut cut = Box::pin(a.sync(&server));
+            tokio::select! {
+                _ = &mut cut => panic!("the append was never held"),
+                () = hold.reached() => {}
+            }
+        }
+        server.behave();
+        a.back_up(&backup).await;
+    }
+
+    let (at_gap, at_request) = match waits {
+        Waits::Request(n, handled) => (usize::MAX, Some((n, handled))),
+        Waits::Gap(n) => (n, None),
+    };
+    let (mut park, parked, go) = ParkAt::new(at_gap);
+    let hold = at_request.map(|(n, handled)| {
+        let mut seen = 0;
+        let nth = move |_: &Request| {
+            seen += 1;
+            seen == n
+        };
+        server.hold_if(nth, handled)
+    });
+    let mut old = Box::pin(sync_with(
+        &mut a.conn,
+        &a.replica,
+        &server,
+        &a.credentials,
+        now,
+        &mut park,
+    ));
+    let waiting = async {
+        match &hold {
+            Some(hold) => hold.reached().await,
+            None => parked.await.unwrap(),
+        }
+    };
+    tokio::select! {
+        biased;
+        ended = &mut old => {
+            ended.unwrap();
+            return None;
+        }
+        () = waiting => {}
+    }
+    server.behave();
+
+    if replaced == Replaced::EarlierBuild {
+        rebuild(&mut b).await;
+    } else {
+        restore(&mut b, &backup).await;
+    }
+    b.run("INSERT INTO books (title, year) VALUES ('Romola', 1863)")
+        .await;
+    b.replica.collect(&mut b.conn).await.unwrap();
+    let cut_at = match meanwhile {
+        Meanwhile::Edited => None,
+        Meanwhile::Began => Some(server.hold_if(is_read, false)),
+        Meanwhile::Read => Some(server.hold_if(is_append, false)),
+        Meanwhile::Sent => Some(server.hold_if(is_append, true)),
+    };
+    if let Some(reached) = &cut_at {
+        let mut cut = Box::pin(sync(&mut b.conn, &b.replica, &server, &b.credentials, now));
+        tokio::select! {
+            ended = &mut cut => panic!("{case}: the sync since was never held: {ended:?}"),
+            () = reached.reached() => {}
+        }
+    }
+    if replaced == Replaced::EarlierBuild && cut_at.is_some() {
+        b.run("UPDATE fongo_client_state SET resets = 0").await;
+    }
+    server.behave();
+
+    match &hold {
+        Some(hold) => hold.release(),
+        None => go.send(()).unwrap(),
+    }
+    let ended = old.await;
+
+    // On the connection that sync ran on, and then on the other.
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    let keys = b.credentials.library().clone();
+    assert_no_change_sent_twice(&server, &keys);
+    let romola = Value::Text("Romola".into());
+    let sent = server.changes(&keys);
+    let copies = sent.iter().filter(|c| c.value == romola).count();
+    assert_eq!(copies, 1, "{case}: Romola in the log, after {ended:?}");
+    assert_eq!(outbox_len(&mut b).await, 0, "{case}");
+    settle(std::slice::from_mut(&mut z), &server).await;
+    let rows = b.dump().await;
+    for title in ["Middlemarch", "Of 1860", "Of 1861", "Of 1862", "Romola"] {
+        let copies = rows.iter().filter(|r| r.contains(title)).count();
+        assert_eq!(copies, 1, "{case}: {title} in {rows:#?}");
+    }
+    assert_eq!(rows, z.dump().await, "{case}: after {ended:?}");
+    Some(ended)
+}
+
+/// Every request of a sync, held before the server handles it and after, and every gap between
+/// its transactions, with the database `replaced` there. Returns how many places that was.
+async fn replaced_at_each(replaced: Replaced) -> usize {
+    let mut places = 0;
+    let since = [
+        Meanwhile::Edited,
+        Meanwhile::Began,
+        Meanwhile::Read,
+        Meanwhile::Sent,
+    ];
+    let waits: [fn(usize) -> Waits; 3] = [
+        |n| Waits::Request(n, false),
+        |n| Waits::Request(n, true),
+        Waits::Gap,
+    ];
+    for wait in waits {
+        'places: for n in 1.. {
+            for meanwhile in since {
+                if replaced_while_waiting(wait(n), replaced, meanwhile)
+                    .await
+                    .is_none()
+                {
+                    break 'places;
+                }
+            }
+            places += 1;
+        }
+    }
+    places
+}
+
+/// A backup put in the place of the live database while a sync is under way brings back the count
+/// of resolved faults that sync loaded, with an older cursor and older outbox numbers. The answers
+/// that come then are of edits and envelopes the restored database never knew: they delete no edit
+/// made since, and move the cursor past nothing it has not read.
+#[tokio::test]
+async fn a_backup_behind_restored_during_a_sync_keeps_its_edits_and_reads_the_whole_log() {
+    assert!(replaced_at_each(Replaced::Behind).await >= 15);
+}
+
+/// So where the cursor alone would tell nothing, as the backup's is the one the sync began at.
+#[tokio::test]
+async fn a_level_backup_restored_during_a_sync_keeps_its_edits_and_reads_the_whole_log() {
+    assert!(replaced_at_each(Replaced::Level).await >= 9);
+}
+
+/// A backup that records the envelope being sent holds the edits it covers, and an answer to that
+/// envelope ends it there as in the database it was made of.
+#[tokio::test]
+async fn a_backup_recording_an_envelope_restored_as_it_is_sent_again_takes_its_answer() {
+    // The capabilities, a page for the log's end, and the append, each before and after.
+    assert!(replaced_at_each(Replaced::Sending).await >= 6);
+    for meanwhile in [Meanwhile::Edited, Meanwhile::Began] {
+        let waits = Waits::Request(3, true);
+        let ended = replaced_while_waiting(waits, Replaced::Sending, meanwhile).await;
+        assert!(matches!(ended, Some(Ok(_))), "{ended:?}");
+    }
+}
+
+/// Nor does an answer reach a database an earlier build made and one rebuilt since, both counting
+/// from 0.
+#[tokio::test]
+async fn a_rebuild_by_an_earlier_build_during_a_sync_keeps_its_edits_and_reads_the_whole_log() {
+    assert!(replaced_at_each(Replaced::EarlierBuild).await >= 15);
+}
+
+/// An envelope one sync is sending, that another sends again and finds refused, is accepted after
+/// all. Its changes went back to the outbox at the refusal, with what was written since behind
+/// them: the late answer takes nothing out of it, and the next sync sends what still waits.
+#[tokio::test]
+async fn an_answer_to_an_envelope_another_sync_found_refused_leaves_the_outbox_alone() {
+    let dir = scratch("accepted-once-refused");
+    let server = Server::new();
+    let (mut a, mut b, z) = devices(&dir, &server).await;
+    write_some(&mut a).await;
+    let hold = server.hold_if(is_append, false);
+    let mut old = Box::pin(a.sync(&server));
+    tokio::select! {
+        _ = &mut old => panic!("the append was never held"),
+        () = hold.reached() => {}
+    }
+    server.behave();
+    b.run("INSERT INTO books (title, year) VALUES ('Romola', 1863)")
+        .await;
+    let mut appends = 0;
+    server.respond(move |r| {
+        appends += usize::from(is_append(r));
+        (is_append(r) && appends == 1).then(|| Response {
+            status: ErrorCode::TooLarge.status(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(&ErrorBody::new(ErrorCode::TooLarge)).unwrap(),
+        })
+    });
+    let mut second = 0;
+    let sealed_again = server.hold_if(
+        move |r| {
+            second += usize::from(is_append(r));
+            second == 2
+        },
+        false,
+    );
+    {
+        let mut cut = Box::pin(b.sync(&server));
+        tokio::select! {
+            ended = &mut cut => panic!("the second append was never held: {ended:?}"),
+            () = sealed_again.reached() => {}
+        }
+    }
+    server.behave();
+    let waiting = outbox_len(&mut b).await;
+    hold.release();
+    let ended = old.await;
+    assert!(matches!(ended, Err(Error::ResolvedMeanwhile)), "{ended:?}");
+    assert_eq!(outbox_len(&mut b).await, waiting);
+
+    a.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(outbox_len(&mut b).await, 0);
+    let mut peers = [b, z];
+    settle(&mut peers, &server).await;
+    let rows = assert_converged(&mut peers).await;
+    assert_eq!(rows.iter().filter(|r| r.contains("Romola")).count(), 1);
+    assert_eq!(rows.len(), 5);
 }
 
 /// [`Park`], keeping its conflicts as `sync` does.

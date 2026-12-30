@@ -1547,7 +1547,10 @@ the recovery code (`join_library`) or from another device (`Credentials::for_new
 `add_device`), and the key it was restored under is removed once no database uses it. Under that
 key the server takes it and the database it was taken from for one device, and the settled
 position one of them reports can stand for changes only the other holds, so a file only the other
-refers to can be deleted. The protocol carries no way to tell them apart. A sync that receives a
+refers to can be deleted. The protocol carries no way to tell them apart. Stop its syncs and
+transfers before restoring a backup into the live file: a sync still running then deletes no edit
+made since from the outbox and moves the cursor past nothing the restored database has not read. A
+sync that receives a
 change this database's node wrote and this database did not reports it in `applied.shared`, as a
 `SharedNode` that is `here`: the sign of such a copy, though not every copy shows it.
 Each sync reports how far this device's clock is from the server's, `SyncReport::clock_offset`,

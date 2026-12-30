@@ -983,6 +983,7 @@ async fn run<T: Transport, A: Apply>(
         replica,
         library,
         resets: saved.resets,
+        least: saved.reach.unwrap_or(cursor),
         pace,
         apply,
         committed: false,
@@ -1130,7 +1131,7 @@ async fn run<T: Transport, A: Apply>(
             let appended = match found {
                 Some(seq) => Ok(seq),
                 None => {
-                    state::check_turn(conn, library, steps.resets).await?;
+                    steps.check(conn).await?;
                     deliver(
                         &rpc,
                         conn,
@@ -1201,7 +1202,7 @@ async fn run<T: Transport, A: Apply>(
                 break;
             }
         };
-        state::check_turn(conn, library, steps.resets).await?;
+        steps.check(conn).await?;
         let seq = deliver(
             &rpc,
             conn,
@@ -1457,6 +1458,9 @@ pub(crate) struct Steps<'a, A> {
     /// Which record of the library this sync loaded, as [`State::resets`](state::State::resets)
     /// tells it.
     pub(crate) resets: i64,
+    /// Where the stored cursor was when this sync last read or moved it. It never goes back in one
+    /// record of the library.
+    least: u64,
     apply: &'a mut A,
     pace: Pace,
     /// A transaction of this sync committed since the last turn was given.
@@ -1522,8 +1526,7 @@ impl<A: Apply> Steps<'_, A> {
 
     /// Takes a turn and begins a transaction that takes the write lock first ([`writing`]).
     ///
-    /// Fails, writing nothing, once a fault is stored, or one was resolved or the database rebuilt
-    /// since this sync began.
+    /// Fails, writing nothing, as [`Steps::check`] does.
     pub(crate) async fn begin<'c>(
         &mut self,
         conn: &'c mut SqliteConnection,
@@ -1531,10 +1534,17 @@ impl<A: Apply> Steps<'_, A> {
         self.turn(conn).await?;
         let began = Instant::now();
         let mut tx = writing(conn).await?;
-        if let Err(error) = state::check_turn(&mut tx, self.library, self.resets).await {
+        if let Err(error) = self.check(&mut tx).await {
             return Err(abandon(tx, error).await);
         }
         Ok((tx, began))
+    }
+
+    /// Fails once a fault is stored, or one was resolved, or the database rebuilt or an older copy
+    /// put in its place, since this sync began.
+    async fn check(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
+        self.least = state::check_turn(conn, self.library, self.resets, self.least).await?;
+        Ok(())
     }
 
     /// A write that began at `began` has committed.
@@ -1797,10 +1807,16 @@ impl Pull {
             }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
             if let Some((through, envelope)) = &self.landed {
-                replica.acknowledge(&mut tx, *through).await?;
-                files::sending_landed(&mut tx, library, envelope, true).await?;
                 let digest = state::digest(envelope);
-                state::record_appended(&mut tx, library, self.read, *through, digest).await?;
+                let recorded = files::sending_landed(&mut tx, library, envelope, true).await?;
+                if recorded {
+                    replica.acknowledge(&mut tx, *through).await?;
+                }
+                // Neither recorded as being sent nor as landed, its outbox position is not of this
+                // outbox: another sync found it refused, or an older copy took the database's place.
+                if recorded || state::landed(&mut tx, library, digest).await? {
+                    state::record_appended(&mut tx, library, self.read, *through, digest).await?;
+                }
             }
             for &(digest, seq) in &self.moved {
                 state::land_at(&mut tx, library, digest, seq).await?;
@@ -1821,6 +1837,7 @@ impl Pull {
         };
         tx.commit().await?;
         steps.committed(began);
+        steps.least = steps.least.max(self.read);
         steps.listed = None;
         self.landed = None;
         self.moved.clear();
@@ -2171,7 +2188,7 @@ async fn send_unanswered<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     if pull.read > 0 {
         check_cursor(rpc, credentials, pull).await?;
     }
-    state::check_turn(conn, library, steps.resets).await?;
+    steps.check(conn).await?;
     let seq = deliver(rpc, conn, steps, credentials, caps, &sending, false, report).await?;
     confirm(rpc, credentials, conn, steps, &sending, seq).await
 }
@@ -2575,8 +2592,13 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 /// landed right after the stored cursor, nothing came between, so the cursor moves past it too.
 /// The bases of its edits are released at once when the cursor is past it, which is also the case
 /// when the server answers with an earlier copy of the same envelope; otherwise by the pull that
-/// reads past it. The record of the envelope being sent is cleared only if it still holds these
-/// bytes: another sync may have found them first and recorded the next.
+/// reads past it. The record of the envelope being sent is cleared, and the outbox with it, only if
+/// it still holds these bytes: another sync may have found them first and recorded the next.
+///
+/// Fails with [`Error::ResolvedMeanwhile`], writing nothing, where the envelope is recorded neither
+/// as being sent nor as landed. Another sync then found it refused, and its changes are in the
+/// outbox to be sent again; or an older copy of the database took its place, whose outbox gave the
+/// same positions to other changes, and which has not read this envelope.
 ///
 /// An answer at or before what this device read or appended, with no record that this envelope
 /// is there, is not acknowledged unless `verified`: it returns the fault it would be, for the
@@ -2592,6 +2614,7 @@ async fn acknowledge<A: Apply>(
     let replica = steps.replica;
     let through = sending.through;
     let digest = state::digest(&sending.envelope);
+    let mut moved_to = 0;
     let (mut tx, began) = steps.begin(conn).await?;
     let written = async {
         if !verified && let Some(fault) = state::reused(&mut tx, library, seq, digest).await? {
@@ -2600,14 +2623,18 @@ async fn acknowledge<A: Apply>(
         // An append follows only this build's own position, where that is the cursor too.
         let (position, cursor) = state::stored_position(&mut tx, library).await?;
         let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
-        replica.acknowledge(&mut tx, through).await?;
         let named = sending.claims.as_ref().is_none_or(|ids| !ids.is_empty());
-        files::sending_landed(&mut tx, library, &sending.envelope, named).await?;
+        if files::sending_landed(&mut tx, library, &sending.envelope, named).await? {
+            replica.acknowledge(&mut tx, through).await?;
+        } else if !state::landed(&mut tx, library, digest).await? {
+            return Err(Error::ResolvedMeanwhile);
+        }
         state::record_appended(&mut tx, library, seq, through, digest).await?;
         if follows {
             let (chain_seq, chain) = state::stored_chain(&mut tx, library).await?;
             let chain = (chain_seq == cursor).then(|| state::chain_step(chain, seq, digest));
             state::advance(&mut tx, library, seq, Some(digest), chain).await?;
+            moved_to = seq;
         }
         // What this build has read, which is short of the cursor where an older build moved it.
         let read = match follows {
@@ -2629,6 +2656,7 @@ async fn acknowledge<A: Apply>(
         Ok(None) => {
             tx.commit().await?;
             steps.committed(began);
+            steps.least = steps.least.max(moved_to);
             Ok(None)
         }
     }

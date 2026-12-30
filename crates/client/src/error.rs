@@ -112,9 +112,11 @@ pub enum Error {
     #[error("{0}")]
     LogFault(crate::LogFault),
     /// A fault was resolved, the database moved into this library with
-    /// [`crate::move_to_library`], or it was rebuilt, as [`crate::resend_all`] describes, on another
-    /// connection, while this sync ran: it wrote nothing after that. Sync again.
-    #[error("a fault was resolved or the database rebuilt while this sync ran; sync again")]
+    /// [`crate::move_to_library`], it was rebuilt, as [`crate::resend_all`] describes, or an older
+    /// copy was restored into its file, on another connection, while this sync ran: it wrote nothing
+    /// after that. So too where another sync found refused the envelope whose answer came to this
+    /// one, whose changes are then sent again. Sync again.
+    #[error("a fault was resolved or the database replaced while this sync ran; sync again")]
     ResolvedMeanwhile,
     /// The database moved out of this library with [`crate::move_to_library`], on another
     /// connection, while this sync ran: it wrote nothing after that. Sync the library it moved to

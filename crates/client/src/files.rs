@@ -314,22 +314,23 @@ pub(crate) async fn sending_refused(
 }
 
 /// Forgets `envelope` as being sent once it is in the log, and what it names as unsent, where it
-/// may name a file. Another envelope recorded since stays, with what it names.
+/// may name a file. Another envelope recorded since stays, with what it names. Returns whether it was
+/// recorded: only then are its changes the outbox's through the position it covers.
 pub(crate) async fn sending_landed(
     conn: &mut SqliteConnection,
     library: LibraryId,
     envelope: &[u8],
     may_name_a_file: bool,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let cleared = state::clear_sending(conn, library, envelope).await?;
     if !cleared || !may_name_a_file || !state::has_unsent(conn).await? {
-        return Ok(());
+        return Ok(cleared);
     }
     sqlx::query("DELETE FROM main.fongo_client_unsent WHERE library = ? AND sent = 1")
         .bind(&library.0[..])
         .execute(&mut *conn)
         .await?;
-    Ok(())
+    Ok(cleared)
 }
 
 /// Keeps every content `changes`, read from the log, name as named, and forgets it as unsent. An

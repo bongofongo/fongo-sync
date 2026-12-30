@@ -1050,16 +1050,22 @@ pub(crate) async fn record_chain(
     Ok(())
 }
 
-/// Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault was resolved, the
-/// database moved into the library or was rebuilt since the sync loaded `resets`, or with
-/// [`Error::MovedMeanwhile`] when it moved out of it.
+/// The stored cursor. Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault
+/// was resolved, the database moved into the library or was rebuilt since the sync loaded `resets`,
+/// or when the cursor is short of `least`, where the sync last knew it to be, or with
+/// [`Error::MovedMeanwhile`] when the database moved out of the library.
+///
+/// The cursor goes back only with a record of another `resets`, but for a record put back as it was
+/// before, with the rows, by a backup restored into the live file, and one made at 0 by an earlier
+/// build in the place of another such.
 pub(crate) async fn check_turn(
     conn: &mut SqliteConnection,
     library: LibraryId,
     resets: i64,
-) -> Result<(), Error> {
+    least: u64,
+) -> Result<u64, Error> {
     let row = sqlx::query(
-        "SELECT fault_kind, fault_seq, fault_other, resets FROM main.fongo_client_state
+        "SELECT fault_kind, fault_seq, fault_other, resets, cursor FROM main.fongo_client_state
          WHERE library = ?",
     )
     .bind(&library.0[..])
@@ -1069,10 +1075,11 @@ pub(crate) async fn check_turn(
     if let Some(fault) = fault_of(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)? {
         return Err(Error::LogFault(fault));
     }
-    if row.try_get::<i64, _>(3)? != resets {
+    let cursor = seq_of(row.try_get(4)?)?;
+    if row.try_get::<i64, _>(3)? != resets || cursor < least {
         return Err(Error::ResolvedMeanwhile);
     }
-    Ok(())
+    Ok(cursor)
 }
 
 /// Stores `fault`, found by a sync that loaded `resets`, in a transaction of its own, unless a
@@ -1291,6 +1298,25 @@ pub(crate) async fn still_sending(
     .fetch_optional(&mut *conn)
     .await?
     .is_some())
+}
+
+/// Whether the database has a record of where an envelope with `digest` landed, which every sync
+/// that ends one as sent leaves, in the transaction that takes its changes out of the outbox.
+pub(crate) async fn landed(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    digest: Digest32,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.fongo_client_appended
+                         WHERE library = ?1 AND digest = ?2)
+             OR EXISTS (SELECT 1 FROM main.fongo_client_passed
+                         WHERE library = ?1 AND digest = ?2)",
+    )
+    .bind(&library.0[..])
+    .bind(&digest[..])
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// What the database knows of an envelope this device signed: where a sync appended it, or the
