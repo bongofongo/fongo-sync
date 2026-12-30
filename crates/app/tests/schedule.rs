@@ -4164,6 +4164,31 @@ async fn an_unreadable_setting_stops_automatic_sync_until_repaired() {
     }
 }
 
+/// A schedule damaged before the application opened, and one sync the user asks for: the write
+/// after it must not record as the user's choice that automatic sync is off, which is only how
+/// the damaged file was read.
+#[tokio::test]
+#[ignore = "data-loss risk A3: a sync asked for saves a damaged schedule as automatic sync off"]
+async fn a_sync_asked_for_over_a_damaged_schedule_does_not_turn_automatic_sync_off_for_good() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "damaged-then-asked", base()).await;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), br#"{"layout":1,"only_wh"#).unwrap();
+    d.reopen("1.0");
+    assert_eq!(
+        d.scheduler.health().borrow().file,
+        FileState::Unreadable,
+        "the damage is told at open"
+    );
+    d.asked(&server).await.unwrap();
+    d.reopen("1.0");
+    let health = d.scheduler.health().borrow().clone();
+    assert!(
+        health.automatic || health.file == FileState::Unreadable,
+        "automatic sync is off and nothing says why: {health:?}, {}",
+        String::from_utf8_lossy(&d.file().unwrap())
+    );
+}
+
 /// A partial file can advance the highest generation seen without ever
 /// recording the device removal that this process could not save.
 #[tokio::test]
