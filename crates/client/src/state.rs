@@ -179,7 +179,8 @@ const RETIRING: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_retiring (
 /// forgets only what it read, which run works on it until when, so that one run at a time does,
 /// across connections and processes, and whether only the look at the contents the state refers
 /// to queued it, so that it is forgotten once this device holds it no more or the state no longer
-/// refers to it.
+/// refers to it. A row [`crate::queue`] keeps of a file found nowhere, and an upload made of one,
+/// has a `tries` below 0 that counts nothing.
 const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_uploads (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,

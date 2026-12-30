@@ -169,13 +169,21 @@ pub(crate) fn at(now: u64) -> i64 {
 
 /// What tells a row of the upload queue that is no upload, but the record that the look at the
 /// contents the state refers to found one neither on the server nor in the store: no upload is
-/// ever refused so. `queued_at` is when it was first found so and `tries` is 1 once that was
-/// reported. It comes due a day after each look, when the next look takes it up again, so that a
-/// build that knows no such record tries it as an upload.
+/// ever refused so. `queued_at` is when it was first found so, and `tries` is [`ABSENT`] or
+/// [`LOST`], which it stays while the look takes it for an upload again. It comes due a day after
+/// each look, when the next look takes it up again, so that a build that knows no such record tries
+/// it as an upload.
 fn absent_sql() -> String {
     let absent = FileRefusal::NotOnServer.code().expect("stored refusal");
     format!("(heal = 1 AND refusal IS {absent})")
 }
+
+/// The `tries` of a record of a file found nowhere, for less than a day as far as was seen. Below
+/// 0, as no count of failures is, so that an upload that failed before its file was found nowhere
+/// is not taken for a file reported.
+const ABSENT: i64 = -1;
+/// That of one found so again a day or more later, and reported.
+const LOST: i64 = -2;
 
 /// Queues `files` in `queue`, in the caller's transaction; `requested` marks a download asked for,
 /// and never unmarks one. An upload queued so is kept until the server holds its file, whoever
@@ -197,7 +205,7 @@ pub(crate) async fn add(
             "INSERT INTO main.fongo_client_uploads (library, hash, size, queued_at, added)
              VALUES (?, ?, ?, ?, random() & 0x3fffffffffffffff)
              ON CONFLICT (library, hash, size) DO UPDATE SET added = added + 1, retry_at = 0,
-                heal = 0, tries = CASE WHEN {absent} THEN 0 ELSE tries END,
+                heal = 0, tries = max(tries, 0),
                 refusal = CASE WHEN {absent} THEN NULL ELSE refusal END"
         ),
         Queue::Downloads => {
@@ -263,8 +271,8 @@ pub(crate) async fn add_absent(
 ) -> Result<bool, Error> {
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO main.fongo_client_uploads
-                (library, hash, size, queued_at, retry_at, refusal, heal, added)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, random() & 0x3fffffffffffffff)
+                (library, hash, size, queued_at, retry_at, refusal, tries, heal, added)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, {ABSENT}, 1, random() & 0x3fffffffffffffff)
          ON CONFLICT (library, hash, size) DO UPDATE SET retry_at = excluded.retry_at,
             queued_at = min(queued_at, excluded.queued_at) WHERE {}",
         absent_sql()
@@ -289,8 +297,9 @@ async fn report_absent(
     now: u64,
 ) -> Result<bool, Error> {
     let reported = sqlx::query(AssertSqlSafe(format!(
-        "UPDATE main.fongo_client_uploads SET tries = 1
-          WHERE library = ? AND hash = ? AND size = ? AND tries = 0 AND queued_at <= ? AND {}",
+        "UPDATE main.fongo_client_uploads SET tries = {LOST}
+          WHERE library = ? AND hash = ? AND size = ? AND tries = {ABSENT} AND queued_at <= ?
+            AND {}",
         absent_sql()
     )))
     .bind(&library.0[..])
@@ -324,8 +333,9 @@ pub(crate) async fn forget_absent(
 }
 
 /// Turns the upload of `row`, which only the look queued and whose bytes the store turned out not
-/// to hold, into the record [`add_absent`] makes, and lets go of `token`'s hold on it. One renewed
-/// or taken over meanwhile stands. Returns whether to report it, as [`add_absent`] does.
+/// to hold, into the record [`add_absent`] makes, and lets go of `token`'s hold on it. One made of
+/// such a record goes on as that one; any other begins now, whatever it failed of before. One
+/// renewed or taken over meanwhile stands. Returns whether to report it, as [`add_absent`] does.
 pub(crate) async fn upload_absent(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -333,13 +343,14 @@ pub(crate) async fn upload_absent(
     now: u64,
     token: &[u8; 16],
 ) -> Result<bool, Error> {
-    let turned = sqlx::query(
+    let turned = sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.fongo_client_uploads
-            SET refusal = ?1, tries = min(tries, 1), retry_at = ?2, lease_owner = NULL,
-                lease_until = 0
+            SET refusal = ?1, queued_at = CASE WHEN tries < 0 THEN queued_at ELSE ?8 END,
+                tries = CASE WHEN tries < 0 THEN tries ELSE {ABSENT} END, retry_at = ?2,
+                lease_owner = NULL, lease_until = 0
           WHERE library = ?3 AND hash = ?4 AND size = ?5 AND added = ?6 AND lease_owner IS ?7
-            AND heal = 1",
-    )
+            AND heal = 1"
+    )))
     .bind(FileRefusal::NotOnServer.code())
     .bind(at(now.saturating_add(DAY)))
     .bind(&library.0[..])
@@ -347,6 +358,7 @@ pub(crate) async fn upload_absent(
     .bind(size_of(&row.file)?)
     .bind(row.added)
     .bind(&token[..])
+    .bind(at(now))
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -802,11 +814,12 @@ fn wait_sql(refusal: &str, previous: &str) -> String {
 
 /// The failures before this one, which ends with refusal `?1`, as its wait counts them. The short
 /// waits for a file that is not on the server count towards no other failure's wait, and no other
-/// failure brings them back.
+/// failure brings them back. An upload made of a record of a file found nowhere has none.
 fn previous_sql() -> String {
     let absent = FileRefusal::NotOnServer.code().expect("stored refusal");
     format!(
-        "(CASE WHEN tries = 0 OR (refusal IS {absent}) = (?1 IS {absent}) THEN tries
+        "(CASE WHEN tries <= 0 THEN 0
+               WHEN (refusal IS {absent}) = (?1 IS {absent}) THEN tries
                WHEN ?1 IS {absent} THEN tries + {ABSENT_RETRIES}
                ELSE max(0, tries - {ABSENT_RETRIES}) END)"
     )
@@ -1235,7 +1248,9 @@ pub async fn file_status(
                 };
                 // One found nowhere for less than a day may only not be uploaded yet.
                 let told = match queue {
-                    Queue::Uploads => format!("AND (q.refusal IS NOT {absent} OR q.tries > 0)"),
+                    Queue::Uploads => {
+                        format!("AND (q.refusal IS NOT {absent} OR q.tries <= {LOST})")
+                    }
                     Queue::Downloads => String::new(),
                 };
                 let rows = sqlx::query(AssertSqlSafe(format!(

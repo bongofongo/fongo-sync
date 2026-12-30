@@ -5256,6 +5256,54 @@ async fn a_lost_file_is_reported_once_though_the_look_is_cut_short() {
     }
 }
 
+/// A file the look queued again, whose upload the server refused once, that then goes from the
+/// store too.
+async fn a_heal_refused_and_then_let_go() -> (Server, Dev, FileRef) {
+    let (server, [a, mut b], file, data) = a_file_let_go().await;
+    b.store.put(&data);
+    lose(&server, &a, &file);
+    server.advance(DAY);
+    server.respond(|r| {
+        r.target.ends_with("/whole").then(|| {
+            let code = ErrorCode::BlobMismatch;
+            fongo_sync_client::Response {
+                status: code.status(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&ErrorBody::new(code)).unwrap(),
+            }
+        })
+    });
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 1, None));
+    server.behave();
+    b.store.evict(&file);
+    (server, b, file)
+}
+
+/// An upload set aside for another reason, whose file then goes from the store, is reported as
+/// lost as any other: not the day it is first found nowhere, and once the day after.
+#[tokio::test]
+async fn a_file_lost_after_its_upload_was_refused_is_reported_a_day_later() {
+    let (server, mut b, file) = a_heal_refused_and_then_let_go().await;
+    let refused = FileStatus::ToUpload { refused: None };
+    assert_eq!(b.status(&[file]).await, [refused]);
+    let mut told = Vec::new();
+    for _ in 0..5 {
+        server.advance(DAY);
+        let parked = b.upload(&server).await.unwrap().parked;
+        told.push((parked, b.status(&[file]).await[0]));
+    }
+    assert_eq!(
+        told,
+        [
+            (0, FileStatus::Idle),
+            (1, LOST),
+            (0, LOST),
+            (0, LOST),
+            (0, LOST)
+        ]
+    );
+}
+
 /// While the look that would report a file waits for the server, another connection names the
 /// file anew with its bytes, or stops naming it: the upload it queued stands and goes up, and a
 /// file nothing names is not reported.
