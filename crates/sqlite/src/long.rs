@@ -9,10 +9,11 @@ use std::collections::BTreeSet;
 use fongo_sync_core::source::well_formed;
 use fongo_sync_core::{Change, Gid, Hlc, Value};
 
+use crate::collect::marked_at;
 use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::{Error, Result};
-use crate::replica::{Replica, meta_get, meta_set};
-use crate::store::as_clock;
+use crate::replica::{Replica, meta_get, meta_set, rows_of};
+use crate::store::{Facts, as_clock};
 
 /// The `fongo_meta` key that is there while any value is kept in pieces, so that an apply where
 /// none is asks nothing.
@@ -72,8 +73,9 @@ impl Replica {
     }
 
     /// Takes from the pieces the changes that can be stored, for the apply that is to take them in.
-    /// One of a set stays while another of the write to it cannot be. A statement for each, and one
-    /// more where none is left.
+    /// One of a set stays while another of the write to it cannot be, and any while its row has left
+    /// its key, or was removed, and that is not collected: the record made of the row, if one is, is
+    /// to take it along. A few statements for each, and one more where none is left.
     pub(crate) fn take_long(&self, db: &Db, kept: &mut [Pieced]) -> Result<Vec<Change>> {
         let mut taken = Vec::new();
         fn write<'a>(replica: &Replica, k: &'a Pieced) -> Write<'a> {
@@ -82,9 +84,11 @@ impl Replica {
         let stays: Vec<bool> = {
             let long = kept.iter().filter(|k| k.value.is_none());
             let long: BTreeSet<_> = long.map(|k| write(self, k)).collect();
-            kept.iter()
-                .map(|k| long.contains(&write(self, k)))
-                .collect()
+            let mut stays = Vec::new();
+            for k in kept.iter() {
+                stays.push(long.contains(&write(self, k)) || self.row_gone(db, k)?);
+            }
+            stays
         };
         for (k, _) in kept.iter_mut().zip(&stays).filter(|(_, stays)| !**stays) {
             let Some(value) = k.value.clone() else {
@@ -107,6 +111,21 @@ impl Replica {
             )?;
         }
         Ok(taken)
+    }
+
+    /// Whether a row of the entity of `kept` is marked as gone from its key.
+    fn row_gone(&self, db: &Db, kept: &Pieced) -> Result<bool> {
+        let facts = Facts { db };
+        let ev = self.evaluator();
+        let target = ev.target(&facts, &kept.collection, kept.gid);
+        for gid in target.map_or(vec![kept.gid], |t| t.members) {
+            for (key, _) in rows_of(db, &kept.collection, gid)? {
+                if marked_at(db, &kept.collection, &key)?.is_some_and(|(_, gone)| gone) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Keeps in pieces each value of `changes` that is too long to store at `limit`, and with it,

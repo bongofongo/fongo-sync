@@ -520,3 +520,156 @@ async fn a_local_row_just_under_the_longest_stored_stops_no_other() {
         }
     }
 }
+
+const TAGS: &[&str] =
+    &["CREATE TABLE tags (name TEXT NOT NULL PRIMARY KEY, colour TEXT, note TEXT)"];
+const TAG_ROWS: &str =
+    "SELECT name || ' ' || colour || ' ' || COALESCE(length(note), '-') FROM tags
+    ORDER BY 1";
+
+/// Two replicas of tag `t`, whose note is longer than the second stores, and waits there.
+async fn tagged_long(world: &World, together: bool) -> Vec<Peer> {
+    let tags = || {
+        let tags = Collection::natural("tags", "tags", &["name"]).field("name");
+        let tags = tags.field("colour").field("note");
+        Registry::new(vec![match together {
+            true => tags.together(&["colour", "note"]),
+            false => tags,
+        }])
+        .unwrap()
+    };
+    let mut one = Peer::in_world(world, 1, TAGS, tags()).await;
+    let mut other = Peer::in_world(world, 2, TAGS, tags()).await;
+    one.run("INSERT INTO tags VALUES ('t', 'red', 'short')")
+        .await;
+    let first = one.push(&mut Vec::new()).await;
+    apply(&mut other, &first).await;
+    world.later(5);
+    one.run(&format!(
+        "UPDATE tags SET note = printf('%.*c', {LONG}, 'x')"
+    ))
+    .await;
+    let sent = one.push(&mut Vec::new()).await;
+    limit_length(&mut other.conn, LOW).await;
+    assert_eq!(reasons(&apply(&mut other, &sent).await), TOOBIG);
+    assert_eq!(other.lines(TAG_ROWS).await, ["t red 5"]);
+    world.later(5);
+    vec![one, other]
+}
+
+/// A row given another key while a value too long here waits for it is one record removed and
+/// another made, which would go without the value: neither is sent, and the row is reported, until
+/// the value can go with the new one. So too with an edit made besides, through a second key, in
+/// steps of a row each, and where the last collect is stopped at any of its statements.
+#[tokio::test]
+async fn a_row_given_another_key_takes_a_value_too_long_here_along() {
+    let renamed = &["UPDATE tags SET name = 'u'"][..];
+    let edited = &["UPDATE tags SET name = 'u', colour = 'blue'"][..];
+    let twice = &[
+        "UPDATE tags SET name = 'v'",
+        "UPDATE tags SET name = 'u'",
+        "UPDATE tags SET colour = 'blue'",
+    ][..];
+    for (writes, colour) in [(renamed, "red"), (edited, "blue"), (twice, "blue")] {
+        for (together, applying, rows) in [
+            (false, true, usize::MAX),
+            (true, true, usize::MAX),
+            (false, false, usize::MAX),
+            (true, false, 1),
+        ] {
+            for n in 1.. {
+                let case = format!("{writes:?}, {together}, {applying}, {rows}, stopped at {n}");
+                let world = World::new(5);
+                let mut peers = tagged_long(&world, together).await;
+                let other = &mut peers[1];
+                for write in writes {
+                    other.run(write).await;
+                }
+                let step = other.replica.collect_step(&mut other.conn, rows).await;
+                let held: Vec<_> = step.unwrap().too_large.into_iter().map(|t| t.key).collect();
+                assert!(held.contains(&r#"["u"]"#.to_string()), "{case}: {held:?}");
+                apply(other, &[]).await;
+                assert_eq!(to_send(other).await, [], "{case}");
+                assert_eq!(other.lines(TAG_ROWS).await, [format!("u {colour} 5")]);
+                limit_length(&mut other.conn, HIGH).await;
+                let replica = other.replica.clone();
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let done = match applying {
+                    true => replica.apply(&mut other.conn, &[]).await.map(drop),
+                    false => replica.collect_step(&mut other.conn, rows).await.map(drop),
+                };
+                statements.stop_at(0);
+                let mine = to_send(other).await;
+                for peer in &mut peers {
+                    apply(peer, &mine).await;
+                    let shown = peer.lines(TAG_ROWS).await;
+                    assert_eq!(shown, [format!("u {colour} 200000")], "{case}");
+                }
+                let kept = "SELECT count(*) FROM fongo_found";
+                assert_eq!(peers[1].int(kept).await, 0, "{case}");
+                // Every statement once, and each other case whole.
+                if done.is_ok() || (writes.len(), together) != (1, false) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// So does a row removed and made again at its id, with what it showed. One only removed is sent as
+/// removed, and what waited for it goes with it.
+#[tokio::test]
+async fn a_row_made_again_at_its_id_takes_a_value_too_long_here_along() {
+    let row = "INSERT INTO notes VALUES (1, 'a', 'old', 'short', 'mine')";
+    for again in [true, false] {
+        let world = World::new(5);
+        let (mut peers, sent) = written_long(&world).await;
+        let other = &mut peers[1];
+        apply(other, &sent).await;
+        world.later(5);
+        other.run("DELETE FROM notes").await;
+        if again {
+            other.run(row).await;
+            let held = collect(other).await.too_large;
+            assert_eq!(held.len(), 1);
+            assert_eq!((&*held[0].key, &*held[0].field), ("[1]", "body"));
+            assert_eq!(to_send(other).await, []);
+            limit_length(&mut other.conn, HIGH).await;
+            apply(other, &[]).await;
+        }
+        let mine = to_send(other).await;
+        let rows: &[&str] = if again { &["a new 200000 mine"] } else { &[] };
+        for peer in &mut peers {
+            apply(peer, &mine).await;
+            assert_eq!(peer.lines(ROWS).await, rows);
+        }
+    }
+}
+
+/// Nor is the removal sent, or the value taken in where the row no longer is, while the row at its
+/// new key waits for a reason of its own.
+#[tokio::test]
+async fn a_row_given_another_key_that_waits_for_its_size_keeps_a_value_too_long_here() {
+    let world = World::new(5);
+    let mut peers = tagged_long(&world, false).await;
+    let other = &mut peers[1];
+    other.replica = other.replica.clone().with_max_envelope(Some(300_000));
+    other.run("UPDATE tags SET name = 'u'").await;
+    limit_length(&mut other.conn, HIGH).await;
+    other
+        .run("UPDATE tags SET colour = printf('%.*c', 400000, 'x')")
+        .await;
+    for _ in 0..2 {
+        let applied = apply(other, &[]).await;
+        assert!(applied.too_large.iter().any(|t| t.key == r#"["u"]"#));
+        assert_eq!(to_send(other).await, []);
+    }
+    other.run("UPDATE tags SET colour = 'blue'").await;
+    apply(other, &[]).await;
+    let mine = to_send(other).await;
+    for peer in &mut peers {
+        apply(peer, &mine).await;
+        assert_eq!(peer.lines(TAG_ROWS).await, ["u blue 200000"]);
+    }
+}

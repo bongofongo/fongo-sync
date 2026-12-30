@@ -121,7 +121,9 @@ pub struct Collected {
 /// An upgrade that declares new fields or regroups a set holds a row back by the same
 /// limit. The values it found retain their original clocks until sent or edited.
 /// A natural row moved to another key is two rows here. The removal at the old key is
-/// collected, and only the row at the new key is held.
+/// collected, and only the row at the new key is held. But where a value received for the row
+/// waits for a connection that stores it, both are held, and reported, until the row at the new
+/// key can take the value along; so is a minted row removed and made again at its id.
 ///
 /// While a row is held the database has a write not yet sent, so the device never settles: no
 /// file retired anywhere in the library is deleted, and `fongo-sync-client`'s `may_drop`

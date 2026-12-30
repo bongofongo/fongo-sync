@@ -183,6 +183,9 @@ struct Item {
     gone: bool,
     /// The key's row was removed, not only moved to another key: a row there again is new.
     removed: bool,
+    /// The number of the mark of the key the row was collected at and has left for this one, a
+    /// natural row's, as the mark carries it.
+    from: Option<i64>,
     /// Every write since the last collect only cleared references whose targets were gone.
     cleared: bool,
     /// Not marked by a trigger: found through a row whose local id was taken again.
@@ -497,6 +500,7 @@ impl Replica {
                 seq: 0,
                 gone: false,
                 removed: false,
+                from: None,
                 cleared: false,
                 found: false,
                 recorded: Some(f.seq),
@@ -603,6 +607,8 @@ impl Replica {
                 item.waits = true;
             }
         }
+        // What each such row goes with is its removal at the key it left: by the row, that one.
+        let mut moved = self.moved_beside_long(cx, &facts, &mut session, &mut items, &mut names)?;
         loop {
             let mut changed = false;
             for i in 0..items.len() {
@@ -723,6 +729,18 @@ impl Replica {
                 None => item.new = Some(Gid::derive(&c.name, &values)),
             }
         }
+
+        moved.retain(|&to, from| {
+            if items[to].waits && !items[*from].waits {
+                items[*from].waits = true;
+                let (from, long) = (&items[*from], cx.long.as_deref().unwrap_or_default());
+                let gid = from.mapped.as_ref().map(|m| m.gid);
+                if let Some(k) = long.iter().find(|k| Some(k.gid) == gid) {
+                    cx.too_large.push(waits_for(k, &from.key, limit));
+                }
+            }
+            !items[to].waits
+        });
 
         if names.bounded {
             for item in items.iter().filter(|i| i.cleared) {
@@ -889,7 +907,7 @@ impl Replica {
                         };
                         let long = cx.long.as_deref().unwrap_or_default();
                         if let Some(k) =
-                            self.beside_long(&facts, long, c, &t, Some(&mut before), after)?
+                            self.beside_long(&facts, long, c, &t, Some(&mut before), after, false)?
                         {
                             cx.too_large.push(waits_for(k, &item.key, limit));
                             items[i].waits = true;
@@ -905,6 +923,17 @@ impl Replica {
                     if item.old.is_some() {
                         found.push(FieldEdit::Deleted);
                     }
+                    if let (Some(&from), Some(after)) = (moved.get(&i), &mut after)
+                        && let Some(m) = &items[from].mapped
+                    {
+                        let mut before = self.image_gids(db, c, &m.image)?;
+                        let Ok(t) = session.target(&name, m.gid) else {
+                            items[i].waits = true;
+                            continue;
+                        };
+                        let long = cx.long.as_deref().unwrap_or_default();
+                        self.beside_long(&facts, long, c, &t, Some(&mut before), after, true)?;
+                    }
                     if let (Some(gid), Some(after)) = (item.new, &mut after)
                         && !item.made
                         && item.chosen.is_none()
@@ -918,7 +947,8 @@ impl Replica {
                         };
                         let long = cx.long.as_deref().unwrap_or_default();
                         if !t.live.is_empty()
-                            && let Some(k) = self.beside_long(&facts, long, c, &t, None, after)?
+                            && let Some(k) =
+                                self.beside_long(&facts, long, c, &t, None, after, true)?
                         {
                             cx.too_large.push(waits_for(k, &item.key, limit));
                             items[i].waits = true;
@@ -1964,8 +1994,9 @@ impl Replica {
     /// each set the user edited, in the fields the user did not: a write to a set records it whole,
     /// and the row holds there what stood before a write to the set that it does not show for want
     /// of one of its values. `before`, the row before the edit, then holds it too. Returns a value
-    /// this connection cannot store, for which the edit must wait. With no `before` the row is new,
-    /// and clears each field it leaves NULL, so every field is taken for edited in it.
+    /// this connection cannot store, for which the edit must wait. A `new` row records every field,
+    /// not the sets edited alone; with no `before` it clears each it leaves NULL, so every field is
+    /// taken for edited in it.
     ///
     /// What the merge holds of a set by a later clock takes the place of what is kept.
     fn beside_long<'k>(
@@ -1976,6 +2007,7 @@ impl Replica {
         t: &Target,
         before: Option<&mut Row>,
         after: &mut Row,
+        new: bool,
     ) -> Result<Option<&'k Pieced>> {
         let members = if t.live.is_empty() {
             &t.members
@@ -1989,7 +2021,6 @@ impl Replica {
         if ours.is_empty() {
             return Ok(None);
         }
-        let new = before.is_none();
         let mut none = Row::new();
         let before = before.unwrap_or(&mut none);
         let mut writes: Vec<Vec<&String>> =
@@ -2035,6 +2066,99 @@ impl Replica {
             }
         }
         Ok(None)
+    }
+
+    /// Finds each row of `items` given another key, or made again at its id, since it was
+    /// collected, for which `cx` keeps a value the row does not show: a record removed and another
+    /// made, which without the value would leave it nowhere. Returns where in `items` the removal
+    /// is by where the row is, one place for a row made again. Both wait, reported, while this
+    /// connection cannot store the value, or the new one waits for another reason or could not be
+    /// sent with it. A statement for each such removal whose row `items` lack, and none where
+    /// nothing is kept.
+    fn moved_beside_long<S: Source>(
+        &self,
+        cx: &mut Ctx,
+        facts: &Remembered<'_>,
+        session: &mut fongo_sync_core::eval::Session<'_, S>,
+        items: &mut [Item],
+        names: &mut Names,
+    ) -> Result<BTreeMap<usize, usize>> {
+        let mut moved = BTreeMap::new();
+        let long = cx.long.as_deref().unwrap_or_default();
+        if long.is_empty() {
+            return Ok(moved);
+        }
+        let db = cx.db;
+        let limit = db.length_limit();
+        let max = self.envelope_limit(db)?;
+        let arrived = |(i, item): (usize, &Item)| Some(((item.idx, item.from?), i));
+        let arrived: BTreeMap<(usize, i64), usize> =
+            items.iter().enumerate().filter_map(arrived).collect();
+        for from in 0..items.len() {
+            let item = &items[from];
+            let c = self.collection(item.idx);
+            let Some(m) = item.usable().filter(|_| item.gone) else {
+                continue;
+            };
+            let to = match c.key {
+                Key::Minted { .. } => from,
+                Key::Natural { .. } if item.removed || item.row.is_some() => continue,
+                Key::Natural { .. } => match arrived.get(&(item.idx, item.seq)) {
+                    Some(&to) => to,
+                    None => {
+                        for r in db.query(
+                            "SELECT seq, key FROM main.fongo_dirty WHERE collection = ?1 AND gone = ?2",
+                            &[Value::Text(c.name.clone()), Value::Int(-item.seq)],
+                        )? {
+                            if names.bounded {
+                                let key = as_text(&r[1])?.to_string();
+                                names.past((as_int(&r[0])?, c.name.clone(), key));
+                            }
+                        }
+                        continue;
+                    }
+                },
+            };
+            let Some(row) = &items[to].row else { continue };
+            let Ok(t) = session.target(&c.name, m.gid) else {
+                items[from].waits = true;
+                items[to].waits = true;
+                continue;
+            };
+            // One removed elsewhere took the value with it.
+            if t.live.is_empty() {
+                continue;
+            }
+            let (mut before, mut after) = (m.image.clone(), row.clone());
+            let lacks =
+                self.beside_long(facts, long, c, &t, Some(&mut before), &mut after, true)?;
+            let mut holds = lacks.map(|k| waits_for(k, &items[to].key, limit));
+            if holds.is_none() {
+                if after == *row {
+                    continue;
+                }
+                // A reference takes as much in a change as any entity's id.
+                for (f, value) in &mut after {
+                    if self.target_of(c, f).is_some() && matches!(value, Value::Int(_)) {
+                        *value = Value::Ref(m.gid);
+                    }
+                }
+                let edits = plan::edits(&self.schema, &c.name, None, Some(&after));
+                holds = self.too_large_of(&c.name, &items[to].key, &edits, max);
+            }
+            if let Some(held) = holds {
+                let removal = TooLarge {
+                    key: items[from].key.clone(),
+                    ..held.clone()
+                };
+                cx.too_large.push(held);
+                cx.too_large.push(removal);
+                items[from].waits = true;
+                items[to].waits = true;
+            }
+            moved.insert(to, from);
+        }
+        Ok(moved)
     }
 
     /// Notes in `cx` each row left waiting because it names, itself or through other waiting
@@ -2247,6 +2371,7 @@ impl Replica {
             seq,
             gone: gone >= tables::MOVED,
             removed: gone == tables::REMOVED,
+            from: (gone < 0).then_some(-gone),
             cleared: false,
             found,
             recorded: None,
