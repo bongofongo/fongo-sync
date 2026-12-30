@@ -362,7 +362,8 @@ pub enum HeldReason {
 }
 
 /// A local edit not yet sent and a remote edit to the same field, neither made after seeing the
-/// other. The field's strategy has already chosen between them; the application may combine the
+/// other. The making of a record is an edit of each of its fields: two replicas may each make the
+/// record of one natural key or identity, and what they gave a field then meets as edits do. The field's strategy has already chosen between them; the application may combine the
 /// two, for instance by a three-way merge of text, and write the result as a new edit. A field of
 /// a set that changes together is reported with the rest of its set, once, as a
 /// [`SetConflict`], where the apply holds the remote write to the set whole.
@@ -374,7 +375,12 @@ pub enum HeldReason {
 /// set or by an upgrade that records a redrawn set again (see [`Collection::together`]); such a
 /// report can come even where nobody else edited the field. A three-way merge of `base`,
 /// `local` and a `remote` equal to `base` gives `local` back, so these reports are harmless;
-/// `remote` equal to `base` is not an error.
+/// `remote` equal to `base` is not an error. Only where the field had no value before the local
+/// edit is a remote edit to the very value the local one gave not reported, as where two replicas
+/// make a record alike: nothing was replaced, and nothing is lost.
+///
+/// A row found at a first install is the oldest write and no edit: where another replica holds the
+/// record too, its values stand without a report.
 ///
 /// Look first whether `field` is `$deleted`, before taking it for the name of a column: such a
 /// conflict has no column to write a merged value to, and arrives also where no field is declared
@@ -409,7 +415,8 @@ pub struct Conflict {
     pub key: Option<String>,
     /// The field, or `$deleted` for a deletion that took concurrent work.
     pub field: String,
-    /// The value both edits were made against, unless the field had none.
+    /// The value both edits were made against, unless the field had none, as in a record each
+    /// side made.
     pub base: Option<Value>,
     pub local: Value,
     pub remote: Value,
@@ -1410,6 +1417,9 @@ struct Saved {
 pub(crate) struct Base {
     pub collection: String,
     pub gid: Gid,
+    /// Other members of the entity's group a base of the field is kept under, which this one
+    /// stands in for.
+    pub beside: Vec<Gid>,
     pub key: String,
     pub base: Option<(Value, Hlc)>,
     pub change: Change,
@@ -4581,6 +4591,16 @@ impl Replica {
             .map(|r| r[0].clone())
             .unwrap_or(Value::Int(0));
         for b in std::mem::take(&mut cx.bases) {
+            for gid in &b.beside {
+                cx.db.exec(
+                    "DELETE FROM main.fongo_bases WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                    &[
+                        Value::Text(b.collection.clone()),
+                        Value::Ref(*gid),
+                        Value::Text(b.change.field.clone()),
+                    ],
+                )?;
+            }
             let (base, base_kind, base_clock) = match &b.base {
                 Some((value, clock)) => {
                     let (value, kind) = stored(value);
@@ -4665,8 +4685,9 @@ impl Replica {
             };
             for member in members {
                 let rows = db.query(
-                    "SELECT base_clock, local_clock, reported FROM main.fongo_bases
-                     WHERE collection = ?1 AND gid = ?2 AND field = ?3",
+                    "SELECT base_clock, local_clock, reported, local, local_is_ref
+                       FROM main.fongo_bases
+                      WHERE collection = ?1 AND gid = ?2 AND field = ?3",
                     &[
                         Value::Text(c.name.clone()),
                         Value::Ref(member),
@@ -4683,6 +4704,14 @@ impl Replica {
                     })
                 };
                 if !after(&r[0])? || as_clock(&r[1])? == change.clock || !after(&r[2])? {
+                    continue;
+                }
+                // Made alike on both sides, as a record two replicas make may be: nothing was
+                // replaced, and nothing lost. A field of a set is looked at with its set.
+                if r[0] == Value::Null
+                    && c.together_of(&change.field).is_none()
+                    && loaded(&r[3], &r[4])? == change.value
+                {
                     continue;
                 }
                 let slot = (c.name.clone(), member, change.field.clone());
@@ -4725,6 +4754,15 @@ impl Replica {
             if whole.len() < fields.len() {
                 continue;
             }
+            let alike = whole
+                .iter()
+                .all(|(_, remote, (base, local, _))| base.is_none() && *local == remote.value);
+            if alike {
+                for field in fields {
+                    latest.remove(&(collection.clone(), member, field.clone()));
+                }
+                continue;
+            }
             for field in fields {
                 latest.remove(&(collection.clone(), member, field.clone()));
                 db.exec(
@@ -4764,6 +4802,12 @@ impl Replica {
         }
         let mut conflicts = Vec::new();
         for ((collection, member, field), remote) in latest {
+            let Some((base, local, local_clock)) = base_of(db, &collection, member, &field)? else {
+                continue;
+            };
+            if base.is_none() && local == remote.value {
+                continue;
+            }
             db.exec(
                 "UPDATE main.fongo_bases SET reported = ?4 WHERE collection = ?1 AND gid = ?2 AND field = ?3",
                 &[
@@ -4773,9 +4817,6 @@ impl Replica {
                     Value::Text(remote.clock.encode()),
                 ],
             )?;
-            let Some((base, local, local_clock)) = base_of(db, &collection, member, &field)? else {
-                continue;
-            };
             let (canonical, key) = self.reported_as(db, &mut session, &collection, remote.gid)?;
             let strategy = self
                 .schema

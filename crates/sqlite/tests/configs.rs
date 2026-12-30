@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{Change, DELETED, Strategy, Value};
 use fongo_sync_sqlite::{
-    Applied, Collection, Error, HeldReason, LocalDefault, Made, Registry, Replica, Resume,
+    Applied, Collection, Conflict, Error, HeldReason, LocalDefault, Made, Registry, Replica, Resume,
 };
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -1816,21 +1816,19 @@ async fn an_insert_whose_row_an_application_trigger_takes_away_leaves_nothing() 
 /// first's: each makes the item itself, or, where it `stood` before, edits it. The second is told
 /// of the title that lost.
 async fn told_of_the_title_that_lost(registry: fn() -> Registry, stood: bool) {
-    let schema =
-        &["CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, title TEXT)"];
     let world = World::new(5);
     let mut hub = Vec::new();
-    let mut peers = peers_in(&world, 2, schema, registry).await;
+    let mut peers = peers_in(&world, 2, TITLED_ITEMS, registry).await;
     if stood {
         peers[0]
-            .run("INSERT INTO items VALUES (1, 'a', 'base')")
+            .run("INSERT INTO items VALUES (1, 'a', 'base', NULL)")
             .await;
         settle(&mut peers, &mut hub).await;
         world.later(5);
     }
     let write = |title: &str| match stood {
         true => format!("UPDATE items SET title = '{title}'"),
-        false => format!("INSERT INTO items VALUES (1, 'a', '{title}')"),
+        false => format!("INSERT INTO items VALUES (1, 'a', '{title}', NULL)"),
     };
     peers[0].run(&write("one")).await;
     peers[0].push(&mut hub).await;
@@ -1851,35 +1849,372 @@ async fn told_of_the_title_that_lost(registry: fn() -> Registry, stood: bool) {
     );
 }
 
+const TITLED_ITEMS: &[&str] = &["CREATE TABLE items (id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE, title TEXT, note TEXT)"];
+
+/// Items known by their code: by a natural key, or by an identity.
+fn items_by_key() -> Registry {
+    Registry::new(vec![
+        Collection::natural("items", "items", &["code"])
+            .field("code")
+            .field_reporting_conflicts("title")
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+fn items_by_identity() -> Registry {
+    Registry::new(vec![
+        Collection::minted("items", "items", "id")
+            .field("code")
+            .field_reporting_conflicts("title")
+            .field("note")
+            .identity(&["code"]),
+    ])
+    .unwrap()
+}
+
+const BY_CODE: [fn() -> Registry; 2] = [items_by_key, items_by_identity];
+
 #[tokio::test]
-#[ignore = "data-loss risk K3: no base is remembered for a created row, so no conflict is found"]
 async fn a_natural_key_record_created_on_two_replicas_reports_the_text_that_lost() {
+    told_of_the_title_that_lost(items_by_key, true).await;
+    told_of_the_title_that_lost(items_by_key, false).await;
+}
+
+#[tokio::test]
+async fn an_identity_joined_record_created_on_two_replicas_reports_the_text_that_lost() {
+    told_of_the_title_that_lost(items_by_identity, true).await;
+    told_of_the_title_that_lost(items_by_identity, false).await;
+}
+
+/// The local and remote value of each conflict, in order, and whether the remote one won.
+fn told(applied: &Applied) -> Vec<(String, String, bool)> {
+    let text = |v: &Value| match v {
+        Value::Text(t) => t.clone(),
+        other => format!("{other:?}"),
+    };
+    let field = |c: &Conflict| assert_eq!((c.field.as_str(), &c.base), ("title", &None), "{c:?}");
+    applied.conflicts.iter().for_each(field);
+    applied
+        .conflicts
+        .iter()
+        .map(|c| (text(&c.local), text(&c.remote), c.remote_won))
+        .collect()
+}
+
+fn lost(local: &str, remote: &str, remote_won: bool) -> Vec<(String, String, bool)> {
+    vec![(local.into(), remote.into(), remote_won)]
+}
+
+/// Item `a` made on every replica of `titles`, in that order, each with its title, and sent by
+/// none.
+async fn made_apart(world: &World, registry: fn() -> Registry, titles: &[&str]) -> Vec<Peer> {
+    let mut peers = peers_in(world, titles.len() as u64, TITLED_ITEMS, registry).await;
+    for (peer, title) in peers.iter_mut().zip(titles) {
+        world.later(5);
+        // Other ids, so that no two rows agree by chance.
+        peer.run("INSERT INTO items (code, title) VALUES ('other', NULL)")
+            .await;
+        peer.run("DELETE FROM items").await;
+        peer.run(&format!(
+            "INSERT INTO items (code, title) VALUES ('a', '{title}')"
+        ))
+        .await;
+    }
+    peers
+}
+
+/// Both replicas find both titles in their reports, whichever learns of the other's first, and
+/// whether or not it collected its own before the other's came.
+#[tokio::test]
+async fn each_replica_that_made_a_record_is_told_of_the_others_text() {
+    for registry in BY_CODE {
+        for collected in [false, true] {
+            for first in [0, 1] {
+                let world = World::new(41);
+                let mut peers = made_apart(&world, registry, &["one", "two"]).await;
+                let mut sent = [Vec::new(), Vec::new()];
+                peers[first].push(&mut sent[first]).await;
+                if collected {
+                    let c = &mut peers[1 - first];
+                    c.replica.clone().collect(&mut c.conn).await.unwrap();
+                }
+                let applied = peers[1 - first].apply(&sent[first]).await;
+                let expected = [lost("one", "two", true), lost("two", "one", false)];
+                assert_eq!(told(&applied), expected[1 - first], "{collected}");
+                peers[1 - first].push(&mut sent[1 - first]).await;
+                let applied = peers[first].apply(&sent[1 - first]).await;
+                assert_eq!(told(&applied), expected[first], "{collected}");
+                // Once each, however often the changes come.
+                for i in [0, 1] {
+                    let applied = peers[i].apply(&sent[1 - i]).await;
+                    assert_eq!(told(&applied), [], "{collected}");
+                }
+                let mut hub = sent.concat();
+                settle(&mut peers, &mut hub).await;
+                assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a two"]);
+            }
+        }
+    }
+}
+
+/// A record made alike on two replicas lost nothing, nor one made on one of them; an edit made
+/// of it elsewhere before this replica's own was seen did not lose to what it replaced.
+#[tokio::test]
+async fn records_made_alike_or_once_report_nothing() {
+    for registry in BY_CODE {
+        let world = World::new(42);
+        let mut peers = made_apart(&world, registry, &["same", "same"]).await;
+        for n in 0..20 {
+            peers[n % 2]
+                .run(&format!(
+                    "INSERT INTO items (code, title) VALUES ('{n}', 't{n}')"
+                ))
+                .await;
+        }
+        // One made with no title loses to one with a title, and no text is lost.
+        world.later(5);
+        peers[0]
+            .run("INSERT INTO items (code, title) VALUES ('b', 'text')")
+            .await;
+        world.later(5);
+        peers[1].run("INSERT INTO items (code) VALUES ('b')").await;
+        let mut hub = Vec::new();
+        for _ in 0..3 {
+            for peer in &mut peers {
+                assert_eq!(told(&peer.sync(&mut hub).await), []);
+            }
+        }
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await.len(), 22);
+    }
+}
+
+/// Of three titles given apart, each replica is told of the latest it had not seen; between them
+/// the reports hold every title that lost.
+#[tokio::test]
+async fn three_replicas_that_make_a_record_report_every_text_that_lost() {
+    for registry in BY_CODE {
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let world = World::new(43);
+            let mut peers = made_apart(&world, registry, &["one", "two", "three"]).await;
+            let mut hub = Vec::new();
+            let mut reported = std::collections::BTreeSet::new();
+            for _ in 0..2 {
+                for i in order {
+                    for (local, remote, _) in told(&peers[i].sync(&mut hub).await) {
+                        reported.extend([local, remote]);
+                    }
+                }
+            }
+            for title in ["one", "two"] {
+                assert!(reported.contains(title), "{order:?}: {reported:?}");
+            }
+            settle(&mut peers, &mut hub).await;
+            let shown = same_everywhere(&mut peers, ITEM_ROWS).await;
+            assert_eq!(shown, ["a three"], "{order:?}");
+        }
+    }
+}
+
+/// The collect of the record made here, or the apply that brings the other's, is ended at each
+/// of its statements and done again: the report comes once, from the apply that is kept.
+#[tokio::test]
+async fn a_text_that_lost_is_reported_once_though_the_work_is_stopped_at_any_statement() {
+    for registry in BY_CODE {
+        for stops_collect in [false, true] {
+            let mut n = 1;
+            loop {
+                let world = World::new(44);
+                let mut peers = made_apart(&world, registry, &["one", "two"]).await;
+                let mut hub = Vec::new();
+                peers[0].push(&mut hub).await;
+                let b = &mut peers[1];
+                let replica = b.replica.clone();
+                let statements = Statements::watch(&mut b.conn).await;
+                statements.stop_at(n);
+                let mut reports = Vec::new();
+                let whole = if stops_collect {
+                    replica.collect(&mut b.conn).await.is_ok()
+                } else {
+                    match replica.apply(&mut b.conn, &hub).await {
+                        Ok(applied) => {
+                            reports.extend(told(&applied));
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                };
+                statements.stop_at(0);
+                // An edit made between the two tries is the text the report then holds.
+                let edited = !whole && n % 2 == 0;
+                if edited {
+                    b.run("UPDATE items SET title = 'edited'").await;
+                }
+                reports.extend(told(&b.apply(&hub).await));
+                reports.extend(told(&b.apply(&hub).await));
+                let local = if edited { "edited" } else { "two" };
+                assert_eq!(reports, lost(local, "one", false), "stopped at {n}");
+                if whole {
+                    break;
+                }
+                n += 1;
+            }
+            assert!(n > 10, "{n} statements");
+        }
+    }
+}
+
+/// Released, as once the log is read past what was sent, a record made here meets later edits of
+/// it as any row does; and an edit made here since is told of one made elsewhere at once, over
+/// what it replaced.
+#[tokio::test]
+async fn a_record_made_here_and_edited_later_reports_as_one_that_stood() {
+    for registry in BY_CODE {
+        let world = World::new(45);
+        let mut peers = made_apart(&world, registry, &["one"]).await;
+        peers.push(Peer::in_world(&world, 7, TITLED_ITEMS, registry()).await);
+        let mut hub = Vec::new();
+        peers[0].push(&mut hub).await;
+        // Edited again before the release, it still replaced nothing any other replica saw.
+        peers[0].run("UPDATE items SET title = 'more'").await;
+        peers[0].push(&mut hub).await;
+        let c = &mut peers[0];
+        let through = i64::MAX;
+        c.replica
+            .clone()
+            .release_bases(&mut c.conn, through)
+            .await
+            .unwrap();
+        peers[1].pull(&hub).await;
+        world.later(5);
+        peers[1].run("UPDATE items SET title = 'theirs'").await;
+        peers[1].push(&mut hub).await;
+        assert_eq!(told(&peers[0].pull(&hub).await), []);
+        world.later(5);
+        peers[1].run("UPDATE items SET title = 'left'").await;
+        peers[1].push(&mut hub).await;
+        world.later(5);
+        peers[0].run("UPDATE items SET title = 'right'").await;
+        let conflicts = peers[0].pull(&hub).await.conflicts;
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        let text = |s: &str| Value::Text(s.into());
+        let c = &conflicts[0];
+        assert_eq!(
+            (&c.base, &c.local, &c.remote, c.remote_won),
+            (&Some(text("theirs")), &text("right"), &text("left"), false)
+        );
+    }
+}
+
+/// A record removed and made again replaced the title it had: that title coming again is no edit
+/// made at once, and one made elsewhere meanwhile is.
+#[tokio::test]
+async fn a_record_made_again_reports_only_what_came_after_the_text_it_had() {
+    let world = World::new(46);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, TITLED_ITEMS, items_by_key).await;
+    peers[1]
+        .run("INSERT INTO items (code, title) VALUES ('a', 'old')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    world.later(5);
+    peers[0].run("DELETE FROM items").await;
+    peers[0]
+        .replica
+        .clone()
+        .collect(&mut peers[0].conn)
+        .await
+        .unwrap();
+    world.later(5);
+    peers[0]
+        .run("INSERT INTO items (code, title) VALUES ('a', 'again')")
+        .await;
+    let titles = |applied: Applied| -> Vec<(Option<Value>, Value)> {
+        let mut all = applied.conflicts;
+        all.retain(|c| c.field == "title");
+        all.into_iter().map(|c| (c.base, c.remote)).collect()
+    };
+    let old = hub.clone();
+    assert_eq!(titles(peers[0].apply(&old).await), []);
+    peers[1].run("UPDATE items SET title = 'edited'").await;
+    peers[1].push(&mut hub).await;
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(
+        titles(peers[0].pull(&hub).await),
+        [(Some(text("old")), text("edited"))]
+    );
+}
+
+/// Fields that change together are reported as one set, unless all of it was made alike.
+#[tokio::test]
+async fn a_set_of_a_record_created_on_two_replicas_is_reported_whole() {
     let registry = || {
         Registry::new(vec![
             Collection::natural("items", "items", &["code"])
                 .field("code")
-                .field_reporting_conflicts("title"),
+                .field_reporting_conflicts("title")
+                .field("note")
+                .together(&["title", "note"]),
         ])
         .unwrap()
     };
-    told_of_the_title_that_lost(registry, true).await;
-    told_of_the_title_that_lost(registry, false).await;
+    for (note, sets) in [("other", 1), ("same", 0)] {
+        let world = World::new(47);
+        let mut peers = peers_in(&world, 2, TITLED_ITEMS, registry).await;
+        for (peer, note) in peers.iter_mut().zip(["same", note]) {
+            world.later(5);
+            peer.run(&format!(
+                "INSERT INTO items (code, title, note) VALUES ('a', 'title', '{note}')"
+            ))
+            .await;
+        }
+        let mut hub = Vec::new();
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].pull(&hub).await;
+        assert_eq!(applied.conflicts, [], "{note}");
+        assert_eq!(applied.set_conflicts.len(), sets, "{note}");
+        for conflict in applied.set_conflicts {
+            let notes = &conflict.fields[1];
+            let text = |s: &str| Value::Text(s.into());
+            assert_eq!(
+                (&notes.local, &notes.remote),
+                (&text("other"), &text("same"))
+            );
+        }
+    }
 }
 
+/// What a build that remembered nothing of a record made here left waiting to be sent has no
+/// report to give; the merge goes on as it did, and a later edit is remembered as any is.
 #[tokio::test]
-#[ignore = "data-loss risk K3: no base is remembered for a created row, so no conflict is found"]
-async fn an_identity_joined_record_created_on_two_replicas_reports_the_text_that_lost() {
-    let registry = || {
-        Registry::new(vec![
-            Collection::minted("items", "items", "id")
-                .field("code")
-                .field_reporting_conflicts("title")
-                .identity(&["code"]),
-        ])
-        .unwrap()
-    };
-    told_of_the_title_that_lost(registry, true).await;
-    told_of_the_title_that_lost(registry, false).await;
+async fn a_record_waiting_from_an_earlier_build_merges_without_a_report() {
+    for registry in BY_CODE {
+        let world = World::new(48);
+        let mut peers = made_apart(&world, registry, &["one", "two"]).await;
+        let mut hub = Vec::new();
+        peers[0].push(&mut hub).await;
+        let c = &mut peers[1];
+        c.replica.clone().collect(&mut c.conn).await.unwrap();
+        c.run("DELETE FROM fongo_bases").await;
+        c.install().await;
+        assert_eq!(told(&c.pull(&hub).await), []);
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a two"]);
+    }
+}
+
+/// Rows found at a first install are the oldest writes, which any other fills in for without a
+/// report, and an install remembers nothing for them.
+#[tokio::test]
+async fn rows_found_at_a_first_install_are_not_remembered_as_made() {
+    for registry in BY_CODE {
+        let mut a = Peer::bare(TITLED_ITEMS, registry()).await;
+        a.run("INSERT INTO items (code, title) VALUES ('a', 'found'), ('b', 'found')")
+            .await;
+        a.install().await;
+        assert_eq!(a.int("SELECT count(*) FROM fongo_bases").await, 0);
+    }
 }
 
 // A field a replica's registry lacks, declared later.

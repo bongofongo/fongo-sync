@@ -26,10 +26,10 @@
       "steps": 739337
     },
     "collect": {
-      "pages": 90659,
-      "scanned": 1303,
-      "statements": 22536,
-      "steps": 634588
+      "pages": 92535,
+      "scanned": 1304,
+      "statements": 23037,
+      "steps": 653099
     },
     "collect, under one owner": {
       "pages": 120889,
@@ -50,10 +50,10 @@
       "steps": 128450
     },
     "send to the server": {
-      "pages": 89134,
-      "scanned": 7196,
-      "statements": 22888,
-      "steps": 726847
+      "pages": 91830,
+      "scanned": 8715,
+      "statements": 23395,
+      "steps": 753835
     },
     "sync 50 idle libraries": {
       "pages": 7000,

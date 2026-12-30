@@ -768,28 +768,49 @@ impl Replica {
                     written.push((at..at + recorded.len(), name.clone(), writer));
                 }
                 self.saw_collected(cx, &item.key, &recorded);
-                if let (Some(_), Some(t)) = (item.keeps, &old) {
-                    let members = if t.live.is_empty() {
-                        t.members.clone()
-                    } else {
-                        t.live.clone()
-                    };
-                    for ch in &recorded {
-                        if c.remembers_edits(&ch.field) {
-                            cx.bases.push(Base {
-                                collection: name.clone(),
-                                gid: base_holder(db, &name, &ch.field, t)?,
-                                key: item.key.clone(),
-                                base: facts.facts.register(
-                                    &self.schema,
-                                    &name,
-                                    &members,
-                                    &ch.field,
-                                )?,
-                                change: ch.clone(),
-                            });
-                        }
+                // Another replica may have made the record too, whose text and this one's then
+                // meet with neither told of the other, so a new row's values are remembered as an
+                // edit's are: they replaced nothing, or what the record held before it was
+                // removed. A row found is the oldest write, and stands for no edit.
+                let made = item.new.filter(|_| item.keeps.is_none());
+                let replaced = match (made, &old) {
+                    (None, Some(t)) if item.keeps.is_some() => Some(t.clone()),
+                    (Some(gid), _) if new.is_some_and(|n| n.known) => {
+                        session.target(&name, gid).ok()
                     }
+                    _ => None,
+                };
+                for ch in &recorded {
+                    if made.is_none() && replaced.is_none()
+                        || !c.remembers_edits(&ch.field)
+                        || made.is_some_and(|gid| ch.gid != gid || ch.clock.wall_ms == 0)
+                    {
+                        continue;
+                    }
+                    let (gid, base, beside) = match &replaced {
+                        Some(t) => {
+                            let members = if t.live.is_empty() {
+                                &t.members
+                            } else {
+                                &t.live
+                            };
+                            let (gid, beside) = base_holder(db, &name, &ch.field, t)?;
+                            let base =
+                                facts
+                                    .facts
+                                    .register(&self.schema, &name, members, &ch.field)?;
+                            (gid, base, beside)
+                        }
+                        None => (ch.gid, None, Vec::new()),
+                    };
+                    cx.bases.push(Base {
+                        collection: name.clone(),
+                        gid,
+                        beside,
+                        key: item.key.clone(),
+                        base,
+                        change: ch.clone(),
+                    });
                 }
                 changes.extend(recorded);
                 if let Some(g) = entity {
@@ -1812,8 +1833,10 @@ impl Replica {
 
 /// The gid the base of an edit of `field` of the group `t` is kept under: the member one is kept
 /// under already, which a member with a smaller gid joining since left behind, or else the
-/// group's canonical gid.
-fn base_holder(db: &Db, collection: &str, field: &str, t: &Target) -> Result<Gid> {
+/// group's canonical gid. With it, any other members one is kept under, as where two rows made
+/// here were found to be one since: the edit is of the one row that both now are.
+fn base_holder(db: &Db, collection: &str, field: &str, t: &Target) -> Result<(Gid, Vec<Gid>)> {
+    let mut holding = Vec::new();
     for &m in &t.members {
         if !db
             .query(
@@ -1826,10 +1849,13 @@ fn base_holder(db: &Db, collection: &str, field: &str, t: &Target) -> Result<Gid
             )?
             .is_empty()
         {
-            return Ok(m);
+            holding.push(m);
         }
     }
-    Ok(t.canonical)
+    if holding.is_empty() {
+        return Ok((t.canonical, holding));
+    }
+    Ok((holding.remove(0), holding))
 }
 
 /// The writes of `recorded`, placed from `at` among a step's changes, each to a member of a group

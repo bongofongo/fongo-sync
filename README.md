@@ -977,7 +977,9 @@ row that comes back to its key after one is sent as a new record. A collection c
   and join the row to whichever row took the value next.
 - fields that change together, which merge as one write.
 - fields that report conflicts (`Collection::field_reporting_conflicts`), so an application can
-  combine concurrent edits to text. Through `fongo-sync-client`, of two concurrent edits only the
+  combine concurrent edits to text. Two devices that each make the same record while apart, by
+  its natural key or an identity, have edited its fields concurrently: the conflict then has no
+  base, and none is reported where both gave the field the same value. Through `fongo-sync-client`, of two concurrent edits only the
   device whose envelope lands later in the log is told; the other takes the winning value without a
   report, even where its own edit lost. The notice `fongo-sync-app` stores (`Told::Conflict`) names
   the row and the field and says which side won, and holds neither value. One sync reports the
