@@ -766,3 +766,114 @@ async fn a_stamp_is_kept_against_the_time_its_row_was_written_however_it_is_coll
         );
     }
 }
+
+/// Items, and settings whose value is dated by the stamp beside it, with a count merged by greatest
+/// value.
+const SETTINGS: &[&str] = &[
+    "CREATE TABLE items (name TEXT NOT NULL PRIMARY KEY, done INTEGER)",
+    "CREATE TABLE settings (name TEXT NOT NULL PRIMARY KEY, value TEXT,
+         updated_at INTEGER, uses INTEGER, note TEXT)",
+];
+
+/// The time as an application writes it, in whole seconds.
+const NOW: &str = "CAST(unixepoch('subsec') AS INTEGER) * 1000";
+
+fn settings() -> Registry {
+    Registry::new(vec![
+        Collection::natural("items", "items", &["name"])
+            .field("name")
+            .field("done"),
+        Collection::natural("settings", "settings", &["name"])
+            .field("name")
+            .field_stamped("value", "updated_at")
+            .field_with("updated_at", Merge::Max)
+            .field_with("uses", Merge::Max)
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+const SETTING_ROWS: &str = "SELECT name || ' ' || COALESCE(value, '-') || ' ' ||
+     COALESCE(uses, '-') || ' ' || COALESCE(note, '-') FROM settings ORDER BY 1";
+
+/// Two replicas of [`settings`] in `world`.
+async fn two(world: &World) -> [Peer; 2] {
+    [
+        Peer::in_world(world, 1, SETTINGS, settings()).await,
+        Peer::in_world(world, 2, SETTINGS, settings()).await,
+    ]
+}
+
+/// Collects on `peer` and sends what it then has to send, some of which a trigger may have written.
+async fn sent_by(peer: &mut Peer) -> Vec<Change> {
+    peer.replica.collect(&mut peer.conn).await.unwrap();
+    let outbox = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
+    let sent = peer.replica.acknowledge(&mut peer.conn, outbox.through);
+    sent.await.unwrap();
+    outbox.changes
+}
+
+/// A setting a trigger makes during an apply is no one's choice, whatever stamp and greatest value
+/// the trigger gave it: it never replaces what a user chose before on another replica, not where
+/// the setting was known and deleted here either, and a choice made here after is sent.
+#[tokio::test]
+async fn a_row_a_trigger_makes_during_an_apply_is_never_dated_by_its_stamp() {
+    for known in [false, true] {
+        for makes in [
+            format!("(name, value, updated_at, uses) VALUES ('theme', 'grey', {NOW}, 9)"),
+            format!("(name, updated_at, uses) VALUES ('theme', {NOW}, 9)"),
+        ] {
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let [mut one, mut other] = two(&world).await;
+            let red = format!("INSERT INTO settings VALUES ('theme', 'red', {NOW}, 3, NULL)");
+            if known {
+                one.run(&red).await;
+                other.apply(&one.push(&mut hub).await).await;
+                world.later(5_000);
+                one.run("DELETE FROM settings").await;
+                other.apply(&one.push(&mut hub).await).await;
+                world.later(5_000);
+            }
+            one.run("INSERT INTO items VALUES ('a', 0)").await;
+            let item = one.push(&mut hub).await;
+            one.run(&red).await;
+            let chosen = one.push(&mut hub).await;
+            world.later(5_000);
+            other
+                .run(&format!(
+                    "CREATE TRIGGER defaults AFTER INSERT ON items
+                     BEGIN INSERT OR IGNORE INTO settings {makes}; END"
+                ))
+                .await;
+            other.replica.apply(&mut other.conn, &item).await.unwrap();
+            let made = sent_by(&mut other).await;
+            one.apply(&made).await;
+            let context = format!("known: {known}, {makes}: {made:?}");
+            assert_eq!(
+                one.lines(SETTING_ROWS).await,
+                ["theme red 3 -"],
+                "{context}"
+            );
+            let applied = other.replica.apply(&mut other.conn, &chosen).await.unwrap();
+            assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+            assert_eq!(
+                other.lines(SETTING_ROWS).await,
+                ["theme red 3 -"],
+                "{context}"
+            );
+            world.later(5_000);
+            other
+                .run(&format!(
+                    "UPDATE settings SET value = 'blue', updated_at = {NOW}"
+                ))
+                .await;
+            one.apply(&sent_by(&mut other).await).await;
+            assert_eq!(
+                one.lines(SETTING_ROWS).await,
+                ["theme blue 3 -"],
+                "{context}"
+            );
+        }
+    }
+}

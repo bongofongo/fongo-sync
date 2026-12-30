@@ -1363,8 +1363,9 @@ blob or not UTF-8, or makes one of a record other replicas may write with text t
 until the trigger no longer does. A write whose own row a trigger would take away at once, or
 put back once deleted, is not made either, and is reported as `NoRowsChanged`. A row a trigger
 makes so, of a record known by a natural key or by an identity the row has, is recorded and sent
-as the oldest write, as a row found at the first install is: it shows where no replica has
-written the record, and never replaces what one has. Any other row a trigger makes stays unsent,
+as the oldest write, older than any row found at a first install: it shows where no replica has
+written the record, and never replaces what one has. So a stamp in it dates nothing and is sent
+as 0, and what it holds of a field merged by greatest value is not sent, nor kept in the row. Any other row a trigger makes stays unsent,
 and is sent whole once the user edits it; where that edit gives it an identity another replica's
 record has, what it holds replaces what that one held. Finding what a trigger wrote takes the
 apply up to three runs, each write of the last made twice, but only where a write set off a

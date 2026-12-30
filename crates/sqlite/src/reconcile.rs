@@ -1364,7 +1364,8 @@ impl Replica {
     }
 
     /// Records the rows a trigger of the application's made as rows found at a first install are,
-    /// as the oldest writes. Nothing stands for such a row, so the user's first edit of it would
+    /// but as writes older than those, and with nothing that could win whatever its clock: a stamp
+    /// dates nothing of it, and a greatest value is left out. Nothing stands for such a row, so the user's first edit of it would
     /// send it whole as made then, and what the trigger put in it would replace what another
     /// replica wrote for the same record; the record could not show here either, its key being
     /// taken. That can be of a record known by a natural key, or by an identity the row has: any
@@ -1389,8 +1390,9 @@ impl Replica {
                 idx,
                 key,
                 gid: None,
-                seq: cx.adoption_clock()?.counter,
+                seq: 0,
                 row,
+                made: true,
             });
         }
         if records.is_empty() {

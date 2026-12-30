@@ -399,6 +399,7 @@ impl Replica {
                 },
                 seq: u32::try_from(as_int(&r[4])?).unwrap_or(u32::MAX),
                 row: image,
+                made: false,
             });
         }
         let adopted = records.len();

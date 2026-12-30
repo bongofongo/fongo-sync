@@ -3573,7 +3573,7 @@ impl Replica {
                     "INSERT INTO main.fongo_dirty (collection, key, at, gone, seq)
                      VALUES (?1, ?2, {NOW}, ?3, ?4)
                      ON CONFLICT (collection, key) DO UPDATE SET gone = max(gone, excluded.gone),
-                        cleared = NULL"
+                        at = max(at, 0), cleared = NULL"
                 ),
                 &[
                     Value::Text(collection.into()),

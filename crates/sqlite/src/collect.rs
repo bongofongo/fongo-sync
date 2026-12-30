@@ -28,7 +28,7 @@ use fongo_sync_core::eval::Target;
 use fongo_sync_core::model::{FieldKind, Identity, Row};
 use fongo_sync_core::plan::{self, FieldEdit, NewEntity};
 use fongo_sync_core::source::{Overlay, Source};
-use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
+use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Strategy, Value};
 
 use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
@@ -180,6 +180,9 @@ struct Item {
     found: bool,
     /// A found row adopted from its record, with the counter of the adoption clock it takes.
     recorded: Option<u32>,
+    /// A trigger of the application's made the row while the kernel applied, and nothing has
+    /// written it since: what it holds is no one's, and may win over nothing.
+    made: bool,
     row: Option<Row>,
     mapped: Option<Mapped>,
     /// Why the row cannot be sent as it is written, where it cannot.
@@ -206,6 +209,35 @@ pub(crate) struct Found {
     pub gid: Option<Gid>,
     pub seq: u32,
     pub row: Row,
+    /// A trigger of the application's made the row while the kernel applied.
+    pub made: bool,
+}
+
+/// What a mark holds for the time of a write, numbered 0, where a row [`Found::made`] waits.
+const MADE: i64 = -1;
+
+/// Leaves of `changes`, which record a row [`Found::made`], what loses to all that any replica
+/// wrote for its record. Of one `known` here that is nothing: it holds what it holds. Clocks do not
+/// decide between greatest values, so of those only a stamp goes, as 0, the least there is.
+fn unclaimed(c: &Collection, known: bool, changes: &mut Vec<Change>) {
+    if known {
+        changes.clear();
+    }
+    changes.retain_mut(|ch| {
+        let is = |f: &&Field| f.name == ch.field;
+        if !c
+            .fields
+            .iter()
+            .find(is)
+            .is_some_and(|f| f.strategy == Strategy::Max)
+        {
+            return true;
+        }
+        let stamps = c.fields.iter().any(|f| f.stamp.as_ref() == Some(&ch.field));
+        let kept = stamps && ch.value != Value::Null;
+        ch.value = Value::Int(0);
+        kept
+    });
 }
 
 /// What a local id names, as the mapping will be.
@@ -310,6 +342,7 @@ impl Replica {
                 false,
             )?;
             item.cleared = as_int(&r[5])? != 0;
+            item.made = (item.at, item.seq) == (MADE, 0) && item.mapped.is_none();
             index.insert((idx, item.key.clone()), items.len());
             items.push(item);
         }
@@ -331,6 +364,7 @@ impl Replica {
                 cleared: false,
                 found: false,
                 recorded: Some(f.seq),
+                made: f.made,
                 unsendable: None,
                 waits: false,
                 keeps: None,
@@ -727,7 +761,7 @@ impl Replica {
                 // Recreating a known entity also clears fields omitted from the
                 // edits. A whole set of these NULLs may be too large on its own.
                 // Ask the planner for them before advancing the clock.
-                if max.is_some() && new.is_some_and(|n| n.known) {
+                if max.is_some() && !item.made && new.is_some_and(|n| n.known) {
                     let resets: Vec<_> =
                         plan::record(&self.schema, &name, &found, None, new, Hlc::zero(cx.node))
                             .into_iter()
@@ -740,7 +774,10 @@ impl Replica {
                         continue;
                     }
                 }
-                let clock = if let Some(seq) = item.recorded {
+                let clock = if item.made {
+                    // Older than any a row found takes.
+                    Hlc::zero(cx.node)
+                } else if let Some(seq) = item.recorded {
                     Hlc {
                         wall_ms: 0,
                         counter: seq,
@@ -755,7 +792,9 @@ impl Replica {
                 };
                 let mut recorded =
                     plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
-                if let Some(row) = &after {
+                if item.made {
+                    unclaimed(c, new.is_some_and(|n| n.known), &mut recorded);
+                } else if let Some(row) = &after {
                     let written = u64::try_from(item.at).unwrap_or(0);
                     self.date_by_stamps(cx, c, row, written, &mut recorded)?;
                 }
@@ -939,8 +978,12 @@ impl Replica {
                 &at,
             )?;
             db.exec(
-                "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, 0, 0)",
-                &at,
+                "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, 0)",
+                &[
+                    at[0].clone(),
+                    at[1].clone(),
+                    Value::Int(if item.made { MADE } else { 0 }),
+                ],
             )?;
         }
         for item in items.iter().filter(|i| i.waits && i.found) {
@@ -1643,6 +1686,7 @@ impl Replica {
             cleared: false,
             found,
             recorded: None,
+            made: false,
             waits: false,
             keeps: None,
             old: None,
