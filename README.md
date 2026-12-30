@@ -283,17 +283,28 @@ few seconds. Here `move_files` is the code above and answers `received.parked > 
 
 ```rust
 let mut files_at = 0;
+let mut shown = None;
 loop {
     let checked = library
         .sync_stored_if_due(scheduler, http, identity, now, &mut ())
         .await;
+    let off = matches!(checked, Ok(IfDue::Off));
     match checked {
         Ok(IfDue::Ran(_)) => files_at = 0,
-        Ok(IfDue::Off) => break,
         Ok(_) => {}
         Err(error) => eprintln!("sync failed: {error}"),
     }
-    if now() >= files_at {
+    let health = scheduler.health().borrow().clone();
+    let paused = !health.automatic || matches!(health.status, Status::Stopped(_));
+    let state = paused.then_some((health.status, health.file));
+    if state != shown {
+        match state {
+            Some((status, file)) => eprintln!("automatic sync is paused: {status:?}, {file:?}"),
+            None => eprintln!("automatic sync is on again"),
+        }
+        shown = state;
+    }
+    if !off && now() >= files_at {
         let moved = move_files(library, joined, store).await;
         if let Err(error) = &moved {
             eprintln!("files failed: {error}");
@@ -303,6 +314,13 @@ loop {
     tokio::time::sleep(Duration::from_secs(5)).await;
 }
 ```
+
+The loop goes on after `IfDue::Off` and after a stop, since either can end: the user turns
+automatic sync on again, a renewal is paid, a schedule file that could not be read is replaced. It
+shows the user what paused automatic sync, as edits stay on this device until it is put right.
+`FileState::Unreadable` there means that the setting may be lost: the app offers a sync, or asks
+for the setting and saves it with `Scheduler::set_automatic`. End the loop when the app closes the
+library or leaves it.
 
 By default a sync is due at the first ask, then 30 seconds after the last local write
 (`SchedulePolicy::settle`) but at most 5 minutes after the first one while writes go on
