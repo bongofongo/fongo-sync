@@ -37,6 +37,10 @@ const DEFAULT_PAGE: u32 = 256;
 const MAX_PAGES: usize = 1_000;
 /// Reads of an envelope that does not open, no two alike, after which a pull ends before it.
 const READS_TO_REFUSE: usize = 3;
+/// Syncs in which an envelope came to [`READS_TO_REFUSE`] such reads, after which it is refused.
+/// Two could both fall within one bad spell, the second following the first within seconds; an
+/// application that backs off waits longer before each one after it.
+const SYNCS_TO_REFUSE: u8 = 3;
 /// Envelopes read to look for a recorded envelope whose append was not answered.
 const LOOK_FOR: u32 = 16;
 /// Refusals listed in [`SyncReport::refused`]; [`SyncReport::refused_total`] counts them all.
@@ -253,12 +257,13 @@ impl Newer {
     }
 }
 
-/// One envelope skipped and never applied, once two reads of it gave the same bytes. It does not
-/// stop the sync, and the cursor moves past it, so it is not read again: its changes are missing on this device until some device that
-/// holds them sends them again. Nothing this device can call asks for that. They come back when
-/// the same fields are edited again on another device; when a device that holds them resolves a
-/// [`LogFault`](crate::LogFault) of its own with [`crate::resend_all`], which refuses to run
-/// without one; or when the devices move to a new library ([`crate::move_to_library`]), as each
+/// One envelope skipped and never applied, once two reads of it gave the same bytes, or three
+/// syncs each read it three times and never the same. It does not stop the sync that skips it, and
+/// the cursor moves past it, so it is not read again: its changes are missing on this device until
+/// some device that holds them sends them again. Nothing this device can call asks for that. They
+/// come back when the same fields are edited again on another device; when a device that holds them
+/// resolves a [`LogFault`](crate::LogFault) of its own with [`crate::resend_all`], which refuses to
+/// run without one; or when the devices move to a new library ([`crate::move_to_library`]), as each
 /// then sends everything it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused {
@@ -333,9 +338,6 @@ pub struct SyncReport {
     /// The pull stopped after the most pages one call reads, with more waiting. Everything read
     /// was applied and the outbox was sent; call again to read on.
     ///
-    /// Also set where the server answered three reads of an envelope that does not open with other
-    /// bytes each time: the pull stopped before it, as it cannot tell what the log holds there.
-    ///
     /// Also set while the syncs after the client's tables are upgraded from layout 2 hash the log
     /// up to the cursor: such a sync reads nothing past the cursor, sends nothing and does not
     /// call [`Apply::caught_up`] until the hash is done; call again.
@@ -404,11 +406,14 @@ pub struct SyncReport {
 ///
 /// An envelope this build cannot read is either skipped or stopped at. One that is damaged or
 /// forged is read once more, in a request of its own, as only the answer may have been damaged; it
-/// is then applied if it opens. Where both reads gave the same bytes it is skipped and listed in [`SyncReport::refused`], by the next sync that returns `Ok`
-/// should this one fail: it does not decode in the formats this
-/// build writes, names another library, is signed by the recovery key, fails its signature, does
-/// not decrypt at an epoch no later than this device's, or decrypts to a batch that does not
-/// decode for any reason but those below. One that a later version of the protocol may have
+/// is then applied if it opens. Where both reads gave the same bytes it is skipped and listed in
+/// [`SyncReport::refused`], by the next sync that returns `Ok` should this one fail. Where three
+/// reads all differ, what the log holds there cannot be told: the pull stops before it, and the
+/// sync sends the outbox and then fails with [`Error::MalformedResponse`]. The third sync in which
+/// that happens skips and lists the envelope instead, and reads on. A damaged or forged envelope is
+/// one that does not decode in the formats this build writes, names another library, is signed by
+/// the recovery key, fails its signature, does not decrypt at an epoch no later than this device's,
+/// or decrypts to a batch that does not decode for any reason but those below. One that a later version of the protocol may have
 /// written stops the pull, reported in [`SyncReport::newer`]: its envelope format is later than
 /// this build's; it does not decrypt at a later epoch than this device's; or the batch inside is
 /// of a later format, sets unknown flags or holds a value of an unknown type. The cursor stays
@@ -985,7 +990,7 @@ async fn run<T: Transport, A: Apply>(
         unrecorded: Vec::new(),
         sending: saved.sending,
         landed: None,
-        stopped_at: saved.stopped.map(|(seq, _)| seq),
+        stopped_at: saved.stopped,
         reach: saved.reach,
         stopped: None,
         passing: saved.passing,
@@ -1115,9 +1120,10 @@ async fn run<T: Transport, A: Apply>(
     report.head = pull
         .read
         .max(report.blocked.map_or(0, |b| b.seq))
-        .max(report.newer.map_or(0, |n| n.seq));
+        .max(pull.stopped.map_or(0, |(seq, _)| seq));
+    let read_all = report.blocked.is_none() && pull.stopped.is_none() && !report.more;
 
-    if settles && report.blocked.is_none() && report.newer.is_none() && !report.more {
+    if settles && read_all {
         let (mut tx, began) = steps.begin(conn).await?;
         let mut batch = None;
         let settled = async {
@@ -1156,7 +1162,6 @@ async fn run<T: Transport, A: Apply>(
                 Some(credentials.device().verifying_key())
             })
             .map_or(0, |opened| opened.changes.len());
-            let read_all = report.blocked.is_none() && report.newer.is_none() && !report.more;
             let found = if read_all {
                 None
             } else {
@@ -1275,6 +1280,13 @@ async fn run<T: Transport, A: Apply>(
             }
             report.files.failed = Some(error.to_string());
         }
+    }
+    // Only now, so that a server that keeps this device from reading on does not keep what was
+    // written here from the others. What the applies found stays kept for the next sync to report.
+    if pull.unlike() {
+        return Err(Error::MalformedResponse(
+            "an envelope came with other bytes each time it was read",
+        ));
     }
     // An identity merge can change the gid between applies. Resolve the
     // final groups first, then merge in apply order so a whole set replaces
@@ -1767,9 +1779,10 @@ struct Pull {
     /// Where a build that keeps no digest moved the cursor past where the pull begins: the log
     /// must reach it.
     reach: Option<u64>,
-    /// Where the last sync's pull stopped at a later version's envelope.
-    stopped_at: Option<u64>,
-    /// Where this one did, and the digest of what it stopped at.
+    /// Where the last sync's pull stopped at an envelope it neither applied nor refused, and the
+    /// digest of that one or, where no two reads of it agreed, what [`state::unlike`] gives.
+    stopped_at: Option<(u64, Digest32)>,
+    /// Where this one did, likewise.
     stopped: Option<(u64, Digest32)>,
     /// An envelope the application chose to step past.
     passing: Option<(u64, Digest32)>,
@@ -1782,6 +1795,12 @@ struct Pull {
 }
 
 impl Pull {
+    /// Whether the pull ended before an envelope no two reads of which agreed.
+    fn unlike(&self) -> bool {
+        self.stopped
+            .is_some_and(|(_, digest)| state::unlike_syncs(&digest).is_some())
+    }
+
     /// Applies what is held and stores the cursor at `read`, in one transaction. With `collect`
     /// it applies even when nothing is held, so local writes are collected. The bases of local
     /// edits sent in envelopes at or before `read` are then released.
@@ -1912,9 +1931,10 @@ impl Pull {
 
 /// Reads pages after `pull.read` until the log ends, an unlisted signer blocks, an envelope a later
 /// version may have written stops it, or the page limit. An envelope it is to refuse is read again
-/// first, and refused only once two reads gave the same bytes: another answer is read in its place,
-/// and where [`READS_TO_REFUSE`] reads all differ the pull ends before it, with more to read. That
-/// is at most two reads of one envelope beside the pages, each only for one that did not open.
+/// first, and refused only once two reads gave the same bytes: another answer is read in its place.
+/// Where [`READS_TO_REFUSE`] reads all differ the pull ends before it, as [`Pull::unlike`] then
+/// says, or refuses it where it is the [`SYNCS_TO_REFUSE`]th sync to find so. That is at most two
+/// reads of one envelope beside the pages, each only for one that did not open.
 /// Stores the cursor after each page unless changes are held to be applied together. Lowers
 /// `limit` as [`read_fitting`] does.
 async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
@@ -1959,9 +1979,9 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     let mut have = pull.anchor.filter(|_| probe && pull.read_have);
     while pages < MAX_PAGES {
         pages += 1;
-        // Where the last sync stopped at a later version's envelope, one is enough to see whether
-        // it still does.
-        let stopped_next = std::mem::take(&mut first) && pull.stopped_at == Some(pull.read + 1);
+        // Where the last sync stopped at an envelope, one is enough to see whether this one does.
+        let stopped_next = std::mem::take(&mut first)
+            && pull.stopped_at.is_some_and(|(seq, _)| seq == pull.read + 1);
         // The first page begins with the envelope at the cursor, to see that it is still there. A
         // server that compares it with its digest sends it only where it is another.
         let probing = std::mem::take(&mut probe);
@@ -2024,8 +2044,17 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                 }
                 refused.push(digest);
                 if refused.len() == READS_TO_REFUSE {
-                    report.more = true;
-                    return Ok(());
+                    let before = pull
+                        .stopped_at
+                        .filter(|&(seq, _)| seq == batch.seq)
+                        .and_then(|(_, digest)| state::unlike_syncs(&digest))
+                        .unwrap_or(0);
+                    let unlike = state::unlike(before.saturating_add(1));
+                    if before.saturating_add(1) < SYNCS_TO_REFUSE {
+                        pull.stopped = Some((batch.seq, unlike));
+                        return Ok(());
+                    }
+                    break (unlike, opened);
                 }
                 batch = Cow::Owned(read_again(rpc, keys.credentials, batch.seq).await?);
             };
@@ -2079,7 +2108,8 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                 }
             }
             pull.read = batch.seq;
-            pull.anchor = Some(digest);
+            // Bytes the server never gave twice say nothing of whether it still holds the same log.
+            pull.anchor = Some(digest).filter(|digest| state::unlike_syncs(digest).is_none());
             pull.chain = pull.chain.map(|c| state::chain_step(c, batch.seq, digest));
             // The server stored the recorded envelope although its answer was lost: it is
             // appended here, and must not be appended again.

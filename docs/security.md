@@ -45,10 +45,13 @@ envelope, and the server's ordered list of a library's envelopes is its log.
 
 **Detected**
 
-- An envelope that is damaged or forged is skipped, once a second read of it gave the same bytes. The device records it as it moves past it, and
-  the next sync that succeeds lists it in `SyncReport::refused`, however many failed before it, with
-  the device it names, which a failed signature leaves unverified ([sync.rs][sync], `Refused`). An
-  application built on the app crate has it as a notice, kept in the same transaction
+- An envelope that is damaged or forged is skipped, once a second read of it gave the same bytes, or
+  three syncs each read it three times and never the same; the first two of those fail with
+  `Error::MalformedResponse`, once they have sent what the device wrote. The device records it as it
+  moves past it, and the next sync that succeeds lists it in `SyncReport::refused`, however many
+  failed before it, with the device it names, which a failed signature leaves unverified
+  ([sync.rs][sync], `Refused`). An application built on the app crate has it as a notice, kept in
+  the same transaction
   ([notices.rs][notices], `Told::Refused`). One whose signer the server does not list stops the pull
   and is reported in `SyncReport::blocked` ([sync.rs][sync]). The devices the server listed are kept
   in the database as their public keys. An old list there lets in nothing a new one would not: a

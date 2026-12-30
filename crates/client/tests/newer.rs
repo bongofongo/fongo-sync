@@ -598,35 +598,200 @@ async fn an_envelope_altered_once_is_applied_though_reading_it_again_is_cut_shor
     }
 }
 
+/// Has `b` send the settings `s1` to `s3`, one in each envelope, and `a` hold the setting `mine`
+/// unsent, and `server` give the envelope at 2 other bytes in every answer.
+async fn serve_one_never_alike(server: &Server, a: &mut Peer, b: &mut Peer) {
+    for n in 1..=3 {
+        b.run(&format!("INSERT INTO settings VALUES ('s{n}', 'x')"))
+            .await;
+        b.sync(server).await.unwrap();
+    }
+    a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+    server.tamper(alter(2, usize::MAX, true));
+}
+
+/// Where a sync says its pull stopped before an envelope no two reads of which agreed.
+fn stopped_at_unlike<T: std::fmt::Debug>(result: Result<T, Error>, what: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(Error::MalformedResponse(
+                "an envelope came with other bytes each time it was read"
+            ))
+        ),
+        "{what}: {result:?}"
+    );
+}
+
+/// `credentials` as the application stored them, which know no device list.
+fn stored(credentials: &Credentials) -> Credentials {
+    Credentials::from_bytes(&credentials.to_bytes()).unwrap()
+}
+
+/// The recorded stop of the last pull, as the database holds it.
+async fn stop(peer: &mut Peer) -> Option<i64> {
+    sqlx::query_scalar("SELECT stopped_seq FROM fongo_client_state")
+        .fetch_one(&mut peer.conn)
+        .await
+        .unwrap()
+}
+
 /// Bytes that no two reads agree on say nothing of what the server holds: the envelope is neither
-/// applied nor passed, what was written here is sent, and once the server serves it whole it is
-/// applied.
+/// applied nor passed, the sync fails saying so once it has sent what was written here, and once
+/// the server serves the envelope whole it is applied, and how often it was not is forgotten.
 #[tokio::test]
-async fn an_envelope_altered_otherwise_in_every_answer_is_not_passed() {
+async fn an_envelope_altered_otherwise_in_every_answer_fails_the_sync_and_is_not_passed() {
     let server = Server::new();
     let [mut a, mut b] = pair(&server).await;
+    serve_one_never_alike(&server, &mut a, &mut b).await;
     let id = a.credentials.library_id();
-    for n in 1..=3 {
+    for round in 0..2 {
+        let from = server.with(|s| s.requests.len());
+        stopped_at_unlike(a.sync(&server).await, &format!("sync {round}"));
+        assert_eq!(a.cursor().await, 1);
+        assert_eq!(a.settings().await, ["mine=x", "s1=x"]);
+        // What was written here went up with the first.
+        assert_eq!(server.log(id).len(), 4);
+        assert_eq!(pages_since(&server, id, from), 3);
+    }
+    assert_eq!(stop(&mut a).await, Some(2));
+    server.behave();
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.refused_total, report.more), (0, false));
+    assert_eq!(stop(&mut a).await, None);
+    b.sync(&server).await.unwrap();
+    assert_no_change_sent_twice(&server, a.credentials.library());
+    assert_eq!(assert_converged(&mut [a, b]).await.len(), 4);
+}
+
+/// An envelope that three syncs, each reading it three times, never saw alike twice is refused
+/// by the third as damaged for good: it is reported once, what follows it is applied, and the
+/// bytes the server gives for it later are no fault, whichever they are.
+#[tokio::test]
+async fn an_envelope_three_syncs_never_read_alike_is_reported_and_passed() {
+    for mended in [false, true] {
+        let server = Server::new();
+        let [mut a, mut b] = pair(&server).await;
+        serve_one_never_alike(&server, &mut a, &mut b).await;
+        for round in 0..2 {
+            stopped_at_unlike(a.sync(&server).await, &format!("sync {round}"));
+        }
+        let report = a.sync(&server).await.unwrap();
+        let refused: Vec<_> = report.refused.iter().map(|r| (r.seq, r.reason)).collect();
+        assert_eq!(refused, [(2, Refusal::BadSignature)]);
+        assert_eq!((report.refused_total, report.more), (1, false));
+        assert_eq!(a.settings().await, ["mine=x", "s1=x", "s3=x"]);
+        assert_eq!(a.cursor().await, 4);
+        assert_eq!(stop(&mut a).await, None);
+        server.behave();
+        b.run("INSERT INTO settings VALUES ('s4', 'x')").await;
+        b.sync(&server).await.unwrap();
+        if !mended {
+            server.tamper(alter(2, usize::MAX, true));
+        }
+        for _ in 0..2 {
+            let report = a.sync(&server).await.unwrap();
+            assert_eq!(report.refused_total, 0);
+        }
+        assert_eq!(a.settings().await, ["mine=x", "s1=x", "s3=x", "s4=x"]);
+    }
+}
+
+/// With the envelope last in the log, the cursor stands on it once it is passed: whatever the
+/// server answers for it from then on, the log is not taken for another.
+#[tokio::test]
+async fn a_cursor_on_an_envelope_never_read_alike_finds_no_other_log() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    for n in 1..=2 {
         b.run(&format!("INSERT INTO settings VALUES ('s{n}', 'x')"))
             .await;
         b.sync(&server).await.unwrap();
     }
-    a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
     server.tamper(alter(2, usize::MAX, true));
     for round in 0..2 {
-        let from = server.with(|s| s.requests.len());
-        let report = a.sync(&server).await.unwrap();
-        assert_eq!((report.refused_total, report.more), (0, true));
-        assert_eq!(a.cursor().await, 1);
-        assert_eq!(a.settings().await, ["mine=x", "s1=x"]);
-        assert_eq!(report.sent, if round == 0 { 3 } else { 0 });
-        assert_eq!(pages_since(&server, id, from), 3);
+        stopped_at_unlike(a.sync(&server).await, &format!("sync {round}"));
+    }
+    assert_eq!(a.sync(&server).await.unwrap().refused_total, 1);
+    for _ in 0..3 {
+        assert_eq!(a.sync(&server).await.unwrap().refused_total, 0);
+        assert_eq!(a.cursor().await, 2);
     }
     server.behave();
-    let report = a.sync(&server).await.unwrap();
-    assert_eq!((report.refused_total, report.more), (0, false));
+    a.sync(&server).await.unwrap();
+    b.run("INSERT INTO settings VALUES ('s3', 'x')").await;
     b.sync(&server).await.unwrap();
-    assert_eq!(assert_converged(&mut [a, b]).await.len(), 4);
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.settings().await, ["s1=x", "s3=x"]);
+}
+
+/// The syncs that met an envelope never read alike are counted in the database, so that a restart
+/// between them starts no count again, and one cut short at any request counts at most once: the
+/// envelope is refused by the third sync that met it or, where the cut one had not, the fourth,
+/// and what was written here is sent once.
+#[tokio::test]
+async fn syncs_that_never_read_an_envelope_alike_are_counted_across_cuts_and_restarts() {
+    #[derive(Debug, Clone, Copy)]
+    enum Cut {
+        Fail,
+        Lose,
+        Hang,
+    }
+    for cut in [Cut::Fail, Cut::Lose, Cut::Hang] {
+        let mut cuts = 0;
+        for n in 1.. {
+            let server = Server::new();
+            let [a, mut b] = pair(&server).await;
+            let dir = support::scratch("never-alike");
+            let path = dir.join("library.db");
+            let mut a = Peer::new_at(&path, a.credentials).await;
+            serve_one_never_alike(&server, &mut a, &mut b).await;
+            match cut {
+                Cut::Fail => server.fail_at(n),
+                Cut::Lose => server.lose_at(n),
+                Cut::Hang => server.hang_at(n, true),
+            }
+            tokio::select! {
+                result = a.sync(&server) => {
+                    result.unwrap_err();
+                }
+                () = server.hung() => {}
+            }
+            let whole = server.with(|s| s.counted) < n;
+            server.fail_at(0);
+            server.lose_at(0);
+            server.hang_at(0, false);
+            let mut met = 0;
+            let report = loop {
+                a = Peer::open(&path, stored(&a.credentials)).await;
+                a.run(&format!("INSERT INTO settings VALUES ('later{met}', 'x')"))
+                    .await;
+                match a.sync(&server).await {
+                    Ok(report) => break report,
+                    failed => stopped_at_unlike(failed, &format!("{cut:?} at {n}")),
+                }
+                met += 1;
+            };
+            assert!(met == 1 || met == 2 && !whole, "{cut:?} at {n}: {met}");
+            assert_eq!(report.refused_total, 1, "{cut:?} at {n}");
+            assert_eq!(
+                a.settings().await.len(),
+                3 + met + 1,
+                "{cut:?} at {n}: all but the damaged one"
+            );
+            server.behave();
+            b.sync(&server).await.unwrap();
+            assert_eq!(b.settings().await.len(), 4 + met + 1, "{cut:?} at {n}");
+            assert_no_change_sent_twice(&server, a.credentials.library());
+            std::fs::remove_dir_all(dir).unwrap();
+            if whole {
+                break;
+            }
+            cuts += 1;
+        }
+        // The capabilities, a page, the device list, the envelope twice more, and an append.
+        assert!(cuts >= 6, "{cut:?}: {cuts}");
+    }
 }
 
 #[tokio::test]

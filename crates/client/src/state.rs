@@ -96,6 +96,10 @@ pub(crate) const META: &str =
 ///   content no longer referred to; 0 before the first, and NULL for good in a row an earlier layout
 ///   made, whose tables may lack a file the changes refer to.
 ///
+/// `stopped_seq` and `stopped_digest` say which envelope the last pull stopped at: one a later
+/// version may have written, or, with [`unlike`] for its digest, one no two reads of which agreed.
+/// An earlier build takes the second for the first, which only has it read that envelope alone.
+///
 /// And one no build writes or reads yet, kept for a report of the devices added to the library:
 ///
 /// - `devices_rev`: the server's number for the list of devices `fongo_client_listed` holds, or
@@ -362,6 +366,22 @@ const PASSED_KEPT: i64 = 1_024;
 
 /// A SHA-256 of an envelope's bytes.
 pub(crate) type Digest32 = [u8; 32];
+
+/// What stands in the place of an envelope's digest where no two reads of it gave the same bytes,
+/// before a count of the syncs that found so. No envelope is known to have such a digest.
+const UNLIKE: &[u8; 31] = b"fongo-sync/v1/unsettled-reads\0\0";
+
+/// The digest put down for an envelope of which `syncs` syncs each read no bytes twice.
+pub(crate) fn unlike(syncs: u8) -> Digest32 {
+    let mut digest = [syncs; 32];
+    digest[..31].copy_from_slice(UNLIKE);
+    digest
+}
+
+/// How many syncs [`unlike`] made `digest` of; `None` for an envelope's own.
+pub(crate) fn unlike_syncs(digest: &Digest32) -> Option<u8> {
+    digest.strip_prefix(UNLIKE).map(|rest| rest[0])
+}
 
 pub(crate) fn digest(bytes: &[u8]) -> Digest32 {
     Sha256::digest(bytes).into()
@@ -1459,10 +1479,11 @@ pub(crate) async fn clear_sending(
     Ok(cleared > 0)
 }
 
-/// Records where the pull stopped at a later version's envelope, unless the stored position is
-/// already past it, and forgets a recorded stop the stored position has passed: the cursor, or
-/// this build's position where a build that keeps no digest moved the cursor past it. Written
-/// after the cursor, so that a stop another sync recorded further on stays.
+/// Records where the pull stopped at a later version's envelope, or before one no two reads of
+/// which agreed, unless the stored position is already past it, and forgets a recorded stop the
+/// stored position has passed: the cursor, or this build's position where a build that keeps no
+/// digest moved the cursor past it. Written after the cursor, so that a stop another sync recorded
+/// further on stays.
 pub(crate) async fn record_stop(
     conn: &mut SqliteConnection,
     library: LibraryId,

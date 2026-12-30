@@ -3152,3 +3152,136 @@ async fn scheduled_sync_rejects_a_rejoin_of_the_same_library() {
         .unwrap();
     assert!(matches!(retry, IfDue::Ran(_)));
 }
+
+/// The server, where each answer that holds the envelope at 2 gives it other bytes. Past `left`
+/// requests it answers none, so that a sync that would go on for ever fails.
+struct NeverAlike {
+    server: TestServer,
+    served: AtomicUsize,
+    left: AtomicUsize,
+}
+
+impl Transport for NeverAlike {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        use fongo_sync_client::protocol::api::BatchPage;
+
+        let read = Endpoint::of(&request) == Endpoint::Read;
+        let left = self
+            .left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if left.is_err() {
+            return Err(TransportError::new("asked too often"));
+        }
+        let mut response = self.server.send(request).await?;
+        if read && let Ok(mut page) = BatchPage::decode(&response.body) {
+            if let Some(batch) = page.batches.iter_mut().find(|b| b.seq == 2) {
+                let served = self.served.fetch_add(1, Ordering::SeqCst);
+                let at = batch.envelope.len() - 1 - served % 64;
+                batch.envelope[at] ^= 1;
+            }
+            response.body = page.encode();
+        }
+        Ok(response)
+    }
+}
+
+/// A sync that meets an envelope whose bytes differ at every read ends, with the default round
+/// limit too, and fails, so that the schedule says so and backs off instead of coming due at once
+/// for ever. The third such sync gives the envelope up, tells of it, and reads on.
+#[tokio::test]
+async fn a_sync_of_an_envelope_never_served_alike_ends_and_backs_off_until_it_is_given_up() {
+    use fongo_sync_app::{Due, IfDue, Scheduler, Status};
+    use std::sync::atomic::AtomicI64;
+
+    for limited in [false, true] {
+        let server = TestServer::new();
+        let a = shelf("never-alike-a", &["Middlemarch"]).await;
+        let code = a.create(&server).await.unwrap().credentials.recovery_code();
+        a.sync(&server).await.unwrap();
+        for title in ["Romola", "Silas Marner"] {
+            let mut conn = a.conn().await;
+            sqlx::query("INSERT INTO books (title) VALUES (?)")
+                .bind(title)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            a.sync(&server).await.unwrap();
+        }
+        assert_eq!(server.log_len(), 3);
+        let mut b = shelf("never-alike-b", &["Adam Bede"]).await;
+        let id = library_of(&b.join(&server, &code).await.unwrap());
+        if limited {
+            b.library = b.library.with_round_limit(1);
+        }
+        let altering = NeverAlike {
+            server: server.clone(),
+            served: AtomicUsize::new(0),
+            left: AtomicUsize::new(100),
+        };
+        let clock = Arc::new(AtomicI64::new(
+            i64::try_from(server.time()).unwrap() * 1_000,
+        ));
+        let scheduler = Scheduler::new(&b.dir, id, "1").with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock.load(Ordering::SeqCst)
+        });
+        let sync = async || {
+            b.library
+                .sync_stored_if_due(&scheduler, &altering, &b.store, || server.time(), &mut ())
+                .await
+        };
+        for failures in 1..=2 {
+            let failed = sync().await;
+            assert!(
+                matches!(
+                    failed,
+                    Err(SyncError::Client(ClientError::MalformedResponse(_)))
+                ),
+                "{failed:?}"
+            );
+            assert_eq!(b.titles().await, ["Adam Bede", "Middlemarch"]);
+            // What was written here went up all the same.
+            assert_eq!(server.log_len(), 4);
+            let status = scheduler.health().borrow().status;
+            assert!(
+                matches!(status, Status::Failing(backoff) if backoff.failures == failures),
+                "{status:?}"
+            );
+            let asked = server.requests();
+            let IfDue::NotDue {
+                next_at: Some(next_at),
+                why: Due::Retry,
+            } = sync().await.unwrap()
+            else {
+                panic!("due at once");
+            };
+            assert_eq!(server.requests(), asked);
+            assert!(next_at > clock.load(Ordering::SeqCst));
+            clock.store(next_at, Ordering::SeqCst);
+        }
+        let IfDue::Ran(synced) = sync().await.unwrap() else {
+            panic!("not due");
+        };
+        assert!(!synced.needs_another_round());
+        assert_eq!(synced.last().unwrap().refused_total, 1);
+        assert_eq!(
+            b.titles().await,
+            ["Adam Bede", "Middlemarch", "Silas Marner"]
+        );
+        let told: Vec<_> = b
+            .library
+            .notices()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|notice| notice.told)
+            .collect();
+        assert!(
+            matches!(told[..], [Told::Refused { seq: 2, .. }]),
+            "{told:?}"
+        );
+        assert_eq!(scheduler.health().borrow().status, Status::Idle);
+        assert!(matches!(sync().await.unwrap(), IfDue::NotDue { .. }));
+        assert!(altering.left.load(Ordering::SeqCst) > 60, "asked too often");
+    }
+}
