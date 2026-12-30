@@ -3757,6 +3757,69 @@ async fn files_appended_without_their_claims_outlive_an_uninstall() {
     );
 }
 
+/// An envelope appended without its claims reaches the server only once the device that sent it was
+/// rebuilt and claimed its files, which it does before it settles: the claim is recorded short of
+/// where the envelope lands, and nothing claims the file there. Another device that let the file go
+/// has retired it in between.
+#[tokio::test]
+#[ignore = "data-loss risk: a plain append that lands after a rebuild claimed its files names one the server then deletes"]
+async fn a_file_of_a_plain_append_that_lands_after_a_rebuild_is_kept() {
+    let mut w = library(None, 1013).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = w.keys.file_name_key().blob_id(&content(3).hash);
+    let (first, others) = w.devices.split_at_mut(1);
+    let (a, z) = (&mut first[0], &mut others[0]);
+    z.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    z.sync(&server).await.unwrap();
+    server.complete_directly(id, y);
+
+    server.set_blobs(false);
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
+        Some(content(3)),
+    )
+    .await;
+    let (path, credentials) = (a.path.clone(), a.credentials.clone());
+    let hold = server.hold_if(support::is_append, false);
+    let mut old = Box::pin(a.sync(&server));
+    until_reached(&mut old, &hold).await;
+
+    let mut second = connect(&path).await;
+    let replica = Replica::new(registry(1));
+    replica.uninstall(&mut second).await.unwrap();
+    sqlx::query("DELETE FROM books")
+        .execute(&mut second)
+        .await
+        .unwrap();
+    replica.install(&mut second).await.unwrap();
+    server.set_blobs(true);
+    let clock = || server.time();
+    let since = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(since.unwrap().files.claimed, 1);
+    z.run(
+        "UPDATE books SET cover = ? WHERE title = 'Emma'",
+        Some(content(4)),
+    )
+    .await;
+    assert_eq!(z.sync(&server).await.unwrap().files.retired, 1);
+    hold.release();
+    assert!(old.await.is_err());
+
+    for _ in 0..2 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+        server.advance(8 * 86_400);
+        let deleted = server.sweep(id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{deleted:?}");
+    }
+}
+
 /// Whichever request of a sync the application rebuilds the device during, those that claim files,
 /// retire one and report the position settled at included, what the sync learns from the answer
 /// is not written into the rebuilt database, whose own file is claimed and settled past in turn.
