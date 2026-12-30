@@ -1463,7 +1463,8 @@ knows it, otherwise on `fallback` where it knows that; a body whose code and fal
 neither of, or that it cannot read, is a refusal it does not know, never a malformed answer.
 
 `fongo-sync-client` drives a `Replica` against such a server: `sync` reads what devices appended
-after its cursor, refuses envelopes it cannot trust, waits at one from a signer the device list
+after its cursor, refuses envelopes it cannot trust once a second read of each gave the same bytes,
+so that an answer damaged on its way loses nothing, waits at one from a signer the device list
 does not hold yet, stops at one a later version of the protocol may have written and reports it,
 so that the application can ask for an update and nothing is skipped, applies the rest, then seals
 and appends the outbox. It knows the library's recovery key, whose envelopes it refuses, from the

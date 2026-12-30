@@ -441,6 +441,194 @@ async fn an_envelope_a_server_alters_is_skipped_and_counted_and_its_changes_are_
     assert_eq!(a.settings().await, ["s2=x"]);
 }
 
+/// Alters the envelope at `seq` in the first `times` answers that hold it, at another byte in each
+/// with `each`, counted from its end.
+fn alter(seq: u64, times: usize, each: bool) -> impl FnMut(BatchPage) -> Vec<u8> + Send {
+    let mut served = 0;
+    move |mut page| {
+        if let Some(batch) = page.batches.iter_mut().find(|b| b.seq == seq) {
+            if served < times {
+                let at = batch.envelope.len() - 1 - if each { served % 64 } else { 0 };
+                batch.envelope[at] ^= 1;
+            }
+            served += 1;
+        }
+        page.encode()
+    }
+}
+
+/// How many log pages were asked for from request `from` on.
+fn pages_since(server: &Server, id: LibraryId, from: usize) -> usize {
+    let pages = batches_path(id);
+    server.with(|s| {
+        s.requests[from..]
+            .iter()
+            .filter(|(m, t)| *m == Method::Get && t.starts_with(&pages))
+            .count()
+    })
+}
+
+/// An envelope whose bytes come altered in one answer, wherever it lies in the pages, is read
+/// again and applied: nothing is refused and both devices hold the same.
+#[tokio::test]
+async fn an_envelope_altered_in_one_answer_is_read_again_and_applied() {
+    let mut healthy = 0;
+    // The pages hold four envelopes: with none altered first, then each.
+    for altered in 0..=6 {
+        let server = Server::new();
+        let [mut a, mut b] = pair(&server).await;
+        let id = a.credentials.library_id();
+        for n in 1..=6 {
+            b.run(&format!("INSERT INTO settings VALUES ('s{n}', 'x')"))
+                .await;
+            b.sync(&server).await.unwrap();
+        }
+        a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+        server.tamper(alter(altered, 1, false));
+        let from = server.with(|s| s.requests.len());
+        let report = a.sync(&server).await.unwrap();
+        let read = pages_since(&server, id, from);
+        assert_eq!(report.refused, [], "envelope {altered}");
+        assert_eq!(report.refused_total, 0, "envelope {altered}");
+        assert_eq!(report.received, 18, "envelope {altered}");
+        assert_eq!(a.settings().await.len(), 7, "envelope {altered}");
+        if altered == 0 {
+            healthy = read;
+        } else {
+            assert_eq!(read, healthy + 1, "envelope {altered}");
+        }
+        // The fingerprint of the log was kept over the bytes the server holds.
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        assert_eq!(assert_converged(&mut [a, b]).await.len(), 7);
+    }
+}
+
+/// An envelope damaged for good is read twice, reported once and passed, and what follows it is
+/// applied.
+#[tokio::test]
+async fn an_envelope_damaged_for_good_is_read_twice_and_reported_once() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let id = a.credentials.library_id();
+    for n in 1..=6 {
+        b.run(&format!("INSERT INTO settings VALUES ('s{n}', 'x')"))
+            .await;
+        b.sync(&server).await.unwrap();
+    }
+    let mut damaged = server.log(id)[2].clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    server.replace(id, 3, damaged);
+    a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+    let from = server.with(|s| s.requests.len());
+    let report = a.sync(&server).await.unwrap();
+    // Two pages of the log, and the damaged envelope once more.
+    assert_eq!(pages_since(&server, id, from), 3);
+    let refused: Vec<_> = report.refused.iter().map(|r| (r.seq, r.reason)).collect();
+    assert_eq!(refused, [(3, Refusal::BadSignature)]);
+    assert_eq!(report.refused_total, 1);
+    assert_eq!(report.sent, 3);
+    assert_eq!(
+        a.settings().await,
+        ["mine=x", "s1=x", "s2=x", "s4=x", "s5=x", "s6=x"]
+    );
+    let from = server.with(|s| s.requests.len());
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.refused_total, report.more), (0, false));
+    assert_eq!(pages_since(&server, id, from), 1);
+}
+
+/// However the sync that reads an altered envelope again is cut short, at any request, by a
+/// failure, a lost answer or the end of the process, the envelope is not passed: a later sync
+/// applies it, and sends what was written here meanwhile once.
+#[tokio::test]
+async fn an_envelope_altered_once_is_applied_though_reading_it_again_is_cut_short() {
+    #[derive(Debug, Clone, Copy)]
+    enum Cut {
+        Fail,
+        Lose,
+        Hang(bool),
+    }
+    for cut in [Cut::Fail, Cut::Lose, Cut::Hang(false), Cut::Hang(true)] {
+        let mut cuts = 0;
+        for n in 1.. {
+            let server = Server::new();
+            let [mut a, mut b] = pair(&server).await;
+            for i in 1..=6 {
+                b.run(&format!("INSERT INTO settings VALUES ('s{i}', 'x')"))
+                    .await;
+                b.sync(&server).await.unwrap();
+            }
+            a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+            server.tamper(alter(3, 1, false));
+            match cut {
+                Cut::Fail => server.fail_at(n),
+                Cut::Lose => server.lose_at(n),
+                Cut::Hang(handled) => server.hang_at(n, handled),
+            }
+            let done = tokio::select! {
+                result = a.sync(&server) => match result {
+                    Ok(report) => {
+                        assert_eq!(report.refused_total, 0, "{cut:?} at {n}");
+                        true
+                    }
+                    Err(_) => false,
+                },
+                () = server.hung() => false,
+            };
+            a.run("INSERT INTO settings VALUES ('later', 'x')").await;
+            // No request is cut from here on, but the envelope still comes altered once, where no
+            // answer has held it yet.
+            server.fail_at(0);
+            server.lose_at(0);
+            server.hang_at(0, false);
+            let report = a.sync(&server).await.unwrap();
+            assert_eq!(report.refused_total, 0, "{cut:?} at {n}");
+            assert_eq!(a.settings().await.len(), 8, "{cut:?} at {n}");
+            b.sync(&server).await.unwrap();
+            assert_no_change_sent_twice(&server, a.credentials.library());
+            assert_eq!(assert_converged(&mut [a, b]).await.len(), 8);
+            if done {
+                break;
+            }
+            cuts += 1;
+        }
+        // The capabilities, a page, the device list, the envelope again, a page and an append.
+        assert!(cuts >= 6, "{cut:?}: {cuts}");
+    }
+}
+
+/// Bytes that no two reads agree on say nothing of what the server holds: the envelope is neither
+/// applied nor passed, what was written here is sent, and once the server serves it whole it is
+/// applied.
+#[tokio::test]
+async fn an_envelope_altered_otherwise_in_every_answer_is_not_passed() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let id = a.credentials.library_id();
+    for n in 1..=3 {
+        b.run(&format!("INSERT INTO settings VALUES ('s{n}', 'x')"))
+            .await;
+        b.sync(&server).await.unwrap();
+    }
+    a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+    server.tamper(alter(2, usize::MAX, true));
+    for round in 0..2 {
+        let from = server.with(|s| s.requests.len());
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.refused_total, report.more), (0, true));
+        assert_eq!(a.cursor().await, 1);
+        assert_eq!(a.settings().await, ["mine=x", "s1=x"]);
+        assert_eq!(report.sent, if round == 0 { 3 } else { 0 });
+        assert_eq!(pages_since(&server, id, from), 3);
+    }
+    server.behave();
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.refused_total, report.more), (0, false));
+    b.sync(&server).await.unwrap();
+    assert_eq!(assert_converged(&mut [a, b]).await.len(), 4);
+}
+
 #[tokio::test]
 async fn damaged_or_forged_envelopes_are_skipped_and_counted_and_never_stop_the_pull() {
     let server = Server::new();

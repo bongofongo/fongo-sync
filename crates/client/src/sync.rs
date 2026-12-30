@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
@@ -34,6 +35,8 @@ use crate::transport::{Method, Transport};
 const DEFAULT_PAGE: u32 = 256;
 /// Pages read in one call; [`SyncReport::more`] says when the log held more.
 const MAX_PAGES: usize = 1_000;
+/// Reads of an envelope that does not open, no two alike, after which a pull ends before it.
+const READS_TO_REFUSE: usize = 3;
 /// Envelopes read to look for a recorded envelope whose append was not answered.
 const LOOK_FOR: u32 = 16;
 /// Refusals listed in [`SyncReport::refused`]; [`SyncReport::refused_total`] counts them all.
@@ -250,8 +253,8 @@ impl Newer {
     }
 }
 
-/// One envelope skipped and never applied. It does not stop the sync, and the cursor moves past
-/// it, so it is not read again: its changes are missing on this device until some device that
+/// One envelope skipped and never applied, once two reads of it gave the same bytes. It does not
+/// stop the sync, and the cursor moves past it, so it is not read again: its changes are missing on this device until some device that
 /// holds them sends them again. Nothing this device can call asks for that. They come back when
 /// the same fields are edited again on another device; when a device that holds them resolves a
 /// [`LogFault`](crate::LogFault) of its own with [`crate::resend_all`], which refuses to run
@@ -330,6 +333,9 @@ pub struct SyncReport {
     /// The pull stopped after the most pages one call reads, with more waiting. Everything read
     /// was applied and the outbox was sent; call again to read on.
     ///
+    /// Also set where the server answered three reads of an envelope that does not open with other
+    /// bytes each time: the pull stopped before it, as it cannot tell what the log holds there.
+    ///
     /// Also set while the syncs after the client's tables are upgraded from layout 2 hash the log
     /// up to the cursor: such a sync reads nothing past the cursor, sends nothing and does not
     /// call [`Apply::caught_up`] until the hash is done; call again.
@@ -397,7 +403,8 @@ pub struct SyncReport {
 /// progress made.
 ///
 /// An envelope this build cannot read is either skipped or stopped at. One that is damaged or
-/// forged is skipped and listed in [`SyncReport::refused`], by the next sync that returns `Ok`
+/// forged is read once more, in a request of its own, as only the answer may have been damaged; it
+/// is then applied if it opens. Where both reads gave the same bytes it is skipped and listed in [`SyncReport::refused`], by the next sync that returns `Ok`
 /// should this one fail: it does not decode in the formats this
 /// build writes, names another library, is signed by the recovery key, fails its signature, does
 /// not decrypt at an epoch no later than this device's, or decrypts to a batch that does not
@@ -1904,7 +1911,10 @@ impl Pull {
 }
 
 /// Reads pages after `pull.read` until the log ends, an unlisted signer blocks, an envelope a later
-/// version may have written stops it, or the page limit.
+/// version may have written stops it, or the page limit. An envelope it is to refuse is read again
+/// first, and refused only once two reads gave the same bytes: another answer is read in its place,
+/// and where [`READS_TO_REFUSE`] reads all differ the pull ends before it, with more to read. That
+/// is at most two reads of one envelope beside the pages, each only for one that did not open.
 /// Stores the cursor after each page unless changes are held to be applied together. Lowers
 /// `limit` as [`read_fitting`] does.
 async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
@@ -1992,20 +2002,36 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             batches = rest;
         }
         for batch in batches {
-            let digest = state::digest(&batch.envelope);
-            if let Some(Some(recorded)) = pull.recorded.get(&batch.seq)
-                && *recorded != digest
-                && pull.own.contains_key(recorded)
-            {
-                return Err(Error::LogFault(LogFault::AppendReplaced { seq: batch.seq }));
-            }
+            let mut batch = Cow::Borrowed(batch);
+            // The digests of the reads of this envelope refused so far. One is given up for good
+            // once the cursor is past it, so what the server holds is told from an answer damaged
+            // on its way by a second read alike.
+            let mut refused: Vec<Digest32> = Vec::new();
+            let (digest, opened) = loop {
+                let digest = state::digest(&batch.envelope);
+                if let Some(Some(recorded)) = pull.recorded.get(&batch.seq)
+                    && *recorded != digest
+                    && pull.own.contains_key(recorded)
+                {
+                    return Err(Error::LogFault(LogFault::AppendReplaced { seq: batch.seq }));
+                }
+                let opened = keys.open(rpc, conn, &batch).await?;
+                if let Some(listed) = keys.fetched.take() {
+                    steps.listed = Some((me, listed));
+                }
+                if !matches!(opened, Opened::Refused(_)) || refused.contains(&digest) {
+                    break (digest, opened);
+                }
+                refused.push(digest);
+                if refused.len() == READS_TO_REFUSE {
+                    report.more = true;
+                    return Ok(());
+                }
+                batch = Cow::Owned(read_again(rpc, keys.credentials, batch.seq).await?);
+            };
             let landed = pull
                 .sending
                 .take_if(|sending| sending.envelope == batch.envelope);
-            let opened = keys.open(rpc, conn, batch).await?;
-            if let Some(listed) = keys.fetched.take() {
-                steps.listed = Some((me, listed));
-            }
             let opened = match opened {
                 Opened::Newer(newer) if pull.passing == Some((newer.seq, newer.digest)) => {
                     Opened::Refused(Refused {
@@ -2244,6 +2270,21 @@ async fn send_unanswered<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     steps.check(conn).await?;
     let seq = deliver(rpc, conn, steps, credentials, caps, &sending, false, report).await?;
     confirm(rpc, credentials, conn, steps, &sending, seq).await
+}
+
+/// The envelope at `seq`, which a page held before, asked for alone.
+async fn read_again<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    seq: u64,
+) -> Result<StoredBatch, Error> {
+    let page = read_page(rpc, credentials, seq - 1, None, 1).await?;
+    page.batches
+        .into_iter()
+        .next()
+        .ok_or(Error::MalformedResponse(
+            "an envelope a page held is not there when read again",
+        ))
 }
 
 /// The page of at most `limit` envelopes after `after`, checked to continue the log from there.
