@@ -7368,3 +7368,34 @@ async fn an_apply_whose_triggers_write_is_refused_without_a_journal_and_keeps_ev
         assert_eq!(peer.lines(TAG_ROWS).await, ["t red -"]);
     }
 }
+
+/// A trigger that moves the row an update writes to another id takes its record's row from it, and
+/// what the apply writes next names the row the record then has, never the id it left.
+#[tokio::test]
+async fn a_row_a_trigger_moves_as_it_is_updated_is_not_named_at_the_id_it_left() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = shelved(&world, &mut hub).await;
+    for sql in [
+        "PRAGMA foreign_keys = OFF",
+        "CREATE TRIGGER moves AFTER UPDATE OF archived ON books
+         BEGIN UPDATE books SET id = 9 WHERE id = NEW.id; END",
+    ] {
+        peers[1].run(sql).await;
+    }
+    world.later(5);
+    peers[0].run("UPDATE books SET archived = 1").await;
+    peers[0]
+        .run("INSERT INTO notes (id, book_id, body) VALUES (5, 1, 'n2')")
+        .await;
+    let sent = peers[0].push(&mut hub).await;
+    let other = &mut peers[1];
+    for _ in 0..2 {
+        other.replica.apply(&mut other.conn, &sent).await.unwrap();
+        let named = "SELECT count(*) FROM notes JOIN books ON books.id = book_id
+              JOIN fongo_ids ON collection = 'books' AND key = '[' || book_id || ']'
+             WHERE body = 'n2'";
+        let notes = "SELECT body || ' ' || book_id FROM notes ORDER BY 1";
+        assert_eq!(other.int(named).await, 1, "{:?}", other.lines(notes).await);
+    }
+}

@@ -1849,7 +1849,13 @@ impl Replica {
             // What the write set off in the row itself went into the image as stored, which the
             // one made here replaces.
             if let Some(before) = before {
-                let after = stored(rows)?.unwrap_or_default();
+                let after = stored(rows)?;
+                if rows.slots[i].key.is_none() {
+                    // It moved the row, which is no longer the record's, and nothing is to be
+                    // written at the id it left.
+                    return Ok(true);
+                }
+                let after = after.unwrap_or_default();
                 image.extend(
                     after
                         .into_iter()
