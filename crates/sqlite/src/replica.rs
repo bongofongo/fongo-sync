@@ -346,7 +346,8 @@ pub enum HeldReason {
     /// desired value.
     ConstraintCycle,
     /// Another row in a registered table still refers to this local row, by a declared
-    /// reference or a foreign key whose `ON DELETE` action would remove or change it.
+    /// reference or a foreign key whose `ON DELETE` action would remove or change it, of its own
+    /// or by way of tables outside the registry.
     /// Deletion waits so a cascade cannot discard that row. Check for a
     /// held reference that needs a live target, then sync its reassignment.
     ///
@@ -1408,6 +1409,10 @@ pub(crate) struct Ctx<'d> {
     pub sequence: Option<bool>,
     /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
     pub cascades: Option<Vec<tables::Cascade>>,
+    /// What [`tables::cascades_beyond`] finds, read once a delete changed another synced row.
+    pub beyond: Option<BTreeSet<(usize, usize)>>,
+    /// Whether a delete waits for a row that is to go too, so that another round may make it.
+    pub follows_on: bool,
     /// Whether what a write sets off may write synced rows ([`tables::others_write`]), read once
     /// one has changed more rows than its own.
     pub others: Option<bool>,
@@ -1504,6 +1509,8 @@ impl<'d> Ctx<'d> {
             recorded: Vec::new(),
             sequence: None,
             cascades: None,
+            beyond: None,
+            follows_on: false,
             others: None,
             made: BTreeSet::new(),
             followers: Followers::default(),

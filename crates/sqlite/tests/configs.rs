@@ -6830,6 +6830,208 @@ async fn a_foreign_key_that_changes_no_synced_row_holds_no_delete() {
     }
 }
 
+/// Shelves, and things each in a box that no registry names, so that only the device it is on knows
+/// which shelf it stands on.
+fn boxed() -> Registry {
+    Registry::new(vec![
+        Collection::minted("shelves", "shelves", "id").field("name"),
+        Collection::natural("things", "things", &["name"])
+            .field("name")
+            .field("note")
+            .field("box"),
+    ])
+    .unwrap()
+}
+
+const BOXED_ROWS: &str = "SELECT 'shelf ' || name FROM shelves UNION ALL
+     SELECT name || ' ' || COALESCE(note, '-') || ' ' || COALESCE(box, '-') FROM things
+      ORDER BY 1";
+
+/// How a shelf's delete reaches a thing through tables no registry names: straight through the
+/// boxes, or through a box within a box; and what the thing's own foreign key then does.
+const REACHES: [(&str, &str); 4] = [
+    ("b", "CASCADE"),
+    ("inner", "CASCADE"),
+    ("b", "SET NULL"),
+    ("inner", "SET NULL"),
+];
+
+/// Two peers with a shelf `s` and a thing `t` in the box `within`, which only on the second stands
+/// on the shelf.
+async fn boxed_peers(
+    world: &World,
+    hub: &mut Vec<Change>,
+    (within, action): (&str, &str),
+) -> Vec<Peer> {
+    let things = format!(
+        "CREATE TABLE things (name TEXT NOT NULL PRIMARY KEY, note TEXT,
+                              box TEXT REFERENCES boxes(label) ON DELETE {action})"
+    );
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE boxes (label TEXT PRIMARY KEY,
+                             shelf INTEGER REFERENCES shelves(id) ON DELETE CASCADE,
+                             outer TEXT REFERENCES boxes(label) ON DELETE CASCADE)",
+        &things,
+    ];
+    let mut peers = peers_in(world, 2, &schema, boxed).await;
+    for peer in &mut peers {
+        peer.run("INSERT INTO boxes VALUES ('b', NULL, NULL), ('inner', NULL, 'b')")
+            .await;
+    }
+    peers[0].run("INSERT INTO shelves VALUES (1, 's')").await;
+    peers[0]
+        .run(&format!("INSERT INTO things VALUES ('t', 'n', '{within}')"))
+        .await;
+    settle(&mut peers, hub).await;
+    peers[1]
+        .run("UPDATE boxes SET shelf = (SELECT id FROM shelves) WHERE label = 'b'")
+        .await;
+    world.later(5);
+    peers
+}
+
+/// A delete from another device would have SQLite take a synced row along, or change it, through a
+/// table this device keeps to itself, where every other device keeps the row. It waits, as it does
+/// where the row names the one deleted itself, until the row is let go, and nothing of it is sent.
+#[tokio::test]
+async fn a_delete_that_reaches_a_synced_row_through_an_unsynced_table_waits_until_it_is_let_go() {
+    for reach in REACHES {
+        for (settled_by, expected) in [
+            ("UPDATE boxes SET shelf = NULL", vec!["t n BOX"]),
+            ("UPDATE things SET box = NULL", vec!["t n -"]),
+            ("DELETE FROM things", vec![]),
+        ] {
+            let context = format!("{reach:?}, {settled_by}");
+            let world = World::new(5);
+            let mut hub = Vec::new();
+            let mut peers = boxed_peers(&world, &mut hub, reach).await;
+            peers[0].run("DELETE FROM shelves").await;
+            peers[0].push(&mut hub).await;
+            let there = format!("t n {}", reach.0);
+            for _ in 0..2 {
+                let applied = peers[1].sync(&mut hub).await;
+                let held: Vec<_> = applied
+                    .held
+                    .iter()
+                    .map(|h| (h.collection.as_str(), h.reason))
+                    .collect();
+                assert_eq!(
+                    peers[1].lines(BOXED_ROWS).await,
+                    ["shelf s", &there],
+                    "{context}: {held:?}"
+                );
+                assert_eq!(
+                    held,
+                    [("shelves", Some(HeldReason::StillReferenced))],
+                    "{context}"
+                );
+                assert!(to_send(&mut peers[1]).await.is_empty(), "{context}");
+            }
+            assert_eq!(peers[1].int("SELECT count(*) FROM boxes").await, 2);
+            settle(&mut peers, &mut hub).await;
+            world.later(5);
+
+            peers[1].run(settled_by).await;
+            settle(&mut peers, &mut hub).await;
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|row| row.replace("BOX", reach.0))
+                .collect();
+            assert_eq!(
+                same_everywhere(&mut peers, BOXED_ROWS).await,
+                expected,
+                "{context}"
+            );
+        }
+    }
+}
+
+/// An edit of the row the delete would reach, made before the delete comes and not collected, is
+/// sent, and the delete waits all the same; so too where the apply is stopped at any statement and
+/// made again.
+#[tokio::test]
+async fn a_delete_that_reaches_an_edited_row_through_an_unsynced_table_loses_nothing_if_stopped() {
+    for reach in [REACHES[0], REACHES[3]] {
+        for n in 0.. {
+            let world = World::new(5);
+            let mut hub = Vec::new();
+            let mut peers = boxed_peers(&world, &mut hub, reach).await;
+            peers[0].run("DELETE FROM shelves").await;
+            let gone = peers[0].push(&mut hub).await;
+            peers[1].run("UPDATE things SET note = 'mine'").await;
+            peers[1]
+                .run("INSERT INTO things VALUES ('new', 'n', 'b')")
+                .await;
+            let other = &mut peers[1];
+            let statements = Statements::watch(&mut other.conn).await;
+            statements.stop_at(n);
+            let stopped = other.replica.apply(&mut other.conn, &gone).await.is_err();
+            statements.stop_at(0);
+            let applied = other.replica.apply(&mut other.conn, &gone).await.unwrap();
+            let held: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+            let context = format!("{reach:?}, {n}");
+            assert_eq!(held, [Some(HeldReason::StillReferenced)], "{context}");
+            let there = format!("t mine {}", reach.0);
+            assert_eq!(
+                other.lines(BOXED_ROWS).await,
+                ["new n b", "shelf s", &there],
+                "{context}"
+            );
+            let sent = to_send(other).await;
+            assert!(
+                sent.iter()
+                    .all(|c| c.field != DELETED || c.value == Value::Int(0))
+            );
+            let one = &mut peers[0];
+            one.apply(&sent).await;
+            assert_eq!(
+                one.lines(BOXED_ROWS).await,
+                ["new n b", &there],
+                "{context}"
+            );
+            if n > 0 && !stopped {
+                assert!(n > 20, "{n}");
+                break;
+            }
+        }
+    }
+}
+
+/// Where the deleting device's boxes stand on the shelf too, what its own cascade did to the things
+/// arrives with the delete, in whichever order, and nothing waits.
+#[tokio::test]
+async fn a_delete_that_comes_with_what_it_reaches_through_an_unsynced_table_holds_nothing() {
+    for reach in REACHES {
+        for turned in [false, true] {
+            let world = World::new(5);
+            let mut hub = Vec::new();
+            let mut peers = boxed_peers(&world, &mut hub, reach).await;
+            peers[0]
+                .run("UPDATE boxes SET shelf = 1 WHERE label = 'b'")
+                .await;
+            peers[0].run("DELETE FROM shelves").await;
+            let mut sent = peers[0].push(&mut hub).await;
+            if turned {
+                sent.reverse();
+            }
+            let applied = peers[1].apply(&sent).await;
+            let context = format!("{reach:?}, {turned}: {sent:?}");
+            assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+            assert!(to_send(&mut peers[1]).await.is_empty(), "{context}");
+            let expected = match reach.1 {
+                "CASCADE" => vec![],
+                _ => vec!["t n -"],
+            };
+            assert_eq!(
+                same_everywhere(&mut peers, BOXED_ROWS).await,
+                expected,
+                "{context}"
+            );
+        }
+    }
+}
+
 /// Undoing one refused write must not hide a trigger that keeps part of another, or lose what
 /// the caller wrote before the operation.
 #[tokio::test]

@@ -827,7 +827,8 @@ impl Replica {
                     }
                 }
             }
-            let mut closed = false;
+            // A delete that waited for rows that went after it is made in another round.
+            let mut closed = std::mem::take(&mut cx.follows_on) && round < RETRY_ROUNDS;
             // The indexes are read only once a write was refused for a value another row holds:
             // most tables have none the plan does not know, and an apply where nothing is refused
             // asks nothing.
@@ -854,7 +855,7 @@ impl Replica {
                 };
             }
             round += 1;
-            // Past the first few, each round but the last closes a column or reads a table's
+            // Past RETRY_ROUNDS, each round but the last closes a column or reads a table's
             // indexes, each once, so the columns and tables bound the rounds, however many rows
             // wait.
             if !closed {
@@ -1442,6 +1443,13 @@ impl Replica {
         for stray in &strays {
             cx.looked_at(&self.collection(stray.idx).name, &stray.key);
         }
+        if let Meant::Row {
+            idx, stays: false, ..
+        } = &meant
+            && self.takes_along(cx, rows, *idx, &strays, &rehearsed)?
+        {
+            return Ok(Some(ApplicationWrite::Followed));
+        }
         let own = match &meant {
             Meant::Fields {
                 idx,
@@ -1486,6 +1494,46 @@ impl Replica {
             self.note_carried(cx, by, own, takes)?;
         }
         Ok(Some(written))
+    }
+
+    /// Whether a delete of a row of collection `idx`, found to change `strays` as `rehearsed` has
+    /// them, has a foreign key remove or change a synced row through tables outside the registry.
+    /// Nothing says so of the row, which every other replica keeps, so the delete waits as it does
+    /// where the row names the one deleted itself. One that is to go too goes first, in this round
+    /// or the next; a field given what the row is to hold is no change.
+    fn takes_along(
+        &self,
+        cx: &mut Ctx,
+        rows: &Rows,
+        idx: usize,
+        strays: &[Stray],
+        rehearsed: &BTreeMap<(usize, String), Option<Row>>,
+    ) -> Result<bool> {
+        let mut taken = false;
+        for stray in strays {
+            let slot = rows.existing.get(&(stray.idx, stray.key.clone())).copied();
+            let goes = slot.is_some_and(|i| rows.slots[i].doomed);
+            let changed = match rehearsed.get(&(stray.idx, stray.to.clone())) {
+                Some(Some(now)) => {
+                    let target = slot.and_then(|i| cx.followers.target(i));
+                    let due = |f: &String| target.is_some_and(|t| t.get(f) == now.get(f));
+                    !goes && stray.changed(now).iter().any(|f| !due(f))
+                }
+                _ => true,
+            };
+            if !changed {
+                continue;
+            }
+            if cx.beyond.is_none() {
+                cx.beyond = Some(tables::cascades_beyond(cx.db, &self.registry)?);
+            }
+            let reached = |beyond: &BTreeSet<_>| beyond.contains(&(idx, stray.idx));
+            if cx.beyond.as_ref().is_some_and(reached) {
+                taken = true;
+                cx.follows_on |= goes;
+            }
+        }
+        Ok(taken)
     }
 
     /// Whether `row` of collection `idx` is of a record another replica may have written: one known

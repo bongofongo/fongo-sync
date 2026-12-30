@@ -1462,6 +1462,60 @@ pub(crate) fn cascades(db: &Db, registry: &Registry) -> Result<Vec<Cascade>> {
     Ok(found)
 }
 
+/// The collections, each with another, a delete of whose row may have SQLite remove or change one
+/// of the other's through tables outside the registry alone, by the foreign keys that lead there.
+/// It may name a pair where no row is reached, never leave one out. None where SQLite enforces no
+/// foreign keys. Two statements.
+pub(crate) fn cascades_beyond(db: &Db, registry: &Registry) -> Result<BTreeSet<(usize, usize)>> {
+    let mut found = BTreeSet::new();
+    if db.query("PRAGMA foreign_keys", &[])? != [[Value::Int(1)]] {
+        return Ok(found);
+    }
+    let mut keys = Vec::new();
+    for r in db.query(
+        r#"SELECT DISTINCT lower(m.name), lower(k."table"),
+                  k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+             FROM main.sqlite_master AS m
+             CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+            WHERE m.type = 'table' AND instr(lower(m.sql), 'references')
+              AND (k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                   OR k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT'))"#,
+        &[],
+    )? {
+        let table = |i: usize| Ok::<_, Error>(as_text(&r[i])?.to_string());
+        keys.push((table(0)?, table(1)?, as_int(&r[2])? == 1));
+    }
+    let on = |table: &str| {
+        let mut all = registry.collections().iter();
+        all.position(|c| c.table.eq_ignore_ascii_case(table))
+    };
+    for (idx, c) in registry.collections().iter().enumerate() {
+        let mut reached = BTreeSet::new();
+        let mut next: Vec<&str> = keys
+            .iter()
+            .filter(|(from, to, deletes)| {
+                *deletes && to.eq_ignore_ascii_case(&c.table) && on(from).is_none()
+            })
+            .map(|(from, ..)| from.as_str())
+            .collect();
+        // Each table is looked at once.
+        while let Some(table) = next.pop() {
+            if !reached.insert(table) {
+                continue;
+            }
+            for (from, ..) in keys.iter().filter(|(_, to, _)| to == table) {
+                match on(from) {
+                    Some(other) => {
+                        found.insert((idx, other));
+                    }
+                    None => next.push(from),
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// A foreign key through whose action a write to a table of `registry` reaches one of `beyond`,
 /// tables in lower case that it does not name, directly or through other tables: which of those
 /// it reaches, and the column that names what is written. None where SQLite enforces no foreign

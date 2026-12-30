@@ -97,6 +97,11 @@ impl Followers {
         self.coming.take();
     }
 
+    /// What the row in slot `i` of the plan is to hold, if it is to stay.
+    pub(crate) fn target(&self, i: usize) -> Option<&Row> {
+        self.planned.0.get(&i)
+    }
+
     /// The values that rows of the plan are to hold in fields that `keys` name.
     fn coming(&self, keys: &[Follow]) -> &BTreeSet<(usize, String, String)> {
         self.coming.get_or_init(|| {
