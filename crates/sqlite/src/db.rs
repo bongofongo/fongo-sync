@@ -479,13 +479,16 @@ impl Db {
             Ok(out)
         });
         if outcome.is_err() {
-            // An interrupted statement may already have ended the transaction, so neither
-            // statement is required to succeed. Work not known to be undone must not run again.
+            // An interrupted statement may already have ended the transaction, so none of these
+            // is required to succeed. Work not known to be undone must not run again, nor be left
+            // for a COMMIT to keep: the transaction it is in ends with it.
             if self.exec_unchecked("ROLLBACK TO fongo").is_err() {
                 self.writes.set(Writes::Plain);
                 self.watching.set(Watching::No);
+                let _ = self.exec_unchecked("ROLLBACK");
+            } else {
+                let _ = self.exec_unchecked("RELEASE fongo");
             }
-            let _ = self.exec_unchecked("RELEASE fongo");
         }
         outcome
     }
@@ -536,6 +539,11 @@ impl Db {
             if outcome.is_ok() || !(apart || watch) || !self.in_transaction() {
                 break outcome;
             }
+            if watch && let Err(e) = self.journaled() {
+                // Undoing to the savepoint did nothing; ending the transaction does.
+                let _ = self.exec_unchecked("ROLLBACK");
+                break Err(e);
+            }
             if apart {
                 self.writes.set(Writes::Apart);
             }
@@ -546,6 +554,25 @@ impl Db {
         self.writes.set(found);
         self.watching.set(watched);
         outcome
+    }
+
+    /// Refuses a database without a journal, where `ROLLBACK TO` reports success and undoes
+    /// nothing: a rehearsal would stand, and the marks it clears, each an edit yet to be sent,
+    /// would be gone.
+    fn journaled(&self) -> Result<()> {
+        let mode = self.query("PRAGMA main.journal_mode", &[])?;
+        let mode = mode.first().and_then(|r| r.first());
+        if matches!(mode, Some(Value::Text(mode)) if !mode.eq_ignore_ascii_case("off")) {
+            return Ok(());
+        }
+        Err(Error::Sqlite {
+            code: ffi::SQLITE_ABORT,
+            message:
+                "a write set off a trigger or foreign key action that may change synced rows, \
+                      which cannot be tried and undone with PRAGMA journal_mode=OFF; use another \
+                      journal mode"
+                    .into(),
+        })
     }
 
     /// Whether the operation is to rehearse its writes to the application's tables.
@@ -569,8 +596,8 @@ impl Db {
     }
 
     /// Makes a write to an application's table with the capture triggers marking, has `seen` read
-    /// what it did, given the number of the last write counted before it, and undoes it. `None`
-    /// where the database refuses the write.
+    /// what it did, given the number of the last write counted before it, and undoes it, which
+    /// [`Db::repeating`] has made sure the database can. `None` where it refuses the write.
     pub(crate) fn rehearse<T>(
         &self,
         sql: &str,
@@ -987,6 +1014,46 @@ mod tests {
                 Ok(())
             })?;
             assert_eq!(count(db, "log"), 1, "applied once");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// What an operation did and could not undo is never left for a COMMIT to keep.
+    #[tokio::test]
+    async fn an_operation_that_cannot_be_undone_takes_its_whole_transaction_with_it() {
+        unsafe extern "C" fn denies(
+            _: *mut std::ffi::c_void,
+            action: c_int,
+            verb: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+        ) -> c_int {
+            // SAFETY: SQLite names what is done to a savepoint with NUL-terminated text.
+            let undoes =
+                action == ffi::SQLITE_SAVEPOINT && unsafe { CStr::from_ptr(verb) } == c"ROLLBACK";
+            if undoes {
+                ffi::SQLITE_DENY
+            } else {
+                ffi::SQLITE_OK
+            }
+        }
+        let mut conn = refusing().await;
+        with_db(&mut conn, |db| {
+            // SAFETY: the handle is open, and the callback needs nothing of its own.
+            unsafe {
+                ffi::sqlite3_set_authorizer(db.raw.as_ptr(), Some(denies), ptr::null_mut());
+            }
+            db.exec("BEGIN", &[])?;
+            let failed: Result<()> = db.atomically_writing(|db| {
+                db.exec("INSERT INTO log VALUES (1)", &[])?;
+                Err(Error::Corrupt("stopped".into()))
+            });
+            assert!(matches!(failed, Err(Error::Corrupt(_))), "{failed:?}");
+            let _ = db.exec("COMMIT", &[]);
+            assert_eq!(count(db, "log"), 0);
             Ok(())
         })
         .await

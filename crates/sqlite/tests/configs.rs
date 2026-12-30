@@ -2985,7 +2985,13 @@ async fn set_wall(conn: &mut SqliteConnection, wall: &Arc<AtomicI64>) {
 
 /// A replica over a database file in `journal` mode, whose wall clock stands still at `wall`
 /// until the test moves it, so every write between two moves shares a millisecond.
-async fn file_peer(path: &PathBuf, journal: &str, wall: &Arc<AtomicI64>) -> Peer {
+async fn file_peer(
+    path: &PathBuf,
+    journal: &str,
+    wall: &Arc<AtomicI64>,
+    schema: &[&'static str],
+    registry: Registry,
+) -> Peer {
     let mut conn = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
@@ -3000,12 +3006,12 @@ async fn file_peer(path: &PathBuf, journal: &str, wall: &Arc<AtomicI64>) -> Peer
             .await
             .unwrap();
     assert_eq!(mode.to_lowercase(), journal.to_lowercase());
-    for sql in LIBRARY {
+    for sql in schema {
         sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     let mut peer = Peer {
         conn,
-        replica: Replica::new(library()),
+        replica: Replica::new(registry),
         cursor: 0,
         taken: Vec::new(),
         checking: true,
@@ -3025,7 +3031,7 @@ impl Drop for Scratch {
     }
 }
 
-async fn converge_in(journal: &str) -> Vec<String> {
+fn scratch() -> Scratch {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "configs-{}-{}",
@@ -3034,14 +3040,27 @@ async fn converge_in(journal: &str) -> Vec<String> {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let dir = Scratch(dir);
+    Scratch(dir)
+}
+
+async fn converge_in(journal: &str) -> Vec<String> {
+    let dir = scratch();
     let wall = Arc::new(AtomicI64::new(1_700_000_000_000));
     let later = || {
         wall.fetch_add(5, Ordering::SeqCst);
     };
     let mut peers = Vec::new();
     for n in 0..3 {
-        peers.push(file_peer(&dir.0.join(format!("{n}.db")), journal, &wall).await);
+        peers.push(
+            file_peer(
+                &dir.0.join(format!("{n}.db")),
+                journal,
+                &wall,
+                LIBRARY,
+                library(),
+            )
+            .await,
+        );
     }
     let mut hub = Vec::new();
     peers[0]
@@ -7268,4 +7287,84 @@ async fn a_self_reference_does_not_hide_another_row_blocking_a_delete() {
         same_everywhere(&mut peers, "SELECT coalesce(parent,'none') FROM nodes").await,
         ["none"]
     );
+}
+
+/// With `PRAGMA journal_mode=OFF` SQLite undoes nothing within a transaction, so a write that sets
+/// off a trigger cannot be tried and undone. The apply is refused whole, as often as it is made,
+/// with every edit yet to be sent still there and sent once it can be; in another mode it runs.
+#[tokio::test]
+async fn an_apply_whose_triggers_write_is_refused_without_a_journal_and_keeps_every_edit() {
+    let dir = scratch();
+    let wall = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let later = || {
+        wall.fetch_add(5, Ordering::SeqCst);
+    };
+    let mut peers = Vec::new();
+    for journal in ["DELETE", "OFF"] {
+        let path = dir.0.join(format!("{journal}.db"));
+        let peer = file_peer(&path, journal, &wall, ITEMS_AND_TAGS, items_and_tags());
+        peers.push(peer.await);
+    }
+    let mut hub = Vec::new();
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'one', NULL), (2, 'b', 'two', NULL)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             INSERT OR REPLACE INTO items (code, title) VALUES ('a', 'grey'); END",
+        )
+        .await;
+    later();
+    peers[0]
+        .run("INSERT INTO tags VALUES ('t', 'red', NULL)")
+        .await;
+    let tag = peers[0].push(&mut hub).await;
+    later();
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    other
+        .run("UPDATE items SET title = CAST(x'6dff' AS TEXT) WHERE code = 'a'")
+        .await;
+    other
+        .run("UPDATE items SET title = 'too' WHERE code = 'b'")
+        .await;
+    let marks = "SELECT count(*) FROM fongo_dirty";
+    for _ in 0..3 {
+        let refused = other.replica.apply(&mut other.conn, &tag).await;
+        assert_eq!(other.int(marks).await, 2, "{refused:?}");
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("journal_mode"), "{refused}");
+        let held_back = "SELECT count(*) FROM items WHERE title = CAST(x'6dff' AS TEXT)";
+        assert_eq!(other.int(held_back).await, 1);
+        assert_eq!(other.int("SELECT count(*) FROM tags").await, 0);
+    }
+    // In a transaction of the application's, which it may commit whatever the apply said.
+    other.run("BEGIN").await;
+    other
+        .replica
+        .apply(&mut other.conn, &tag)
+        .await
+        .unwrap_err();
+    let _ = sqlx::query("COMMIT").execute(&mut other.conn).await;
+    assert_eq!(other.int(marks).await, 2);
+    assert_eq!(other.int("SELECT count(*) FROM tags").await, 0);
+
+    one.apply(&sent_by(other).await).await;
+    assert_eq!(one.lines(ITEM_ROWS).await, ["a one", "b too"]);
+    later();
+    other
+        .run("UPDATE items SET title = 'mine' WHERE code = 'a'")
+        .await;
+    one.apply(&sent_by(other).await).await;
+    assert_eq!(one.lines(ITEM_ROWS).await, ["a mine", "b too"]);
+    other.run("PRAGMA journal_mode = DELETE").await;
+    let applied = other.replica.apply(&mut other.conn, &tag).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    one.apply(&sent_by(other).await).await;
+    for peer in [one, other] {
+        assert_eq!(peer.lines(ITEM_ROWS).await, ["a mine", "b too"]);
+        assert_eq!(peer.lines(TAG_ROWS).await, ["t red -"]);
+    }
 }
