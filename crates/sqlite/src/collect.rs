@@ -1916,7 +1916,7 @@ impl Replica {
                     })
                     .collect();
                 item.made |= chosen.is_empty();
-                item.chosen = Some(chosen).filter(|_| !item.made);
+                item.chosen = (!item.made).then_some(chosen);
             }
         }
         item.was = Some(was);
