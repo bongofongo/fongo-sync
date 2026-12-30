@@ -1430,7 +1430,8 @@ pub(crate) struct Ctx<'d> {
     pub followers: Followers,
     /// What an apply brings that may cost this replica or another its work.
     pub met: Met,
-    /// The changes kept in pieces when the operation began, or put there by it, once read.
+    /// The changes kept in pieces when the operation began, or put there by it, once read, as
+    /// where there are none.
     pub long: Option<Vec<Pieced>>,
 }
 
@@ -1488,6 +1489,10 @@ impl<'d> Ctx<'d> {
             Some(clock) => Clock::resume(as_clock(clock)?),
             None => Clock::new(node),
         };
+        // Asked while the settings are held, as a write to an application's table drops them. Where
+        // they are not, what needs to know asks, as most operations collect nothing.
+        let held = db.settings().borrow().is_some();
+        let long = (held && !long::any(db)?).then(Vec::new);
         db.set_capture(Capture::Pausing);
         Ok(Ctx {
             db,
@@ -1524,7 +1529,7 @@ impl<'d> Ctx<'d> {
             made: BTreeSet::new(),
             followers: Followers::default(),
             met: Met::default(),
-            long: None,
+            long,
         })
     }
 

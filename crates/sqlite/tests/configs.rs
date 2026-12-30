@@ -2857,6 +2857,21 @@ async fn an_apply_runs_no_statement_to_ask_whether_anything_is_kept_for_it() {
     }
 }
 
+/// So is whether a value too long to store is kept beside the rows a collect sends, which asks
+/// for one setting once it writes: the longest envelope recorded.
+#[tokio::test]
+async fn a_collect_runs_no_statement_to_ask_whether_a_value_is_kept_beside_its_rows() {
+    let world = World::new(78);
+    let mut a = Peer::in_world(&world, 0, TITLED_ITEMS, items_by_key()).await;
+    a.run("INSERT INTO items (code, note) VALUES ('a', 'n'), ('b', 'n')")
+        .await;
+    let replica = a.replica.clone();
+    let statements = Statements::watch(&mut a.conn).await;
+    statements.reset();
+    assert!(replica.collect(&mut a.conn).await.unwrap() > 0);
+    assert_eq!(statements.started("SELECT value FROM main.fongo_meta"), 1);
+}
+
 /// Every operation that may find a text that gave way is ended at each of its statements and done
 /// again, an edit made between the two tries or not: the text is reported once.
 #[tokio::test]
