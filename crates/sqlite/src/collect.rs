@@ -164,6 +164,12 @@ pub(crate) fn marked_past(db: &Db, place: &Place) -> Result<bool> {
         .is_empty())
 }
 
+/// The marks, each with what [`keep_made`] kept of its row, `?1` being [`WAITING`].
+const MARKED: &str = "SELECT collection, CAST(key AS BLOB), at, gone, seq, cleared IS seq,
+        (SELECT image FROM main.fongo_found AS f
+          WHERE f.collection = d.collection AND f.key = d.key AND f.batch = ?1)
+   FROM main.fongo_dirty AS d";
+
 struct Item {
     idx: usize,
     key: String,
@@ -181,8 +187,13 @@ struct Item {
     /// A found row adopted from its record, with the counter of the adoption clock it takes.
     recorded: Option<u32>,
     /// A trigger of the application's made the row while the kernel applied, and nothing has
-    /// written it since: what it holds is no one's, and may win over nothing.
+    /// changed what it put there since: what it holds is no one's, and may win over nothing.
     made: bool,
+    /// What the trigger put in such a row, kept while it waits; see [`keep_made`].
+    was: Option<Row>,
+    /// The fields the user changed of such a row, and those that change with them: only they are
+    /// the user's, written when the row last was.
+    chosen: Option<BTreeSet<String>>,
     row: Option<Row>,
     mapped: Option<Mapped>,
     /// Why the row cannot be sent as it is written, where it cannot.
@@ -215,6 +226,73 @@ pub(crate) struct Found {
 
 /// What a mark holds for the time of a write, numbered 0, where a row [`Found::made`] waits.
 const MADE: i64 = -1;
+
+/// The batch, which no found row has, of a record in `fongo_found` that holds what a trigger put
+/// in a row [`Found::made`] that waits. Only the row's own collect forgets it. Meanwhile the kernel
+/// makes no write whose triggers would change the row, and changes it itself only to follow a row
+/// it names (`Replica::repoint`), of which this is told: so what else differs is the user's.
+const WAITING: i64 = -2;
+
+/// Keeps `row`, as a trigger made it at `key` of `collection` or as the kernel changed it since,
+/// so that a later collect tells what the user changed in it. One statement.
+pub(crate) fn keep_made(db: &Db, collection: &str, key: &str, row: &Row) -> Result<()> {
+    db.exec(
+        "INSERT OR REPLACE INTO main.fongo_found (collection, key, batch, gid, seq, image)
+         VALUES (?1, ?2, ?3, NULL, 0, ?4)",
+        &[
+            Value::Text(collection.into()),
+            Value::Text(key.into()),
+            Value::Int(WAITING),
+            Value::Blob(image::encode(row)),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Each row a trigger made that waits, by collection and key, as [`keep_made`] kept it: of every
+/// collection, or of one. One statement.
+pub(crate) fn kept_made(db: &Db, only: Option<&str>) -> Result<BTreeMap<(String, String), Row>> {
+    let rows = db.query(
+        "SELECT collection, key, image FROM main.fongo_found
+          WHERE batch = ?1 AND (?2 IS NULL OR collection = ?2)",
+        &[
+            Value::Int(WAITING),
+            only.map_or(Value::Null, |c| Value::Text(c.into())),
+        ],
+    )?;
+    let mut kept = BTreeMap::new();
+    for r in &rows {
+        let at = (as_text(&r[0])?.to_string(), as_text(&r[1])?.to_string());
+        kept.insert(at, image::decode(as_blob(&r[2])?)?);
+    }
+    Ok(kept)
+}
+
+/// Forgets what [`keep_made`] kept of a row. One statement.
+pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<()> {
+    db.exec(
+        "DELETE FROM main.fongo_found WHERE collection = ?1 AND key = ?2 AND batch = ?3",
+        &[
+            Value::Text(collection.into()),
+            Value::Text(key.into()),
+            Value::Int(WAITING),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Marks a row [`Found::made`] as one that waits, unless it is marked already. One statement.
+pub(crate) fn mark_made(db: &Db, collection: &str, key: &str) -> Result<()> {
+    db.exec(
+        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, 0)",
+        &[
+            Value::Text(collection.into()),
+            Value::Text(key.into()),
+            Value::Int(MADE),
+        ],
+    )?;
+    Ok(())
+}
 
 /// Leaves of `changes`, which record a row [`Found::made`], what loses to all that any replica
 /// wrote for its record. Of one `known` here that is nothing: it holds what it holds. Clocks do not
@@ -290,14 +368,16 @@ impl Replica {
         let marked = match through {
             _ if !records.is_empty() => Vec::new(),
             None => db.query(
-                "SELECT collection, CAST(key AS BLOB), at, gone, seq, cleared IS seq FROM main.fongo_dirty
-                  ORDER BY seq, collection, key",
-                &[],
+                &format!("{MARKED} ORDER BY seq, collection, key"),
+                &[Value::Int(WAITING)],
             )?,
             Some((seq, collection, key)) => db.query(
-                "SELECT collection, CAST(key AS BLOB), at, gone, seq, cleared IS seq FROM main.fongo_dirty
-                  WHERE (seq, collection, key) <= (?1, ?2, ?3) ORDER BY seq, collection, key",
+                &format!(
+                    "{MARKED} WHERE (seq, collection, key) <= (?2, ?3, ?4)
+                      ORDER BY seq, collection, key"
+                ),
                 &[
+                    Value::Int(WAITING),
                     Value::Int(*seq),
                     Value::Text(collection.clone()),
                     Value::Text(key.clone()),
@@ -354,6 +434,9 @@ impl Replica {
             )?;
             item.cleared = as_int(&r[5])? != 0;
             item.made = (item.at, item.seq) == (MADE, 0) && item.mapped.is_none();
+            if let Value::Blob(bytes) = &r[6] {
+                self.chosen_of(&mut item, image::decode(bytes)?);
+            }
             index.insert((idx, item.key.clone()), items.len());
             items.push(item);
         }
@@ -376,6 +459,8 @@ impl Replica {
                 found: false,
                 recorded: Some(f.seq),
                 made: f.made,
+                was: None,
+                chosen: None,
                 unsendable: None,
                 waits: false,
                 keeps: None,
@@ -811,7 +896,11 @@ impl Replica {
                 // Recreating a known entity also clears fields omitted from the
                 // edits. A whole set of these NULLs may be too large on its own.
                 // Ask the planner for them before advancing the clock.
-                if max.is_some() && !item.made && new.is_some_and(|n| n.known) {
+                if max.is_some()
+                    && !item.made
+                    && item.chosen.is_none()
+                    && new.is_some_and(|n| n.known)
+                {
                     let resets: Vec<_> =
                         plan::record(&self.schema, &name, &found, None, new, Hlc::zero(cx.node))
                             .into_iter()
@@ -840,17 +929,73 @@ impl Replica {
                 } else {
                     cx.clock.tick(u64::try_from(item.at).unwrap_or(0))
                 };
-                let mut recorded =
-                    plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
-                if item.made {
+                // Of a row a trigger made, what the user changed goes as an edit of a record shown
+                // here, and brings back one that is not; the rest is no one's.
+                let mut shown = None;
+                let mut recorded = Vec::new();
+                if let (Some(chosen), Some(new), Some(row)) = (&item.chosen, new, &mut after) {
+                    if new.known {
+                        let Ok(t) = session.target(&name, new.gid) else {
+                            items[i].waits = true;
+                            continue;
+                        };
+                        shown = Some(t).filter(|t| !t.live.is_empty());
+                    }
+                    // A stamp the user left alone is the trigger's, and dates no choice.
+                    let mut chosen = chosen.clone();
+                    for f in &c.fields {
+                        if let Some(stamp) = &f.stamp
+                            && chosen.contains(&f.name)
+                            && !chosen.contains(stamp)
+                        {
+                            row.insert(stamp.clone(), Value::Int(item.at));
+                            chosen.insert(stamp.clone());
+                        }
+                    }
+                    let theirs = |e: &FieldEdit| match e {
+                        FieldEdit::Set(f, _) => chosen.contains(f),
+                        FieldEdit::Created | FieldEdit::Deleted => false,
+                    };
+                    let rest: Vec<_> = found.iter().filter(|e| !theirs(e)).cloned().collect();
+                    let least = Hlc::zero(cx.node);
+                    let mut rest = plan::record(&self.schema, &name, &rest, None, Some(new), least);
+                    unclaimed(db, c, new.known, &mut rest)?;
+                    let whole = shown.is_none();
+                    let mut edits: Vec<_> =
+                        whole.then_some(FieldEdit::Created).into_iter().collect();
+                    let sent = |f: &&Field| {
+                        chosen.contains(&f.name) || whole && key_fields(c).contains(&f.name)
+                    };
+                    edits.extend(c.fields.iter().filter(sent).map(|f| {
+                        let value = row.get(&f.name).cloned().unwrap_or(Value::Null);
+                        FieldEdit::Set(f.name.clone(), value)
+                    }));
+                    // Not known, so that no field the user left alone is cleared.
+                    let entity = whole.then_some(NewEntity {
+                        gid: new.gid,
+                        known: false,
+                    });
+                    let mut edits =
+                        plan::record(&self.schema, &name, &edits, shown.as_ref(), entity, clock);
+                    let written = u64::try_from(item.at).unwrap_or(0);
+                    self.date_by_stamps(cx, c, row, written, &mut edits)?;
+                    rest.retain(|ch| edits.iter().all(|e| e.field != ch.field));
+                    recorded.extend(rest);
+                    recorded.extend(edits);
+                } else {
+                    recorded = plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
+                }
+                if item.chosen.is_some() {
+                    // Dated above, each part as it is.
+                } else if item.made {
                     unclaimed(db, c, new.is_some_and(|n| n.known), &mut recorded)?;
                 } else if let Some(row) = &after {
                     let written = u64::try_from(item.at).unwrap_or(0);
                     self.date_by_stamps(cx, c, row, written, &mut recorded)?;
                 }
-                if let Some(t) = &old
+                if let Some(t) = shown.as_ref().or(old.as_ref())
                     && t.members.len() > 1
-                    && !found.contains(&FieldEdit::Created)
+                    && (shown.is_some() || !found.contains(&FieldEdit::Created))
                 {
                     let writer = t.live.first().copied().unwrap_or(t.canonical);
                     let at = changes.len();
@@ -861,8 +1006,9 @@ impl Replica {
                 // meet with neither told of the other, so a new row's values are remembered as an
                 // edit's are: they replaced nothing, or what the record held before it was
                 // removed. A row found is the oldest write, and stands for no edit.
-                let made = item.new.filter(|_| item.keeps.is_none());
+                let made = item.new.filter(|_| item.keeps.is_none() && shown.is_none());
                 let replaced = match (made, &old) {
+                    _ if shown.is_some() => shown,
                     (None, Some(t)) if item.keeps.is_some() => Some(t.clone()),
                     (Some(gid), _) if new.is_some_and(|n| n.known) => {
                         session.target(&name, gid).ok()
@@ -1016,6 +1162,9 @@ impl Replica {
                     &at,
                 )?;
             }
+            if item.was.is_some() {
+                forget_made(db, &c.name, &item.key)?;
+            }
         }
         // A found row that cannot be adopted yet is left marked, as a whole install leaves it.
         for item in items.iter().filter(|i| i.waits && i.recorded.is_some()) {
@@ -1027,13 +1176,17 @@ impl Replica {
                 "DELETE FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
                 &at,
             )?;
+            if item.made {
+                let name = &self.collection(item.idx).name;
+                mark_made(db, name, &item.key)?;
+                if let Some(row) = &item.row {
+                    keep_made(db, name, &item.key, row)?;
+                }
+                continue;
+            }
             db.exec(
-                "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, 0)",
-                &[
-                    at[0].clone(),
-                    at[1].clone(),
-                    Value::Int(if item.made { MADE } else { 0 }),
-                ],
+                "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, 0, 0)",
+                &at,
             )?;
         }
         for item in items.iter().filter(|i| i.waits && i.found) {
@@ -1737,11 +1890,36 @@ impl Replica {
             found,
             recorded: None,
             made: false,
+            was: None,
+            chosen: None,
             waits: false,
             keeps: None,
             old: None,
             new: None,
         })
+    }
+
+    /// Tells what the user changed in the row of `item`, which waited since a trigger made it as
+    /// `was`, from what the trigger put there. A row removed and made again is the user's whole.
+    fn chosen_of(&self, item: &mut Item, was: Row) {
+        let c = self.collection(item.idx);
+        let again = item.removed || item.gone && matches!(c.key, Key::Minted { .. });
+        if let (Some(row), None, false) = (&item.row, &item.mapped, again) {
+            // In local terms, as a row it names may be given an entity only now.
+            let changed = plan::edits(&self.schema, &c.name, Some(&was), Some(row));
+            if !changed.contains(&FieldEdit::Created) {
+                let chosen: BTreeSet<String> = changed
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        FieldEdit::Set(f, _) => Some(f),
+                        FieldEdit::Created | FieldEdit::Deleted => None,
+                    })
+                    .collect();
+                item.made |= chosen.is_empty();
+                item.chosen = Some(chosen).filter(|_| !item.made);
+            }
+        }
+        item.was = Some(was);
     }
 
     /// What every row decides alone: a row a merge gave up is forgotten once the application

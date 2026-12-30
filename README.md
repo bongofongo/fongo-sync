@@ -1394,7 +1394,10 @@ as 0, and what it holds of a field merged by greatest value is not sent, nor kep
 unless the field is in the row's key or its column is `NOT NULL`: the row needs it, so it is sent,
 and wins where it is the greatest. An
 edit of a field such a stamp dates that leaves the stamp alone is dated by the time of the edit,
-which the stamp is then given. Any other row a trigger makes stays unsent,
+which the stamp is then given. While such a row waits, being too long to send or naming a row that
+waits, the kernel keeps what the trigger put in it: what the user changes in it meanwhile, also
+while capture is suspended or lost, is sent as the user's edit, and only the rest as the oldest
+write. Any other row a trigger makes stays unsent,
 and is sent whole once the user edits it; where that edit gives it an identity another replica's
 record has, what it holds replaces what that one held. Finding what a trigger wrote takes the
 apply up to three runs, each write of the last made twice, but only where a write set off a

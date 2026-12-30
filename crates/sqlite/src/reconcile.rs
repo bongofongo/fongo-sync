@@ -11,7 +11,7 @@ use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
-use crate::collect::{Edits, Found, marked_at};
+use crate::collect::{Edits, Found, forget_made, keep_made, kept_made, marked_at};
 use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::follow::{Moved, Standing, Writer};
@@ -2082,8 +2082,13 @@ impl Replica {
                     to: kept,
                 },
             );
-            if !made(moved.map_err(|e| ending(e, &moving(&c.table)))?) {
+            let moved = moved.map_err(|e| ending(e, &moving(&c.table)))?;
+            let some = matches!(moved, Some(ApplicationWrite::Changed(n)) if n > 0);
+            if !made(moved) {
                 return Ok(false);
+            }
+            if some {
+                self.repoint_made(db, c, &field, gone, kept)?;
             }
             for (from, to) in marked {
                 // Where the table has a row at the new key already, the row stayed.
@@ -2133,6 +2138,40 @@ impl Replica {
             }
         }
         Ok(true)
+    }
+
+    /// Has what is kept of each row of `c` that a trigger made and that waits follow the row
+    /// from naming row `gone` by `field` to naming `kept`, which is no change of the user's.
+    fn repoint_made(
+        &self,
+        db: &Db,
+        c: &crate::registry::Collection,
+        field: &str,
+        gone: i64,
+        kept: i64,
+    ) -> Result<()> {
+        for ((_, key), mut was) in kept_made(db, Some(&c.name))? {
+            if was.get(field) != Some(&Value::Int(gone)) {
+                continue;
+            }
+            was.insert(field.into(), Value::Int(kept));
+            let to = match &c.key {
+                Key::Natural { fields } if fields.iter().any(|f| f == field) => {
+                    let parts: Vec<Value> = fields.iter().map(|f| was[f].clone()).collect();
+                    tables::natural_key(db, c, &parts)?
+                }
+                _ => Some(key.clone()),
+            };
+            // Where the table has a row at the new key already, the row stayed.
+            if let Some(to) = to
+                && tables::read_row(db, c, &to)?.is_some_and(|r| r.get(field) == was.get(field))
+                && (to == key || tables::read_row(db, c, &key)?.is_none())
+            {
+                forget_made(db, &c.name, &key)?;
+                keep_made(db, &c.name, &to, &was)?;
+            }
+        }
+        Ok(())
     }
 
     /// The keys, as the bytes their marks hold, of the marked rows of natural collection `c` that

@@ -411,7 +411,8 @@ impl Replica {
             cx.adopting = false;
         }
         if !recorded(db)? {
-            db.exec("DELETE FROM main.fongo_found", &[])?;
+            // The rows a trigger made that wait are kept there too, under a batch of their own.
+            db.exec("DELETE FROM main.fongo_found WHERE batch = -1", &[])?;
             db.exec(
                 "DELETE FROM main.fongo_meta WHERE key = 'found_registry'",
                 &[],

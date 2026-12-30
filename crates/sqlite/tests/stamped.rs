@@ -1214,3 +1214,464 @@ async fn a_row_a_trigger_makes_is_sent_with_the_greatest_values_it_cannot_be_wit
         }
     }
 }
+
+/// How the user's edit of a row a trigger made comes to the kernel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Seen {
+    /// Capture was on.
+    Captured,
+    /// Capture was suspended.
+    Suspended,
+    /// The application's schema change took a capture trigger with it.
+    Lost,
+}
+
+const SEEN: [Seen; 3] = [Seen::Suspended, Seen::Lost, Seen::Captured];
+
+/// Two replicas of [`settings`], where an item the first adds has a trigger of the second make a
+/// setting with a stamp, a greatest value and a note too long to send, so that it waits, or not.
+/// Returns them with what the first sent of the setting `theme` before, if it was `chosen`, and
+/// what the second sent of the one made, if it was not to wait.
+async fn made_setting(
+    world: &World,
+    hub: &mut Vec<Change>,
+    chosen: bool,
+    waits: bool,
+) -> ([Peer; 2], Vec<Change>, Vec<Change>) {
+    let [mut one, mut other] = two(world).await;
+    one.run("INSERT INTO items VALUES ('a', 0)").await;
+    let item = one.push(hub).await;
+    let mut red = Vec::new();
+    if chosen {
+        one.run(&format!(
+            "INSERT INTO settings VALUES ('theme', 'red', {NOW}, 3, 'n1')"
+        ))
+        .await;
+        red = one.push(hub).await;
+    }
+    world.later(5_000);
+    other
+        .run(&format!(
+            "CREATE TRIGGER defaults AFTER INSERT ON items BEGIN
+             INSERT INTO settings VALUES ('theme', 'grey', {NOW}, 9, printf('%.*c', 5000, 'x'));
+             END"
+        ))
+        .await;
+    if waits {
+        limit(&mut other, Some(2_000)).await;
+    }
+    other.replica.apply(&mut other.conn, &item).await.unwrap();
+    let sent = sent_by(&mut other).await;
+    assert_eq!(sent.is_empty(), waits);
+    world.later(5_000);
+    ([one, other], red, sent)
+}
+
+async fn limit(peer: &mut Peer, max: Option<u64>) {
+    let replica = peer.replica.clone();
+    let limited = replica.record_max_envelope(&mut peer.conn, max).await;
+    limited.unwrap();
+}
+
+/// Makes the edit `sql` on `peer`, whose capture sees it as `seen` says, up to the resume that is
+/// then due.
+async fn edits_as(peer: &mut Peer, seen: Seen, sql: &str) {
+    match seen {
+        Seen::Captured => {}
+        Seen::Suspended => peer.replica.suspend(&mut peer.conn).await.unwrap(),
+        Seen::Lost => peer.run("DROP TRIGGER fongo_settings_au").await,
+    }
+    peer.run(sql).await;
+}
+
+/// What the user changes in a row a trigger made is the user's edit, made then, whether the row
+/// waits to be sent or was, and whether capture saw it; what the user left alone is no one's. So
+/// the edit wins over an older choice, and nothing the trigger put there does, also where the
+/// record is known here by the time the row is sent.
+#[tokio::test]
+async fn a_users_edit_of_a_row_a_trigger_made_is_sent_and_the_rest_stays_no_ones() {
+    for seen in SEEN {
+        for waits in [true, false] {
+            for (chosen, arrives) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
+                let context = format!("{seen:?}, waits: {waits}, {chosen} {arrives}");
+                let world = World::new(6);
+                let mut hub = Vec::new();
+                let ([mut one, mut other], red, mut sent) =
+                    made_setting(&world, &mut hub, chosen, waits).await;
+                if arrives == 1 {
+                    other.replica.apply(&mut other.conn, &red).await.unwrap();
+                }
+                // A row that shows the other's choice holds its stamp, which the application moves.
+                let stamps = match (waits, arrives) {
+                    (false, 1) => format!(", updated_at = {NOW}"),
+                    _ => String::new(),
+                };
+                let edit = format!("UPDATE settings SET value = 'blue'{stamps}");
+                edits_as(&mut other, seen, &edit).await;
+                if seen != Seen::Captured {
+                    let resumed = other.replica.resume(&mut other.conn, Resume::Send).await;
+                    resumed.unwrap();
+                }
+                if arrives == 2 {
+                    other.replica.apply(&mut other.conn, &red).await.unwrap();
+                }
+                limit(&mut other, None).await;
+                sent.extend(sent_by(&mut other).await);
+                other.replica.apply(&mut other.conn, &red).await.unwrap();
+                one.apply(&sent).await;
+                one.apply(&sent).await;
+                let row = "SELECT value || ' ' || COALESCE(uses, '-') || ' ' || substr(note, 1, 2)
+                             FROM settings";
+                let settled = if chosen { "blue 3 n1" } else { "blue - xx" };
+                for peer in [&mut one, &mut other] {
+                    assert_eq!(peer.lines(row).await, [settled], "{context}: {sent:?}");
+                }
+                let stamp = "SELECT updated_at FROM settings";
+                assert_eq!(one.int(stamp).await, other.int(stamp).await, "{context}");
+                // One made later on the other replica still wins over it.
+                world.later(5_000);
+                one.run(&format!(
+                    "UPDATE settings SET value = 'green', updated_at = {NOW}"
+                ))
+                .await;
+                let green = one.push(&mut hub).await;
+                other.replica.apply(&mut other.conn, &green).await.unwrap();
+                let settled = settled.replace("blue", "green");
+                assert_eq!(other.lines(row).await, [settled], "{context}");
+            }
+        }
+    }
+}
+
+/// The user's edit of a row a trigger made that waits, made while capture was suspended, is kept
+/// where the resume, the change of the limit or the collect that sends it is stopped at any of its
+/// statements and made again, though the record was known here first.
+#[tokio::test]
+async fn a_users_edit_of_a_waiting_row_a_trigger_made_outlives_a_stop_at_any_statement() {
+    for seen in SEEN {
+        let mut n = 0;
+        loop {
+            n += 1;
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let ([mut one, mut other], red, _) = made_setting(&world, &mut hub, true, true).await;
+            other.replica.apply(&mut other.conn, &red).await.unwrap();
+            edits_as(&mut other, seen, "UPDATE settings SET value = 'blue'").await;
+            let statements = Statements::watch(&mut other.conn).await;
+            statements.stop_at(n);
+            let mut stopped = false;
+            for step in 0..3 {
+                loop {
+                    let (conn, replica) = (&mut other.conn, &other.replica);
+                    let done = match step {
+                        0 => replica.resume(conn, Resume::Send).await,
+                        1 => replica
+                            .clone()
+                            .record_max_envelope(conn, None)
+                            .await
+                            .map(drop),
+                        _ => replica.collect(conn).await.map(drop),
+                    };
+                    if done.is_ok() {
+                        break;
+                    }
+                    assert!(!stopped, "{seen:?} {n}: {done:?}");
+                    stopped = true;
+                    statements.stop_at(0);
+                }
+            }
+            let sent = sent_by(&mut other).await;
+            one.apply(&sent).await;
+            for peer in [&mut one, &mut other] {
+                assert_eq!(
+                    peer.lines(SETTING_ROWS).await,
+                    ["theme blue 3 n1"],
+                    "{seen:?}, stopped at {n}: {sent:?}"
+                );
+                assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
+                assert_eq!(peer.int("SELECT count(*) FROM fongo_found").await, 0);
+            }
+            if !stopped {
+                assert!(n > 40, "{n}");
+                break;
+            }
+        }
+    }
+}
+
+/// A row a trigger made that waits and was changed by no user but by a migration, whose resume
+/// takes it for the baseline, is still no one's; one the user changes after is the user's, and one
+/// removed and made again is the user's whole.
+#[tokio::test]
+async fn a_waiting_row_a_trigger_made_that_a_migration_changes_is_still_no_ones() {
+    for (does, settled) in [
+        ("SELECT 1", "theme red 3 n1"),
+        ("UPDATE settings SET note = 'mine'", "theme red 3 mine"),
+        (
+            "DELETE FROM settings; INSERT INTO settings (name, value, updated_at, uses)
+             VALUES ('theme', 'white', CAST(unixepoch('subsec') AS INTEGER) * 1000, 1)",
+            "theme white 3 n1",
+        ),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let ([mut one, mut other], red, _) = made_setting(&world, &mut hub, true, true).await;
+        other.replica.suspend(&mut other.conn).await.unwrap();
+        other.run("UPDATE settings SET value = upper(value)").await;
+        let resumed = other.replica.resume(&mut other.conn, Resume::Baseline);
+        resumed.await.unwrap();
+        for sql in does.split(';') {
+            other.run(sql).await;
+        }
+        limit(&mut other, None).await;
+        let sent = sent_by(&mut other).await;
+        other.replica.apply(&mut other.conn, &red).await.unwrap();
+        one.apply(&sent).await;
+        for peer in [&mut one, &mut other] {
+            assert_eq!(
+                peer.lines(SETTING_ROWS).await,
+                [settled],
+                "{does}: {sent:?}"
+            );
+        }
+    }
+}
+
+/// The user's edit of a waiting row a trigger made and an edit of the same field made meanwhile on
+/// another replica: the later wins on both, and one of them is told of the two. A row that still
+/// waits as the other's edit comes is dated when it is sent at last, as any row that waits is.
+#[tokio::test]
+async fn a_users_edit_of_a_waiting_row_a_trigger_made_meets_one_made_elsewhere_and_is_reported() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("items", "items", &["name"]).field("name"),
+            Collection::natural("settings", "settings", &["name"])
+                .field("name")
+                .field_reporting_conflicts("value")
+                .field("note"),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE items (name TEXT NOT NULL PRIMARY KEY)",
+        "CREATE TABLE settings (name TEXT NOT NULL PRIMARY KEY, value TEXT, note TEXT)",
+    ];
+    for seen in SEEN {
+        for later_here in [true, false] {
+            for waiting in [false, true] {
+                let context = format!("{seen:?}, later here: {later_here}, waiting: {waiting}");
+                let world = World::new(6);
+                let mut hub = Vec::new();
+                let mut one = Peer::in_world(&world, 1, &schema, registry()).await;
+                let mut other = Peer::in_world(&world, 2, &schema, registry()).await;
+                one.run("INSERT INTO items VALUES ('a')").await;
+                let item = one.push(&mut hub).await;
+                other
+                    .run(
+                        "CREATE TRIGGER defaults AFTER INSERT ON items BEGIN
+                         INSERT INTO settings VALUES ('theme', 'grey', printf('%.*c', 5000, 'x'));
+                         END",
+                    )
+                    .await;
+                limit(&mut other, Some(2_000)).await;
+                other.replica.apply(&mut other.conn, &item).await.unwrap();
+                world.later(5_000);
+                let red = "INSERT INTO settings VALUES ('theme', 'red', 'n1')";
+                if later_here {
+                    one.run(red).await;
+                    world.later(5_000);
+                }
+                edits_as(&mut other, seen, "UPDATE settings SET value = 'blue'").await;
+                if seen != Seen::Captured {
+                    let resumed = other.replica.resume(&mut other.conn, Resume::Send).await;
+                    resumed.unwrap();
+                }
+                if !later_here {
+                    world.later(5_000);
+                    one.run(red).await;
+                }
+                let red = one.push(&mut hub).await;
+                let mut told = Vec::new();
+                if waiting {
+                    let applied = other.replica.apply(&mut other.conn, &red).await.unwrap();
+                    told.extend(applied.conflicts);
+                }
+                limit(&mut other, None).await;
+                let blue = sent_by(&mut other).await;
+                for _ in 0..2 {
+                    let applied = other.replica.apply(&mut other.conn, &red).await.unwrap();
+                    told.extend(applied.conflicts);
+                }
+                let applied = one.apply(&blue).await;
+                one.apply(&blue).await;
+                let won = if later_here || waiting {
+                    "blue n1"
+                } else {
+                    "red n1"
+                };
+                for peer in [&mut one, &mut other] {
+                    let rows = peer
+                        .lines("SELECT value || ' ' || note FROM settings")
+                        .await;
+                    assert_eq!(rows, [won], "{context}: {blue:?}");
+                }
+                told.extend(applied.conflicts);
+                let blue = Value::Text("blue".into());
+                assert!(
+                    told.iter()
+                        .any(|c| c.field == "value" && (c.local == blue || c.remote == blue)),
+                    "{context}: {told:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A row a trigger made that waits follows the row it names where a merge gives that one up, which
+/// is no edit of the user's: of what it holds only what the user changes is.
+#[tokio::test]
+async fn a_waiting_row_a_trigger_made_that_a_merge_points_elsewhere_is_still_no_ones() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("name")
+                .identity(&["name"]),
+            Collection::natural("labels", "labels", &["name"])
+                .field("name")
+                .reference("shelf", "shelves")
+                .field("colour")
+                .field("note"),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE labels (name TEXT NOT NULL PRIMARY KEY, shelf INTEGER, colour TEXT, note TEXT)",
+    ];
+    let mut repointed = 0;
+    for names in ["B", "C"] {
+        for (edit, colour) in [
+            ("SELECT 1", "red"),
+            ("UPDATE labels SET colour = 'blue'", "blue"),
+        ] {
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let mut one = Peer::in_world(&world, 1, &schema, registry()).await;
+            let mut other = Peer::in_world(&world, 2, &schema, registry()).await;
+            one.run("INSERT INTO shelves VALUES (2, 'B'), (3, 'C')")
+                .await;
+            other.apply(&one.push(&mut hub).await).await;
+            other
+                .run(&format!(
+                    "CREATE TRIGGER labelled AFTER INSERT ON shelves WHEN NEW.name = 'D' BEGIN
+                     INSERT INTO labels SELECT 'l', id, 'grey', printf('%.*c', 5000, 'x')
+                       FROM shelves WHERE name = '{names}'; END"
+                ))
+                .await;
+            one.run("INSERT INTO shelves VALUES (4, 'D')").await;
+            let shelf = one.push(&mut hub).await;
+            one.run("INSERT INTO labels VALUES ('l', 4, 'red', 'n1')")
+                .await;
+            let chosen = one.push(&mut hub).await;
+            one.run("UPDATE shelves SET name = 'B' WHERE name = 'C'")
+                .await;
+            let merged = one.push(&mut hub).await;
+            world.later(5_000);
+            limit(&mut other, Some(2_000)).await;
+            other.replica.apply(&mut other.conn, &shelf).await.unwrap();
+            let shelf = "SELECT shelf FROM labels";
+            let named = other.int(shelf).await;
+            other.replica.apply(&mut other.conn, &merged).await.unwrap();
+            repointed += usize::from(other.int(shelf).await != named);
+            world.later(5_000);
+            other.replica.suspend(&mut other.conn).await.unwrap();
+            other.run(edit).await;
+            let resumed = other.replica.resume(&mut other.conn, Resume::Send);
+            resumed.await.unwrap();
+            limit(&mut other, None).await;
+            let sent = sent_by(&mut other).await;
+            other.replica.apply(&mut other.conn, &chosen).await.unwrap();
+            one.apply(&sent).await;
+            let rows = "SELECT s.name || ' ' || l.colour || ' ' || l.note FROM labels AS l
+                          JOIN shelves AS s ON s.id = l.shelf";
+            for peer in [&mut one, &mut other] {
+                let settled = format!("D {colour} n1");
+                assert_eq!(
+                    peer.lines(rows).await,
+                    [settled],
+                    "{names}, {edit}: {sent:?}"
+                );
+            }
+        }
+    }
+    assert!(repointed > 0, "no merge gave up the row the label names");
+}
+
+/// Of a waiting row a trigger made in a minted collection, known elsewhere by its identity, what
+/// the user changes is the user's too, and the rest replaces nothing.
+#[tokio::test]
+async fn a_users_edit_of_a_waiting_row_known_by_an_identity_is_sent_and_the_rest_is_no_ones() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("items", "items", &["name"]).field("name"),
+            Collection::minted("books", "books", "id")
+                .field("isbn")
+                .field("title")
+                .field("rating")
+                .field("note")
+                .identity(&["isbn"]),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE items (name TEXT NOT NULL PRIMARY KEY)",
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, isbn TEXT, title TEXT, rating INTEGER,
+                             note TEXT)",
+    ];
+    for seen in [Seen::Suspended, Seen::Captured] {
+        for first in [true, false] {
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let mut one = Peer::in_world(&world, 1, &schema, registry()).await;
+            let mut other = Peer::in_world(&world, 2, &schema, registry()).await;
+            one.run("INSERT INTO items VALUES ('a')").await;
+            let item = one.push(&mut hub).await;
+            one.run("INSERT INTO books VALUES (5, 'i', 'chosen', 4, 'n1')")
+                .await;
+            let chosen = one.push(&mut hub).await;
+            world.later(5_000);
+            other
+                .run(
+                    "CREATE TRIGGER defaults AFTER INSERT ON items BEGIN
+                     INSERT INTO books VALUES (9, 'i', 'untitled', 0, printf('%.*c', 5000, 'x'));
+                     END",
+                )
+                .await;
+            limit(&mut other, Some(2_000)).await;
+            other.replica.apply(&mut other.conn, &item).await.unwrap();
+            if first {
+                other.replica.apply(&mut other.conn, &chosen).await.unwrap();
+            }
+            world.later(5_000);
+            edits_as(&mut other, seen, "UPDATE books SET rating = 5 WHERE id = 9").await;
+            if seen == Seen::Suspended {
+                let resumed = other.replica.resume(&mut other.conn, Resume::Send).await;
+                resumed.unwrap();
+            }
+            limit(&mut other, None).await;
+            let sent = sent_by(&mut other).await;
+            other.replica.apply(&mut other.conn, &chosen).await.unwrap();
+            one.apply(&sent).await;
+            for peer in [&mut one, &mut other] {
+                assert_eq!(
+                    peer.lines(
+                        "SELECT isbn || ' ' || title || ' ' || rating || ' ' || note FROM books"
+                    )
+                    .await,
+                    ["i chosen 5 n1"],
+                    "{seen:?}, {first}: {sent:?}"
+                );
+            }
+        }
+    }
+}

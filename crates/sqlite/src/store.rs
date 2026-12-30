@@ -201,7 +201,8 @@ pub(crate) const TABLES: &[&str] = &[
         WHERE shown >= x'01' AND shown < x'02'",
     // A found row a first install in steps records: its batch (-1 once adopted, kept until
     // every one is), the gid and the counter of the adoption clock a whole install would give
-    // it, and its values when the install began.
+    // it, and its values when the install began. In batch -2, what a trigger of the
+    // application's put in a row it made during an apply, while that row waits to be sent.
     "CREATE TABLE IF NOT EXISTS main.fongo_found (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,

@@ -19,7 +19,8 @@ use sqlx::{Connection, SqliteConnection};
 
 use crate::adopt;
 use crate::collect::{
-    Edits, Minted, Place, last_adopted, marked_at, marked_past, marked_through, written_at,
+    Edits, Minted, Place, keep_made, kept_made, last_adopted, mark_made, marked_at, marked_past,
+    marked_through, written_at,
 };
 use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
 use crate::error::{Error, Refusal, Result};
@@ -27,7 +28,7 @@ use crate::files::{FileChanges, FileWatch};
 use crate::follow::{Astray, Followers};
 use crate::image;
 use crate::lost::{Met, last_sent, not_work};
-use crate::registry::{Collection, Key, Kind, Registry};
+use crate::registry::{Collection, Field, Key, Kind, Registry};
 use crate::rekey;
 use crate::store::{
     APPLYING, EXAMINED, Facts, Kernel, LAYOUT, PINS_UNSHOWN, Remembered, SUSPENDED, State, TABLES,
@@ -3554,7 +3555,10 @@ impl Replica {
     /// row changed meanwhile is, by `how`, an edit to send, or the replica's own baseline. A row
     /// found at a first install and still waiting to be adopted that the application edits
     /// meanwhile is sent with the oldest clock, as found rows are: the kernel holds no image of a
-    /// waiting row to tell the edit by. The order of writing meanwhile is not known: the rows
+    /// waiting row to tell the edit by. Of a row that a trigger of the application's made during an
+    /// apply and that waits it keeps one: with [`Resume::Send`] the fields changed meanwhile are
+    /// sent as edits, and the rest, as ever, as the oldest write; with [`Resume::Baseline`] the
+    /// whole row still is. The order of writing meanwhile is not known: the rows
     /// changed meanwhile are dated after every write captured before the suspend, all as one
     /// write, and a row captured before keeps its place among the writes captured, even if it
     /// was written again meanwhile (see [`Replica::collect`]).
@@ -3628,6 +3632,7 @@ impl Replica {
         // captured: its rows share one number, past every mark. A row a trigger marked keeps
         // its place among the writes captured, but may have been written otherwise since.
         let written = Value::Int(tables::next_write(db)?);
+        let made = kept_made(db, None)?;
         let mark = |collection: &str, key: &str, removed: bool| {
             db.exec(
                 &format!(
@@ -3759,9 +3764,38 @@ impl Replica {
                 }
             }
             // A mark already there stays as it is: a found row waiting at the oldest time keeps it.
-            // So does the row a trigger made that waits: its stamp must win over no one's choice,
-            // and one written to it meanwhile, which nothing tells apart, is as old as a found one.
-            for key in rows.keys().filter(|k| !known.contains(*k)) {
+            // So does the row a trigger made that waits, which is no one's choice, unless it is
+            // not as the trigger made it: then it was written meanwhile, or its mark set aside.
+            for (key, row) in rows.iter().filter(|(k, _)| !known.contains(*k)) {
+                if let Some(was) = made.get(&(c.name.clone(), key.clone())) {
+                    let differs = |f: &Field| {
+                        let was = was.get(&f.name).unwrap_or(&Value::Null);
+                        !same(was, row.get(&f.name).unwrap_or(&Value::Null))
+                    };
+                    let changed = c.fields.iter().any(differs);
+                    let marked = marked_at(db, &c.name, key)?.map(|(seq, _)| seq);
+                    match (marked, how) {
+                        (None, _) if !changed => mark_made(db, &c.name, key)?,
+                        (Some(0), Resume::Send) if changed => {
+                            db.exec(
+                                &format!(
+                                    "UPDATE main.fongo_dirty SET at = {NOW}, seq = ?3
+                                      WHERE collection = ?1 AND key = ?2"
+                                ),
+                                &[
+                                    Value::Text(c.name.clone()),
+                                    Value::Text(key.clone()),
+                                    written.clone(),
+                                ],
+                            )?;
+                        }
+                        // As it is now it is this replica's baseline, and still no one's choice.
+                        (Some(0), Resume::Baseline) if changed => {
+                            keep_made(db, &c.name, key, row)?;
+                        }
+                        _ => {}
+                    }
+                }
                 db.exec(
                     &format!(
                         "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
