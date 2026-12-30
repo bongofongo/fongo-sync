@@ -770,6 +770,68 @@ async fn a_sync_that_leaves_its_changes_to_another_says_so() {
     assert_no_change_sent_twice(&server, b.credentials.library());
 }
 
+/// The application rebuilds the device from the server, as [`fongo_sync_client::resend_all`]
+/// tells it can, while a sync's append is outstanding. The answer that then comes is of an outbox
+/// that is gone: the edits made since, collected but not yet sent, have taken its numbers.
+#[tokio::test]
+#[ignore = "data-loss risk C1: a sync that began before a rebuild acknowledges the edits made since"]
+async fn an_answer_that_comes_after_a_rebuild_leaves_the_edits_made_since_to_be_sent() {
+    let mut lost = Vec::new();
+    for handled in [false, true] {
+        let dir = scratch(&format!("rebuilt-while-sending-{handled}"));
+        let server = Server::new();
+        let (mut a, mut b, _z) = devices(&dir, &server).await;
+        write_some(&mut a).await;
+        let hold = server.hold_if(is_append, handled);
+        let mut old = Box::pin(sync(&mut a.conn, &a.replica, &server, &a.credentials, now));
+        tokio::select! {
+            _ = &mut old => panic!("the append was never held"),
+            () = hold.reached() => {}
+        }
+
+        b.replica.uninstall(&mut b.conn).await.unwrap();
+        for table in ["notes", "books", "settings"] {
+            b.run(&format!("DELETE FROM {table}")).await;
+        }
+        b.replica.install(&mut b.conn).await.unwrap();
+        b.run("INSERT INTO books (title, year) VALUES ('Romola', 1863)")
+            .await;
+
+        // The first sync since collects the new book, and is cut off before it sends it.
+        {
+            let (mut park, parked, _go) = Park::new();
+            let mut cut = Box::pin(sync_with(
+                &mut b.conn,
+                &b.replica,
+                &server,
+                &b.credentials,
+                now,
+                &mut park,
+            ));
+            tokio::select! {
+                _ = &mut cut => panic!("the sync never parked"),
+                _ = parked => {}
+            }
+        }
+        let waiting = outbox_len(&mut b).await;
+        assert!(waiting > 0, "handled: {handled}");
+
+        // Whether the old sync then succeeds or says it was overtaken is not asked here.
+        hold.release();
+        let _ = old.await;
+        let left = outbox_len(&mut b).await;
+        b.sync(&server).await.unwrap();
+        let sent = server.changes(b.credentials.library());
+        let romola = Value::Text("Romola".into());
+        if left != waiting || !sent.iter().any(|c| c.value == romola) {
+            lost.push(format!(
+                "answered after handling: {handled}; {left} of {waiting} changes still waited"
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "the new book was never sent: {lost:#?}");
+}
+
 /// [`Park`], keeping its conflicts as `sync` does.
 struct ParkKeeping(Park);
 
