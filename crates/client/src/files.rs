@@ -513,26 +513,31 @@ pub(crate) async fn add_unclaimed(
     library: LibraryId,
     ids: &[BlobId],
 ) -> Result<(), Error> {
-    keep_to_claim(conn, library, ids, (0, 1)).await
+    keep_to_claim(conn, library, ids, 0, 1).await
 }
 
-/// Keeps `ids` to claim: each counted as `added.0` where it was not kept, and `added.1` more where
-/// it was.
+/// Keeps `ids` to claim: each counted from `first` where it was not kept, and `step` more where it
+/// was. A count begins at `first` and a random part below [`READ`], so that a claim answered late
+/// does not take a row kept since another sync claimed and forgot the one it read for that one.
+/// The part leaves half the range below [`READ`] to count up in.
 async fn keep_to_claim(
     conn: &mut SqliteConnection,
     library: LibraryId,
     ids: &[BlobId],
-    added: (i64, i64),
+    first: i64,
+    step: i64,
 ) -> Result<(), Error> {
     for id in ids {
         sqlx::query(
-            "INSERT INTO main.fongo_client_unclaimed (library, id, added) VALUES (?1, ?2, ?3)
+            "INSERT INTO main.fongo_client_unclaimed (library, id, added)
+             VALUES (?1, ?2, ?3 + abs(random() % ?5))
              ON CONFLICT (library, id) DO UPDATE SET added = added + ?4",
         )
         .bind(&library.0[..])
         .bind(&id.0[..])
-        .bind(added.0)
-        .bind(added.1)
+        .bind(first)
+        .bind(step)
+        .bind(READ / 2)
         .execute(&mut *conn)
         .await?;
     }
@@ -584,7 +589,7 @@ pub(crate) async fn keep_unrecorded(
         .filter(|file| file.seq > read)
         .map(|file| file.id)
         .collect();
-    keep_to_claim(conn, library, &Vec::from_iter(ids), (READ, READ)).await
+    keep_to_claim(conn, library, &Vec::from_iter(ids), READ, READ).await
 }
 
 /// Takes from what an operation the application ran itself reports, such as

@@ -4469,6 +4469,70 @@ async fn a_file_sent_plainly_beside_ones_the_server_has_no_room_for_is_claimed()
     }
 }
 
+/// A claim answered only once another sync claimed the same file, settled past its retirement and
+/// sent it plainly again leaves it to claim: what is kept then is not what the claim read.
+#[tokio::test]
+async fn a_claim_answered_late_leaves_the_file_sent_again_since_to_claim() {
+    let mut w = library(None, 1071).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = server.complete_with(id, &w.keys, &content_bytes(3));
+    let (first, others) = w.devices.split_at_mut(1);
+    let a = &mut first[0];
+    let (path, credentials) = (a.path.clone(), a.credentials.clone());
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    server.respond(|r| {
+        let claiming = r.target.ends_with("/batches/claiming");
+        claiming.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    let hold = server.hold_if(is_claim, true);
+    let mut late = Box::pin(a.sync(&server));
+    until_reached(&mut late, &hold).await;
+
+    let mut second = connect(&path).await;
+    let replica = Replica::new(registry(1));
+    let clock = || server.time();
+    let synced = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(synced.unwrap().files.claimed, 1);
+    others[0].sync(&server).await.unwrap();
+    others[0].run("UPDATE books SET cover = NULL", None).await;
+    for _ in 0..3 {
+        for device in others.iter_mut() {
+            device.sync(&server).await.unwrap();
+        }
+        let synced = sync(&mut second, &replica, &*server, &credentials, clock).await;
+        synced.unwrap();
+    }
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Shirley', ?)")
+        .bind(content(3).encode())
+        .execute(&mut second)
+        .await
+        .unwrap();
+    server.fail_if(is_claim);
+    let sent = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(sent.unwrap().files.plain, 1);
+    let landed = server.log(id).len() as u64;
+    assert_eq!(unclaimed(&mut second).await, [y.0.to_vec()]);
+    hold.release();
+    let _ = late.await;
+    assert_eq!(unclaimed(&mut second).await, [y.0.to_vec()], "still kept");
+
+    server.behave();
+    for _ in 0..2 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+        server.advance(2 * DAY);
+        let deleted = server.sweep(id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{deleted:?}");
+    }
+    assert!(server.files(id).claimed_at(&y) >= landed);
+}
+
 /// Whichever request of a sync the application rebuilds the device during, those that claim files,
 /// retire one and report the position settled at included, what the sync learns from the answer
 /// is not written into the rebuilt database, whose own file is claimed and settled past in turn.

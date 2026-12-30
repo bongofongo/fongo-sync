@@ -145,8 +145,8 @@ const PASSED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_passed (
 
 /// Ids of files appended without their claims, at the batch path, and not claimed since: each is
 /// claimed before the device next reports that it has settled. `added` counts the times an id
-/// was recorded, so that a claim forgets only what it read, and in steps of [`READ`] those it was
-/// for an envelope read from the log.
+/// was recorded, from a random number, so that a claim forgets only what it read, and in steps of
+/// [`READ`] those it was for an envelope read from the log.
 const UNCLAIMED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_unclaimed (
     library BLOB NOT NULL,
     id BLOB NOT NULL,
