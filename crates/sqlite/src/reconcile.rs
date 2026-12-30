@@ -5,6 +5,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
@@ -13,6 +14,7 @@ use fongo_sync_core::{ALIAS, Change, Gid, Value};
 use crate::collect::{Edits, Found, marked_at};
 use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
+use crate::follow::{Moved, Standing, Writer};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
 use crate::replica::{Ctx, HeldReason, RETRY_ROUNDS, Replica, mapping, rows_of, same};
@@ -62,6 +64,7 @@ impl Slot {
             ApplicationWrite::Changed(0) => HeldReason::NoRowsChanged,
             ApplicationWrite::Changed(_) => return true,
             ApplicationWrite::Refused(code) => HeldReason::Sqlite { code },
+            ApplicationWrite::Followed => HeldReason::StillReferenced,
         };
         self.note_hold(cx, reason);
         false
@@ -140,6 +143,8 @@ struct Around {
     /// The rows written, each with its key and image before, in order.
     before: Vec<(usize, Option<String>, Option<Row>)>,
     wrote: usize,
+    /// The rows carried off what they are due before it began.
+    standing: Standing,
 }
 
 impl Around {
@@ -158,6 +163,7 @@ impl Around {
             given: BTreeSet::new(),
             before: Vec::new(),
             wrote,
+            standing: cx.followers.standing(),
         })
     }
 
@@ -167,6 +173,7 @@ impl Around {
         let mut undone = BTreeSet::new();
         if !keep {
             cx.db.exec("ROLLBACK TO fongo_around", &[])?;
+            cx.followers.put_back(self.standing);
             for (row, was) in untouch.into_iter().rev() {
                 match was {
                     Some(was) => cx.touched.insert(row, was),
@@ -655,6 +662,12 @@ impl Replica {
             });
         }
 
+        let targets = Rc::new(targets);
+        if db.watching() {
+            let slots = rows.slots.iter().map(|s| s.idx).collect();
+            cx.followers.plan(&targets, slots);
+        }
+
         // Each retry replans all held rows. Only the last plan explains what still waits.
         cx.hold_reasons.clear();
         let mut said = BTreeMap::new();
@@ -1117,9 +1130,11 @@ impl Replica {
         (sql, params): (&str, &[Value]),
         meant: Meant,
     ) -> Result<ApplicationWrite> {
-        let at = rows.slots[i].named(&self.collection(rows.slots[i].idx).table);
+        let s = &rows.slots[i];
+        let at = s.named(&self.collection(s.idx).table);
+        let by = (s.idx, s.owner.unwrap_or(s.report));
         let written = self
-            .write_apart(cx, rows, sql, params, meant)
+            .write_apart(cx, rows, Some(by), (sql, params), meant)
             .map_err(|e| ending(e, &format!("writing {at}")))?;
         Ok(written.unwrap_or(ANSWERED))
     }
@@ -1149,8 +1164,8 @@ impl Replica {
         &self,
         cx: &mut Ctx,
         rows: &mut Rows,
-        sql: &str,
-        params: &[Value],
+        by: Option<Writer>,
+        (sql, params): (&str, &[Value]),
         meant: Meant,
     ) -> Result<Option<ApplicationWrite>> {
         let db = cx.db;
@@ -1293,6 +1308,37 @@ impl Replica {
         }
         for stray in &strays {
             cx.looked_at(&self.collection(stray.idx).name, &stray.key);
+        }
+        let own = match &meant {
+            Meant::Fields {
+                idx,
+                from,
+                to,
+                fields,
+            } => Some((*idx, *from, *to, *fields)),
+            _ => None,
+        };
+        let moved: Vec<Moved> = strays
+            .iter()
+            .map(|s| Moved {
+                idx: s.idx,
+                key: &s.key,
+                was: &s.was,
+                wrote: own
+                    .filter(|(idx, from, ..)| *idx == s.idx && *from == s.key)
+                    .map(|(.., fields)| fields),
+                to: &s.to,
+                now: rehearsed
+                    .get(&(s.idx, s.to.clone()))
+                    .and_then(|r| r.as_ref()),
+            })
+            .collect();
+        let row_at = |at: &(usize, String)| rehearsed.get(at).cloned().flatten();
+        let takes = self.carries(cx, by, &moved, &mut made, rows.pinning, row_at)?;
+        let Some(takes) = takes else {
+            return Ok(Some(ApplicationWrite::Followed));
+        };
+        for stray in &strays {
             let now = rehearsed.get(&(stray.idx, stray.to.clone()));
             if self.overwrites(db, stray, now)? {
                 return Ok(None);
@@ -1304,6 +1350,7 @@ impl Replica {
                 self.take_stray(cx, rows, stray)?;
             }
             cx.made.extend(made);
+            self.note_carried(cx, by, own, takes)?;
         }
         Ok(Some(written))
     }
@@ -1727,7 +1774,8 @@ impl Replica {
             (kept.as_deref().and_then(local_of), local_of(&key), &c.key)
         {
             let named = rows.slots[i].named(&c.table);
-            if !self.repoint(cx, rows, idx, gone, kept, &named)? {
+            let by = rows.slots[i].owner.map(|owner| (idx, owner));
+            if !self.repoint(cx, rows, (idx, by), gone, kept, &named)? {
                 rows.slots[i].written(cx, ANSWERED);
                 return Ok(false);
             }
@@ -1849,12 +1897,13 @@ impl Replica {
         &self,
         cx: &mut Ctx,
         rows: &mut Rows,
-        idx: usize,
+        (idx, by): (usize, Option<Writer>),
         gone: i64,
         kept: i64,
         given_up: &str,
     ) -> Result<bool> {
         let db = cx.db;
+        let made = |moved| !matches!(moved, None | Some(ApplicationWrite::Followed));
         let moving = |table: &str| format!("moving rows of `{table}` that name {given_up}");
         for (referrer, field) in self.referring(idx) {
             let c = self.collection(referrer);
@@ -1862,25 +1911,28 @@ impl Replica {
             let moved = self.write_apart(
                 cx,
                 rows,
-                &format!(
-                    "UPDATE OR IGNORE {table} SET {col} = ?1 WHERE {col} = ?2 AND NOT EXISTS (
+                by,
+                (
+                    &format!(
+                        "UPDATE OR IGNORE {table} SET {col} = ?1 WHERE {col} = ?2 AND NOT EXISTS (
                         SELECT 1 FROM main.fongo_ids WHERE collection = ?3 AND key = {key})",
-                    table = main_table(&c.table),
-                    col = quoted(&field),
-                    key = tables::key_json(c, &format!("{}.", quoted(&c.table)))
+                        table = main_table(&c.table),
+                        col = quoted(&field),
+                        key = tables::key_json(c, &format!("{}.", quoted(&c.table)))
+                    ),
+                    &[
+                        Value::Int(kept),
+                        Value::Int(gone),
+                        Value::Text(c.name.clone()),
+                    ],
                 ),
-                &[
-                    Value::Int(kept),
-                    Value::Int(gone),
-                    Value::Text(c.name.clone()),
-                ],
                 Meant::Unmapped {
                     idx: Some(referrer),
                     field: &field,
                     to: kept,
                 },
             );
-            if moved.map_err(|e| ending(e, &moving(&c.table)))?.is_none() {
+            if !made(moved.map_err(|e| ending(e, &moving(&c.table)))?) {
                 return Ok(false);
             }
             for (from, to) in marked {
@@ -1911,19 +1963,22 @@ impl Replica {
             let moved = self.write_apart(
                 cx,
                 rows,
-                &format!(
-                    "UPDATE OR IGNORE {} SET {col} = ?1 WHERE {col} = ?2",
-                    main_table(table),
-                    col = quoted(column)
+                by,
+                (
+                    &format!(
+                        "UPDATE OR IGNORE {} SET {col} = ?1 WHERE {col} = ?2",
+                        main_table(table),
+                        col = quoted(column)
+                    ),
+                    &[Value::Int(kept), Value::Int(gone)],
                 ),
-                &[Value::Int(kept), Value::Int(gone)],
                 Meant::Unmapped {
                     idx: None,
                     field: column,
                     to: kept,
                 },
             );
-            if moved.map_err(|e| ending(e, &moving(table)))?.is_none() {
+            if !made(moved.map_err(|e| ending(e, &moving(table)))?) {
                 return Ok(false);
             }
         }

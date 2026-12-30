@@ -559,6 +559,15 @@ parent also reports its deletion as `StillReferenced`. On that device,
 assign the child to a live parent and sync both devices. The child keeps
 its sync ID and the old parent can then be removed.
 
+A synced column that follows another row's value, by a foreign key with `ON UPDATE CASCADE`,
+`SET NULL` or `SET DEFAULT`, holds after an apply what was sent for it, not what SQLite carried
+into it as that value was written. So where one device renames a shelf's code and another puts a
+label on the old one, the rename waits on the other device with `HeldReason::StillReferenced`, as
+does one whose labels' own changes have not come yet, and the label waits where the code is gone.
+Nothing that waits so is sent as an edit. The rename goes in once the labels name another code, or
+none, or a shelf has the old one again. It is the same where a table that is not synced stands
+between the two. While a rename waits, each apply reads all the rows that follow it again.
+
 Keep foreign keys on for tables that rely on `ON DELETE CASCADE`. With cascades off,
 deleting an owner and moving its child to a new primary key can leave the new record with
 no owner to send. If its owner column refuses NULL, both replicas report the child in
@@ -588,10 +597,7 @@ A partial index is treated as if it covered every row. Rows that swap
 values in an index on an expression or on a column that is not synced wait, with
 `SQLITE_CONSTRAINT_UNIQUE`. So do rows that swap values of a column which a foreign
 key of any table names with `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`: SQLite would change
-the rows that name them for each value held on the way. Until this is fixed, a synced column that
-follows another by `ON UPDATE CASCADE` can be left differing from what was sent, and nothing reports
-it, when the value it follows moves from one row to another in one sync: do not sync such a column,
-or do not declare `ON UPDATE CASCADE` on a synced unique value. Where such a column is an identity's, or a
+the rows that name them for each value held on the way. Where such a column is an identity's, or a
 reference that would have to be NULL for a while, the rows wait with `HeldReason::ConstraintCycle`.
 Values are compared exactly, so under an index with
 a collation such as `NOCASE` rows also wait where one takes a value that another's equals only by
@@ -1332,10 +1338,11 @@ which then shows something the others do not, until the kernel next writes the r
 of the row sends the fields the user changed and none the trigger did, and what was received for
 those shows again. An edit of one field of a set that changes together sends the whole set, with
 what was received for the fields the trigger set. A row the user gives another natural key is
-another record, sent as the row then stands. The same holds of what an `ON UPDATE` action of a
-foreign key changes. A row a trigger deletes so comes back when its record, or that of a row
-naming it, next changes. Where a trigger would overwrite or delete a local edit that is held
-back, not yet collected, the kernel's write waits for that edit, reported in `Applied::held` as
+another record, sent as the row then stands. A synced column with an `ON UPDATE` action is given
+what was received for it in the same apply, whether the action or a trigger wrote it, or the
+write that set that off waits as `HeldReason::StillReferenced`. A row a trigger deletes so comes
+back when its record, or that of a row naming it, next changes. Where a trigger would overwrite or
+delete a local edit that is held back, not yet collected, the kernel's write waits for that edit, reported in `Applied::held` as
 `SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
 blob or not UTF-8, or makes one of a record other replicas may write with text that is not,
 until the trigger no longer does. A write whose own row a trigger would take away at once, or

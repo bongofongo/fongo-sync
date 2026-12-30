@@ -21,6 +21,9 @@ use crate::store::APPLYING;
 pub(crate) enum ApplicationWrite {
     Changed(u64),
     Refused(i32),
+    /// Not made: the database would carry the value it moves into a synced row that is to hold
+    /// another.
+    Followed,
 }
 
 /// How an operation makes its writes to the application's tables.

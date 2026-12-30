@@ -393,10 +393,9 @@ async fn an_apply_that_triggers_answer_killed_at_any_statement_is_made_whole_whe
             let statements = Statements::watch(&mut conn).await;
             let (from, to) = (at("run"), at("killed"));
             statements.stop_with(n, move || copy_files(&from, &to));
-            ended = Replica::new(registry())
-                .apply(&mut conn, &batch)
-                .await
-                .is_ok();
+            let applied = Replica::new(registry()).apply(&mut conn, &batch).await;
+            // A statement that ends before it reads the interrupt is no end of the apply.
+            ended = applied.is_ok() && statements.count() < n;
             if ended {
                 copy_files(&at("run"), &at("killed"));
             }
@@ -462,6 +461,121 @@ async fn an_apply_that_triggers_answer_killed_at_any_statement_is_made_whole_whe
         eprintln!("{journal}: {n} statements, {hot} left a journal");
         assert!(n > 50, "{journal}: {n}");
         assert!(journal == "WAL" || hot > 10, "{journal}: {hot}");
+    }
+}
+
+/// The process ends at any statement of an apply that moves codes labels follow: one label is
+/// carried off its code and given it again, and with a label here that wants a code that goes, the
+/// shelf at it waits. What is left on disk is opened by another, which is given the changes again:
+/// every label shows what it was sent with or has here, and an edit of it sends nothing else.
+#[tokio::test]
+async fn an_apply_that_carries_followers_killed_at_any_statement_is_made_whole_when_reopened() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT UNIQUE)",
+        "CREATE TABLE labels (id INTEGER PRIMARY KEY, body TEXT,
+                              code TEXT REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("code"),
+            Collection::minted("labels", "labels", "id")
+                .field("body")
+                .field("code"),
+        ])
+        .unwrap()
+    };
+    let labels = "SELECT body || ' ' || code FROM labels ORDER BY 1";
+    let replica = Replica::new(registry());
+    let dir = Scratch(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("crash-followed-{}", std::process::id())),
+    );
+    for wanted in [false, true] {
+        let world = World::new(9);
+        let mut a = world.connect(0).await;
+        let mut b = world.connect(1).await;
+        for conn in [&mut a, &mut b] {
+            for sql in schema {
+                run(conn, sql).await;
+            }
+            replica.install(conn).await.unwrap();
+        }
+        run(&mut a, "INSERT INTO shelves VALUES (1, 'x'), (2, 'y')").await;
+        run(
+            &mut a,
+            "INSERT INTO labels VALUES (1, 'p', 'x'), (2, 'q', 'y')",
+        )
+        .await;
+        replica.collect(&mut a).await.unwrap();
+        let first = replica.outbox(&mut a, u32::MAX).await.unwrap().changes;
+        replica.apply(&mut b, &first).await.unwrap();
+        for sql in [
+            "UPDATE shelves SET code = 'z' WHERE id = 1",
+            "UPDATE shelves SET code = 'x' WHERE id = 2",
+            "UPDATE labels SET code = 'x' WHERE id = 1",
+        ] {
+            run(&mut a, sql).await;
+        }
+        replica.collect(&mut a).await.unwrap();
+        let batch = replica.outbox(&mut a, u32::MAX).await.unwrap().changes[first.len()..].to_vec();
+        if wanted {
+            run(&mut b, "INSERT INTO labels VALUES (9, 'mine', 'y')").await;
+        }
+        let shown: &[&str] = if wanted {
+            &["mine y", "p x", "q y"]
+        } else {
+            &["p x", "q x"]
+        };
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let at = |name: &str| dir.0.join(name);
+        let mut base = open(&at("base"), "DELETE").await;
+        world.restore(&mut b, &mut base).await;
+        drop(base);
+        {
+            let journal = if wanted { "WAL" } else { "DELETE" };
+            let (mut n, mut ended) = (0, false);
+            while !ended {
+                n += 1;
+                let when = format!("{journal}, wanted {wanted}, killed at {n}");
+                copy_files(&at("base"), &at("run"));
+                let mut conn = open(&at("run"), journal).await;
+                let statements = Statements::watch(&mut conn).await;
+                let (from, to) = (at("run"), at("killed"));
+                statements.stop_with(n, move || copy_files(&from, &to));
+                let applied = Replica::new(registry()).apply(&mut conn, &batch).await;
+                ended = applied.is_ok() && statements.count() < n;
+                if ended {
+                    copy_files(&at("run"), &at("killed"));
+                }
+                drop(conn);
+
+                let replica = Replica::new(registry());
+                let mut conn = open(&at("killed"), journal).await;
+                let applied = replica.apply(&mut conn, &batch).await.unwrap();
+                let now: Vec<String> = sqlx::query_scalar(labels)
+                    .fetch_all(&mut conn)
+                    .await
+                    .unwrap();
+                if wanted {
+                    assert!(!applied.held.is_empty(), "{when}");
+                    assert_eq!(now[0], shown[0], "{when}");
+                } else {
+                    assert!(applied.held.is_empty(), "{when}: {:?}", applied.held);
+                    assert_eq!(now, shown, "{when}");
+                }
+                replica.collect(&mut conn).await.unwrap();
+                let through = replica.outbox(&mut conn, u32::MAX).await.unwrap().through;
+                replica.acknowledge(&mut conn, through).await.unwrap();
+                run(&mut conn, "UPDATE labels SET body = body || '!'").await;
+                replica.collect(&mut conn).await.unwrap();
+                let sent = replica.outbox(&mut conn, u32::MAX).await.unwrap().changes;
+                assert_eq!(sent.len(), now.len(), "{when}: {sent:#?}");
+                assert!(sent.iter().all(|c| c.field == "body"), "{when}: {sent:#?}");
+            }
+            eprintln!("{journal}, wanted {wanted}: {n} statements");
+            assert!(n > 50, "{journal}: {n}");
+        }
     }
 }
 

@@ -1463,6 +1463,95 @@ pub(crate) fn reaches_beyond(
     }
 }
 
+/// A foreign key with an `ON UPDATE` action that has a synced column of a registered table among
+/// its own, so that SQLite writes that column as the value it names is written.
+pub(crate) struct Follow {
+    pub from: usize,
+    /// The table named, and its collection where it is registered.
+    pub parent: String,
+    pub to: Option<usize>,
+    pub columns: Vec<Column>,
+    /// Whether a column of the collection's key is among them.
+    pub keyed: bool,
+}
+
+/// A column of a [`Follow`].
+pub(crate) struct Column {
+    /// The synced field it is.
+    pub field: Option<String>,
+    /// The column it names, and the synced field that is.
+    pub to: String,
+    pub names: Option<String>,
+}
+
+/// The foreign keys synced columns follow by. None where SQLite enforces no foreign keys, as it
+/// then runs no action. One statement.
+pub(crate) fn follows(db: &Db, registry: &Registry) -> Result<Vec<Follow>> {
+    let named: BTreeSet<String> = registry
+        .collections()
+        .iter()
+        .map(|c| format!("({})", sql_text(&c.table)))
+        .collect();
+    let rows = db.query(
+        &format!(
+            r#"WITH m(name) AS (VALUES {})
+               SELECT m.name, k.id, k."table", k."from",
+                      COALESCE(k."to", (SELECT p.name
+                                          FROM main.pragma_table_info(k."table", 'main') AS p
+                                         WHERE p.pk = k.seq + 1))
+                 FROM m CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+                WHERE k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                  AND (SELECT foreign_keys FROM main.pragma_foreign_keys)
+                ORDER BY m.name, k.id, k.seq"#,
+            Vec::from_iter(named).join(", ")
+        ),
+        &[],
+    )?;
+    let field = |c: &Collection, column: &str| {
+        let mut fields = c.fields.iter();
+        let f = fields.find(|f| f.name.eq_ignore_ascii_case(column));
+        f.map(|f| f.name.clone())
+    };
+    let mut found = Vec::new();
+    for key in rows.chunk_by(|a, b| a[..2] == b[..2]) {
+        // A key naming no column of a table without a primary key is one SQLite cannot use.
+        if key.iter().any(|r| r[4] == Value::Null) {
+            continue;
+        }
+        let (child, parent) = (as_text(&key[0][0])?, as_text(&key[0][2])?);
+        let of = |table: &str| {
+            let all = registry.collections().iter().enumerate();
+            let is = |c: &Collection| c.table.eq_ignore_ascii_case(table);
+            all.filter(move |(_, c)| is(c)).collect::<Vec<_>>()
+        };
+        let to = of(parent).first().copied();
+        for (from, c) in of(child) {
+            let mut keyed = false;
+            let mut columns = Vec::new();
+            for r in key {
+                let (column, names) = (as_text(&r[3])?, as_text(&r[4])?);
+                let mut at = c.key_columns().into_iter();
+                keyed |= at.any(|k| k.eq_ignore_ascii_case(column));
+                columns.push(Column {
+                    field: field(c, column),
+                    to: names.to_string(),
+                    names: to.and_then(|(_, c)| field(c, names)),
+                });
+            }
+            if keyed || columns.iter().any(|c| c.field.is_some()) {
+                found.push(Follow {
+                    from,
+                    parent: parent.to_string(),
+                    to: to.map(|(idx, _)| idx),
+                    columns,
+                    keyed,
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Which synced columns never hold NULL, read from the tables' definitions: those declared
 /// `NOT NULL` and a rowid alias. Refuses a registry whose tables lack a column it names, or whose
 /// natural keys accept NULL: two rows with NULL in the key would be one entity, which no unique
@@ -1662,7 +1751,9 @@ pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
                   COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(k."table", 'main') AS p
                                      WHERE p.pk = k.seq + 1), ''),
                   k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT'),
-                  k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                  k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT'),
+                  EXISTS (SELECT 1 FROM main.pragma_table_xinfo(k."table", 'main') AS x
+                           WHERE x.name = k."to" COLLATE NOCASE AND x.hidden > 1)
              FROM main.sqlite_master AS m
              CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
             WHERE m.type = 'table' AND instr(lower(m.sql), 'references')"#,
@@ -1671,7 +1762,9 @@ pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
         let text = |i: usize| as_text(&r[i]).map(str::to_ascii_lowercase);
         let (updates, deletes) = (as_int(&r[3])? == 1, as_int(&r[4])? == 1);
         if updates || deletes {
-            keys.push((text(0)?, text(1)?, text(2)?, updates, deletes));
+            // What is computed from synced columns moves with them.
+            let computed = as_int(&r[5])? == 1;
+            keys.push((text(0)?, text(1)?, text(2)?, updates, deletes, computed));
         }
     }
     // The synced tables, and those a write to which may reach one through foreign keys.
@@ -1692,12 +1785,16 @@ pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
         }
     }
     // A synced row that names the one a delete removes keeps it from being made.
-    if keys.iter().any(|(from, to, column, updates, deletes)| {
-        reach.contains(from)
-            && synced(to).is_some_and(|c| {
-                *updates && is_synced(c, column) || *deletes && synced(from).is_none()
-            })
-    }) {
+    if keys
+        .iter()
+        .any(|(from, to, column, updates, deletes, computed)| {
+            reach.contains(from)
+                && synced(to).is_some_and(|c| {
+                    *updates && (*computed || is_synced(c, column))
+                        || *deletes && synced(from).is_none()
+                })
+        })
+    {
         return Ok(true);
     }
     let written = |table: &str, set: Option<&[String]>| {
@@ -1705,8 +1802,11 @@ pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
             && match (synced(table), set) {
                 (Some(c), Some(set)) => set.iter().any(|column| {
                     is_synced(c, column)
-                        || keys.iter().any(|(from, to, named, updates, _)| {
-                            *updates && to == table && named == column && reach.contains(from)
+                        || keys.iter().any(|(from, to, named, updates, _, computed)| {
+                            *updates
+                                && to == table
+                                && (*computed || named == column)
+                                && reach.contains(from)
                         })
                 }),
                 _ => true,

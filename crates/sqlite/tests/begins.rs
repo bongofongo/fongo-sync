@@ -35,6 +35,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("db.rs", "self.atomically(work)", "`reading`"),
     (
+        "follow.rs",
+        "db.exec(\"SAVEPOINT fongo_followed\", &[])?;",
+        "`Replica::settle`: what an operation writes to bring rows to their targets, inside \
+         `atomically_writing`",
+    ),
+    (
         "replica.rs",
         "db.exec(\"SAVEPOINT fongo_step\", &[])?;",
         "a step of a collect, inside `atomically_writing`",

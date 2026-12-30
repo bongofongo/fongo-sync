@@ -165,6 +165,7 @@ mod collect;
 mod db;
 mod error;
 mod files;
+mod follow;
 mod image;
 mod key_text;
 mod lost;

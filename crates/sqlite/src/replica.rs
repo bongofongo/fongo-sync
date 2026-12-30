@@ -24,6 +24,7 @@ use crate::collect::{
 use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
+use crate::follow::{Astray, Followers};
 use crate::image;
 use crate::lost::{Met, last_sent, not_work};
 use crate::registry::{Collection, Key, Kind, Registry};
@@ -345,6 +346,11 @@ pub enum HeldReason {
     /// reference or a foreign key whose `ON DELETE` action would remove or change it.
     /// Deletion waits so a cascade cannot discard that row. Check for a
     /// held reference that needs a live target, then sync its reassignment.
+    ///
+    /// Or this row is to give up a value that a synced row follows by a foreign key with an
+    /// `ON UPDATE` action, and that row is to keep the value, which no other row has or comes to
+    /// have: the action would change it. The row goes on once a change to the one that follows
+    /// it arrives, or once the application gives that one another value.
     StillReferenced,
     /// SQLite refused the insert, update or delete. The extended result code
     /// distinguishes, for example, a unique constraint from a trigger abort.
@@ -1386,6 +1392,8 @@ pub(crate) struct Ctx<'d> {
     /// Rows a trigger of the application's made in answer to a write, by collection and key, to be
     /// recorded once the rows are at their targets.
     pub made: BTreeSet<(usize, String)>,
+    /// The rows that follow values the operation writes.
+    pub followers: Followers,
     /// What an apply brings that may cost this replica or another its work.
     pub met: Met,
 }
@@ -1400,7 +1408,7 @@ pub(crate) struct Watch {
 }
 
 /// What a try of a bounded step changed in its [`Ctx`], to put back when the try is undone.
-struct Saved {
+pub(crate) struct Saved {
     capture: Capture,
     clock: Clock,
     produced: usize,
@@ -1474,6 +1482,7 @@ impl<'d> Ctx<'d> {
             cascades: None,
             others: None,
             made: BTreeSet::new(),
+            followers: Followers::default(),
             met: Met::default(),
         })
     }
@@ -1539,7 +1548,7 @@ impl<'d> Ctx<'d> {
             || self.behind.iter().any(|(c, k)| c == collection && k == key)
     }
 
-    fn save(&self) -> Saved {
+    pub(crate) fn save(&self) -> Saved {
         Saved {
             capture: self.db.capture(),
             clock: self.clock.clone(),
@@ -1555,7 +1564,7 @@ impl<'d> Ctx<'d> {
         }
     }
 
-    fn restore(&mut self, saved: Saved) {
+    pub(crate) fn restore(&mut self, saved: Saved) {
         self.db.set_capture(saved.capture);
         self.clock = saved.clock;
         self.produced = saved.produced;
@@ -2271,17 +2280,21 @@ impl Replica {
         Ok(())
     }
 
-    /// Brings every row of `set`'s entities to its target.
-    pub(crate) fn settle(&self, cx: &mut Ctx, set: BTreeSet<(String, Gid)>) -> Result<()> {
+    /// Brings every row of `set`'s entities to its target, and says what [`Replica::astray`] does
+    /// at the end.
+    pub(crate) fn settle_once(&self, cx: &mut Ctx, set: BTreeSet<(String, Gid)>) -> Result<Astray> {
         // A write a table refuses for a constraint the plan does not know of, such as a unique
         // index on an expression, may succeed once others are written: what waits is tried
         // again while a round writes anything, up to a bound. What still waits then is tried by
         // the next operation. So is a row a trigger made that a round has just recorded, which the
-        // next brings to what its record holds from elsewhere.
+        // next brings to what its record holds from elsewhere, and one that a foreign key's
+        // action took off what it is due.
         let mut wrote = self.reconcile(cx, set)?;
         let mut made = self.record_made(cx)?;
+        let mut astray = self.astray(cx)?;
         for _ in 1..RETRY_ROUNDS {
             if made.is_empty()
+                && astray.is_empty()
                 && (wrote == 0
                     || cx
                         .db
@@ -2290,8 +2303,16 @@ impl Replica {
             {
                 break;
             }
+            for ((idx, gid), _) in &astray {
+                made.insert((self.collection(*idx).name.clone(), *gid));
+            }
             wrote = self.reconcile(cx, made)?;
             made = self.record_made(cx)?;
+            let was = astray.len();
+            astray = self.astray(cx)?;
+            if wrote == 0 && !astray.is_empty() && astray.len() == was {
+                break;
+            }
         }
         for (collection, gid) in made {
             cx.db.exec(
@@ -2299,7 +2320,7 @@ impl Replica {
                 &[Value::Text(collection), Value::Ref(gid)],
             )?;
         }
-        Ok(())
+        Ok(astray)
     }
 
     /// A step that collects a prefix of the marked rows, in the order they were last written,

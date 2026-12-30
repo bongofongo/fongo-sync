@@ -4851,13 +4851,11 @@ async fn labels_that_follow_a_moved_code(then: &[&str], shown: [&str; 2]) {
 }
 
 #[tokio::test]
-#[ignore = "known: labels are written before the shelves, whose cascade then carries them on"]
 async fn a_synced_label_that_followed_a_moved_code_shows_what_was_sent() {
     labels_that_follow_a_moved_code(&[], ["p z", "q x"]).await;
 }
 
 #[tokio::test]
-#[ignore = "known: labels are written before the shelves, whose cascade then carries them on"]
 async fn a_synced_label_put_back_on_a_moved_code_shows_what_was_sent() {
     let back = "UPDATE labels SET code = 'x' WHERE body = 'p'";
     labels_that_follow_a_moved_code(&[back], ["p x", "q x"]).await;
