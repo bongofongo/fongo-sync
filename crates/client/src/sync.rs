@@ -575,7 +575,7 @@ pub async fn sync<T: Transport>(
     credentials: &Credentials,
     now: impl Fn() -> u64 + Sync,
 ) -> Result<SyncReport, Error> {
-    let mut resets = 0;
+    let (mut resets, mut least) = (0, 0);
     let result = run(
         conn,
         replica,
@@ -585,9 +585,10 @@ pub async fn sync<T: Transport>(
         &mut (),
         false,
         &mut resets,
+        &mut least,
     )
     .await;
-    let result = store_fault(conn, credentials.library_id(), resets, result).await;
+    let result = store_fault(conn, credentials.library_id(), resets, least, result).await;
     finish(conn, result).await
 }
 
@@ -843,7 +844,7 @@ pub async fn sync_with<T: Transport, A: Apply>(
     now: impl Fn() -> u64 + Sync,
     apply: &mut A,
 ) -> Result<SyncReport, Error> {
-    let mut resets = 0;
+    let (mut resets, mut least) = (0, 0);
     let result = run(
         conn,
         replica,
@@ -853,9 +854,10 @@ pub async fn sync_with<T: Transport, A: Apply>(
         apply,
         true,
         &mut resets,
+        &mut least,
     )
     .await;
-    let result = store_fault(conn, credentials.library_id(), resets, result).await;
+    let result = store_fault(conn, credentials.library_id(), resets, least, result).await;
     finish(conn, result).await
 }
 
@@ -866,6 +868,7 @@ async fn store_fault(
     conn: &mut SqliteConnection,
     library: fongo_sync_protocol::LibraryId,
     resets: i64,
+    least: u64,
     result: Result<SyncReport, Error>,
 ) -> Result<SyncReport, Error> {
     let Err(Error::LogFault(found)) = result else {
@@ -878,7 +881,7 @@ async fn store_fault(
         return Err(Error::LogFault(stored));
     }
     Err(Error::LogFault(
-        state::record_fault(conn, library, resets, found).await?,
+        state::record_fault(conn, library, resets, least, found).await?,
     ))
 }
 
@@ -903,7 +906,8 @@ async fn finish(
 }
 
 /// One sync; `settles` says whether to call [`Apply::caught_up`], which `()` leaves empty. Sets
-/// `resets` to the one it loaded.
+/// `resets` to the one it loaded, and `least` to where the stored cursor was when it last read or
+/// moved it.
 #[allow(clippy::too_many_arguments)]
 async fn run<T: Transport, A: Apply>(
     conn: &mut SqliteConnection,
@@ -914,6 +918,7 @@ async fn run<T: Transport, A: Apply>(
     apply: &mut A,
     settles: bool,
     resets: &mut i64,
+    least: &mut u64,
 ) -> Result<SyncReport, Error> {
     check_connection(conn).await?;
     if !fongo_sync_sqlite::installed(conn).await? {
@@ -943,6 +948,7 @@ async fn run<T: Transport, A: Apply>(
     let (caps, clock_offset) = rpc.capabilities_and_offset().await?;
     let started = now();
     let cursor = saved.cursor;
+    *least = saved.reach.unwrap_or(cursor);
     let mut limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
     let mut keys = Keys::new(credentials);
     let mut report = SyncReport::default();
@@ -984,7 +990,7 @@ async fn run<T: Transport, A: Apply>(
         replica,
         library,
         resets: saved.resets,
-        least: saved.reach.unwrap_or(cursor),
+        least,
         pace,
         apply,
         committed: false,
@@ -1461,7 +1467,7 @@ pub(crate) struct Steps<'a, A> {
     pub(crate) resets: i64,
     /// Where the stored cursor was when this sync last read or moved it. It never goes back in one
     /// record of the library.
-    least: u64,
+    least: &'a mut u64,
     apply: &'a mut A,
     pace: Pace,
     /// A transaction of this sync committed since the last turn was given.
@@ -1544,7 +1550,7 @@ impl<A: Apply> Steps<'_, A> {
     /// Fails once a fault is stored, or one was resolved, or the database rebuilt or an older copy
     /// put in its place, since this sync began.
     async fn check(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
-        self.least = state::check_turn(conn, self.library, self.resets, self.least).await?;
+        *self.least = state::check_turn(conn, self.library, self.resets, *self.least).await?;
         Ok(())
     }
 
@@ -1765,7 +1771,10 @@ impl Pull {
         match diverged {
             Ok(None) => {}
             Ok(Some(fault)) => {
-                let stored = state::record_fault_in(&mut tx, library, steps.resets, fault).await;
+                let stored = {
+                    let (resets, least) = (steps.resets, *steps.least);
+                    state::record_fault_in(&mut tx, library, resets, least, fault).await
+                };
                 return match stored {
                     Ok(stored) => {
                         tx.commit().await?;
@@ -1843,7 +1852,7 @@ impl Pull {
         };
         tx.commit().await?;
         steps.committed(began);
-        steps.least = steps.least.max(self.read);
+        *steps.least = self.read.max(*steps.least);
         steps.listed = None;
         self.landed = None;
         self.moved.clear();
@@ -2674,7 +2683,7 @@ async fn acknowledge<A: Apply>(
         Ok(None) => {
             tx.commit().await?;
             steps.committed(began);
-            steps.least = steps.least.max(moved_to);
+            *steps.least = moved_to.max(*steps.least);
             Ok(None)
         }
     }

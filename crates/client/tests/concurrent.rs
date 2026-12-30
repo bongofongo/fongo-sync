@@ -1520,6 +1520,41 @@ async fn a_backup_recording_an_envelope_restored_as_it_is_sent_again_takes_its_a
     }
 }
 
+/// A fault a sync finds in the log as the database it began on had read it says nothing of a backup
+/// put in its place since, which has read less: it is not stored there, and the backup syncs.
+#[tokio::test]
+async fn a_fault_found_as_a_backup_is_restored_is_not_stored_in_it() {
+    let dir = scratch("fault-in-a-backup");
+    let backup = dir.join("backup.db");
+    let server = Server::new();
+    let (mut a, mut b, mut z) = devices(&dir, &server).await;
+    write_some(&mut a).await;
+    a.sync(&server).await.unwrap();
+    a.back_up(&backup).await;
+    for title in ["Emma", "Lodore"] {
+        z.run(&format!("INSERT INTO books (title) VALUES ('{title}')"))
+            .await;
+        z.sync(&server).await.unwrap();
+    }
+    a.sync(&server).await.unwrap();
+    let library = a.credentials.library_id();
+    let log = server.log(library);
+    server.replace(library, log.len() as u64, log[log.len() - 2].clone());
+    let hold = server.hold_if(is_read, true);
+    let mut old = Box::pin(a.sync(&server));
+    tokio::select! {
+        ended = &mut old => panic!("the read was never held: {ended:?}"),
+        () = hold.reached() => {}
+    }
+    restore(&mut b, &backup).await;
+    hold.release();
+    let ended = old.await;
+    assert!(matches!(ended, Err(Error::ResolvedMeanwhile)), "{ended:?}");
+    let stored = fongo_sync_client::log_fault(&mut b.conn, library).await;
+    assert_eq!(stored.unwrap(), None);
+    b.sync(&server).await.unwrap();
+}
+
 /// Nor does an answer reach a database an earlier build made and one rebuilt since, both counting
 /// from 0.
 #[tokio::test]

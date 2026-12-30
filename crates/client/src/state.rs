@@ -1094,37 +1094,41 @@ pub(crate) async fn check_turn(
     Ok(cursor)
 }
 
-/// Stores `fault`, found by a sync that loaded `resets`, in a transaction of its own, unless a
-/// fault is stored already or one was resolved since; returns the fault stored.
+/// Stores `fault`, found by a sync that loaded `resets` and last knew the cursor at `least`, in a
+/// transaction of its own, unless a fault is stored already, or one was resolved or an older copy
+/// of the database put in its place since, as [`check_turn`] tells; returns the fault stored.
 pub(crate) async fn record_fault(
     conn: &mut SqliteConnection,
     library: LibraryId,
     resets: i64,
+    least: u64,
     fault: LogFault,
 ) -> Result<LogFault, Error> {
     let mut tx = writing(conn).await?;
-    let stored = record_fault_in(&mut tx, library, resets, fault).await?;
+    let stored = record_fault_in(&mut tx, library, resets, least, fault).await?;
     tx.commit().await?;
     stored.ok_or(Error::ResolvedMeanwhile)
 }
 
-/// [`record_fault`] in the caller's transaction; `None` when a fault was resolved since.
+/// [`record_fault`] in the caller's transaction; `None` when none is stored.
 pub(crate) async fn record_fault_in(
     conn: &mut SqliteConnection,
     library: LibraryId,
     resets: i64,
+    least: u64,
     fault: LogFault,
 ) -> Result<Option<LogFault>, Error> {
     let (kind, seq, other) = fault_columns(fault);
     sqlx::query(
         "UPDATE main.fongo_client_state SET fault_kind = ?1, fault_seq = ?2, fault_other = ?3
-         WHERE library = ?4 AND fault_kind IS NULL AND resets = ?5",
+         WHERE library = ?4 AND fault_kind IS NULL AND resets = ?5 AND cursor >= ?6",
     )
     .bind(kind)
     .bind(as_i64(seq)?)
     .bind(other.map(as_i64).transpose()?)
     .bind(&library.0[..])
     .bind(resets)
+    .bind(as_i64(least)?)
     .execute(&mut *conn)
     .await?;
     let row = sqlx::query(
