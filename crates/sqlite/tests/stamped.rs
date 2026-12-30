@@ -1950,3 +1950,88 @@ async fn a_default_an_upgrade_adds_to_a_waiting_row_a_trigger_made_is_no_ones() 
         }
     }
 }
+
+/// A reference that `ON DELETE SET NULL` clears in a waiting row a trigger made, as the user
+/// deletes what it names, is no choice of the user's: another replica's move of the row stands. One
+/// the user clears is, and so, as in any row, is one cleared so in a row the user writes besides.
+#[tokio::test]
+async fn a_reference_cleared_with_its_target_in_a_waiting_row_a_trigger_made_is_no_ones() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::natural("labels", "labels", &["name"])
+                .field("name")
+                .reference("shelf", "shelves")
+                .field("colour")
+                .field("note"),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE labels (name TEXT NOT NULL PRIMARY KEY,
+             shelf INTEGER REFERENCES shelves (id) ON DELETE SET NULL, colour TEXT, note TEXT)",
+    ];
+    for (does, settled) in [
+        ("DELETE FROM shelves WHERE name = 'B'", "C red n1"),
+        ("UPDATE labels SET shelf = NULL", "- red n1"),
+        (
+            "UPDATE labels SET shelf = NULL; DELETE FROM shelves WHERE name = 'B'",
+            "- red n1",
+        ),
+        (
+            "DELETE FROM shelves WHERE name = 'B'; UPDATE labels SET colour = 'blue'",
+            "- blue n1",
+        ),
+    ] {
+        for first in [true, false] {
+            for n in 0.. {
+                let context = format!("{does}, first: {first}, {n}");
+                let world = World::new(6);
+                let mut hub = Vec::new();
+                let mut one = Peer::in_world(&world, 1, &schema, registry()).await;
+                let mut other = Peer::in_world(&world, 2, &schema, registry()).await;
+                one.run("INSERT INTO shelves VALUES (2, 'B'), (3, 'C')")
+                    .await;
+                other.apply(&one.push(&mut hub).await).await;
+                other
+                    .run(
+                        "CREATE TRIGGER labelled AFTER INSERT ON shelves WHEN NEW.name = 'D' BEGIN
+                         INSERT INTO labels SELECT 'l', id, 'grey', printf('%.*c', 5000, 'x')
+                           FROM shelves WHERE name = 'B'; END",
+                    )
+                    .await;
+                one.run("INSERT INTO shelves VALUES (4, 'D')").await;
+                let shelf = one.push(&mut hub).await;
+                one.run("INSERT INTO labels VALUES ('l', 3, 'red', 'n1')")
+                    .await;
+                let moved = one.push(&mut hub).await;
+                world.later(5_000);
+                limit(&mut other, Some(2_000)).await;
+                other.replica.apply(&mut other.conn, &shelf).await.unwrap();
+                if first {
+                    other.replica.apply(&mut other.conn, &moved).await.unwrap();
+                }
+                world.later(5_000);
+                for sql in does.split(';') {
+                    other.run(sql).await;
+                }
+                let stopped = resumes_stopped_at(&mut other, Resume::Send, n).await;
+                let sent = sent_by(&mut other).await;
+                other.replica.apply(&mut other.conn, &moved).await.unwrap();
+                one.apply(&sent).await;
+                one.apply(&sent).await;
+                let rows = "SELECT COALESCE(s.name, '-') || ' ' || l.colour || ' ' || l.note
+                              FROM labels AS l LEFT JOIN shelves AS s ON s.id = l.shelf";
+                for peer in [&mut one, &mut other] {
+                    assert_eq!(peer.lines(rows).await, [settled], "{context}: {sent:?}");
+                }
+                let each = does.starts_with("DELETE") && !does.contains(';');
+                if !each || n > 0 && !stopped {
+                    assert!(!each || n > 20, "{n}");
+                    break;
+                }
+            }
+        }
+    }
+}

@@ -305,10 +305,13 @@ pub(crate) fn fill_made(
     Ok(())
 }
 
-/// Marks a row [`Found::made`] as one that waits, unless it is marked already. One statement.
+/// Marks a row [`Found::made`] as one that waits, unless it is marked already. Its mark says, as
+/// `cleared` does, that nothing but the clearing of references whose targets went has written it
+/// since, which holds until something else does. One statement.
 pub(crate) fn mark_made(db: &Db, collection: &str, key: &str) -> Result<()> {
     db.exec(
-        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, 0)",
+        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq, cleared)
+         VALUES (?1, ?2, ?3, 0, 0)",
         &[
             Value::Text(collection.into()),
             Value::Text(key.into()),
@@ -2058,7 +2061,8 @@ impl Replica {
     }
 
     /// Tells what the user changed in the row of `item`, which waited since a trigger made it as
-    /// `was`, from what the trigger put there. A row removed and made again is the user's whole.
+    /// `was`, from what the trigger put there. A row removed and made again is the user's whole. A
+    /// reference that went with its target, where nothing else was written, is no one's choice.
     fn chosen_of(&self, db: &Db, item: &mut Item, mut was: Row) -> Result<()> {
         let c = self.collection(item.idx);
         let again = item.removed || item.gone && matches!(c.key, Key::Minted { .. });
@@ -2069,6 +2073,7 @@ impl Replica {
             if !changed.contains(&FieldEdit::Created) {
                 let chosen: BTreeSet<String> = changed
                     .into_iter()
+                    .filter(|_| !item.cleared || item.seq == 0)
                     .filter_map(|e| match e {
                         FieldEdit::Set(f, _) => Some(f),
                         FieldEdit::Created | FieldEdit::Deleted => None,
