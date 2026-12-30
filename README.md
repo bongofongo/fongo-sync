@@ -579,7 +579,9 @@ A synced column that follows another row's value, by a foreign key with `ON UPDA
 into it as that value was written. So where one device renames a shelf's code and another puts a
 label on the old one, the rename waits on the other device with `HeldReason::StillReferenced`, as
 does one whose labels' own changes have not come yet, and the label waits where the code is gone.
-Nothing that waits so is sent as an edit. The rename goes in once the labels name another code, or
+Nothing that waits so is sent as an edit: where the code changes together with the shelf's name,
+an edit of the name meanwhile sends the code received, not the one the row still shows. The same
+holds for a row that waits for any other reason. The rename goes in once the labels name another code, or
 none, or a shelf has the old one again. It is the same where a table that is not synced stands
 between the two. While a rename waits, each apply reads all the rows that follow it again.
 

@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::follow::{Moved, Standing, Writer};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
-use crate::replica::{Ctx, HeldReason, RETRY_ROUNDS, Replica, mapping, rows_of, same};
+use crate::replica::{Ctx, HeldReason, RETRY_ROUNDS, Replica, key_fields, mapping, rows_of, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, where_key};
 
@@ -346,6 +346,19 @@ impl Rows {
         }
         Some(action)
     }
+}
+
+/// Whether the row at `key` keeps field `f` as this replica's own value.
+fn pinned(db: &Db, collection: &str, key: &str, f: &str) -> Result<bool> {
+    let pins = db.query(
+        "SELECT 1 FROM main.fongo_pins WHERE collection = ?1 AND key = ?2 AND field = ?3",
+        &[
+            Value::Text(collection.into()),
+            Value::Text(key.into()),
+            Value::Text(f.into()),
+        ],
+    )?;
+    Ok(!pins.is_empty())
 }
 
 impl Replica {
@@ -868,8 +881,85 @@ impl Replica {
                 &[Value::Text(c.clone()), Value::Ref(*g)],
             )?;
         }
+        self.note_unshown(cx, &mut session, &held, rows.pinning)?;
         db.check()?;
         Ok(wrote)
+    }
+
+    /// Notes in the images of the rows of `held`, which stay as they were, the fields of sets that
+    /// change together whose merged value the row does not show. A write to such a set records it
+    /// whole, so an edit of one field beside them would send what the row still holds of the
+    /// others as written then, over what was received. As noted they are sent as received, unless
+    /// the user edits them too. The write that brings a field to its target forgets the note.
+    ///
+    /// A field nothing was received for, or a value kept as this replica's own, is sent as the row
+    /// has it, and one of a write not merged yet as that write does. A row whose target cannot be
+    /// told is not collected.
+    fn note_unshown<S: fongo_sync_core::source::Source>(
+        &self,
+        cx: &mut Ctx,
+        session: &mut fongo_sync_core::eval::Session<'_, S>,
+        held: &BTreeSet<(String, Gid)>,
+        pinning: bool,
+    ) -> Result<()> {
+        let db = cx.db;
+        let facts = Facts { db };
+        let mut seen = BTreeSet::new();
+        for (name, g) in held {
+            let Some(idx) = self.registry.index(name) else {
+                continue;
+            };
+            let c = self.collection(idx);
+            let key_fields = key_fields(c);
+            let sets = c.together.iter().flatten();
+            let sets: Vec<&String> = sets.filter(|f| !key_fields.contains(f)).collect();
+            if sets.is_empty() {
+                continue;
+            }
+            let Ok(t) = session.target(name, *g) else {
+                continue;
+            };
+            if !seen.insert((idx, t.canonical)) {
+                continue;
+            }
+            let members = if t.live.is_empty() {
+                &t.members
+            } else {
+                &t.live
+            };
+            let mut merged = Vec::new();
+            for f in sets {
+                if let Some((v, _)) = facts.register(&self.schema, name, members, f)? {
+                    merged.push((f, v));
+                }
+            }
+            for m in &t.members {
+                for (key, _) in rows_of(db, name, *m)? {
+                    let Some(mapped) = mapping(db, name, &key)? else {
+                        continue;
+                    };
+                    let shown = self.image_gids(db, c, &mapped.image)?;
+                    let mut image = mapped.image;
+                    let mut noted = false;
+                    for (f, v) in &merged {
+                        if same(shown.get(*f).unwrap_or(&Value::Null), v)
+                            || image::deferred(&image).any(|d| d == *f)
+                            || image::strays(&image, &image).any(|s| s == *f)
+                            || pinning && pinned(db, name, &key, f)?
+                        {
+                            continue;
+                        }
+                        image::mark_stray(&mut image, f);
+                        noted = true;
+                    }
+                    if noted {
+                        cx.looked_at(name, &key);
+                        self.write_image(db, name, &key, &image)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The collections in which `steps` set to NULL for a while a value that a row in the table

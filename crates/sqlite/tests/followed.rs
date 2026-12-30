@@ -1374,3 +1374,287 @@ async fn random_moves_of_codes_that_keys_and_the_same_table_follow_come_to_agree
     eprintln!("{held} rows waited; at most {most} statements in an apply");
     assert!(held > 0 && most < 50_000, "{held}, {most}");
 }
+
+/// [`shelves_and_labels`], with a shelf's code and name changing together.
+fn shelves_whole() -> Registry {
+    let mut collections = shelves_and_labels().collections().to_vec();
+    collections[0] = collections[0].clone().together(&["code", "name"]);
+    Registry::new(collections).unwrap()
+}
+
+fn sent_fields(sent: &[Change]) -> Vec<(&str, &str)> {
+    sent.iter()
+        .map(|c| match &c.value {
+            Value::Text(v) => (c.field.as_str(), v.as_str()),
+            v => panic!("{v:?} was sent for {}", c.field),
+        })
+        .collect()
+}
+
+/// A shelf's code and name change together. The code's rename waits here, for a label that wants
+/// the old code, for labels whose own changes come later, or for another shelf that has the new
+/// one: an edit of the name meanwhile sends the code that was received, not the one still shown.
+/// An edit of the code itself is the user's, and wins.
+#[tokio::test]
+async fn an_edit_beside_a_code_whose_rename_waits_does_not_undo_the_rename() {
+    for waits_for in ["a shelf here", "a label here", "the labels' changes"] {
+        for (edit, code) in [
+            ("name = 'one!'", "z"),
+            ("name = 'one!', code = 'w'", "w"),
+            ("code = 'w'", "w"),
+        ] {
+            for twice in [false, true] {
+                let at = format!("{waits_for}, {edit}, twice {twice}");
+                let schema = labels_with("ON UPDATE CASCADE");
+                let schema = [schema[0].as_str(), schema[1].as_str()];
+                let mut hub = Vec::new();
+                let mut peers = make(2, &schema, shelves_whole).await;
+                peers[0]
+                    .run("INSERT INTO shelves VALUES (1, 'x', 'one'), (2, 'y', 'two')")
+                    .await;
+                if waits_for == "the labels' changes" {
+                    peers[0]
+                        .run("INSERT INTO labels VALUES (1, 'p', 'x')")
+                        .await;
+                }
+                settle(&mut peers, &mut hub).await;
+                later();
+                let from = hub.len();
+                peers[0]
+                    .run("UPDATE shelves SET code = 'z' WHERE name = 'one'")
+                    .await;
+                peers[0].push(&mut hub).await;
+                match waits_for {
+                    "a label here" => {
+                        peers[1]
+                            .run("INSERT INTO labels VALUES (9, 'mine', 'x')")
+                            .await;
+                    }
+                    "a shelf here" => {
+                        peers[1]
+                            .run("INSERT INTO shelves VALUES (9, 'z', 'mine')")
+                            .await;
+                    }
+                    _ => {}
+                }
+                let (shelves, labels): (Vec<Change>, Vec<Change>) = hub[from..]
+                    .iter()
+                    .cloned()
+                    .partition(|c| c.collection == "shelves");
+                for _ in 0..=usize::from(twice) {
+                    let applied = peers[1].apply(&shelves).await;
+                    assert_eq!(applied.waiting, 1, "{at}: {applied:?}");
+                }
+                peers[1].push(&mut hub).await;
+                let shown = "SELECT code FROM shelves WHERE name = 'one'";
+                assert_eq!(peers[1].lines(shown).await, ["x"], "{at}");
+                unchanged_unseen(&mut peers[1], BOTH, &at).await;
+                later();
+                peers[1]
+                    .run(&format!("UPDATE shelves SET {edit} WHERE name = 'one'"))
+                    .await;
+                let mut sent = peers[1].push(&mut hub).await;
+                // A label here follows the user's own edit of the code.
+                sent.retain(|c| c.collection == "shelves");
+                let name = if edit.contains("name") { "one!" } else { "one" };
+                assert_eq!(sent_fields(&sent), [("code", code), ("name", name)], "{at}");
+                // A second edit, after the first was collected, tells them apart as well.
+                later();
+                peers[1]
+                    .run(&format!(
+                        "UPDATE shelves SET name = 'one?' WHERE name = '{name}'"
+                    ))
+                    .await;
+                let sent = peers[1].push(&mut hub).await;
+                assert_eq!(
+                    sent_fields(&sent),
+                    [("code", code), ("name", "one?")],
+                    "{at}"
+                );
+                peers[1].apply(&labels).await;
+                settle(&mut peers, &mut hub).await;
+                later();
+                match waits_for {
+                    "a label here" => {
+                        peers[1]
+                            .run("UPDATE labels SET code = 'y' WHERE body = 'mine'")
+                            .await;
+                    }
+                    "a shelf here" => {
+                        peers[1]
+                            .run("UPDATE shelves SET code = 'v' WHERE name = 'mine'")
+                            .await;
+                    }
+                    _ => {}
+                }
+                settle(&mut peers, &mut hub).await;
+                for peer in &mut peers {
+                    assert_eq!(peer.apply(&[]).await.waiting, 0, "{at}");
+                }
+                let shown = same_everywhere(&mut peers, SHELVES).await;
+                assert!(shown.contains(&format!("one? {code}")), "{at}: {shown:?}");
+                same_everywhere(&mut peers, LABELS).await;
+                unchanged_unseen(&mut peers[1], BOTH, &at).await;
+                // Once it has gone in, the next edit sends what the row shows.
+                later();
+                peers[1]
+                    .run("UPDATE shelves SET name = 'one' WHERE name = 'one?'")
+                    .await;
+                let sent = peers[1].push(&mut hub).await;
+                assert_eq!(
+                    sent_fields(&sent),
+                    [("code", code), ("name", "one")],
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// A row given up by a merge, or whose record was deleted elsewhere, that a table the registry
+/// does not name keeps from going: an edit of a field sends what the record holds of the fields
+/// that change with it, not what the row left behind does.
+#[tokio::test]
+async fn an_edit_of_a_row_that_waits_to_go_sends_what_was_received_beside_it() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT, name TEXT)",
+        "CREATE TABLE jots (body TEXT, shelf INTEGER REFERENCES shelves(id))",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("code")
+                .field("name")
+                .together(&["code", "name"]),
+        ])
+        .unwrap()
+    };
+    for merged in [true, false] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, registry).await;
+        peers[1]
+            .run("INSERT INTO shelves VALUES (1, 'x', 'one'), (2, 'y', 'two')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[1].run("INSERT INTO jots VALUES ('mine', 2)").await;
+        later();
+        if merged {
+            peers[1]
+                .run("UPDATE shelves SET code = 'z' WHERE id = 1")
+                .await;
+            peers[1].push(&mut hub).await;
+            peers[1].declare("shelves", 1, 2).await.unwrap();
+        } else {
+            for sql in [
+                "UPDATE shelves SET code = 'z' WHERE name = 'two'",
+                "DELETE FROM shelves WHERE name = 'two'",
+            ] {
+                peers[0].run(sql).await;
+                peers[0].push(&mut hub).await;
+            }
+        }
+        let applied = peers[1].pull(&hub).await;
+        assert_eq!(applied.waiting, 1, "{merged}: {applied:?}");
+        peers[1].push(&mut hub).await;
+        later();
+        peers[1]
+            .run("UPDATE shelves SET name = 'two!' WHERE id = 2")
+            .await;
+        let sent = peers[1].push(&mut hub).await;
+        // To each member of what was merged.
+        let mut sent = sent_fields(&sent);
+        sent.dedup();
+        assert_eq!(sent, [("code", "z"), ("name", "two!")], "merged {merged}");
+    }
+}
+
+/// The apply that holds a rename, then the collect of an edit beside it, each stopped at each of
+/// its statements and the connection closed: made again, what is sent is what would have been.
+#[tokio::test]
+async fn an_edit_beside_a_waiting_rename_stopped_at_any_statement_does_not_undo_it() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("followed-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = async |path: &std::path::Path| {
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn
+    };
+    let run = async |conn: &mut SqliteConnection, sql: &str| {
+        sqlx::query(AssertSqlSafe(sql.to_string()))
+            .execute(conn)
+            .await
+            .unwrap();
+    };
+    let schema = labels_with("ON UPDATE CASCADE");
+    let mut hub = Vec::new();
+    let mut peers = make(1, &[schema[0].as_str(), schema[1].as_str()], shelves_whole).await;
+    peers[0]
+        .run("INSERT INTO shelves VALUES (1, 'x', 'one')")
+        .await;
+    peers[0].push(&mut hub).await;
+    later();
+    let from = hub.len();
+    peers[0].run("UPDATE shelves SET code = 'z'").await;
+    peers[0].push(&mut hub).await;
+    let replica = fongo_sync_sqlite::Replica::new(shelves_whole());
+    let origin = dir.join("origin.db");
+    std::fs::File::create(&origin).unwrap();
+    let mut conn = open(&origin).await;
+    for sql in &schema {
+        run(&mut conn, sql).await;
+    }
+    replica.install(&mut conn).await.unwrap();
+    replica.apply(&mut conn, &hub[..from]).await.unwrap();
+    run(&mut conn, "INSERT INTO labels VALUES (9, 'mine', 'x')").await;
+    replica.collect(&mut conn).await.unwrap();
+    let through = replica.outbox(&mut conn, u32::MAX).await.unwrap().through;
+    replica.acknowledge(&mut conn, through).await.unwrap();
+    conn.close().await.unwrap();
+    later();
+    for collecting in [false, true] {
+        for n in 1.. {
+            let path = dir.join("run.db");
+            std::fs::copy(&origin, &path).unwrap();
+            let mut conn = open(&path).await;
+            if collecting {
+                replica.apply(&mut conn, &hub[from..]).await.unwrap();
+                run(&mut conn, "UPDATE shelves SET name = 'one!'").await;
+            }
+            let watch = Statements::watch(&mut conn).await;
+            watch.stop_at(n);
+            let stopped = if collecting {
+                replica.collect(&mut conn).await.is_err()
+            } else {
+                replica.apply(&mut conn, &hub[from..]).await.is_err()
+            };
+            watch.stop_at(0);
+            let count = watch.count();
+            conn.close_hard().await.unwrap();
+            let mut conn = open(&path).await;
+            if !collecting {
+                let applied = replica.apply(&mut conn, &hub[from..]).await.unwrap();
+                assert_eq!(applied.waiting, 1, "stopped at {n}: {applied:?}");
+                run(&mut conn, "UPDATE shelves SET name = 'one!'").await;
+            }
+            replica.collect(&mut conn).await.unwrap();
+            let sent = replica.outbox(&mut conn, u32::MAX).await.unwrap().changes;
+            assert_eq!(
+                sent_fields(&sent),
+                [("code", "z"), ("name", "one!")],
+                "collecting {collecting}, stopped at {n}"
+            );
+            conn.close().await.unwrap();
+            if !stopped && n > count {
+                assert!(n > 10, "{n}");
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
