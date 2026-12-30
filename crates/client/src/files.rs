@@ -15,7 +15,8 @@
 //!   and after the device settled past a retirement of a file it names. So the files an envelope of
 //!   this device's names that the database does not know of are kept to claim in the transaction
 //!   that moves the cursor past it ([`keep_unrecorded`]), where the state refers to them. They are claimed as soon as the pull ends, before anything is
-//!   sent ([`claim_read`]), as a device that settled already is waited for no longer.
+//!   sent ([`claim_read`]), as a device that settled already is waited for no longer. Those a state
+//!   with nothing unsent does not refer to are forgotten instead ([`forget_replaced`]).
 //! - Every operation of a sync that merges reports the contents its state stopped referring to,
 //!   which are kept as candidates in the transaction of that operation. An envelope refused or
 //!   stepped past is recorded as skipped in the transaction that moves the cursor past it; from
@@ -1035,6 +1036,10 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     .execute(&mut *conn)
     .await?;
     let max = id_limit(caps);
+    if steps.read_unclaimed {
+        // What was sent since may have been all that kept some of them.
+        forget_replaced(conn, steps, credentials).await?;
+    }
     claim_unclaimed(rpc, conn, steps, credentials, max, false, report).await?;
     let resets = steps.resets;
     steps.turned = false;
@@ -1085,6 +1090,7 @@ pub(crate) async fn claim_read<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     caps: &Capabilities,
     report: &mut FilesReport,
 ) -> Result<(), Error> {
+    forget_replaced(conn, steps, credentials).await?;
     let max = id_limit(caps);
     match claim_unclaimed(rpc, conn, steps, credentials, max, true, report).await {
         Err(
@@ -1095,6 +1101,101 @@ pub(crate) async fn claim_read<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         ) => Ok(()),
         claimed => claimed,
     }
+}
+
+/// Forgets the files kept to claim for envelopes read from the log that the state does not refer
+/// to, where nothing is unsent. Those envelopes are among the changes the state is of, all of them
+/// in the log, so a later change replaced each value that named such a file, and no change added
+/// to them brings it back: only one that names the file anew, which carries its own claim. A claim
+/// would keep the file from being deleted, and a server with no room to record one, as of a file
+/// it deleted long ago, would refuse it for good.
+async fn forget_replaced<A: Apply>(
+    conn: &mut SqliteConnection,
+    steps: &mut Steps<'_, A>,
+    credentials: &Credentials,
+) -> Result<(), Error> {
+    let library = credentials.library_id();
+    let mut tx = reading(conn).await?;
+    let replaced = replaced(&mut tx, steps.replica, credentials).await;
+    tx.rollback().await?;
+    let replaced = replaced?;
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    // One kept again since is of an envelope the state read here may not have held.
+    write(conn, steps, async |tx: &mut SqliteConnection| {
+        for (id, added) in &replaced {
+            forget_unclaimed(tx, library, id, *added).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The ids [`forget_replaced`] forgets, each with its count, from one read of the database. The
+/// table has no content to look for in the state, but each content an envelope named is kept as
+/// named or as a candidate to retire, unless the device skipped an envelope: an id of neither is
+/// left to claim.
+async fn replaced(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    credentials: &Credentials,
+) -> Result<Vec<(BlobId, i64)>, Error> {
+    let library = credentials.library_id();
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT id, added FROM main.fongo_client_unclaimed WHERE library = ? AND added >= ?",
+    )
+    .bind(&library.0[..])
+    .bind(READ)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.is_empty()
+        || state::sending(conn, library).await?
+        || !replica.nothing_pending(conn).await?
+    {
+        return Ok(Vec::new());
+    }
+    let kept: HashMap<Vec<u8>, i64> = rows.into_iter().collect();
+    let key = credentials.library().file_name_key();
+    let mut replaced = Vec::new();
+    for sql in [
+        "SELECT DISTINCT hash FROM main.fongo_client_named
+          WHERE library = ? AND hash > ? ORDER BY hash LIMIT ?",
+        "SELECT hash FROM main.fongo_client_retiring
+          WHERE library = ? AND hash > ? ORDER BY hash LIMIT ?",
+    ] {
+        let mut after = Vec::new();
+        loop {
+            let page: Vec<Vec<u8>> = sqlx::query_scalar(sql)
+                .bind(&library.0[..])
+                .bind(&after)
+                .bind(MAX_IDS as i64)
+                .fetch_all(&mut *conn)
+                .await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after.clone_from(last);
+            let mut hashes = Vec::new();
+            let mut found = Vec::new();
+            for bytes in page {
+                let hash = <[u8; 32]>::try_from(bytes)
+                    .map_err(|_| state::corrupt("a content is not 32 bytes"))?;
+                let id = key.blob_id(&ContentHash(hash));
+                if let Some(&added) = kept.get(&id.0[..]) {
+                    hashes.push(ContentHash(hash));
+                    found.push((id, added));
+                }
+            }
+            if hashes.is_empty() {
+                continue;
+            }
+            let referred = replica.refers(conn, &hashes).await?;
+            let dropped = found.into_iter().zip(referred);
+            replaced.extend(dropped.filter_map(|(id, referred)| (!referred).then_some(id)));
+        }
+    }
+    Ok(replaced)
 }
 
 /// Forgets `id` as one to claim, unless it was kept again since it was read counted as `added`.
@@ -1116,8 +1217,9 @@ async fn forget_unclaimed(
 }
 
 /// Claims the ids kept to claim, each list forgotten once claimed: with `read` those of envelopes
-/// read from the log, whether or not one is being sent, and otherwise all, where none is. A refusal
-/// ends it. It goes through the ids once.
+/// read from the log, whether or not one is being sent, and otherwise all but those this sync was
+/// refused already, where none is. A refusal ends it without `read`; with it, the ids it was
+/// for are passed over, noted in [`Steps::refused_claims`]. It goes through the ids once.
 async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
@@ -1171,15 +1273,29 @@ async fn claim_unclaimed<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         let kept: Vec<(BlobId, i64)> = ids
             .into_iter()
             .zip(rows.iter().map(|(_, added)| *added))
+            .filter(|(id, _)| !steps.refused_claims.contains(id))
             .collect();
+        if kept.is_empty() {
+            continue;
+        }
         let ids: Vec<BlobId> = kept.iter().map(|(id, _)| *id).collect();
-        if !claim_list(rpc, credentials, &ids, report).await? {
-            return Ok(());
+        let claimed = match claim_list(rpc, credentials, &ids, report).await? {
+            true => ids.iter().copied().collect(),
+            false if read => {
+                let held = claim_held(rpc, credentials, &ids, report).await?;
+                let refused = ids.iter().filter(|id| !held.contains(id));
+                steps.refused_claims.extend(refused);
+                held
+            }
+            false => return Ok(()),
+        };
+        if claimed.is_empty() {
+            continue;
         }
         let sent: HashSet<BlobId> = sent.unwrap_or_default().into_iter().collect();
         // An id recorded again since it was read may name an envelope appended after the claim.
         write(conn, steps, async |tx: &mut SqliteConnection| {
-            for (id, added) in &kept {
+            for (id, added) in kept.iter().filter(|(id, _)| claimed.contains(id)) {
                 if !sending || !sent.contains(id) {
                     forget_unclaimed(tx, library, id, *added).await?;
                     continue;
@@ -1217,6 +1333,39 @@ async fn claim_list<T: Transport, N: Fn() -> u64 + Sync>(
     let _: MissingBlobs = json(&body, "a claim's answer is not the documented JSON")?;
     report.claimed += ids.len();
     Ok(true)
+}
+
+/// Claims those of `ids`, a list the server refused to claim, that it holds complete, and returns
+/// them. It refuses a list whole over one id it has no room to record, but it has a record of each
+/// file it holds complete, and those alone can it delete: the others lose nothing by waiting.
+async fn claim_held<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    ids: &[BlobId],
+    report: &mut FilesReport,
+) -> Result<HashSet<BlobId>, Error> {
+    if ids.len() == 1 || report.refused != Some(ErrorCode::LibraryFull) {
+        return Ok(HashSet::new());
+    }
+    let route = Route::BlobsQuery(credentials.library_id());
+    let asked = post(rpc, credentials, route, &BlobIds { ids: ids.to_vec() }).await;
+    let Some(body) = refused(asked, report)? else {
+        return Ok(HashSet::new());
+    };
+    let complete: CompleteBlobs = json(&body, "a query's answer is not the documented JSON")?;
+    let complete: HashSet<BlobId> = complete.complete.into_iter().collect();
+    let held: Vec<BlobId> = ids
+        .iter()
+        .filter(|id| complete.contains(id))
+        .copied()
+        .collect();
+    if held.is_empty()
+        || held.len() == ids.len()
+        || !claim_list(rpc, credentials, &held, report).await?
+    {
+        return Ok(HashSet::new());
+    }
+    Ok(HashSet::from_iter(held))
 }
 
 /// Keep each file with the request that claims its content. Several

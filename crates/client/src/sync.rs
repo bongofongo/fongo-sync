@@ -8,8 +8,8 @@ use fongo_sync_protocol::api::{
     devices_path,
 };
 use fongo_sync_protocol::{
-    BATCH_FORMAT, DecodeError, DeviceId, ENVELOPE_FORMAT, Envelope, EnvelopeError, VerifyingKey,
-    encode_batch, open, random_nonce, seal,
+    BATCH_FORMAT, BlobId, DecodeError, DeviceId, ENVELOPE_FORMAT, Envelope, EnvelopeError,
+    VerifyingKey, encode_batch, open, random_nonce, seal,
 };
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED};
 use fongo_sync_sqlite::{
@@ -997,6 +997,7 @@ async fn run<T: Transport, A: Apply>(
         turned: false,
         named_files: false,
         read_unclaimed: saved.read_unclaimed,
+        refused_claims: HashSet::new(),
         listed: None,
         failed: false,
         held,
@@ -1500,6 +1501,8 @@ pub(crate) struct Steps<'a, A> {
     /// Files of envelopes read from the log were kept to claim ([`files::claim_read`]) when the
     /// sync began, or since.
     pub(crate) read_unclaimed: bool,
+    /// Those of them the server has refused to claim in this sync.
+    pub(crate) refused_claims: HashSet<BlobId>,
     /// The devices of the library, as the server listed them to this one during this sync, until
     /// the next commit of the pull keeps them.
     listed: Option<(DeviceId, Vec<VerifyingKey>)>,

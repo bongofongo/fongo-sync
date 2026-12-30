@@ -33,10 +33,10 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica, Resume};
 use fongo_sync_client::{
-    Apply, Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport,
-    Transport, TransportError, add_device, create_library_with, download, fetch, file_status,
-    join_library_with, may_drop, move_to_library, note_files, remove_device, remove_this_device,
-    sync, sync_with, upload,
+    Apply, Credentials, Error, FileRefusal, FileStatus, Method, Pace, Request, Response,
+    SyncReport, Transport, TransportError, add_device, create_library_with, download, fetch,
+    file_status, join_library_with, may_drop, move_to_library, note_files, remove_device,
+    remove_this_device, sync, sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
@@ -4284,6 +4284,110 @@ async fn a_file_sent_again_while_it_is_claimed_as_read_is_claimed_again() {
     first.await.unwrap();
     let landed = server.log(w.keys.id).len() as u64;
     assert!(server.files(w.keys.id).claimed_at(&y) >= landed);
+}
+
+/// Applies each envelope in a transaction of its own.
+struct OneByOne;
+
+impl Apply for OneByOne {
+    fn pace(&self) -> Pace {
+        Pace {
+            apply: 1,
+            ..Pace::default()
+        }
+    }
+}
+
+/// Rebuilds the first device and syncs it, applying each envelope alone.
+async fn rebuilt(w: &mut World) -> SyncReport {
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.replica.uninstall(&mut a.conn).await.unwrap();
+    a.run("DELETE FROM books", None).await;
+    a.replica.install(&mut a.conn).await.unwrap();
+    let clock = || server.time();
+    let (conn, own) = (&mut a.conn, &a.credentials);
+    sync_with(conn, &a.replica, &*server, own, clock, &mut OneByOne)
+        .await
+        .unwrap()
+}
+
+/// Forgets every record but `y`'s, as a server that deleted the others' files does, and leaves
+/// room for no other.
+fn no_room_beside(server: &Server, library: LibraryId, y: BlobId) {
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&library).unwrap().files;
+        files.claims.retain(|id, _| *id == y);
+        assert_eq!(files.records(), 1);
+        s.max_records = Some(1);
+    });
+}
+
+/// A rebuilt device reads again every envelope it sent, and passes through states that refer to
+/// files deleted long ago. They are not claimed, which a server with no room for their records
+/// would refuse for good: the device settles, and deleting goes on.
+#[tokio::test]
+async fn files_a_rebuilt_devices_history_no_longer_names_do_not_keep_it_from_settling() {
+    let mut w = library(None, 1060).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = server.complete_with(id, &w.keys, &content_bytes(3));
+    let a = &mut w.devices[0];
+    for title in ["Emma", "Persuasion"] {
+        let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+        a.run(&sql, Some(content(3))).await;
+        a.sync(&server).await.unwrap();
+    }
+    for k in 20..26 {
+        let sql = "UPDATE books SET cover = ? WHERE title = 'Persuasion'";
+        a.run(sql, Some(content(k))).await;
+        a.sync(&server).await.unwrap();
+    }
+    a.run(
+        "UPDATE books SET cover = NULL WHERE title = 'Persuasion'",
+        None,
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    no_room_beside(&server, id, y);
+    let report = rebuilt(&mut w).await;
+    let head = server.log(id).len() as u64;
+    assert_eq!(report.files.settled, Some(head), "{:?}", report.files);
+    assert_eq!(server.files(id).claimed_at(&y), head);
+    assert!(unclaimed(&mut w.devices[0].conn).await.is_empty());
+}
+
+/// Files the server has no room to record keep the device from settling, but not the others it has
+/// to claim from being claimed, in the same list or in one after theirs.
+#[tokio::test]
+async fn a_file_beside_ones_the_server_has_no_room_for_is_claimed() {
+    for max_ids in [None, Some(3), Some(1)] {
+        let mut w = library(max_ids, 1061).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let key = w.keys.file_name_key();
+        let before = (20..26).filter(|&k| key.blob_id(&content(k).hash) < y);
+        assert!(before.count() > 0);
+        let a = &mut w.devices[0];
+        for k in [3, 20, 21, 22, 23, 24, 25] {
+            let sql = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+            a.run(sql, Some(content(k))).await;
+            a.sync(&server).await.unwrap();
+        }
+        no_room_beside(&server, id, y);
+        let head = server.log(id).len() as u64;
+        let report = rebuilt(&mut w).await;
+        assert_eq!(report.files.refused, Some(ErrorCode::LibraryFull));
+        assert_eq!(report.files.settled, None);
+        assert_eq!(server.files(id).claimed_at(&y), head, "{max_ids:?}");
+        let a = &mut w.devices[0];
+        assert_eq!(unclaimed(&mut a.conn).await.len(), 6);
+        server.with(|s| s.max_records = None);
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.files.settled, Some(head), "{:?}", report.files);
+        assert!(unclaimed(&mut a.conn).await.is_empty());
+    }
 }
 
 /// Whichever request of a sync the application rebuilds the device during, those that claim files,
