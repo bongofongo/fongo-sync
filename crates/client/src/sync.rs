@@ -1008,7 +1008,7 @@ async fn run<T: Transport, A: Apply>(
         committed: false,
         turned: false,
         named_files: false,
-        read_unclaimed: saved.read_unclaimed,
+        unclaimed: saved.unclaimed,
         refused_claims: HashSet::new(),
         absent_claims: HashSet::new(),
         listed: None,
@@ -1052,6 +1052,7 @@ async fn run<T: Transport, A: Apply>(
         }
         tx.commit().await?;
         steps.committed(began);
+        steps.unclaimed |= !claims.is_empty();
         sending.claims = Some(claims);
     }
     let pulled = read_pages(
@@ -1084,8 +1085,8 @@ async fn run<T: Transport, A: Apply>(
     steps.failed |= committed.is_err();
     // Before anything else can fail, since the server may delete these files however long this
     // device then fails to send, or to read on.
-    let claimed = if caps.blobs && steps.read_unclaimed && !ended(&pulled) && !ended(&committed) {
-        files::claim_read(
+    let claimed = if caps.blobs && steps.unclaimed && !ended(&pulled) && !ended(&committed) {
+        files::claim_early(
             &rpc,
             conn,
             &mut steps,
@@ -1235,7 +1236,11 @@ async fn run<T: Transport, A: Apply>(
         tx.commit().await?;
         steps.committed(began);
         let (sending, count) = match claimed {
-            Claim::Sealed(sending, count) => (sending, count),
+            Claim::Sealed(sending, count) => {
+                // Without files on the server its ids were kept to claim as it was sealed.
+                steps.unclaimed |= !caps.blobs;
+                (sending, count)
+            }
             Claim::Empty => break,
             Claim::GaveWay => continue,
             Claim::Elsewhere => {
@@ -1518,9 +1523,8 @@ pub(crate) struct Steps<'a, A> {
     /// An envelope this sync read names a file, which the state may have given up since:
     /// recorded in the transaction that moves the cursor past it.
     named_files: bool,
-    /// Files of envelopes read from the log were kept to claim ([`files::claim_read`]) when the
-    /// sync began, or since.
-    pub(crate) read_unclaimed: bool,
+    /// Files were kept to claim ([`files::claim_early`]) when the sync began, or since.
+    pub(crate) unclaimed: bool,
     /// Those of them the server has refused to claim in this sync.
     pub(crate) refused_claims: HashSet<BlobId>,
     /// Those of them refused for want of room that the server does not hold complete either.
@@ -1879,6 +1883,7 @@ impl Pull {
                 let digest = state::digest(envelope);
                 let recorded = files::sending_landed(&mut tx, library, envelope, true).await?;
                 if recorded {
+                    files::unclaimed_landed(&mut tx, library).await?;
                     replica.acknowledge(&mut tx, *through).await?;
                 }
                 // Neither recorded as being sent nor as landed, its outbox position is not of this
@@ -1907,7 +1912,7 @@ impl Pull {
         tx.commit().await?;
         steps.committed(began);
         *steps.least = self.read.max(*steps.least);
-        steps.read_unclaimed |= !self.unrecorded.is_empty();
+        steps.unclaimed |= !self.unrecorded.is_empty();
         steps.listed = None;
         self.landed = None;
         self.moved.clear();
@@ -2730,6 +2735,7 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         }
         tx.commit().await?;
         steps.committed(began);
+        steps.unclaimed = true;
     }
     report.plain += 1;
     append(rpc, credentials, sending.envelope.clone()).await
@@ -2758,7 +2764,7 @@ async fn acknowledge<A: Apply>(
     seq: u64,
     verified: bool,
 ) -> Result<Option<LogFault>, Error> {
-    let replica = steps.replica;
+    let (replica, unclaimed) = (steps.replica, steps.unclaimed);
     let through = sending.through;
     let digest = state::digest(&sending.envelope);
     let mut moved_to = 0;
@@ -2772,6 +2778,9 @@ async fn acknowledge<A: Apply>(
         let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
         let named = sending.claims.as_ref().is_none_or(|ids| !ids.is_empty());
         if files::sending_landed(&mut tx, library, &sending.envelope, named).await? {
+            if unclaimed {
+                files::unclaimed_landed(&mut tx, library).await?;
+            }
             replica.acknowledge(&mut tx, through).await?;
         } else if !state::landed(&mut tx, library, digest).await? {
             return Err(Error::ResolvedMeanwhile);

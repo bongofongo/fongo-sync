@@ -2510,15 +2510,14 @@ async fn a_change_collected_during_a_sync_keeps_it_from_settling_and_retiring() 
     .await;
     a.sync(&server).await.unwrap();
     server.complete_directly(w.keys.id, one);
-    // An envelope appended plainly leaves an id to claim, before the sync reads its state.
-    server.set_blobs(false);
+    // An envelope this sync appends plainly leaves an id to claim, once everything is sent and
+    // before the sync reads its state.
+    a.wire.full_once.store(true, Ordering::SeqCst);
     a.run(
         "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
         Some(content(2)),
     )
     .await;
-    a.sync(&server).await.unwrap();
-    server.set_blobs(true);
     let conn = SqliteConnectOptions::new()
         .filename(&a.path)
         .foreign_keys(true)
@@ -2534,6 +2533,7 @@ async fn a_change_collected_during_a_sync_keeps_it_from_settling_and_retiring() 
     let settled = server.files(w.keys.id).settled.clone();
     let report = a.sync(&server).await.unwrap();
     assert!(a.wire.meddle.lock().await.is_none(), "the claim was made");
+    assert_eq!(report.files.plain, 1);
     assert_eq!((report.files.settled, report.files.retired), (None, 0));
     assert_eq!(server.files(w.keys.id).settled, settled);
     let report = a.sync(&server).await.unwrap();
@@ -4079,6 +4079,8 @@ enum Stuck {
     Full,
     /// Each append times out.
     TimesOut,
+    /// The next change alone is longer than the server takes, since it lowered its limit.
+    TooLarge,
 }
 
 impl Stuck {
@@ -4087,6 +4089,9 @@ impl Stuck {
         if matches!(self, Stuck::Full) {
             let held: usize = server.log(library).iter().map(Vec::len).sum();
             server.with(|s| s.caps.max_library_bytes = Some(held as u64));
+        }
+        if matches!(self, Stuck::TooLarge) {
+            server.with(|s| s.caps.max_batch_bytes = Some(TOO_LONG as u64));
         }
         let mut seen = 0;
         server.fail_if(move |r| {
@@ -4097,9 +4102,15 @@ impl Stuck {
 
     fn end(self, server: &Server) {
         server.behave();
-        server.with(|s| s.caps.max_library_bytes = None);
+        server.with(|s| {
+            s.caps.max_library_bytes = None;
+            s.caps.max_batch_bytes = None;
+        });
     }
 }
+
+/// A title of this length is more than [`Stuck::TooLarge`] lets through.
+const TOO_LONG: usize = 1_000;
 
 fn is_any_append(r: &Request) -> bool {
     support::is_append(r) || r.target.ends_with("/batches/claiming")
@@ -4191,6 +4202,140 @@ async fn a_file_that_landed_after_a_rebuild_is_kept_though_it_was_replaced_since
     assert_kept(&mut w, y).await;
     for device in &mut w.devices {
         assert!(device.shown().await.contains(&content(3)));
+    }
+}
+
+/// The three devices of a library whose first one appended an envelope naming content 3 plainly, as
+/// the server had no room for its claims, and lost the claim it made at the end of that sync.
+/// Every device settled past a retirement of the file before that, so that only a claim keeps it.
+/// Gives the file's id and where the envelope landed.
+async fn sent_plainly(seed: u64) -> (World, BlobId, u64) {
+    let mut w = library(None, seed).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = server.complete_with(id, &w.keys, &content_bytes(3));
+    let z = &mut w.devices[1];
+    z.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    z.sync(&server).await.unwrap();
+    z.run("UPDATE books SET cover = NULL", None).await;
+    for _ in 0..3 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+    }
+    server.respond(|r| {
+        let claiming = r.target.ends_with("/batches/claiming");
+        claiming.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    server.fail_if(is_claim);
+    let a = &mut w.devices[0];
+    for k in [3, 4] {
+        let sql = "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)";
+        a.run(sql, Some(content(k))).await;
+    }
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.files.plain, report.files.settled), (1, None));
+    server.behave();
+    let at = server.log(id).len() as u64;
+    assert!(server.files(id).claimed_at(&y) < at);
+    (w, y, at)
+}
+
+/// A device never rebuilt claims the files of an envelope it sent plainly though none of its later
+/// edits goes through, as in a library with no room left, whatever they name, the same file
+/// included, and whichever request of the next sync fails too.
+#[tokio::test]
+async fn a_file_sent_plainly_is_kept_though_the_library_takes_no_later_append() {
+    assert_kept_as_sent_plainly(Stuck::Full).await;
+}
+
+/// So where each later append times out.
+#[tokio::test]
+async fn a_file_sent_plainly_is_kept_though_every_later_append_times_out() {
+    assert_kept_as_sent_plainly(Stuck::TimesOut).await;
+}
+
+/// So where the next change is longer than the server takes, and is never sealed.
+#[tokio::test]
+async fn a_file_sent_plainly_is_kept_though_the_next_change_is_too_large() {
+    assert_kept_as_sent_plainly(Stuck::TooLarge).await;
+}
+
+async fn assert_kept_as_sent_plainly(stuck: Stuck) {
+    for edit in [None, Some(content(3))] {
+        for n in 0..7 {
+            let case = format!("{stuck:?}, {edit:?}, {n}");
+            let (mut w, y, at) = sent_plainly(1080).await;
+            let server = w.server.clone();
+            let a = &mut w.devices[0];
+            let title = match stuck {
+                Stuck::TooLarge => "x".repeat(TOO_LONG),
+                _ => "Shirley".into(),
+            };
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, edit).await;
+            a.replica.collect(&mut a.conn).await.unwrap();
+            stuck.begin(&server, w.keys.id, n);
+            let failed = a.sync(&server).await;
+            assert!(failed.is_err(), "{case}: {failed:?}");
+            assert_kept_while_stuck(&mut w, y, &case).await;
+            assert!(server.files(w.keys.id).claimed_at(&y) >= at, "{case}");
+            stuck.end(&server);
+            assert_kept(&mut w, y).await;
+            let a = &mut w.devices[0];
+            assert!(a.unsent().await.is_empty(), "{case}");
+            assert!(unclaimed(&mut a.conn).await.is_empty(), "{case}");
+        }
+    }
+}
+
+/// So where the answer to the plain append is lost, and the device learns from the log alone that
+/// the envelope landed, while the next edit names the file again and never goes through.
+#[tokio::test]
+async fn a_file_sent_plainly_whose_answer_was_lost_is_kept_though_every_later_append_fails() {
+    for stuck in [Stuck::Full, Stuck::TimesOut] {
+        let mut w = library(None, 1081).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let z = &mut w.devices[1];
+        z.run(
+            "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+            Some(content(3)),
+        )
+        .await;
+        z.sync(&server).await.unwrap();
+        z.run("UPDATE books SET cover = NULL", None).await;
+        for _ in 0..3 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+        }
+        server.respond(|r| {
+            let claiming = r.target.ends_with("/batches/claiming");
+            claiming.then(|| refusal(ErrorCode::LibraryFull))
+        });
+        server.lose_if(support::is_append);
+        let a = &mut w.devices[0];
+        for title in ["Persuasion", "Shirley"] {
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, Some(content(3))).await;
+            if title == "Persuasion" {
+                assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+            }
+        }
+        server.behave();
+        let at = server.log(id).len() as u64;
+        assert!(server.files(id).claimed_at(&y) < at);
+        stuck.begin(&server, id, 0);
+        assert_kept_while_stuck(&mut w, y, &format!("{stuck:?}")).await;
+        assert!(server.files(id).claimed_at(&y) >= at, "{stuck:?}");
+        stuck.end(&server);
+        assert_kept(&mut w, y).await;
     }
 }
 
