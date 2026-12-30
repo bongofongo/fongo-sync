@@ -215,7 +215,8 @@ pub struct Applied {
     /// Entities held back because a row they need has not arrived or a constraint refused them.
     /// They are retried on every later apply.
     pub waiting: usize,
-    /// The rows this apply wrote or removed, by collection in registry order, then by key. A key
+    /// The rows this apply wrote or removed, those a trigger of the application's changed in answer
+    /// among them, by collection in registry order, then by key. A key
     /// whose entity was removed and whose local id went to another lists both, in that order. A
     /// row given up because its entity was found to be one with another's is listed removed,
     /// and the row kept for the two with it, under the same gid, whether or not the row kept
@@ -346,6 +347,9 @@ pub enum HeldReason {
     StillReferenced,
     /// SQLite refused the insert, update or delete. The extended result code
     /// distinguishes, for example, a unique constraint from a trigger abort.
+    /// `SQLITE_CONSTRAINT_TRIGGER` is also the code of a write the kernel does not make because a
+    /// trigger of the application's, or a foreign key's action, would answer it by overwriting or
+    /// deleting a local edit that is not collected yet. It is made once that edit is collected.
     /// The database's error message may contain application data and is omitted.
     Sqlite { code: i32 },
     /// The statement succeeded but changed no row, for example because of
@@ -1365,6 +1369,9 @@ pub(crate) struct Ctx<'d> {
     pub sequence: Option<bool>,
     /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
     pub cascades: Option<Vec<tables::Cascade>>,
+    /// Whether what a write sets off may write synced rows ([`tables::others_write`]), read once
+    /// one has changed more rows than its own.
+    pub others: Option<bool>,
     /// What an apply brings that may cost this replica or another its work.
     pub met: Met,
 }
@@ -1448,6 +1455,7 @@ impl<'d> Ctx<'d> {
             recorded: Vec::new(),
             sequence: None,
             cascades: None,
+            others: None,
             met: Met::default(),
         })
     }

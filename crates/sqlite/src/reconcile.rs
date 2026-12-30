@@ -11,7 +11,7 @@ use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
 use crate::collect::marked_at;
-use crate::db::{ApplicationWrite, Db, as_gid, as_text, loaded, main_table, quoted};
+use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::image;
 use crate::registry::{Key, LocalDefault};
@@ -51,14 +51,6 @@ impl Slot {
         }
     }
 
-    /// Makes the row's write to `table`. An error that ends the operation says which row it was
-    /// at: the failure may be of something a trigger of the application's keeps, and its own
-    /// message then names neither.
-    fn write(&self, db: &Db, table: &str, sql: &str, params: &[Value]) -> Result<ApplicationWrite> {
-        db.write_application(sql, params)
-            .map_err(|e| ending(e, &format!("writing {}", self.named(table))))
-    }
-
     /// The row of `table`, as an error names it.
     fn named(&self, table: &str) -> String {
         let gid = self.owner.unwrap_or(self.report);
@@ -73,6 +65,44 @@ impl Slot {
         };
         self.note_hold(cx, reason);
         false
+    }
+}
+
+/// The rows a write is meant to change, which leaves what else it changes to be found.
+enum Meant<'a> {
+    /// One row, which it inserts or removes.
+    Row { idx: usize, key: &'a str },
+    /// These fields of one row, which may take it from the key `from` to the key `to`.
+    Fields {
+        idx: usize,
+        from: &'a str,
+        to: &'a str,
+        fields: &'a Row,
+    },
+    /// Rows that stand for no entity.
+    Unmapped,
+}
+
+/// A row that a trigger of the application's or a foreign key changed in answer to a write of the
+/// kernel's: where it was, what it held, and where it is.
+struct Stray {
+    idx: usize,
+    key: String,
+    was: Row,
+    /// The fields the kernel's own write set.
+    meant: Option<BTreeSet<String>>,
+    to: String,
+}
+
+impl Stray {
+    /// The fields changed to what `now` holds, but those the kernel set.
+    fn changed(&self, now: &Row) -> Vec<String> {
+        let meant = |f: &String| self.meant.as_ref().is_some_and(|m| m.contains(f));
+        let changed = |f: &String| {
+            let now = now.get(f).unwrap_or(&Value::Null);
+            !same(&self.was[f], now) && !meant(f)
+        };
+        self.was.keys().filter(|f| changed(f)).cloned().collect()
     }
 }
 
@@ -1016,6 +1046,203 @@ impl Replica {
         })
     }
 
+    /// Makes row `i`'s write, `meant` to change that row alone. An error that ends the operation
+    /// says which row it was at: the failure may be of something a trigger of the application's
+    /// keeps, and its own message then names neither.
+    fn write(
+        &self,
+        cx: &mut Ctx,
+        rows: &mut Rows,
+        i: usize,
+        (sql, params): (&str, &[Value]),
+        meant: Meant,
+    ) -> Result<ApplicationWrite> {
+        let at = rows.slots[i].named(&self.collection(rows.slots[i].idx).table);
+        self.write_apart(cx, rows, sql, params, meant)
+            .map_err(|e| ending(e, &format!("writing {at}")))
+    }
+
+    /// Makes a write to an application's table, and keeps what the database changes in answer to
+    /// it, by a trigger of the application's or a foreign key, from passing for the user's edits.
+    ///
+    /// Nothing marks such a change, as capture is paused, so the row would differ from its image,
+    /// and the next collect of the row for any other reason would send it as an edit made then,
+    /// which wins over what this replica received. So the image takes it: a later edit sends what
+    /// the user changed and no more, while what was merged stands in the facts, and shows again
+    /// once the row is next brought to its target. A row so removed gives up its mapping, or
+    /// a row made later at the id it frees would be taken for its entity.
+    ///
+    /// Where the change would overwrite or remove a local edit not collected yet, the write is
+    /// refused instead, and its row waits until that edit is collected.
+    ///
+    /// Which rows changed is found by rehearsing the write with the capture triggers marking. Only
+    /// an operation in which a write was seen to change more rows than its own does so, and only
+    /// where [`tables::others_write`] finds that they may be synced ones: it is undone and started
+    /// again. In any other, this costs no statement.
+    fn write_apart(
+        &self,
+        cx: &mut Ctx,
+        rows: &mut Rows,
+        sql: &str,
+        params: &[Value],
+        meant: Meant,
+    ) -> Result<ApplicationWrite> {
+        let db = cx.db;
+        if !db.watching() {
+            let written = db.write_application(sql, params)?;
+            if db.strayed() {
+                let others = match cx.others {
+                    Some(others) => others,
+                    None => *cx.others.insert(tables::others_write(db, &self.registry)?),
+                };
+                if others {
+                    return Err(db.watch());
+                }
+            }
+            return Ok(written);
+        }
+        let rehearsed = db.rehearse(sql, params, |db, before| {
+            let mut found = BTreeMap::new();
+            for r in db.query(
+                "SELECT collection, CAST(key AS BLOB) FROM main.fongo_dirty WHERE seq > ?1",
+                &[Value::Int(before)],
+            )? {
+                // A key that is not UTF-8 names no row the kernel maps.
+                if let Some(idx) = self.registry.index(as_text(&r[0])?)
+                    && let Ok(key) = std::str::from_utf8(as_blob(&r[1])?)
+                {
+                    let row = tables::read_row(db, self.collection(idx), key)?;
+                    found.insert((idx, key.to_string()), row);
+                }
+            }
+            Ok(found)
+        })?;
+        let mut strays = Vec::new();
+        for (idx, key) in rehearsed.iter().flatten().map(|(at, _)| at) {
+            let (mut to, mut fields) = (key, None);
+            let moved;
+            match &meant {
+                Meant::Row { idx: i, key: k } if i == idx && k == key => continue,
+                Meant::Fields {
+                    idx: i,
+                    from,
+                    to: at,
+                    fields: set,
+                } if i == idx && (from == key || at == key) => {
+                    if from != key {
+                        continue;
+                    }
+                    moved = at.to_string();
+                    to = &moved;
+                    fields = Some(set.keys().cloned().collect());
+                }
+                _ => {}
+            }
+            let Some(was) = tables::read_row(db, self.collection(*idx), key)? else {
+                continue;
+            };
+            strays.push(Stray {
+                idx: *idx,
+                key: key.clone(),
+                was,
+                meant: fields,
+                to: to.clone(),
+            });
+        }
+        for stray in &strays {
+            cx.looked_at(&self.collection(stray.idx).name, &stray.key);
+            let now = rehearsed
+                .as_ref()
+                .and_then(|found| found.get(&(stray.idx, stray.to.clone())));
+            if !matches!(meant, Meant::Unmapped) && self.overwrites(db, stray, now)? {
+                return Ok(ApplicationWrite::Refused(
+                    libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER,
+                ));
+            }
+        }
+        let written = db.write_application(sql, params)?;
+        if !matches!(written, ApplicationWrite::Refused(_)) {
+            for stray in &strays {
+                self.take_stray(cx, rows, stray)?;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Whether a change to a row, which then holds `now`, takes away a local edit that is not
+    /// collected.
+    fn overwrites(&self, db: &Db, stray: &Stray, now: Option<&Option<Row>>) -> Result<bool> {
+        let name = &self.collection(stray.idx).name;
+        let changed = match now {
+            Some(Some(now)) => stray.changed(now),
+            // The row is gone, or not where the kernel would have it.
+            _ => stray.was.keys().cloned().collect(),
+        };
+        if changed.is_empty() && matches!(now, Some(Some(_))) {
+            return Ok(false);
+        }
+        let Some((_, gone)) = marked_at(db, name, &stray.key)? else {
+            return Ok(false);
+        };
+        let Some(m) = mapping(db, name, &stray.key)?.filter(|_| !gone) else {
+            return Ok(true);
+        };
+        let edited = |f: &String| !same(&stray.was[f], m.image.get(f).unwrap_or(&Value::Null));
+        Ok(!matches!(now, Some(Some(_))) || changed.iter().any(edited))
+    }
+
+    /// Has the image of a row take what a write changed in it besides, or its mapping go with it.
+    /// The fields a row's own write set are left to that write.
+    fn take_stray(&self, cx: &mut Ctx, rows: &mut Rows, stray: &Stray) -> Result<()> {
+        let db = cx.db;
+        let c = self.collection(stray.idx);
+        let Some(m) = mapping(db, &c.name, &stray.key)? else {
+            return Ok(());
+        };
+        let marked = marked_at(db, &c.name, &stray.key)?;
+        let slot = rows.existing.get(&(stray.idx, stray.key.clone())).copied();
+        let Some(now) = tables::read_row(db, c, &stray.to)? else {
+            // The collect of its mark deals with a marked one.
+            if marked.is_none() {
+                if rows.pinning {
+                    self.unpin(cx, &c.name, &stray.key, None)?;
+                }
+                db.exec(
+                    "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
+                    &[Value::Text(c.name.clone()), Value::Text(stray.key.clone())],
+                )?;
+                cx.touch(stray.idx, &stray.key, m.gid, true);
+                if let Some(i) = slot {
+                    rows.slots[i].image = None;
+                }
+            }
+            return Ok(());
+        };
+        let mut image = m.image;
+        let mut took = false;
+        for f in stray.changed(&now) {
+            // Of a marked row, what differed from the image before is the user's.
+            let edited = !same(&stray.was[&f], image.get(&f).unwrap_or(&Value::Null));
+            if marked.is_some_and(|(_, gone)| gone || edited) {
+                continue;
+            }
+            image::baseline(&mut image, &f, now[&f].clone())?;
+            if rows.pinning {
+                self.unpin(cx, &c.name, &stray.key, Some(&f))?;
+            }
+            took = true;
+        }
+        if took {
+            self.write_image(db, &c.name, &stray.key, &image)?;
+            cx.touch(stray.idx, &stray.key, m.gid, false);
+            // Read again where it is next asked for: what is done here may yet be undone.
+            if let Some(i) = slot {
+                rows.slots[i].image = None;
+            }
+        }
+        Ok(())
+    }
+
     fn insert(&self, cx: &mut Ctx, rows: &mut Rows, i: usize, row: &Row) -> Result<bool> {
         let db = cx.db;
         let idx = rows.slots[i].idx;
@@ -1097,8 +1324,15 @@ impl Replica {
                 marks.join(", ")
             )
         };
-        let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
+        let meant = Meant::Row { idx, key: &key };
+        let result = self.write(cx, rows, i, (&sql, &params), meant)?;
         if !rows.slots[i].written(cx, result) {
+            return Ok(false);
+        }
+        // A trigger of the application's deleted the row at once: with no row to stand for it, the
+        // entity waits.
+        if db.watching() && tables::read_row(db, c, &key)?.is_none() {
+            rows.slots[i].note_hold(cx, HeldReason::NoRowsChanged);
             return Ok(false);
         }
         let report = rows.slots[i].report;
@@ -1138,7 +1372,7 @@ impl Replica {
         ) else {
             return Ok(false);
         };
-        let mut image = rows.slots[i].image.clone().unwrap_or_default();
+        let mut image = self.load_image(db, rows, i)?.unwrap_or_default();
         // Adopting, a field the application wrote since is left as it wrote it: the image takes
         // the target, so the collect after finds the application's value as its edit.
         let mut values = values;
@@ -1210,9 +1444,33 @@ impl Replica {
             where_key(c)
         );
         if !sets.is_empty() {
-            let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
+            let meant = Meant::Fields {
+                idx,
+                from: &key,
+                to: &now,
+                fields: &values,
+            };
+            let stored = |rows: &mut Rows| match db.watching() {
+                true => self.load_image(db, rows, i),
+                false => Ok(None),
+            };
+            let before = stored(rows)?;
+            let result = self.write(cx, rows, i, (&sql, &params), meant)?;
             if !rows.slots[i].written(cx, result) {
                 return Ok(false);
+            }
+            // What the write set off in the row itself went into the image as stored, which the
+            // one made here replaces.
+            if let Some(before) = before {
+                let Some(after) = stored(rows)? else {
+                    // It deleted the row, whose mapping went with it.
+                    return Ok(true);
+                };
+                image.extend(
+                    after
+                        .into_iter()
+                        .filter(|(f, v)| before.get(f).is_none_or(|was| !same(was, v))),
+                );
             }
         }
         let (now, image) = self.stored_row(db, idx, now, image, &values)?;
@@ -1276,7 +1534,7 @@ impl Replica {
         if let (Some(kept), Some(gone), Key::Minted { .. }) =
             (kept.as_deref().and_then(local_of), local_of(&key), &c.key)
         {
-            self.repoint(db, idx, gone, kept, &rows.slots[i].named(&c.table))?;
+            self.repoint(cx, rows, idx, gone, kept, &rows.slots[i].named(&c.table))?;
         }
         // A row still named by another waits with it: a table's ON DELETE action would otherwise
         // remove or change, behind the kernel, a row whose own write was refused. A reference
@@ -1313,7 +1571,8 @@ impl Replica {
         let remade = cx.adopting && marked_at(db, &c.name, &key)?.is_some_and(|(_, gone)| gone);
         if !remade {
             let params = tables::key_params(db, c, &key)?;
-            let result = rows.slots[i].write(db, &c.table, &sql, &params)?;
+            let meant = Meant::Row { idx, key: &key };
+            let result = self.write(cx, rows, i, (&sql, &params), meant)?;
             // A trigger can skip the delete. Release the mapping if the row
             // was already gone, for example through a cascade.
             let gone = matches!(result, ApplicationWrite::Changed(0))
@@ -1385,11 +1644,21 @@ impl Replica {
     /// outside the registry that the application declared, where their constraints allow. An
     /// error that ends the operation says which table it was at and that `given_up` is the row
     /// they named: those moved have no sync ID, or none yet.
-    fn repoint(&self, db: &Db, idx: usize, gone: i64, kept: i64, given_up: &str) -> Result<()> {
+    fn repoint(
+        &self,
+        cx: &mut Ctx,
+        rows: &mut Rows,
+        idx: usize,
+        gone: i64,
+        kept: i64,
+        given_up: &str,
+    ) -> Result<()> {
         let moving = |table: &str| format!("moving rows of `{table}` that name {given_up}");
         for (referrer, field) in self.referring(idx) {
             let c = self.collection(referrer);
-            db.write_application(
+            self.write_apart(
+                cx,
+                rows,
                 &format!(
                     "UPDATE OR IGNORE {table} SET {col} = ?1 WHERE {col} = ?2 AND NOT EXISTS (
                         SELECT 1 FROM main.fongo_ids WHERE collection = ?3 AND key = {key})",
@@ -1402,17 +1671,21 @@ impl Replica {
                     Value::Int(gone),
                     Value::Text(c.name.clone()),
                 ],
+                Meant::Unmapped,
             )
             .map_err(|e| ending(e, &moving(&c.table)))?;
         }
         for (table, column) in &self.collection(idx).local_dependents {
-            db.write_application(
+            self.write_apart(
+                cx,
+                rows,
                 &format!(
                     "UPDATE OR IGNORE {} SET {col} = ?1 WHERE {col} = ?2",
                     main_table(table),
                     col = quoted(column)
                 ),
                 &[Value::Int(kept), Value::Int(gone)],
+                Meant::Unmapped,
             )
             .map_err(|e| ending(e, &moving(table)))?;
         }

@@ -1311,10 +1311,18 @@ the entire transaction, including any work the caller did before invoking
 the replica. In that case the replica stops and returns the SQLite error.
 Discard the interrupted transaction and retry from its start.
 
-What a trigger writes to a synced table as part of the application's write is captured and
-sent with that write, once. What it writes while the kernel applies a change or removes a
-row found to be one with another is not captured and is never sent: it stays on that replica, which then shows
-something the others do not. A trigger on a synced table may therefore write to synced tables
+What a trigger writes to a synced table as part of the application's write is captured and sent
+with that write, once. What it writes while the kernel applies a change or removes a row found
+to be one with another is not captured and is never sent: it stays on that replica, which then
+shows something the others do not, until the kernel next writes the row. A later edit of the row
+sends the fields the user changed and none the trigger did, and what was received for those
+shows again. The same holds of what an `ON UPDATE` action of a foreign key changes. A row a
+trigger deletes so comes back when its record next changes. Where a trigger would overwrite or
+delete a local edit that is held back, not yet collected, the kernel's write waits for that
+edit, reported in `Applied::held` as `SQLITE_CONSTRAINT_TRIGGER`. A row a trigger makes so is
+sent whole once the user edits it. Finding what a trigger wrote takes the apply up to three
+runs, each write of the last made twice, but only where a write set off a trigger or action that
+may write a synced column. A trigger on a synced table may therefore write to synced tables
 only what the kernel writes there itself when it applies the same change. The case that arises is
 a trigger that, when a row is deleted, sets to NULL the references to it that the registry
 declares with `reference`: the kernel clears such a reference before it removes the row, on

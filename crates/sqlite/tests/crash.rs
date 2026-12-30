@@ -163,6 +163,9 @@ enum Op {
     /// An apply in which one table refuses a delete after another cascaded from it, so that it
     /// is undone and starts again.
     Refused,
+    /// An apply in which triggers of the application's write a synced row and delete another, so
+    /// that it is undone and starts again, each write rehearsed.
+    Answered,
     Collect,
 }
 
@@ -179,12 +182,32 @@ async fn setting_for(op: Op) -> (SqliteConnection, Replica, Vec<Change>) {
             run(&mut conn, sql).await;
         }
     }
+    if matches!(op, Op::Answered) {
+        run(
+            &mut conn,
+            "CREATE TRIGGER answers AFTER UPDATE OF title ON books BEGIN
+             UPDATE notes SET body = 'answered' WHERE book_id = NEW.id;
+             DELETE FROM tags WHERE book_id = 1; END",
+        )
+        .await;
+    }
     (conn, replica, batch)
+}
+
+/// What is sent once the application has edited another field of the row a trigger wrote during
+/// [`Op::Answered`].
+async fn sent_after(replica: &Replica, conn: &mut SqliteConnection) -> Vec<String> {
+    run(conn, "UPDATE notes SET book_id = 1 WHERE body = 'answered'").await;
+    replica.collect(conn).await.unwrap();
+    let sent = replica.outbox(conn, u32::MAX).await.unwrap().changes;
+    let sent = sent.iter();
+    sent.map(|c| format!("{} {} {:?}", c.collection, c.field, c.value))
+        .collect()
 }
 
 async fn perform(op: Op, replica: &Replica, conn: &mut SqliteConnection, batch: &[Change]) -> bool {
     match op {
-        Op::Apply | Op::Refused => replica.apply(conn, batch).await.is_ok(),
+        Op::Apply | Op::Refused | Op::Answered => replica.apply(conn, batch).await.is_ok(),
         Op::Collect => replica.collect(conn).await.is_ok(),
     }
 }
@@ -193,6 +216,12 @@ async fn every_statement(op: Op) -> u64 {
     let (mut conn, replica, batch) = setting_for(op).await;
     assert!(perform(op, &replica, &mut conn, &batch).await);
     let expected = shown(&mut conn).await;
+    let answered = matches!(op, Op::Answered);
+    let sends = if answered {
+        sent_after(&replica, &mut conn).await.len()
+    } else {
+        0
+    };
     let mut n = 1;
     loop {
         let (mut conn, replica, batch) = setting_for(op).await;
@@ -218,6 +247,11 @@ async fn every_statement(op: Op) -> u64 {
             expected,
             "{op:?} again after statement {n}"
         );
+        if answered {
+            let sent = sent_after(&replica, &mut conn).await;
+            assert_eq!(sent.len(), sends, "{sent:?}");
+            assert!(!sent.iter().any(|c| c.contains("answered")), "{sent:?}");
+        }
         n += 1;
     }
 }
@@ -237,6 +271,25 @@ async fn an_apply_starting_again_stopped_at_any_statement_changes_nothing() {
     assert!(statements.started("ROLLBACK TO fongo_write") > 0);
     let statements = every_statement(Op::Refused).await;
     eprintln!("an apply starting again: {statements} statements");
+}
+
+/// Stopped at any statement and made again, it keeps what the triggers wrote from being sent.
+#[tokio::test]
+async fn an_apply_that_triggers_answer_stopped_at_any_statement_changes_nothing() {
+    let (mut conn, replica, batch) = setting_for(Op::Answered).await;
+    let statements = Statements::watch(&mut conn).await;
+    replica.apply(&mut conn, &batch).await.unwrap();
+    assert!(statements.started("ROLLBACK TO fongo_rehearsal") > 0);
+    let shown = shown(&mut conn).await;
+    assert!(shown.iter().any(|r| r.contains("answered")), "{shown:?}");
+    let sent = sent_after(&replica, &mut conn).await;
+    assert!(
+        sent.iter().any(|c| c.starts_with("notes book_id")),
+        "{sent:?}"
+    );
+    assert!(!sent.iter().any(|c| c.contains("answered")), "{sent:?}");
+    let statements = every_statement(Op::Answered).await;
+    eprintln!("an apply that triggers answer: {statements} statements");
 }
 
 #[tokio::test]

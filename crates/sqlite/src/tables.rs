@@ -1600,6 +1600,169 @@ fn sql_text(name: &str) -> String {
     format!("'{name}'")
 }
 
+/// Whether a write the kernel makes to a synced table may have the database write a synced row
+/// besides: a trigger of the application's may, or a foreign key's action that the kernel does not
+/// see to itself. It may say so of a schema where none does, never the reverse. Triggers that write
+/// only other tables, as those that keep an FTS5 index do, or only columns that are not synced, do
+/// not count. Two statements.
+pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
+    let synced = |table: &str| {
+        let mut all = registry.collections().iter();
+        all.find(|c| c.table.eq_ignore_ascii_case(table))
+    };
+    let mut keys = Vec::new();
+    for r in db.query(
+        r#"SELECT m.name, k."table",
+                  COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(k."table", 'main') AS p
+                                     WHERE p.pk = k.seq + 1), ''),
+                  k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT'),
+                  k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+             FROM main.sqlite_master AS m
+             CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+            WHERE m.type = 'table' AND instr(lower(m.sql), 'references')"#,
+        &[],
+    )? {
+        let text = |i: usize| as_text(&r[i]).map(str::to_ascii_lowercase);
+        let (updates, deletes) = (as_int(&r[3])? == 1, as_int(&r[4])? == 1);
+        if updates || deletes {
+            keys.push((text(0)?, text(1)?, text(2)?, updates, deletes));
+        }
+    }
+    // The synced tables, and those a write to which may reach one through foreign keys.
+    let mut reach: BTreeSet<String> = registry
+        .collections()
+        .iter()
+        .map(|c| c.table.to_ascii_lowercase())
+        .collect();
+    loop {
+        let known = reach.len();
+        for (from, to, ..) in &keys {
+            if reach.contains(from) {
+                reach.insert(to.clone());
+            }
+        }
+        if reach.len() == known {
+            break;
+        }
+    }
+    // A synced row that names the one a delete removes keeps it from being made.
+    if keys.iter().any(|(from, to, column, updates, deletes)| {
+        reach.contains(from)
+            && synced(to).is_some_and(|c| {
+                *updates && is_synced(c, column) || *deletes && synced(from).is_none()
+            })
+    }) {
+        return Ok(true);
+    }
+    let written = |table: &str, set: Option<&[String]>| {
+        reach.contains(table)
+            && match (synced(table), set) {
+                (Some(c), Some(set)) => set.iter().any(|column| {
+                    is_synced(c, column)
+                        || keys.iter().any(|(from, to, named, updates, _)| {
+                            *updates && to == table && named == column && reach.contains(from)
+                        })
+                }),
+                _ => true,
+            }
+    };
+    let triggers = db.query(
+        "SELECT sql FROM main.sqlite_master
+          WHERE type = 'trigger' AND instr(sql, 'fongo_dirty') = 0
+         UNION ALL SELECT sql FROM temp.sqlite_master WHERE type = 'trigger'",
+        &[],
+    )?;
+    for r in &triggers {
+        if trigger_writes(as_text(&r[0])?, written) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a write to `column`, in lower case, may change what the kernel reads of a row.
+fn is_synced(c: &Collection, column: &str) -> bool {
+    ["rowid", "oid", "_rowid_"].contains(&column)
+        || c.key_columns()
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(column))
+        || c.fields.iter().any(|f| f.name.eq_ignore_ascii_case(column))
+}
+
+/// Whether `written` holds for the target of any statement in the text of a trigger: a table's
+/// name in lower case and, for an update, the columns it sets.
+fn trigger_writes(mut sql: &str, written: impl Fn(&str, Option<&[String]>) -> bool) -> bool {
+    let mut tokens = Vec::new();
+    while let Some(token) = sql_token(&mut sql) {
+        tokens.push(token);
+    }
+    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.eq_ignore_ascii_case(word));
+    for i in 0..tokens.len() {
+        let updates = is(i, "UPDATE");
+        let mut at = i + 1;
+        if updates && is(at, "OR") {
+            at += 2;
+        } else if is(i, "DELETE") && is(at, "FROM") {
+            at += 1;
+        } else if !updates && !is(i, "INTO") {
+            continue;
+        }
+        if is(at + 1, ".") {
+            at += 2;
+        }
+        let Some(table) = tokens.get(at).map(|t| plain_name(t)) else {
+            continue;
+        };
+        let set = updates.then(|| {
+            let mut set = Vec::new();
+            // Each name that begins the statement's assignments, or is in the list that does.
+            let (mut depth, mut naming, mut listing) = (0, false, false);
+            for (j, token) in tokens.iter().enumerate().skip(at + 1) {
+                match *token {
+                    ";" => break,
+                    "(" => {
+                        depth += 1;
+                        listing = naming && depth == 1;
+                    }
+                    ")" => {
+                        depth -= 1;
+                        listing = false;
+                        naming = false;
+                    }
+                    "," if depth == 0 => naming = true,
+                    _ if depth == 0 && is(j, "WHERE") => break,
+                    _ if depth == 0 && !naming && set.is_empty() && is(j, "SET") => naming = true,
+                    "," => {}
+                    name if listing || naming && depth == 0 => {
+                        set.push(plain_name(name));
+                        naming = listing;
+                    }
+                    _ => {}
+                }
+            }
+            set
+        });
+        if written(&table, set.as_deref()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The name a token spells, without its quotes, in lower case.
+fn plain_name(token: &str) -> String {
+    let inner = |close: char| {
+        let inner = token[1..].strip_suffix(close).unwrap_or(&token[1..]);
+        inner.replace(&format!("{close}{close}"), &close.to_string())
+    };
+    match token.as_bytes().first() {
+        Some(b'[') => inner(']'),
+        Some(&quote @ (b'"' | b'`' | b'\'')) => inner(char::from(quote)),
+        _ => token.to_string(),
+    }
+    .to_ascii_lowercase()
+}
+
 /// Read one SQL token, skipping comments and whitespace and leaving quoted
 /// names and literals intact. Only keywords outside quotes matter here.
 fn sql_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
@@ -1697,5 +1860,40 @@ fn only_unquoted_conflict_clauses_select_replace() {
         "-- ON CONFLICT REPLACE\n UNIQUE ON CONFLICT ROLLBACK",
     ] {
         assert!(!replaces_on_conflict(sql), "{sql}");
+    }
+}
+
+#[test]
+fn a_trigger_is_known_by_the_tables_and_columns_it_writes() {
+    let writes = |body: &str| {
+        let sql = format!("CREATE TRIGGER t AFTER UPDATE OF status ON books BEGIN {body}; END");
+        trigger_writes(&sql, |table, set| {
+            table == "books" && set.is_none_or(|set| set.iter().any(|c| c == "status"))
+        })
+    };
+    for body in [
+        "UPDATE books SET status = 1",
+        "SELECT 1; update or ignore [Books] SET a = 1, \"STATUS\" = 2 WHERE id = 1",
+        "UPDATE books SET a = CASE WHEN x IS DISTINCT FROM y THEN 1 END, status = 2",
+        "UPDATE books SET a = max(1, 2), status = 2",
+        "UPDATE books SET (a, status) = (SELECT 1, 2)",
+        "UPDATE books SET (status, a) = (1, 2)",
+        "INSERT INTO books VALUES (1)",
+        "INSERT OR REPLACE INTO main.books VALUES (1)",
+        "REPLACE INTO 'books' VALUES (1)",
+        "DELETE /* all */ FROM `books`",
+    ] {
+        assert!(writes(body), "{body}");
+    }
+    for body in [
+        "UPDATE books SET stamped = 1 WHERE status = 2",
+        "UPDATE books SET stamped = (SELECT max(status, 1) FROM books), b = f(1, status)",
+        "UPDATE books SET (a, b) = (SELECT status, 1 FROM books)",
+        "UPDATE notes SET status = 1",
+        "INSERT INTO titles (rowid, title) SELECT id, title FROM books",
+        "INSERT INTO log VALUES ('DELETE FROM books')",
+        "DELETE FROM log WHERE id IN (SELECT id FROM books) -- UPDATE books SET status = 1",
+    ] {
+        assert!(!writes(body), "{body}");
     }
 }

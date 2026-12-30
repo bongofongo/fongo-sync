@@ -19,13 +19,14 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "db.rs",
-        "let mut outcome = self.atomically(|db| {",
-        "`atomically_writing`, inside a transaction already open or after `BEGIN IMMEDIATE`",
+        "let outcome = self.atomically(|db| {",
+        "`atomically_writing`, inside a transaction already open or after `BEGIN IMMEDIATE`, and \
+         starting again in the same transaction",
     ),
     (
         "db.rs",
-        "outcome = self.atomically(&mut work);",
-        "`atomically_writing`, starting again in the same transaction",
+        "self.exec(\"SAVEPOINT fongo_rehearsal\", &[])?;",
+        "one write of an operation, made and undone, inside `atomically_writing`",
     ),
     (
         "db.rs",

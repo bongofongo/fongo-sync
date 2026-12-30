@@ -22,6 +22,7 @@ use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::peer::{Peer, same_everywhere, settle};
+use support::statements::Statements;
 use support::world::World;
 
 const LIBRARY: &[&str] = &[
@@ -610,10 +611,8 @@ async fn a_field_an_application_trigger_sets_during_an_apply_stays_on_that_repli
     );
 }
 
-/// The trigger's write leaves the row unlike its image, so the next collect of the row for any
-/// other reason takes it for an edit made then, newer than the one it hides.
+/// Nor is it sent with the row's next edit, dated as made then and newer than the one it hides.
 #[tokio::test]
-#[ignore = "data-loss risk K1: a trigger's write during an apply is sent with the row's next edit"]
 async fn a_field_an_application_trigger_sets_during_an_apply_is_not_sent_with_a_later_edit() {
     let world = World::new(6);
     let mut hub = Vec::new();
@@ -653,6 +652,554 @@ async fn a_field_an_application_trigger_sets_during_an_apply_is_not_sent_with_a_
                 .map(String::from)
                 .to_vec()
         )
+    );
+}
+
+/// The fields of `changes`, in order.
+fn fields_of(changes: &[Change]) -> Vec<&str> {
+    changes.iter().map(|c| c.field.as_str()).collect()
+}
+
+/// Collects on `peer` and sends what it then has to send, as [`to_send`] finds it.
+async fn sent_by(peer: &mut Peer) -> Vec<Change> {
+    peer.replica.collect(&mut peer.conn).await.unwrap();
+    let outbox = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
+    let sent = peer.replica.acknowledge(&mut peer.conn, outbox.through);
+    sent.await.unwrap();
+    outbox.changes
+}
+
+/// [`shelved`], where the second peer closes a book as it is archived, after the first archived
+/// book `A` and learnt that the second is reading it. Returns the change that archives it, which
+/// the second is yet to apply.
+async fn archived_while_reading(world: &World, hub: &mut Vec<Change>) -> (Vec<Peer>, Vec<Change>) {
+    let mut peers = shelved(world, hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER archive_closes AFTER UPDATE OF archived ON books
+             WHEN NEW.archived = 1 BEGIN UPDATE books SET status = 'closed' WHERE id = NEW.id; END",
+        )
+        .await;
+    peers[0].run("UPDATE books SET archived = 1").await;
+    let archived = peers[0].push(hub).await;
+    world.later(5);
+    peers[1].run("UPDATE books SET status = 'reading'").await;
+    let reading = peers[1].push(hub).await;
+    peers[0].apply(&reading).await;
+    world.later(5);
+    (peers, archived)
+}
+
+/// The change that sets the trigger off is delivered three times, with an edit of the same row
+/// made here before it, not yet collected, and one made after.
+#[tokio::test]
+async fn edits_around_an_apply_that_sets_off_a_trigger_are_all_that_is_sent() {
+    for (before, after, sends, ends) in [
+        (
+            "title = 'B'",
+            "isbn = 'i'",
+            ["title", "isbn"],
+            "book B on S reading 1",
+        ),
+        (
+            "status = 'mine'",
+            "title = 'B'",
+            ["status", "title"],
+            "book B on S mine 1",
+        ),
+        (
+            "title = 'B'",
+            "status = 'again'",
+            ["title", "status"],
+            "book B on S again 1",
+        ),
+        (
+            "title = 'B'",
+            "title = 'C'",
+            ["title", "title"],
+            "book C on S reading 1",
+        ),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let (mut peers, archived) = archived_while_reading(&world, &mut hub).await;
+        let mut sent = Vec::new();
+        peers[1].run(&format!("UPDATE books SET {before}")).await;
+        for _ in 0..3 {
+            let other = &mut peers[1];
+            let applied = other.replica.apply(&mut other.conn, &archived).await;
+            assert!(applied.unwrap().held.is_empty());
+            sent.extend(sent_by(other).await);
+            world.later(5);
+        }
+        peers[1].run(&format!("UPDATE books SET {after}")).await;
+        sent.extend(sent_by(&mut peers[1]).await);
+        assert_eq!(fields_of(&sent), sends, "{before}, then {after}");
+        peers[0].apply(&sent).await;
+        for peer in &mut peers {
+            let rows = peer.lines(LIBRARY_ROWS).await;
+            assert_eq!(
+                rows,
+                [
+                    ends,
+                    "note n1 on A".replace('A', &ends[5..6]).as_str(),
+                    "shelf S"
+                ]
+            );
+        }
+    }
+}
+
+/// The trigger writes another row than the one the kernel wrote.
+#[tokio::test]
+async fn a_field_an_application_trigger_sets_in_another_row_is_not_sent_with_a_later_edit() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = shelved(&world, &mut hub).await;
+    peers[0]
+        .run("INSERT INTO books (id, shelf_id, title, status, archived) VALUES (2, 1, 'Z', 'new', 0)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TEMP TRIGGER archive_closes AFTER UPDATE OF archived ON main.books BEGIN
+             UPDATE books SET status = 'closed' WHERE shelf_id = NEW.shelf_id;
+             UPDATE shelves SET name = 'closed' WHERE id = NEW.shelf_id; END",
+        )
+        .await;
+    world.later(5);
+    peers[0]
+        .run("UPDATE books SET archived = 1 WHERE title = 'A'")
+        .await;
+    let archived = peers[0].push(&mut hub).await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    let applied = other.replica.apply(&mut other.conn, &archived).await;
+    let mut touched: Vec<(String, String)> = applied
+        .unwrap()
+        .touched
+        .into_iter()
+        .map(|t| (t.collection, t.key))
+        .collect();
+    assert_eq!(
+        other.lines(LIBRARY_ROWS).await,
+        [
+            "book A on closed closed 1",
+            "book Z on closed closed 0",
+            "note n1 on A",
+            "shelf closed"
+        ]
+    );
+    world.later(5);
+    other.run("UPDATE books SET title = title || '!'").await;
+    let sent = sent_by(other).await;
+    assert_eq!(fields_of(&sent), ["title", "title"]);
+    one.apply(&sent).await;
+    assert_eq!(
+        one.lines(LIBRARY_ROWS).await,
+        [
+            "book A! on S - 1",
+            "book Z! on S new 0",
+            "note n1 on A!",
+            "shelf S"
+        ]
+    );
+    // What the triggers changed is reported with the rest.
+    touched.sort();
+    let row = |c: &str, k: &str| (c.to_string(), k.to_string());
+    assert_eq!(
+        touched,
+        [
+            row("books", "[1]"),
+            row("books", "[2]"),
+            row("shelves", "[1]")
+        ]
+    );
+}
+
+/// A row a trigger deleted stands for its entity no more, so one made at the id it freed is a new
+/// one, and the row is back once it is next written elsewhere.
+#[tokio::test]
+async fn a_row_made_where_an_application_trigger_deleted_one_during_an_apply_is_new() {
+    let world = World::new(5);
+    let mut hub = Vec::new();
+    let mut peers = shelved(&world, &mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER archive_notes AFTER UPDATE OF archived ON books
+             WHEN NEW.archived = 1 BEGIN DELETE FROM notes WHERE book_id = NEW.id; END",
+        )
+        .await;
+    peers[0].run("UPDATE books SET archived = 1").await;
+    let archived = peers[0].push(&mut hub).await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    let applied = other.replica.apply(&mut other.conn, &archived).await;
+    let touched = applied.unwrap().touched;
+    assert!(sent_by(other).await.is_empty());
+    world.later(5);
+    other
+        .run("INSERT INTO notes (id, book_id, body) VALUES (1, 1, 'mine')")
+        .await;
+    let sent = sent_by(other).await;
+    one.apply(&sent).await;
+    assert_eq!(
+        one.lines(LIBRARY_ROWS).await,
+        [
+            "book A on S - 1",
+            "note mine on A",
+            "note n1 on A",
+            "shelf S"
+        ]
+    );
+    world.later(5);
+    one.run("UPDATE notes SET body = 'n1!' WHERE body = 'n1'")
+        .await;
+    let edited = one.push(&mut hub).await;
+    let applied = other.replica.apply(&mut other.conn, &edited).await;
+    assert!(applied.unwrap().held.is_empty());
+    assert!(sent_by(other).await.is_empty());
+    for peer in [one, other] {
+        assert_eq!(
+            peer.lines(LIBRARY_ROWS).await,
+            [
+                "book A on S - 1",
+                "note mine on A",
+                "note n1! on A",
+                "shelf S"
+            ]
+        );
+    }
+    assert!(
+        touched.iter().any(|t| t.collection == "notes" && t.deleted),
+        "{touched:?}"
+    );
+}
+
+/// The trigger deletes the very row the kernel writes. One it updated is gone here until its
+/// record next changes; one it inserted waits, and is reported. Neither leaves its id standing for
+/// the record, for a row made there next to be taken for.
+#[tokio::test]
+async fn a_row_made_where_an_application_trigger_deleted_the_row_written_is_new() {
+    for event in ["UPDATE OF archived", "INSERT"] {
+        let world = World::new(5);
+        let mut hub = Vec::new();
+        let mut peers = shelved(&world, &mut hub).await;
+        peers[1]
+            .run(&format!(
+                "CREATE TRIGGER drops AFTER {event} ON books WHEN NEW.archived = 1
+                 BEGIN DELETE FROM books WHERE id = NEW.id; END"
+            ))
+            .await;
+        let inserts = event == "INSERT";
+        let sql = match inserts {
+            true => "INSERT INTO books (id, shelf_id, title, archived) VALUES (2, 1, 'Z', 1)",
+            false => "UPDATE books SET archived = 1",
+        };
+        peers[0].run(sql).await;
+        let sent = peers[0].push(&mut hub).await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        for _ in 0..2 {
+            let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+            let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+            let waits = inserts.then_some(Some(HeldReason::NoRowsChanged));
+            assert_eq!(reasons, Vec::from_iter(waits), "{event}");
+            if !inserts {
+                break;
+            }
+        }
+        assert!(sent_by(other).await.is_empty());
+        let id = 1 + i64::from(inserts);
+        assert_eq!(
+            other
+                .int(&format!("SELECT count(*) FROM books WHERE id = {id}"))
+                .await,
+            0
+        );
+        world.later(5);
+        other
+            .run(&format!(
+                "INSERT INTO books (id, shelf_id, title, archived) VALUES ({id}, 1, 'mine', 0)"
+            ))
+            .await;
+        let sent = sent_by(other).await;
+        one.apply(&sent).await;
+        let titles = "SELECT title FROM books ORDER BY 1";
+        let mut expected = vec!["A", "mine"];
+        if inserts {
+            expected.insert(1, "Z");
+        }
+        assert_eq!(one.lines(titles).await, expected, "{event}");
+    }
+}
+
+/// An edit held back, here for text that is not UTF-8, is nowhere but in its row. A write that
+/// would have a trigger overwrite it, or delete the row, waits until it is collected.
+#[tokio::test]
+async fn a_write_whose_trigger_would_take_an_edit_held_back_waits_for_it() {
+    for (does, ends) in [
+        ("UPDATE notes SET body = 'shut' WHERE book_id = NEW.id", 1),
+        ("DELETE FROM notes WHERE book_id = NEW.id", 0),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = shelved(&world, &mut hub).await;
+        peers[1]
+            .run(&format!(
+                "CREATE TRIGGER shuts AFTER UPDATE OF archived ON books BEGIN {does}; END"
+            ))
+            .await;
+        peers[0].run("UPDATE books SET archived = 1").await;
+        let archived = peers[0].push(&mut hub).await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        let held_back = "UPDATE notes SET body = CAST(x'6dff' AS TEXT)";
+        other.run(held_back).await;
+        for _ in 0..2 {
+            let applied = other
+                .replica
+                .apply(&mut other.conn, &archived)
+                .await
+                .unwrap();
+            assert_eq!(applied.unsendable.len(), 1);
+            let reasons: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+            let code = ffi::SQLITE_CONSTRAINT_TRIGGER;
+            assert_eq!(reasons, [Some(HeldReason::Sqlite { code })], "{does}");
+            assert_eq!(other.int("SELECT archived FROM books").await, 0);
+            assert_eq!(
+                other
+                    .int("SELECT body = CAST(x'6dff' AS TEXT) FROM notes")
+                    .await,
+                1,
+                "{does}"
+            );
+        }
+        world.later(5);
+        other.run("UPDATE notes SET body = 'mine'").await;
+        let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+        assert!(applied.held.is_empty(), "{does}: {:?}", applied.held);
+        assert_eq!(other.int("SELECT archived FROM books").await, 1);
+        assert_eq!(other.int("SELECT count(*) FROM notes").await, ends);
+        let sent = sent_by(other).await;
+        assert_eq!(fields_of(&sent), ["body"], "{does}");
+        one.apply(&sent).await;
+        assert_eq!(
+            one.lines(LIBRARY_ROWS).await,
+            ["book A on S - 1", "note mine on A", "shelf S"]
+        );
+    }
+}
+
+/// Two books exchange a unique value, for which one lets go of its own first and both are undone
+/// where either is refused, as the trigger's write to a note held back makes one of them.
+#[tokio::test]
+async fn writes_that_set_off_a_trigger_and_are_undone_together_leave_nothing_to_send() {
+    for holds_back in [false, true] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = shelved(&world, &mut hub).await;
+        for sql in [
+            "UPDATE books SET isbn = 'x'",
+            "INSERT INTO books (id, shelf_id, title, isbn, archived) VALUES (2, 1, 'Z', 'y', 0)",
+            "INSERT INTO notes (book_id, body) VALUES (2, 'n2')",
+        ] {
+            peers[0].run(sql).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        peers[1]
+            .run(
+                "CREATE TRIGGER moves AFTER UPDATE OF isbn ON books BEGIN
+                 UPDATE books SET status = 'moved' WHERE id = NEW.id;
+                 UPDATE notes SET body = 'moved' WHERE book_id = NEW.id; END",
+            )
+            .await;
+        world.later(5);
+        for sql in [
+            "UPDATE books SET isbn = NULL WHERE id = 1",
+            "UPDATE books SET isbn = 'x' WHERE id = 2",
+            "UPDATE books SET isbn = 'y' WHERE id = 1",
+        ] {
+            peers[0].run(sql).await;
+        }
+        let swapped = peers[0].push(&mut hub).await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        if holds_back {
+            other
+                .run("UPDATE notes SET body = CAST(x'6dff' AS TEXT) WHERE book_id = 2")
+                .await;
+        }
+        let applied = other.replica.apply(&mut other.conn, &swapped).await;
+        assert_eq!(applied.unwrap().held.len(), if holds_back { 2 } else { 0 });
+        let moved = "SELECT count(*) FROM books WHERE status = 'moved'";
+        assert_eq!(other.int(moved).await, if holds_back { 0 } else { 2 });
+        world.later(5);
+        other.run("UPDATE books SET title = title || '!'").await;
+        other
+            .run("UPDATE notes SET body = 'mine' WHERE book_id = 2")
+            .await;
+        let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+        assert!(applied.held.is_empty(), "{:?}", applied.held);
+        let sent = sent_by(other).await;
+        assert_eq!(fields_of(&sent), ["title", "title", "body"]);
+        one.apply(&sent).await;
+        assert_eq!(
+            one.lines(LIBRARY_ROWS).await,
+            [
+                "book A! on S - 0",
+                "book Z! on S - 0",
+                "note mine on Z!",
+                "note n1 on A!",
+                "shelf S"
+            ]
+        );
+        let isbns = "SELECT title || isbn FROM books ORDER BY 1";
+        assert_eq!(other.lines(isbns).await, ["A!y", "Z!x"]);
+        assert_eq!(one.lines(isbns).await, ["A!y", "Z!x"]);
+    }
+}
+
+/// What a foreign key's action changes in a synced row that names a value the kernel moves.
+#[tokio::test]
+async fn a_field_a_foreign_key_clears_during_an_apply_is_not_sent_with_a_later_edit() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("code"),
+            Collection::minted("labels", "labels", "id")
+                .field("body")
+                .field("code"),
+        ])
+        .unwrap()
+    };
+    for action in ["SET NULL", "SET DEFAULT"] {
+        let labels = format!(
+            "CREATE TABLE labels (id INTEGER PRIMARY KEY, body TEXT,
+                code TEXT DEFAULT 'd' REFERENCES shelves(code) ON UPDATE {action})"
+        );
+        let schema = [
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE)",
+            &labels,
+        ];
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, &schema, registry).await;
+        peers[0]
+            .run("INSERT INTO shelves VALUES (1, 'd'), (2, 'x')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+        peers[0]
+            .run("UPDATE shelves SET code = 'z' WHERE code = 'x'")
+            .await;
+        let moved = peers[0].push(&mut hub).await;
+        let other = &mut peers[1];
+        other
+            .run("INSERT INTO labels (body, code) VALUES ('l', 'x')")
+            .await;
+        sent_by(other).await;
+        other.replica.apply(&mut other.conn, &moved).await.unwrap();
+        world.later(5);
+        other.run("UPDATE labels SET body = 'm'").await;
+        assert_eq!(fields_of(&sent_by(other).await), ["body"], "{action}");
+    }
+}
+
+/// Finding what a trigger wrote takes an operation made over again, which only one whose writes
+/// changed more than their own rows, where that may be a synced row, pays for.
+#[tokio::test]
+async fn an_apply_is_made_once_unless_a_trigger_may_have_written_a_synced_row() {
+    for (trigger, again) in [
+        ("SELECT 1", false),
+        ("INSERT INTO log VALUES (NEW.title)", false),
+        ("UPDATE books SET stamped = 'now' WHERE id = NEW.id", false),
+        (
+            "INSERT INTO titles (titles, rowid, title) VALUES ('delete', OLD.id, OLD.title);
+             INSERT INTO titles (rowid, title) VALUES (NEW.id, NEW.title)",
+            false,
+        ),
+        ("UPDATE books SET status = 'x' WHERE id = -1", false),
+        ("UPDATE books SET status = 'x' WHERE id = NEW.id", true),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = shelved(&world, &mut hub).await;
+        for sql in [
+            "CREATE TABLE log (title TEXT)",
+            "ALTER TABLE books ADD COLUMN stamped TEXT",
+            "CREATE VIRTUAL TABLE titles USING fts5 (title, content='books', content_rowid='id')",
+            "INSERT INTO titles (titles) VALUES ('rebuild')",
+            &format!("CREATE TRIGGER t AFTER UPDATE ON books BEGIN {trigger}; END"),
+        ] {
+            peers[1].run(sql).await;
+        }
+        peers[0].run("UPDATE books SET title = 'B'").await;
+        let sent = peers[0].push(&mut hub).await;
+        let other = &mut peers[1];
+        // The triggers this file's checks add count among what a write changes besides.
+        let checks =
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'witness%'";
+        for name in other.lines(checks).await {
+            other.run(&format!("DROP TRIGGER \"{name}\"")).await;
+        }
+        let statements = Statements::watch(&mut other.conn).await;
+        other.replica.apply(&mut other.conn, &sent).await.unwrap();
+        let rehearsed = statements.started("SAVEPOINT fongo_rehearsal") > 0;
+        assert_eq!(rehearsed, again, "{trigger}");
+    }
+}
+
+/// A row a trigger makes during an apply is not sent, until the user edits it: then it is sent
+/// whole, as a row the user made. Of a record known by its natural key and made on another
+/// replica too, that sends the values the trigger left in fields the user never wrote.
+#[tokio::test]
+#[ignore = "data-loss risk K1b: a row a trigger makes during an apply is sent whole with its first edit"]
+async fn a_row_an_application_trigger_makes_during_an_apply_sends_only_what_is_edited() {
+    let schema = &[
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)",
+        "CREATE TABLE tags (name TEXT NOT NULL PRIMARY KEY, colour TEXT, note TEXT)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("items", "items", "id")
+                .field("code")
+                .field("title"),
+            Collection::natural("tags", "tags", &["name"])
+                .field("name")
+                .field("colour")
+                .field("note"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, registry).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER tag AFTER INSERT ON items BEGIN
+             INSERT OR IGNORE INTO tags (name, colour) VALUES (NEW.code, 'grey'); END",
+        )
+        .await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'one')")
+        .await;
+    let item = peers[0].push(&mut hub).await;
+    world.later(5);
+    peers[0]
+        .run("INSERT INTO tags VALUES ('a', 'red', NULL)")
+        .await;
+    peers[0].push(&mut hub).await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    other.replica.apply(&mut other.conn, &item).await.unwrap();
+    assert!(sent_by(other).await.is_empty());
+    world.later(5);
+    other.run("UPDATE tags SET note = 'n'").await;
+    let sent = sent_by(other).await;
+    one.apply(&sent).await;
+    assert_eq!(
+        one.lines("SELECT colour || ' ' || note FROM tags").await,
+        ["red n"]
     );
 }
 
