@@ -19,8 +19,8 @@ use sqlx::{Connection, SqliteConnection};
 
 use crate::adopt;
 use crate::collect::{
-    Edits, Minted, Place, keep_made, kept_made, last_adopted, mark_made, marked_at, marked_past,
-    marked_through, written_at,
+    Edits, Minted, Place, forget_made, keep_made, kept_made, last_adopted, mark_made, marked_at,
+    marked_past, marked_through, written_at,
 };
 use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
 use crate::error::{Error, Refusal, Result};
@@ -3831,6 +3831,28 @@ impl Replica {
                         written.clone(),
                     ],
                 )?;
+            }
+            // Of one that is gone nothing else tells: its mark may be that of its making, which is
+            // no one's, or set aside. Its removal is the user's, and a row made there since is not
+            // the one a trigger made.
+            let gone = |key: &String| !rows.contains_key(key) && !unsendable.contains(key);
+            for (_, key) in made
+                .keys()
+                .filter(|(name, key)| *name == c.name && gone(key))
+            {
+                db.exec(
+                    &format!(
+                        "UPDATE main.fongo_dirty SET at = {NOW}, seq = ?3
+                          WHERE collection = ?1 AND key = ?2 AND seq = 0"
+                    ),
+                    &[
+                        Value::Text(c.name.clone()),
+                        Value::Text(key.clone()),
+                        written.clone(),
+                    ],
+                )?;
+                mark(&c.name, key, true)?;
+                forget_made(db, &c.name, key)?;
             }
         }
         db.check()

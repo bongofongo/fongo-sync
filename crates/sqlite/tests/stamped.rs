@@ -1675,3 +1675,194 @@ async fn a_users_edit_of_a_waiting_row_known_by_an_identity_is_sent_and_the_rest
         }
     }
 }
+
+/// Collects on `peer` with its limit lifted, after a resume by `how`, stopping the statement
+/// numbered `n` of the whole and making again what it stopped. Says whether it stopped one.
+async fn resumes_stopped_at(peer: &mut Peer, how: Resume, n: u64) -> bool {
+    let statements = Statements::watch(&mut peer.conn).await;
+    statements.stop_at(n);
+    let mut stopped = false;
+    for step in 0..3 {
+        loop {
+            let (conn, replica) = (&mut peer.conn, &peer.replica);
+            let done = match step {
+                0 => replica.resume(conn, how).await,
+                1 => {
+                    let limited = replica.clone().record_max_envelope(conn, None).await;
+                    limited.map(drop)
+                }
+                _ => replica.collect(conn).await.map(drop),
+            };
+            if done.is_ok() {
+                break;
+            }
+            assert!(!stopped, "{n}: {done:?}");
+            stopped = true;
+            statements.stop_at(0);
+        }
+    }
+    stopped
+}
+
+/// Settings without a stamp, of which a text is told of where it gives way.
+fn plain_settings() -> Registry {
+    Registry::new(vec![
+        Collection::natural("items", "items", &["name"]).field("name"),
+        Collection::natural("settings", "settings", &["name"])
+            .field("name")
+            .field_reporting_conflicts("value")
+            .field("note"),
+    ])
+    .unwrap()
+}
+
+const PLAIN_SETTINGS: [&str; 2] = [
+    "CREATE TABLE items (name TEXT NOT NULL PRIMARY KEY)",
+    "CREATE TABLE settings (name TEXT NOT NULL PRIMARY KEY, value TEXT, note TEXT)",
+];
+
+const PLAIN_ROWS: &str = "SELECT name || ' ' || value || ' ' || substr(note, 1, 2) FROM settings";
+
+/// Two replicas of [`plain_settings`], where a trigger of the second made the setting `theme`,
+/// which waits for its size, and the first chose 'red' for it before, which is returned.
+async fn made_plain(world: &World) -> ([Peer; 2], Vec<Change>) {
+    let mut hub = Vec::new();
+    let mut one = Peer::in_world(world, 1, &PLAIN_SETTINGS, plain_settings()).await;
+    let mut other = Peer::in_world(world, 2, &PLAIN_SETTINGS, plain_settings()).await;
+    one.run("INSERT INTO items VALUES ('a')").await;
+    let item = one.push(&mut hub).await;
+    one.run("INSERT INTO settings VALUES ('theme', 'red', 'n1')")
+        .await;
+    let red = one.push(&mut hub).await;
+    world.later(5_000);
+    other
+        .run(
+            "CREATE TRIGGER defaults AFTER INSERT ON items BEGIN
+             INSERT INTO settings VALUES ('theme', 'grey', printf('%.*c', 5000, 'x')); END",
+        )
+        .await;
+    limit(&mut other, Some(2_000)).await;
+    other.replica.apply(&mut other.conn, &item).await.unwrap();
+    assert!(sent_by(&mut other).await.is_empty());
+    world.later(5_000);
+    ([one, other], red)
+}
+
+/// The application rebuilds the settings without a suspend, which drops their capture triggers.
+const REBUILDS: &str = "DROP TRIGGER defaults; CREATE TABLE rebuilt (name TEXT NOT NULL PRIMARY KEY, value TEXT, note TEXT);
+     INSERT INTO rebuilt SELECT * FROM settings WHERE name <> 'theme'; DROP TABLE settings;
+     ALTER TABLE rebuilt RENAME TO settings";
+
+/// A setting the user makes at the key of one a trigger made, which waited and was removed while
+/// capture was lost, is the user's, though it holds what the trigger put there: it wins over an
+/// older choice that arrives before it is sent. So too where the resume is stopped.
+#[tokio::test]
+async fn a_row_the_user_makes_like_a_waiting_one_that_was_removed_is_the_users() {
+    for edit in ["UPDATE settings SET value = 'blue'", "SELECT 1"] {
+        for how in [Resume::Send, Resume::Baseline] {
+            for n in 0.. {
+                let world = World::new(6);
+                let ([mut one, mut other], red) = made_plain(&world).await;
+                other.run(edit).await;
+                for sql in REBUILDS.split(';') {
+                    other.run(sql).await;
+                }
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let stopped = other.replica.resume(&mut other.conn, how).await.is_err();
+                statements.stop_at(0);
+                if stopped {
+                    other.replica.resume(&mut other.conn, how).await.unwrap();
+                }
+                world.later(5_000);
+                other
+                    .run("INSERT INTO settings VALUES ('theme', 'grey', printf('%.*c', 5000, 'x'))")
+                    .await;
+                other.replica.apply(&mut other.conn, &red).await.unwrap();
+                limit(&mut other, None).await;
+                let sent = sent_by(&mut other).await;
+                other.replica.apply(&mut other.conn, &red).await.unwrap();
+                one.apply(&sent).await;
+                one.apply(&sent).await;
+                for peer in [&mut one, &mut other] {
+                    assert_eq!(
+                        peer.lines(PLAIN_ROWS).await,
+                        ["theme grey xx"],
+                        "{edit}, {how:?}, {n}: {sent:?}"
+                    );
+                    assert_eq!(peer.int("SELECT count(*) FROM fongo_found").await, 0);
+                }
+                let each = edit != "SELECT 1" && how == Resume::Send;
+                if !each || n > 0 && !stopped {
+                    assert!(!each || n > 20, "{n}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A waiting row a trigger made that the user deletes is deleted, whether capture saw it, was
+/// suspended, or was lost with the mark of an earlier edit, and wherever the resume or the collect
+/// is stopped: the record of it another replica wrote before, received and held, is not shown.
+#[tokio::test]
+async fn a_waiting_row_a_trigger_made_that_the_user_deletes_stays_deleted() {
+    for (edit, seen) in [
+        ("SELECT 1", Some(Seen::Captured)),
+        ("SELECT 1", Some(Seen::Suspended)),
+        ("SELECT 1", None),
+        ("UPDATE settings SET value = 'blue'", Some(Seen::Suspended)),
+        ("UPDATE settings SET value = 'blue'", None),
+        ("DELETE FROM settings", None),
+    ] {
+        for how in [Resume::Send, Resume::Baseline] {
+            for n in 0.. {
+                let world = World::new(6);
+                let ([mut one, mut other], red) = made_plain(&world).await;
+                other.replica.apply(&mut other.conn, &red).await.unwrap();
+                world.later(5_000);
+                other.run(edit).await;
+                world.later(5_000);
+                match seen {
+                    Some(seen) => edits_as(&mut other, seen, "DELETE FROM settings").await,
+                    None => {
+                        for sql in REBUILDS.split(';') {
+                            other.run(sql).await;
+                        }
+                    }
+                }
+                let stopped = resumes_stopped_at(&mut other, how, n).await;
+                let sent = sent_by(&mut other).await;
+                other.replica.apply(&mut other.conn, &red).await.unwrap();
+                one.apply(&sent).await;
+                one.apply(&sent).await;
+                for peer in [&mut one, &mut other] {
+                    assert_eq!(
+                        peer.lines(PLAIN_ROWS).await,
+                        [""; 0],
+                        "{edit}, {seen:?}, {how:?}, {n}: {sent:?}"
+                    );
+                    assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
+                    assert_eq!(peer.int("SELECT count(*) FROM fongo_found").await, 0);
+                    assert_eq!(peer.int("SELECT count(*) FROM fongo_held").await, 0);
+                }
+                // One written after elsewhere brings it back.
+                if n == 0 {
+                    world.later(5_000);
+                    one.run("INSERT INTO settings VALUES ('theme', 'green', 'n2')")
+                        .await;
+                    let green = sent_by(&mut one).await;
+                    other.replica.apply(&mut other.conn, &green).await.unwrap();
+                    assert_eq!(other.lines(PLAIN_ROWS).await, ["theme green n2"]);
+                }
+                let each = how == Resume::Send
+                    && (seen == Some(Seen::Suspended) && edit == "SELECT 1"
+                        || seen.is_none() && edit != "SELECT 1");
+                if !each || n > 0 && !stopped {
+                    assert!(!each || n > 20, "{n}");
+                    break;
+                }
+            }
+        }
+    }
+}
