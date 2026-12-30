@@ -3759,13 +3759,13 @@ impl Replica {
                 }
             }
             // A mark already there stays as it is: a found row waiting at the oldest time keeps it.
-            // The row a trigger made that waits may have been written since, so it is one found.
+            // So does the row a trigger made that waits: its stamp must win over no one's choice,
+            // and one written to it meanwhile, which nothing tells apart, is as old as a found one.
             for key in rows.keys().filter(|k| !known.contains(*k)) {
                 db.exec(
                     &format!(
-                        "INSERT INTO main.fongo_dirty (collection, key, at, seq)
-                         VALUES (?1, ?2, {NOW}, ?3)
-                         ON CONFLICT (collection, key) DO UPDATE SET at = 0 WHERE at < 0"
+                        "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
+                         VALUES (?1, ?2, {NOW}, ?3)"
                     ),
                     &[
                         Value::Text(c.name.clone()),

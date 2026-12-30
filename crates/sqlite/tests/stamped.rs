@@ -5,7 +5,7 @@
 mod support;
 
 use fongo_sync_sqlite::core::{Change, Strategy as Merge, Value};
-use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
+use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
 use support::peer::{Peer, later, same_everywhere, settle};
 use support::statements::Statements;
 use support::world::World;
@@ -1110,5 +1110,49 @@ async fn a_default_an_application_stamped_0_still_loses_to_any_choice() {
     other.apply(&chosen).await;
     for peer in [&mut one, &mut other] {
         assert_eq!(peer.lines(SETTING_ROWS).await, ["theme red - -"]);
+    }
+}
+
+/// A setting a trigger made that waits, here for its size, is no one's choice after a suspend and a
+/// resume either: its stamp does not win over what a user chose before on another replica.
+#[tokio::test]
+async fn a_row_a_trigger_made_that_waits_across_a_resume_is_still_no_ones_choice() {
+    for how in [Resume::Send, Resume::Baseline] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let [mut one, mut other] = two(&world).await;
+        one.run("INSERT INTO items VALUES ('a', 0)").await;
+        let item = one.push(&mut hub).await;
+        one.run(&format!(
+            "INSERT INTO settings VALUES ('theme', 'red', {NOW}, 3, NULL)"
+        ))
+        .await;
+        one.push(&mut hub).await;
+        world.later(5_000);
+        other
+            .run(&format!(
+                "CREATE TRIGGER defaults AFTER INSERT ON items BEGIN
+                 INSERT INTO settings VALUES
+                     ('theme', 'grey', {NOW}, 9, printf('%.*c', 5000, 'n')); END"
+            ))
+            .await;
+        let replica = other.replica.clone();
+        let limited = replica.record_max_envelope(&mut other.conn, Some(2_000));
+        assert!(limited.await.unwrap());
+        other.replica.apply(&mut other.conn, &item).await.unwrap();
+        assert!(sent_by(&mut other).await.is_empty());
+        other.replica.suspend(&mut other.conn).await.unwrap();
+        other.replica.resume(&mut other.conn, how).await.unwrap();
+        let limited = replica.record_max_envelope(&mut other.conn, None);
+        assert!(limited.await.unwrap());
+        let sent = sent_by(&mut other).await;
+        assert!(!sent.is_empty());
+        one.apply(&sent).await;
+        assert_eq!(
+            one.lines("SELECT name || ' ' || value || ' ' || uses FROM settings")
+                .await,
+            ["theme red 3"],
+            "{how:?}"
+        );
     }
 }
