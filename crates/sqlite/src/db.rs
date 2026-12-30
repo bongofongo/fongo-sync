@@ -1025,16 +1025,17 @@ mod tests {
     async fn an_operation_that_cannot_be_undone_takes_its_whole_transaction_with_it() {
         unsafe extern "C" fn denies(
             _: *mut std::ffi::c_void,
-            action: c_int,
-            verb: *const c_char,
-            _: *const c_char,
+            _: c_int,
+            does: *const c_char,
+            to: *const c_char,
             _: *const c_char,
             _: *const c_char,
         ) -> c_int {
-            // SAFETY: SQLite names what is done to a savepoint with NUL-terminated text.
-            let undoes =
-                action == ffi::SQLITE_SAVEPOINT && unsafe { CStr::from_ptr(verb) } == c"ROLLBACK";
-            if undoes {
+            // SAFETY: SQLite gives NUL-terminated text or a null pointer.
+            let is = |text: *const c_char, name: &CStr| unsafe {
+                !text.is_null() && CStr::from_ptr(text) == name
+            };
+            if is(does, c"ROLLBACK") && is(to, c"fongo") {
                 ffi::SQLITE_DENY
             } else {
                 ffi::SQLITE_OK
@@ -1046,14 +1047,16 @@ mod tests {
             unsafe {
                 ffi::sqlite3_set_authorizer(db.raw.as_ptr(), Some(denies), ptr::null_mut());
             }
-            db.exec("BEGIN", &[])?;
-            let failed: Result<()> = db.atomically_writing(|db| {
-                db.exec("INSERT INTO log VALUES (1)", &[])?;
-                Err(Error::Corrupt("stopped".into()))
+            let kept = db.atomically_writing(|db| {
+                let failed: Result<()> = db.atomically_writing(|db| {
+                    db.exec("INSERT INTO log VALUES (1)", &[])?;
+                    Err(Error::Corrupt("stopped".into()))
+                });
+                assert!(matches!(failed, Err(Error::Corrupt(_))), "{failed:?}");
+                Ok(())
             });
-            assert!(matches!(failed, Err(Error::Corrupt(_))), "{failed:?}");
-            let _ = db.exec("COMMIT", &[]);
-            assert_eq!(count(db, "log"), 0);
+            assert_eq!(count(db, "log"), 0, "{kept:?}");
+            assert!(kept.is_err());
             Ok(())
         })
         .await
