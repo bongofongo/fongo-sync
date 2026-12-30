@@ -34,6 +34,7 @@ use crate::db::{Db, as_blob, as_gid, as_int, as_text};
 use crate::error::Result;
 use crate::image;
 use crate::key_text;
+use crate::long::{self, Pieced};
 use crate::lost::{last_sent, not_work};
 use crate::marks;
 use crate::overwritten::{Overwritten, no_ones};
@@ -348,6 +349,17 @@ fn unclaimed(db: &Db, c: &Collection, known: bool, changes: &mut Vec<Change>) ->
     Ok(())
 }
 
+/// How the row at `key` is reported while an edit in it waits for `kept` to be stored.
+fn waits_for(kept: &Pieced, key: &str, limit: usize) -> TooLarge {
+    TooLarge {
+        collection: kept.collection.clone(),
+        key: key.into(),
+        field: kept.field.clone(),
+        bytes: kept.bytes,
+        max: limit as u64,
+    }
+}
+
 /// The stamp a field holds, if it holds one.
 fn stamp_of(value: Option<&Value>) -> Option<i64> {
     match value {
@@ -413,6 +425,9 @@ impl Replica {
         };
         if marked.is_empty() && records.is_empty() && cx.recorded.is_empty() {
             return Ok(Edits::Recorded(BTreeSet::new(), 0));
+        }
+        if cx.long.is_none() {
+            cx.long = Some(long::kept(db, db.length_limit())?);
         }
         let mut names = Names {
             cache: BTreeMap::new(),
@@ -537,6 +552,7 @@ impl Replica {
         // A row that cannot be sent as written, or with a change too large to send, waits
         // whole, as a new row's referrers learn before they record a reference to it.
         let max = self.envelope_limit(db)?;
+        let limit = db.length_limit();
         for i in 0..items.len() {
             let item = &items[i];
             if let Some(why) = item.unsendable {
@@ -847,6 +863,22 @@ impl Replica {
                             }
                         }
                     }
+                    if let Some(after) = &mut after
+                        && cx.long.as_ref().is_some_and(|long| !long.is_empty())
+                    {
+                        let Ok(t) = session.target(&name, gid) else {
+                            items[i].waits = true;
+                            continue;
+                        };
+                        let long = cx.long.as_deref().unwrap_or_default();
+                        if let Some(k) =
+                            self.beside_long(&facts, long, c, &t, Some(&mut before), after)?
+                        {
+                            cx.too_large.push(waits_for(k, &item.key, limit));
+                            items[i].waits = true;
+                            continue;
+                        }
+                    }
                     let found = plan::edits(&self.schema, &name, Some(&before), after.as_ref());
                     stood = Some(before);
                     found
@@ -855,6 +887,26 @@ impl Replica {
                     let mut found = Vec::new();
                     if item.old.is_some() {
                         found.push(FieldEdit::Deleted);
+                    }
+                    if let (Some(gid), Some(after)) = (item.new, &mut after)
+                        && !item.made
+                        && item.chosen.is_none()
+                        && cx.long.as_ref().is_some_and(|long| !long.is_empty())
+                    {
+                        // A row made anew for a record that is shown clears what it leaves out,
+                        // which here it may never have shown.
+                        let Ok(t) = session.target(&name, gid) else {
+                            items[i].waits = true;
+                            continue;
+                        };
+                        let long = cx.long.as_deref().unwrap_or_default();
+                        if !t.live.is_empty()
+                            && let Some(k) = self.beside_long(&facts, long, c, &t, None, after)?
+                        {
+                            cx.too_large.push(waits_for(k, &item.key, limit));
+                            items[i].waits = true;
+                            continue;
+                        }
                     }
                     if item.new.is_some() {
                         found.extend(plan::edits(&self.schema, &name, None, after.as_ref()));
@@ -1202,7 +1254,7 @@ impl Replica {
                 }
             }
             if item.recorded.is_some() {
-                // Kept, adopted, while others are still to adopt: rows they name name it so.
+                // Pieced, adopted, while others are still to adopt: rows they name name it so.
                 db.exec(
                     "UPDATE main.fongo_found SET batch = -1 WHERE collection = ?1 AND key = ?2",
                     &at,
@@ -1862,6 +1914,83 @@ impl Replica {
             }
         }
         Ok(beyond)
+    }
+
+    /// Has `after`, a row of `c` that stands for `t` as the user left it, hold what `long` keeps of
+    /// each set the user edited, in the fields the user did not: a write to a set records it whole,
+    /// and the row holds there what stood before a write to the set that it does not show for want
+    /// of one of its values. `before`, the row before the edit, then holds it too. Returns a value
+    /// this connection cannot store, for which the edit must wait. With no `before` the row is new,
+    /// and clears each field it leaves NULL, so every field is taken for edited in it.
+    ///
+    /// What the merge holds of a set by a later clock takes the place of what is kept.
+    fn beside_long<'k>(
+        &self,
+        facts: &Remembered<'_>,
+        long: &'k [Pieced],
+        c: &Collection,
+        t: &Target,
+        before: Option<&mut Row>,
+        after: &mut Row,
+    ) -> Result<Option<&'k Pieced>> {
+        let members = if t.live.is_empty() {
+            &t.members
+        } else {
+            &t.live
+        };
+        let ours: Vec<&Pieced> = long
+            .iter()
+            .filter(|k| k.collection == c.name && members.contains(&k.gid))
+            .collect();
+        if ours.is_empty() {
+            return Ok(None);
+        }
+        let new = before.is_none();
+        let mut none = Row::new();
+        let before = before.unwrap_or(&mut none);
+        let mut writes: Vec<Vec<&String>> =
+            c.together.iter().map(|set| set.iter().collect()).collect();
+        if new {
+            let alone = c.fields.iter().map(|f| &f.name);
+            writes.extend(
+                alone
+                    .filter(|f| c.together_of(f).is_none())
+                    .map(|f| vec![f]),
+            );
+        }
+        for write in writes {
+            let edited: Vec<&String> = write
+                .iter()
+                .copied()
+                .filter(|f| {
+                    let of = |r: &Row| r.get(*f).cloned().unwrap_or(Value::Null);
+                    !same(&of(before), &of(after))
+                })
+                .collect();
+            if edited.is_empty() && !new {
+                continue;
+            }
+            let kept = || ours.iter().filter(|k| write.contains(&&k.field));
+            let Some(latest) = kept().map(|k| k.clock).max() else {
+                continue;
+            };
+            let mut merged = None;
+            for f in &write {
+                let held = facts.facts.register(&self.schema, &c.name, members, f)?;
+                merged = merged.max(held.map(|(_, clock)| clock));
+            }
+            if merged > Some(latest) {
+                continue;
+            }
+            for k in kept().filter(|k| k.clock == latest && !edited.contains(&&k.field)) {
+                let Some(value) = &k.value else {
+                    return Ok(Some(k));
+                };
+                before.insert(k.field.clone(), value.clone());
+                after.insert(k.field.clone(), value.clone());
+            }
+        }
+        Ok(None)
     }
 
     /// Notes in `cx` each row left waiting because it names, itself or through other waiting

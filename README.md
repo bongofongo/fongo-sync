@@ -688,8 +688,10 @@ more of those defaults and its columns. A connection that lowers the limit after
 holds the rows it cannot write, each reported in `Applied::held` with
 `HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. One
 that lowers `SQLITE_LIMIT_LENGTH` below a text or blob another device sent keeps that value aside,
-writes the rest of its row, and has every apply report the row as held with `SQLITE_TOOBIG`, until
-an apply on a connection that stores it takes it in. A resend does not carry a value kept so. The
+with the other values of the same write to a set, writes the rest of its row, and has every apply
+report the row as held with `SQLITE_TOOBIG`, until an apply on a connection that stores it takes it
+in. An edit of another field of such a set waits meanwhile, reported in `too_large`, as sending it
+would clear the value everywhere. A resend does not carry a value kept so. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again.

@@ -29,7 +29,7 @@ use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::follow::{Astray, Followers};
 use crate::image;
-use crate::long;
+use crate::long::{self, Pieced, storable};
 use crate::lost::{Met, last_sent, not_work};
 use crate::overwritten::{self, OVERWRITTEN, Overwritten};
 use crate::registry::{Collection, Field, Key, Kind, Registry};
@@ -113,6 +113,10 @@ pub struct Collected {
 /// A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
 /// reported in [`Applied::held`], until the write fits. A delete then removes the row.
+/// A row is held so, too, where the connection is what stores too little (`SQLITE_LIMIT_LENGTH`,
+/// which the application may lower) for a value received for another field of a set, which a write
+/// to the set would go without ([`HeldReason::Sqlite`]). Then `max` is that limit, and `bytes` the
+/// length of the value.
 /// An upgrade that declares new fields or regroups a set holds a row back by the same
 /// limit. The values it found retain their original clocks until sent or edited.
 /// A natural row moved to another key is two rows here. The removal at the old key is
@@ -368,9 +372,10 @@ pub enum HeldReason {
     /// once the trigger no longer does.
     /// `SQLITE_TOOBIG` is the code of an entity a change of which holds a text or blob longer than
     /// this connection stores (`SQLITE_LIMIT_LENGTH`), lowered below what other devices write. The
-    /// rest of its row is written, and the value is kept until an apply on a connection that
-    /// stores it, which takes it in; the entity is reported until then, whatever is written to the
-    /// field meanwhile.
+    /// rest of its row is written, but for the other fields of a set it changes with, and what is
+    /// not is kept until an apply on a connection that stores it, which takes it in; the entity is
+    /// reported until then, whatever is written to the field meanwhile. Meanwhile an edit of another field of the set, which would
+    /// send what the row holds in place of the value, waits as [`TooLarge`].
     /// The database's error message may contain application data and is omitted.
     Sqlite { code: i32 },
     /// The statement succeeded but changed no row, for example because of
@@ -582,17 +587,6 @@ pub(crate) fn just_past(latest: Hlc) -> (u64, u32) {
         Some(counter) => (latest.wall_ms, counter),
         None => (latest.wall_ms.saturating_add(1), 0),
     }
-}
-
-/// Whether SQLite can store a change: no text or blob in it is longer than its limit. The merge
-/// passes over one that is not; an apply keeps its value for a connection that can ([`long`]).
-pub(crate) fn storable(change: &Change, limit: usize) -> bool {
-    let long = match &change.value {
-        Value::Text(t) => t.len(),
-        Value::Blob(b) => b.len(),
-        _ => 0,
-    };
-    long.max(change.field.len()).max(change.collection.len()) < limit
 }
 
 /// The local edit remembered for a field: what it replaced, if anything, its value and its
@@ -1431,6 +1425,8 @@ pub(crate) struct Ctx<'d> {
     pub followers: Followers,
     /// What an apply brings that may cost this replica or another its work.
     pub met: Met,
+    /// The changes kept in pieces when the operation began, or put there by it, once read.
+    pub long: Option<Vec<Pieced>>,
 }
 
 /// What a bounded try must not leave a later write to: the entities whose rows a merge may
@@ -1523,6 +1519,7 @@ impl<'d> Ctx<'d> {
             made: BTreeSet::new(),
             followers: Followers::default(),
             met: Met::default(),
+            long: None,
         })
     }
 
@@ -4471,20 +4468,33 @@ impl Replica {
         // Asked while the settings are held: a write to an application's table drops them.
         let kept = overwritten::any_kept(db)?;
         let limit = db.length_limit();
-        let (mut waited, left) = long::take(db, limit)?;
-        let long = long::keep(db, changes, limit)? || left;
+        let mut long = long::kept(db, limit)?;
+        let mut waited = self.take_long(db, &mut long)?;
+        let split = self.keep_long(db, changes, limit, &mut long)?;
+        let (changes, aside) = match &split {
+            Some((rest, aside)) => (&rest[..], &aside[..]),
+            None => (changes, &[][..]),
+        };
+        for change in aside {
+            // Seen, so that what is written here from now on is later.
+            if !self.stamped(change) && admit(&self.schema, change).is_some() {
+                cx.clock.observe(&change.clock);
+            }
+        }
         let changes = if waited.is_empty() {
             changes
         } else {
             waited.extend_from_slice(changes);
             &waited
         };
+        let any_long = long.iter().any(|k| !k.taken);
+        cx.long = Some(long);
         self.step(&mut cx, changes, BTreeSet::new(), None)?;
         let (mut conflicts, set_conflicts) = self.conflicts(&mut cx, changes, kept)?;
         conflicts.extend(self.lost_work(&cx, &cx.met)?);
         let files = self.file_changes(&mut cx)?;
         cx.finish()?;
-        let held = self.held(db, &cx.hold_reasons, long)?;
+        let held = self.held(db, &cx.hold_reasons, any_long)?;
         let shared = cx
             .shared
             .iter()

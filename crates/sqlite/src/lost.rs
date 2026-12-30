@@ -25,7 +25,8 @@ use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 
 use crate::db::{Db, as_int, as_text};
 use crate::error::Result;
-use crate::replica::{Conflict, Ctx, Replica, just_past, meta_get, meta_set, same, storable};
+use crate::long::storable;
+use crate::replica::{Conflict, Ctx, Replica, just_past, meta_get, meta_set, same};
 use crate::store::{Facts, NOT_WORK, Remembered};
 
 /// The wall time of a clock at which a row was found, as its text begins.
