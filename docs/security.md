@@ -214,7 +214,9 @@ used so.
 1. From a device you still have, find the lost one with `Library::list_devices` and remove it with
    `Library::remove_device`.
 2. Sync the remaining devices, and download any files kept only on the server that you want. Only
-   what a device that moves holds reaches the new library ([client moving.rs][client-moving]).
+   what a device that moves holds reaches the new library ([client moving.rs][client-moving]), and
+   the move replaces the old library's credentials without checking for what was not synced or
+   downloaded.
 3. On one device, call `Library::remake` with `Remake::force` set. Without it the call fails with
    `MembershipError::StillServed`, because the server still serves the old library. A server that
    creates a library only with a token needs one in `Remake::entitlement`. A library linked to a

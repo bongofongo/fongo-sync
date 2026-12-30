@@ -470,6 +470,12 @@ impl<H: Hooks> Library<H> {
     /// If removal itself fails while the kernel is installed, the library tries
     /// to restore the loaded identity only if a fresh read confirms it is gone.
     ///
+    /// What was not sent is dropped, edits and deletions alike: the rows here stay as they are, and
+    /// no other device learns of them. A file a row here names that this device let go of
+    /// ([`Library::may_drop`]) or never fetched stays on the server, out of this device's reach;
+    /// where this was the last device, only the recovery code still reads it. Nothing here checks
+    /// for either, or says how much: sync and fetch those files first.
+    ///
     /// Next removes change capture and the kernel and client tables, then any
     /// identity saved for a move, then the notices ([`Library::notices`]) and the
     /// last round's findings. If interrupted, call `leave` again to finish. Leaving

@@ -30,7 +30,7 @@ pub struct Remake<'a> {
     /// it.
     pub entitlement: Option<&'a str>,
     /// Makes the library anew even where the server of the library this one syncs with still
-    /// serves it to this device.
+    /// serves it to this device. What only that server holds is given up ([`Library::remake`]).
     pub force: bool,
 }
 
@@ -57,8 +57,14 @@ impl<H: Hooks> Library<H> {
     /// library's [`Credentials::recovery_code`], with which each other device follows it
     /// ([`Library::follow`]). Leaving and joining would give every row a new identity on each
     /// device, and so a copy of each row from every device that held it; moved so, the devices
-    /// keep one copy of each. Everything here is sent to the new library by its first syncs, what
+    /// keep one copy of each. Every change here is sent to the new library by its first syncs, what
     /// the old library took and what it never did.
+    ///
+    /// What only the old library's server holds does not move, and its credentials are replaced: a
+    /// file a row here names that this device let go of ([`Library::may_drop`]) or never fetched,
+    /// and changes of other devices this one has not read. Where the server still serves the
+    /// library, as `asked.force` allows, sync and fetch those files first: nothing here checks for
+    /// them, or says that they are given up.
     ///
     /// The new library's server may accept less in one change than the old one did. The move goes
     /// ahead all the same, and where the device holds a longer value, each sync after it receives
@@ -141,9 +147,10 @@ impl<H: Hooks> Library<H> {
     /// Moves this library to the one `recovery_code` names, on the server `transport` reaches,
     /// called `server` in the store, which another device made from the library both synced with
     /// ([`Library::remake`]): every row keeps its identity, so the devices keep one copy of each.
-    /// Everything here is sent to the new library by its first syncs, what the old library took
+    /// Every change here is sent to the new library by its first syncs, what the old library took
     /// and what it never did, but for a value its server finds too long, as after
-    /// [`Library::remake`]. `seen` is the library the caller saw this one sync with, as
+    /// [`Library::remake`]. What only the old library's server holds is given up as there, without
+    /// a check: where it still serves the library, sync and fetch the files wanted first. `seen` is the library the caller saw this one sync with, as
     /// [`Remake::seen`]; [`MembershipError::AlreadyOn`] where it syncs with the one the code names.
     ///
     /// As [`Library::remake`]: the credentials are stored beside the device's own before the
