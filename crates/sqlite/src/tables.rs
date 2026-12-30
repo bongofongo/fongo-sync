@@ -1646,9 +1646,11 @@ const FOLLOWED: &str = r#"WITH followed (name, by_table, by_column) AS (
        CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
       WHERE m.type = 'table' AND k."table" = ?1 COLLATE NOCASE
         AND k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
-        AND (SELECT foreign_keys FROM main.pragma_foreign_keys))"#;
+        AND (SELECT foreign_keys FROM main.pragma_foreign_keys)),
+ computed (name) AS (SELECT name FROM main.pragma_table_xinfo(?1, 'main') WHERE hidden > 1)"#;
 
-/// The fields of collection `c` whose values rows of some table follow by an ON UPDATE action,
+/// The fields of collection `c` whose values rows of some table follow by an ON UPDATE action, all
+/// of them where a computed column is followed, as SQLite does not say which it is computed from,
 /// each with whether what follows it is a synced column of `registry`'s, whose rows the kernel
 /// brings to values of their own. One statement.
 pub(crate) fn followed(
@@ -1658,8 +1660,10 @@ pub(crate) fn followed(
 ) -> Result<BTreeMap<String, bool>> {
     let names = db.query(
         &format!(
-            "{FOLLOWED} SELECT DISTINCT name, by_table, by_column FROM followed
-                         WHERE name IS NOT NULL"
+            "{FOLLOWED} SELECT DISTINCT name, by_table, by_column,
+                                EXISTS (SELECT 1 FROM computed AS c
+                                         WHERE c.name = followed.name COLLATE NOCASE)
+                           FROM followed WHERE name IS NOT NULL"
         ),
         &[Value::Text(c.table.clone())],
     )?;
@@ -1674,7 +1678,7 @@ pub(crate) fn followed(
                         .any(|k| k.eq_ignore_ascii_case(column)))
         });
         for f in &c.fields {
-            if f.name.eq_ignore_ascii_case(name) {
+            if f.name.eq_ignore_ascii_case(name) || row[3] == Value::Int(1) {
                 *fields.entry(f.name.clone()).or_insert(false) |= synced;
             }
         }
@@ -1691,14 +1695,16 @@ pub(crate) fn followed(
 /// A column that a foreign key of any table names with an ON UPDATE action counts as refusing
 /// NULL, and takes no stand-in: SQLite would carry what the column holds for a while into the
 /// rows that name it, and a NULL there names nothing that would bring them back. Rows that move
-/// such values are still written in turn, and wait where only that would let them be written. One
-/// statement.
+/// such values are still written in turn, and wait where only that would let them be written. So
+/// does every column of a table that has a computed one so named. One statement.
 pub(crate) fn uniques(db: &Db, c: &Collection, mut columns: Columns) -> Result<Columns> {
     let parts = db.query(
         &format!(
             r#"{FOLLOWED}
            SELECT i.name, l.name,
-                  EXISTS (SELECT 1 FROM followed AS f WHERE f.name = i.name COLLATE NOCASE)
+                  EXISTS (SELECT 1 FROM followed AS f
+                           WHERE f.name = i.name COLLATE NOCASE
+                              OR f.name COLLATE NOCASE IN (SELECT name FROM computed))
              FROM main.pragma_index_list(?1, 'main') AS l
              CROSS JOIN main.pragma_index_info(l.name, 'main') AS i
             WHERE l."unique" ORDER BY l.seq, i.seqno"#

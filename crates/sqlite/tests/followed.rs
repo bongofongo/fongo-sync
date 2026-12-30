@@ -1761,3 +1761,65 @@ async fn a_column_not_synced_stays_with_its_row_where_a_new_record_takes_the_key
         }
     }
 }
+
+/// Two shelves exchange what the codes that rows of an unsynced table follow are computed from.
+/// Written through a NULL, the exchange would leave those rows naming nothing, which nothing would
+/// put right: the shelves wait, as those do whose own column is followed.
+#[tokio::test]
+async fn an_unsynced_row_that_follows_a_computed_value_is_never_left_without_it() {
+    for kept in ["STORED", "VIRTUAL"] {
+        let shelves = format!(
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY, base TEXT UNIQUE, name TEXT,
+                  code TEXT GENERATED ALWAYS AS (upper(base)) {kept} UNIQUE)"
+        );
+        let schema = [
+            shelves.as_str(),
+            "CREATE TABLE jots (body TEXT, code TEXT REFERENCES shelves(code) ON UPDATE CASCADE)",
+        ];
+        let registry = || {
+            Registry::new(vec![
+                Collection::minted("shelves", "shelves", "id")
+                    .field("base")
+                    .field("name"),
+            ])
+            .unwrap()
+        };
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, registry).await;
+        unwitnessed(&mut peers[1]).await;
+        peers[0]
+            .run("INSERT INTO shelves (id, base, name) VALUES (1, 'x', 'one'), (2, 'y', 'two')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[1]
+            .run("INSERT INTO jots VALUES ('p', 'X'), ('q', 'Y')")
+            .await;
+        later();
+        for (id, base) in [(1, "t"), (2, "x"), (1, "y")] {
+            peers[0]
+                .run(&format!(
+                    "UPDATE shelves SET base = '{base}' WHERE id = {id}"
+                ))
+                .await;
+        }
+        settle(&mut peers, &mut hub).await;
+        let applied = peers[1].apply(&[]).await;
+        let jots = "SELECT body || ' ' || coalesce(code, 'none') FROM jots ORDER BY 1";
+        assert_eq!(
+            peers[1].lines(jots).await,
+            ["p X", "q Y"],
+            "{kept}: {applied:?}"
+        );
+        assert_eq!(applied.held.len(), 2, "{kept}: {applied:?}");
+        // A code neither has lets both go in, and each jot goes with its shelf.
+        later();
+        peers[0]
+            .run("UPDATE shelves SET base = 'z' WHERE id = 1")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        let applied = peers[1].apply(&[]).await;
+        assert_eq!(applied.waiting, 0, "{kept}: {applied:?}");
+        assert_eq!(peers[1].lines(jots).await, ["p Z", "q X"], "{kept}");
+        same_everywhere(&mut peers, SHELVES).await;
+    }
+}
