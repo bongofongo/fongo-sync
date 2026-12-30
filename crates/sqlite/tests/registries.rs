@@ -245,6 +245,36 @@ async fn an_edit_to_a_new_collection_outlives_a_collect_by_an_older_program_stil
     }
 }
 
+/// The same older program takes in changes while a shelf waits for what refuses it to go.
+#[tokio::test]
+#[ignore = "data-loss risk K4: an apply forgets the held rows of a collection its registry lacks"]
+async fn a_held_row_of_a_new_collection_outlives_an_apply_by_an_older_program_still_running() {
+    for older_applies in [false, true] {
+        let mut hub = Vec::new();
+        let mut b = Peer::new(SCHEMA, newer_collection()).await;
+        b.run("INSERT INTO shelves (id, name) VALUES (1, 'x')")
+            .await;
+        b.push(&mut hub).await;
+        let mut a = Peer::new(SCHEMA, older()).await;
+        a.checking = false;
+        let running = a.replica.clone();
+        a.upgrade(newer_collection()).await;
+        a.run(
+            "CREATE TRIGGER refused BEFORE INSERT ON shelves
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .await;
+        assert_eq!(a.pull(&hub).await.held.len(), 1);
+        if older_applies {
+            running.apply(&mut a.conn, &[]).await.unwrap();
+        }
+        a.run("DROP TRIGGER refused").await;
+        a.apply(&[]).await;
+        let shown = a.lines("SELECT name FROM shelves").await;
+        assert_eq!(shown, ["x"], "older program applied: {older_applies}");
+    }
+}
+
 /// Every operation that reads the registry refuses one lacking a field the database knows, and
 /// changes nothing, suspended or not; the newer registry then goes on as before.
 #[tokio::test]
