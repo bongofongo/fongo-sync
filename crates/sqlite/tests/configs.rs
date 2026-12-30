@@ -1237,6 +1237,79 @@ fn shelves_and_books(names: fn(Collection) -> Collection) -> Registry {
     .unwrap()
 }
 
+/// A write to one field of a set that changes together sends the set whole. Of the fields the user
+/// left alone it sends what was received, not what a trigger put there: in a row the kernel updated
+/// or inserted, and again and again, as the trigger puts it back.
+#[tokio::test]
+async fn a_set_is_sent_with_what_was_received_for_a_field_an_application_trigger_set() {
+    let schema = &[
+        "CREATE TABLE tasks (name TEXT NOT NULL PRIMARY KEY, status TEXT, finished TEXT,
+             archived INTEGER)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("tasks", "tasks", &["name"])
+                .field("name")
+                .field("status")
+                .field("finished")
+                .field("archived")
+                .together(&["status", "finished"]),
+        ])
+        .unwrap()
+    };
+    let rows =
+        "SELECT name || ' ' || status || ' ' || COALESCE(finished, '-') FROM tasks ORDER BY 1";
+    for inserted in [false, true] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, schema, registry).await;
+        let archived = i64::from(inserted);
+        peers[0]
+            .run(&format!(
+                "INSERT INTO tasks VALUES ('a', 'reading', NULL, {archived})"
+            ))
+            .await;
+        let mut sent = peers[0].push(&mut hub).await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        if !inserted {
+            other.apply(&sent).await;
+            world.later(5);
+            one.run("UPDATE tasks SET archived = 1").await;
+            sent = one.push(&mut hub).await;
+        }
+        for event in ["INSERT", "UPDATE"] {
+            other
+                .run(&format!(
+                    "CREATE TRIGGER closes_{event} AFTER {event} ON tasks
+                     WHEN NEW.archived = 1 AND NEW.status <> 'closed'
+                     BEGIN UPDATE tasks SET status = 'closed' WHERE name = NEW.name; END"
+                ))
+                .await;
+        }
+        other.replica.apply(&mut other.conn, &sent).await.unwrap();
+        assert_eq!(other.lines(rows).await, ["a closed -"]);
+        for finished in ["2020", "2021"] {
+            world.later(5);
+            other
+                .run(&format!("UPDATE tasks SET finished = '{finished}'"))
+                .await;
+            let sent = sent_by(other).await;
+            assert_eq!(fields_of(&sent), ["status", "finished"]);
+            one.apply(&sent).await;
+            assert_eq!(one.lines(rows).await, [format!("a reading {finished}")]);
+        }
+        // The user's own write of the field is sent.
+        world.later(5);
+        other
+            .run("UPDATE tasks SET status = 'mine', archived = 0")
+            .await;
+        one.apply(&sent_by(other).await).await;
+        assert_eq!(one.lines(rows).await, ["a mine 2021"]);
+        assert_eq!(other.lines(rows).await, ["a mine 2021"]);
+    }
+}
+
 /// A row a trigger makes during an apply is not sent, until the user edits it: then it is sent
 /// whole, as a row the user made. Of a record known by its natural key and made on another
 /// replica too, that sends the values the trigger left in fields the user never wrote.

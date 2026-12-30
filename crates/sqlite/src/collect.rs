@@ -585,7 +585,7 @@ impl Replica {
             }
             let c = self.collection(item.idx);
             let name = c.name.clone();
-            let (after, dangling) = match &item.row {
+            let (mut after, dangling) = match &item.row {
                 Some(row) => {
                     let (row, dangling) =
                         self.row_gids(db, &items, &index, &mut names, item.idx, row)?;
@@ -595,7 +595,7 @@ impl Replica {
             };
             let mut hidden = !dangling.is_empty();
             let found = match (item.keeps, item.mapped.as_ref()) {
-                (Some(_), Some(m)) => {
+                (Some(gid), Some(m)) => {
                     let mut before = self.image_gids(db, c, &m.image)?;
                     // An unchanged local id can read as NULL solely because the target
                     // disappeared. Its deletion already hides the reference. Sending a
@@ -621,6 +621,30 @@ impl Replica {
                                     before.remove(&f.name);
                                     hidden = true;
                                 }
+                            }
+                        }
+                    }
+                    // What a trigger put in a field while the kernel applied is no edit. A write
+                    // to a set sends it whole, and of such a field sends what was received.
+                    if let (Some(row), Some(after)) = (&item.row, &mut after) {
+                        let strays: Vec<&str> = image::strays(&m.image, row)
+                            .filter(|f| !key_fields(c).iter().any(|k| k == f))
+                            .collect();
+                        if !strays.is_empty() {
+                            let Ok(t) = session.target(&name, gid) else {
+                                items[i].waits = true;
+                                continue;
+                            };
+                            let members = if t.live.is_empty() {
+                                &t.members
+                            } else {
+                                &t.live
+                            };
+                            for f in strays {
+                                let held = facts.facts.register(&self.schema, &name, members, f)?;
+                                let held = held.map_or(Value::Null, |(v, _)| v);
+                                before.insert(f.to_string(), held.clone());
+                                after.insert(f.to_string(), held);
                             }
                         }
                     }
@@ -838,6 +862,12 @@ impl Replica {
                         Key::Minted { .. } => local_of(&item.key).map_or(Value::Null, Value::Int),
                         Key::Natural { .. } => Value::Null,
                     };
+                    let mut image = row.clone();
+                    if let (Some(_), Some(m)) = (item.keeps, item.mapped.as_ref()) {
+                        for f in image::strays(&m.image, row) {
+                            image::mark_stray(&mut image, f);
+                        }
+                    }
                     // A row a merge gave up stays given up.
                     let doomed =
                         item.keeps.is_some() && item.mapped.as_ref().is_some_and(|m| m.doomed);
@@ -849,7 +879,7 @@ impl Replica {
                             at[1].clone(),
                             Value::Ref(gid),
                             local,
-                            Value::Blob(image::encode(row)),
+                            Value::Blob(image::encode(&image)),
                             Value::Int(i64::from(doomed)),
                         ],
                     )?;

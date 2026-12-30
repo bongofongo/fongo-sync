@@ -1005,9 +1005,12 @@ impl Replica {
                 Error::Registry(format!("the stored key of `{}` cannot be recorded", c.name))
             })?;
         }
-        for f in wrote.keys() {
+        for (f, wrote) in wrote {
             if let Some(v) = row.get(f) {
                 image.insert(f.clone(), v.clone());
+                if db.watching() && !same(v, wrote) {
+                    image::mark_stray(&mut image, f);
+                }
             }
         }
         Ok((key, image))
@@ -1270,6 +1273,7 @@ impl Replica {
                 continue;
             }
             image::baseline(&mut image, &f, now[&f].clone())?;
+            image::mark_stray(&mut image, &f);
             if rows.pinning {
                 self.unpin(cx, &c.name, &stray.key, Some(&f))?;
             }
@@ -1416,6 +1420,9 @@ impl Replica {
             return Ok(false);
         };
         let mut image = self.load_image(db, rows, i)?.unwrap_or_default();
+        for f in values.keys() {
+            image::clear_stray(&mut image, f);
+        }
         // Adopting, a field the application wrote since is left as it wrote it: the image takes
         // the target, so the collect after finds the application's value as its edit.
         let mut values = values;

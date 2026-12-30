@@ -13,6 +13,9 @@ const CLOCK: &str = "$clock:";
 const LOCAL: &str = "$local:";
 const SHARED: &str = "$shared:";
 const PINNED: &str = "$pinned:";
+// The field holds what a trigger of the application's, or a foreign key's action, put there while
+// the kernel applied: neither received nor the user's.
+const STRAY: &str = "$stray:";
 // A trigger replaces the sequence number when the application edits the row.
 // Until then this mark only asks the kernel to retry an upgrade.
 pub(crate) const RETRY: &str = "$retry";
@@ -58,6 +61,29 @@ pub(crate) fn baseline(row: &mut Row, field: &str, shown: Value) -> Result<Optio
     }
     row.insert(field.into(), shown);
     Ok(pending)
+}
+
+/// Notes that what the image holds of `field` came of neither the user nor a merge.
+pub(crate) fn mark_stray(row: &mut Row, field: &str) {
+    row.insert(format!("{STRAY}{field}"), Value::Null);
+}
+
+/// Forgets what [`mark_stray`] noted, as the kernel writes the field.
+pub(crate) fn clear_stray(row: &mut Row, field: &str) {
+    row.remove(&format!("{STRAY}{field}"));
+}
+
+/// The fields [`mark_stray`] noted that `now`, the row, still holds as the image does.
+pub(crate) fn strays<'a>(image: &'a Row, now: &'a Row) -> impl Iterator<Item = &'a str> {
+    image
+        .keys()
+        .filter_map(|k| k.strip_prefix(STRAY))
+        .filter(|f| {
+            image
+                .get(*f)
+                .zip(now.get(*f))
+                .is_some_and(|(a, b)| same(a, b))
+        })
 }
 
 pub(crate) fn encode(row: &Row) -> Vec<u8> {
