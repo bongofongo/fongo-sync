@@ -3034,6 +3034,177 @@ async fn what_is_found_of_a_collection_or_field_declared_later_is_reported_where
     }
 }
 
+/// Two replicas holding item `a` with a note, the second with a title found in its table, and a
+/// link too long to send if `large`, before it declared either, or the title in a set with the
+/// note if `together`; and the changes by which the first, which declared them, gave the item
+/// another title, which end what was sent. If `early`, the second had taken those before it
+/// declared the fields.
+async fn found_later(
+    together: bool,
+    large: bool,
+    early: bool,
+) -> (Vec<Peer>, Vec<Change>, Vec<Change>) {
+    let schema = &[
+        "CREATE TABLE items (code TEXT NOT NULL PRIMARY KEY, title TEXT, note TEXT,
+        link TEXT)",
+    ];
+    fn items() -> Collection {
+        Collection::natural("items", "items", &["code"]).field("code")
+    }
+    let narrow = || Registry::new(vec![items().field("note")]).unwrap();
+    let world = World::new(76);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, narrow).await;
+    peers[0]
+        .run("INSERT INTO items (code, note) VALUES ('a', 'n')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    release(&mut peers).await;
+    world.later(5);
+    let wide = || {
+        let wide = items().field_reporting_conflicts("title").field("note");
+        let wide = wide.field("link");
+        Registry::new(vec![match together {
+            true => wide.together(&["title", "note"]),
+            false => wide,
+        }])
+        .unwrap()
+    };
+    let from = hub.len();
+    peers[0].upgrade(wide()).await;
+    peers[0].run("UPDATE items SET title = 'library'").await;
+    peers[0].push(&mut hub).await;
+    let brought = hub[from..].to_vec();
+    let b = &mut peers[1];
+    b.checking = false;
+    b.run("UPDATE items SET title = 'found'").await;
+    if large {
+        b.run("UPDATE items SET link = printf('%500d', 1)").await;
+    }
+    if early {
+        b.apply(&brought).await;
+    }
+    world.later(5);
+    b.replica = Replica::new(wide()).with_max_envelope(Some(400));
+    let installed = b.replica.install_reported(&mut b.conn).await.unwrap();
+    assert_eq!(installed.too_large.len(), usize::from(large));
+    world.later(5);
+    (peers, hub, brought)
+}
+
+const FOUND_LATER: &str = "SELECT code || ' ' || title || ' ' || note || ' ' ||
+    COALESCE(link, '-') FROM items";
+
+/// A value found in a field declared since is reported where it loses,
+/// though its row waited to be sent, another field declared with it holding too much, or though
+/// its field joins a set written before, whether the library's came before it was sent or after.
+#[tokio::test]
+async fn a_found_value_sent_late_or_in_a_set_is_reported_where_it_loses() {
+    for (together, large, when) in [
+        (false, true, "waiting"),
+        (false, true, "after"),
+        (true, true, "early"),
+        (true, true, "waiting"),
+        (true, true, "after"),
+        (true, false, "early"),
+        (true, false, "after"),
+        (false, true, "early"),
+    ] {
+        let case = format!("in a set: {together}, too large: {large}, {when}");
+        let (mut peers, mut hub, brought) = found_later(together, large, when == "early").await;
+        let b = &mut peers[1];
+        let mut reports = Vec::new();
+        if when == "waiting" {
+            reports.extend(told(&b.apply(&brought).await));
+            assert_eq!(b.lines(FOUND_LATER).await[0][..7], *"a found", "{case}");
+        }
+        b.run("UPDATE items SET link = 'l'").await;
+        b.push(&mut hub).await;
+        for _ in 0..2 {
+            reports.extend(told(&b.apply(&brought).await));
+        }
+        assert_eq!(reports, lost("found", "library", true), "{case}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, FOUND_LATER).await,
+            ["a library n l"],
+            "{case}"
+        );
+    }
+}
+
+/// So it is where the library's user had cleared the field, whose text here goes with it.
+#[tokio::test]
+async fn a_found_value_that_loses_to_a_cleared_one_is_reported() {
+    for (together, when) in [(false, "waiting"), (false, "after"), (true, "waiting")] {
+        let (mut peers, mut hub, _) = found_later(together, true, false).await;
+        let from = hub.len();
+        peers[0].run("UPDATE items SET title = NULL").await;
+        peers[0].push(&mut hub).await;
+        let cleared = hub[from..].to_vec();
+        let b = &mut peers[1];
+        let mut reports = Vec::new();
+        if when == "waiting" {
+            reports.extend(told(&b.apply(&cleared).await));
+        }
+        b.run("UPDATE items SET link = 'l'").await;
+        b.push(&mut hub).await;
+        let rest = if when == "after" { &cleared[..] } else { &[] };
+        for _ in 0..2 {
+            reports.extend(told(&b.apply(rest).await));
+        }
+        assert_eq!(reports, lost("found", "Null", true), "{together}, {when}");
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT coalesce(title, '-') || ' ' || link FROM items";
+        assert_eq!(same_everywhere(&mut peers, rows).await, ["- l"]);
+    }
+}
+
+/// The collect that sends such a row is ended at each of its statements and done again, an edit
+/// made between the two tries or not.
+#[tokio::test]
+async fn a_found_value_sent_late_is_reported_once_though_the_collect_is_stopped_at_any_statement() {
+    for waiting in [false, true] {
+        let mut n = 1;
+        loop {
+            let (mut peers, mut hub, brought) = found_later(false, true, false).await;
+            let b = &mut peers[1];
+            let mut reports = Vec::new();
+            if waiting {
+                reports.extend(told(&b.apply(&brought).await));
+            }
+            b.run("UPDATE items SET link = 'l'").await;
+            let replica = b.replica.clone();
+            let statements = Statements::watch(&mut b.conn).await;
+            statements.stop_at(n);
+            let whole = replica.collect(&mut b.conn).await.is_ok();
+            statements.stop_at(0);
+            let edited = !whole && n % 2 == 0;
+            if edited {
+                b.run("UPDATE items SET note = 'edited'").await;
+            }
+            b.push(&mut hub).await;
+            for _ in 0..2 {
+                reports.extend(told(&b.apply(&brought).await));
+            }
+            let case = format!("came while it waited: {waiting}, at {n}");
+            assert_eq!(reports, lost("found", "library", true), "{case}");
+            settle(&mut peers, &mut hub).await;
+            let note = if edited { "edited" } else { "n" };
+            assert_eq!(
+                same_everywhere(&mut peers, FOUND_LATER).await,
+                [format!("a library {note} l")],
+                "{case}"
+            );
+            if whole {
+                break;
+            }
+            n += 1;
+        }
+        assert!(n > 10, "{n} statements");
+    }
+}
+
 /// Two records its user declares one report the title not shown, on each device that wrote one.
 #[tokio::test]
 async fn two_records_declared_one_report_the_text_that_lost() {

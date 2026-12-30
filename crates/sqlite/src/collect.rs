@@ -902,6 +902,9 @@ impl Replica {
                     let recorded =
                         plan::record(&self.schema, &name, &edits, Some(&target), None, clock);
                     written.extend(grouped(&mut session, &recorded, changes.len()));
+                    for ch in &recorded {
+                        self.remember_found(cx, &facts, &mut session, &item.key, ch)?;
+                    }
                     changes.extend(recorded);
                 }
                 touched.insert((name.clone(), gid));
@@ -1268,58 +1271,79 @@ impl Replica {
         Ok(Edits::Recorded(set, collected))
     }
 
-    /// Notes each value an install found in a field declared since its row was collected, as a
-    /// found row's is, or where another's value already takes its place, that it gave way.
+    /// [`Replica::remember_found`] of each change an install recorded.
     fn remember_recorded(&self, cx: &mut Ctx, facts: &Remembered<'_>) -> Result<()> {
         let ev = self.evaluator();
         let mut session = ev.session(facts);
-        for i in 0..cx.recorded.len() {
-            let ch = &cx.recorded[i];
-            let remembers = |i| self.collection(i).remembers_edits(&ch.field);
-            // A set drawn anew is recorded again with what is held already, which is no edit.
-            if ch.clock.wall_ms != 0
-                || no_ones(&ch.clock)
-                || ch.value == Value::Null
-                || !self.registry.index(&ch.collection).is_some_and(remembers)
-            {
-                continue;
-            }
-            let Ok(t) = session.target(&ch.collection, ch.gid) else {
-                continue;
-            };
-            let members = if t.live.is_empty() {
-                &t.members
-            } else {
-                &t.live
-            };
-            let held = facts
-                .facts
-                .register(&self.schema, &ch.collection, members, &ch.field)?;
-            if let Some(gave_way) = self.met_unseen(cx, ch, t.canonical, &held, None)
-                && !t.live.is_empty()
-            {
-                let remote_won = gave_way.remote_won;
-                cx.overwritten.push(gave_way);
-                if remote_won {
-                    continue;
-                }
-            }
-            cx.bases.push(Base {
-                collection: ch.collection.clone(),
-                gid: t.canonical,
-                beside: Vec::new(),
-                key: String::new(),
-                base: None,
-                change: cx.recorded[i].clone(),
-            });
+        let recorded = std::mem::take(&mut cx.recorded);
+        for ch in &recorded {
+            self.remember_found(cx, facts, &mut session, "", ch)?;
         }
+        cx.recorded = recorded;
+        Ok(())
+    }
+
+    /// Notes the value `ch` records that an install found in a field declared since its row was
+    /// collected, as a found row's is, or where another's value already takes its place, that it
+    /// gave way. A few statements where the field reports conflicts, and none otherwise.
+    fn remember_found<S: Source>(
+        &self,
+        cx: &mut Ctx,
+        facts: &Remembered<'_>,
+        session: &mut fongo_sync_core::eval::Session<'_, S>,
+        key: &str,
+        ch: &Change,
+    ) -> Result<()> {
+        let remembers = |i| self.collection(i).remembers_edits(&ch.field);
+        if no_ones(&ch.clock)
+            || ch.value == Value::Null
+            || !self.registry.index(&ch.collection).is_some_and(remembers)
+        {
+            return Ok(());
+        }
+        let Ok(t) = session.target(&ch.collection, ch.gid) else {
+            return Ok(());
+        };
+        let members = if t.live.is_empty() {
+            &t.members
+        } else {
+            &t.live
+        };
+        let held = facts
+            .facts
+            .register(&self.schema, &ch.collection, members, &ch.field)?;
+        // A set drawn anew is recorded again, past its latest write, with what is held already,
+        // which is no edit; what is not held was found.
+        if ch.clock.wall_ms != 0 && held.as_ref().is_some_and(|(v, _)| same(v, &ch.value)) {
+            return Ok(());
+        }
+        let mut base = None;
+        if let Some(gave_way) = self.met_unseen(cx, ch, t.canonical, &held, None)
+            && !t.live.is_empty()
+        {
+            let remote_won = gave_way.remote_won;
+            cx.overwritten.push(gave_way);
+            if remote_won {
+                return Ok(());
+            }
+            // Reported here, and not again when it is brought again.
+            base = held;
+        }
+        cx.bases.push(Base {
+            collection: ch.collection.clone(),
+            gid: t.canonical,
+            beside: Vec::new(),
+            key: key.into(),
+            base,
+            change: ch.clone(),
+        });
         Ok(())
     }
 
     /// The two values where `ch`, a write to a field that reports conflicts, meets another from
     /// elsewhere, `held`, that its row never showed: nobody chose between them. The row showed
     /// `shown` before the write.
-    fn met_unseen(
+    pub(crate) fn met_unseen(
         &self,
         cx: &Ctx,
         ch: &Change,
@@ -1333,14 +1357,17 @@ impl Replica {
         if !c.fields.iter().any(reports)
             || at.node == cx.node
             || no_ones(at)
-            || *theirs == Value::Null
             || same(theirs, &ch.value)
             || shown.as_ref().is_some_and(|v| same(v, theirs))
         {
             return None;
         }
         // Such a field merges by clock.
-        let mine = Some((&ch.value, &ch.clock));
+        let remote_won = wins(Strategy::Lww, Some((&ch.value, &ch.clock)), theirs, at);
+        // Of a field cleared elsewhere no text gives way here.
+        if *theirs == Value::Null && !remote_won {
+            return None;
+        }
         Some(Overwritten {
             collection: ch.collection.clone(),
             gid,
@@ -1348,7 +1375,7 @@ impl Replica {
             base: shown,
             local: ch.value.clone(),
             remote: theirs.clone(),
-            remote_won: wins(Strategy::Lww, mine, theirs, at),
+            remote_won,
             clock: *at,
             members: Vec::new(),
         })

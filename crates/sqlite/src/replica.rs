@@ -3310,6 +3310,21 @@ impl Replica {
                         }
                         held = Some((value, clock));
                     }
+                    // What a row holds of a field new to the registry gives way to what came of it
+                    // before, and nothing records it.
+                    if added.contains(f)
+                        && let Some(found) = row.get(f).filter(|v| **v != Value::Null)
+                    {
+                        let found = Change {
+                            collection: c.name.clone(),
+                            gid: target.canonical,
+                            field: f.clone(),
+                            value: self.shared(db, c, f, found)?,
+                            clock: Hlc::zero(cx.node),
+                        };
+                        let gave_way = self.met_unseen(cx, &found, found.gid, &held, None);
+                        cx.overwritten.extend(gave_way);
+                    }
                     let unheld = held.is_none();
                     let value = match held {
                         Some((value, clock)) => {
