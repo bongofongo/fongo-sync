@@ -1802,6 +1802,71 @@ async fn a_row_the_user_makes_like_a_waiting_one_that_was_removed_is_the_users()
     }
 }
 
+/// So is a row found at a first install that waits, as one too large to send does: its deletion
+/// is the user's, made when it was, and not the oldest write its values are.
+#[tokio::test]
+async fn a_waiting_row_found_at_a_first_install_that_the_user_deletes_stays_deleted() {
+    for seen in [Some(Seen::Captured), Some(Seen::Suspended), None] {
+        for how in [Resume::Send, Resume::Baseline] {
+            for n in 0.. {
+                let world = World::new(6);
+                let mut one = Peer::in_world(&world, 1, &PLAIN_SETTINGS, plain_settings()).await;
+                one.run("INSERT INTO settings VALUES ('theme', 'red', 'n1')")
+                    .await;
+                let red = one.push(&mut Vec::new()).await;
+                let mut other = Peer::bare(&[], plain_settings()).await;
+                other.conn = world.connect(2).await;
+                for sql in PLAIN_SETTINGS {
+                    other.run(sql).await;
+                }
+                other
+                    .run(
+                        "INSERT INTO settings VALUES ('theme', 'grey', printf('%.*c', 5000, 'x')),
+                          ('font', 'found', printf('%.*c', 5000, 'x'))",
+                    )
+                    .await;
+                let limited = other.replica.clone().with_max_envelope(Some(2_000));
+                limited.install(&mut other.conn).await.unwrap();
+                other.replica.apply(&mut other.conn, &red).await.unwrap();
+                world.later(5_000);
+                let delete = "DELETE FROM settings WHERE name = 'theme'";
+                match seen {
+                    Some(seen) => edits_as(&mut other, seen, delete).await,
+                    None => {
+                        for sql in REBUILDS.split(';').skip(1) {
+                            other.run(sql).await;
+                        }
+                    }
+                }
+                let stopped = resumes_stopped_at(&mut other, how, n).await;
+                let sent = sent_by(&mut other).await;
+                other.replica.apply(&mut other.conn, &red).await.unwrap();
+                one.apply(&sent).await;
+                one.apply(&sent).await;
+                for peer in [&mut one, &mut other] {
+                    assert_eq!(
+                        peer.lines(PLAIN_ROWS).await,
+                        ["font found xx"],
+                        "{seen:?}, {how:?}, {n}: {sent:?}"
+                    );
+                    assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
+                    assert_eq!(peer.int("SELECT count(*) FROM fongo_held").await, 0);
+                }
+                // The row that stands is still the oldest write.
+                let font = sent
+                    .iter()
+                    .find(|ch| ch.value == Value::Text("found".into()));
+                assert_eq!(font.unwrap().clock.wall_ms, 0);
+                let each = how == Resume::Send && seen == Some(Seen::Suspended);
+                if !each || n > 0 && !stopped {
+                    assert!(!each || n > 20, "{n}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// A waiting row a trigger made that the user deletes is deleted, whether capture saw it, was
 /// suspended, or was lost with the mark of an earlier edit, and wherever the resume or the collect
 /// is stopped: the record of it another replica wrote before, received and held, is not shown.

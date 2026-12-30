@@ -22,7 +22,9 @@ use crate::collect::{
     Edits, Minted, Place, fill_made, forget_made, keep_made, kept_made, last_adopted, mark_made,
     marked_at, marked_past, marked_through, written_at,
 };
-use crate::db::{Capture, Db, as_gid, as_int, as_text, loaded, main_table, quoted, stored};
+use crate::db::{
+    Capture, Db, as_blob, as_gid, as_int, as_text, loaded, main_table, quoted, stored,
+};
 use crate::error::{Error, Refusal, Result};
 use crate::files::{FileChanges, FileWatch};
 use crate::follow::{Astray, Followers};
@@ -3861,25 +3863,39 @@ impl Replica {
                     ],
                 )?;
             }
-            // Of one that is gone nothing else tells: its mark may be that of its making, which is
-            // no one's, or set aside. Its removal is the user's, and a row made there since is not
+            // Of one that is gone nothing else tells. The mark of a row found at a first install that
+            // waits is that of the oldest write, and that of a row a trigger made is no one's, or was
+            // set aside: its removal is the user's, made meanwhile. A row made there since is not
             // the one a trigger made.
             let gone = |key: &String| !rows.contains_key(key) && !unsendable.contains(key);
+            for r in db.query(
+                "SELECT CAST(key AS BLOB) FROM main.fongo_dirty WHERE collection = ?1 AND seq = 0",
+                &[Value::Text(c.name.clone())],
+            )? {
+                // A key that is not UTF-8 names no row; a collect drops its mark.
+                let Ok(key) = String::from_utf8(as_blob(&r[0])?.to_vec()) else {
+                    continue;
+                };
+                if gone(&key) {
+                    db.exec(
+                        &format!(
+                            "UPDATE main.fongo_dirty SET at = {NOW}, seq = ?3, cleared = NULL,
+                                    gone = {}
+                              WHERE collection = ?1 AND key = ?2",
+                            tables::REMOVED
+                        ),
+                        &[
+                            Value::Text(c.name.clone()),
+                            Value::Text(key),
+                            written.clone(),
+                        ],
+                    )?;
+                }
+            }
             for (_, key) in made
                 .keys()
                 .filter(|(name, key)| *name == c.name && gone(key))
             {
-                db.exec(
-                    &format!(
-                        "UPDATE main.fongo_dirty SET at = {NOW}, seq = ?3
-                          WHERE collection = ?1 AND key = ?2 AND seq = 0"
-                    ),
-                    &[
-                        Value::Text(c.name.clone()),
-                        Value::Text(key.clone()),
-                        written.clone(),
-                    ],
-                )?;
                 mark(&c.name, key, true)?;
                 forget_made(db, &c.name, key)?;
             }
