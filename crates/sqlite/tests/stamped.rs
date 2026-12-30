@@ -1156,3 +1156,61 @@ async fn a_row_a_trigger_made_that_waits_across_a_resume_is_still_no_ones_choice
         );
     }
 }
+
+/// What a row a trigger makes holds of a field merged by greatest value goes with it where the row
+/// cannot be without: in its key, which names its record, or in a column that takes no NULL.
+#[tokio::test]
+async fn a_row_a_trigger_makes_is_sent_with_the_greatest_values_it_cannot_be_without() {
+    let schema = [
+        "CREATE TABLE items (name TEXT NOT NULL PRIMARY KEY)",
+        "CREATE TABLE levels (level INTEGER NOT NULL PRIMARY KEY, label TEXT, best INTEGER)",
+        "CREATE TABLE scores (name TEXT NOT NULL PRIMARY KEY, best INTEGER NOT NULL, last INTEGER)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("items", "items", &["name"]).field("name"),
+            Collection::natural("levels", "levels", &["level"])
+                .field_with("level", Merge::Max)
+                .field("label")
+                .field_with("best", Merge::Max),
+            Collection::natural("scores", "scores", &["name"])
+                .field("name")
+                .field_with("best", Merge::Max)
+                .field_with("last", Merge::Max),
+        ])
+        .unwrap()
+    };
+    let makes = [
+        (
+            "INSERT INTO levels VALUES (3, 'three', 7)",
+            "SELECT level || ' ' || label || ' ' || COALESCE(best, '-') FROM levels",
+            "3 three -",
+        ),
+        (
+            "INSERT INTO scores VALUES ('a', 7, 8)",
+            "SELECT name || ' ' || best || ' ' || COALESCE(last, '-') FROM scores",
+            "a 7 -",
+        ),
+    ];
+    for (does, rows, expected) in makes {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &schema, registry()).await;
+        let mut other = Peer::in_world(&world, 2, &schema, registry()).await;
+        one.run("INSERT INTO items VALUES ('a')").await;
+        let item = one.push(&mut hub).await;
+        other
+            .run(&format!(
+                "CREATE TRIGGER makes AFTER INSERT ON items BEGIN {does}; END"
+            ))
+            .await;
+        let applied = other.replica.apply(&mut other.conn, &item).await.unwrap();
+        assert!(applied.held.is_empty(), "{does}: {:?}", applied.held);
+        let sent = sent_by(&mut other).await;
+        let applied = one.replica.apply(&mut one.conn, &sent).await.unwrap();
+        assert!(applied.held.is_empty(), "{does}: {:?}", applied.held);
+        for peer in [&mut one, &mut other] {
+            assert_eq!(peer.lines(rows).await, [expected], "{does}: {sent:?}");
+        }
+    }
+}

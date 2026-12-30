@@ -1617,6 +1617,19 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     Ok(columns)
 }
 
+/// The columns of collection `c`'s table declared `NOT NULL`. One statement.
+pub(crate) fn never_null(db: &Db, c: &Collection) -> Result<BTreeSet<String>> {
+    let rows = db.query(
+        "SELECT name FROM main.pragma_table_info(?1, 'main') WHERE \"notnull\"",
+        &[Value::Text(c.table.clone())],
+    )?;
+    let mut names = BTreeSet::new();
+    for r in &rows {
+        names.insert(as_text(&r[0])?.to_string());
+    }
+    Ok(names)
+}
+
 /// Whether collection `c`'s table has a column the application writes that is not synced. One
 /// statement.
 pub(crate) fn keeps_unsynced(db: &Db, c: &Collection) -> Result<bool> {

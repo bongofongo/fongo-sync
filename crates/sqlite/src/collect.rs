@@ -218,26 +218,29 @@ const MADE: i64 = -1;
 
 /// Leaves of `changes`, which record a row [`Found::made`], what loses to all that any replica
 /// wrote for its record. Of one `known` here that is nothing: it holds what it holds. Clocks do not
-/// decide between greatest values, so of those only a stamp goes, as 0, the least there is.
-fn unclaimed(c: &Collection, known: bool, changes: &mut Vec<Change>) {
+/// decide between greatest values, so of those only a stamp goes, as 0, the least there is, and
+/// what the row cannot be without: its key, and a value in a column that takes no NULL, for which
+/// every replica would otherwise hold the row back.
+fn unclaimed(db: &Db, c: &Collection, known: bool, changes: &mut Vec<Change>) -> Result<()> {
     if known {
         changes.clear();
     }
-    changes.retain_mut(|ch| {
-        let is = |f: &&Field| f.name == ch.field;
-        if !c
-            .fields
-            .iter()
-            .find(is)
-            .is_some_and(|f| f.strategy == Strategy::Max)
-        {
-            return true;
+    let merged = |ch: &Change| {
+        let is = |f: &&Field| f.name == ch.field && f.strategy == Strategy::Max;
+        c.fields.iter().any(|f| is(&f)) && !key_fields(c).contains(&ch.field)
+    };
+    let stamps = |ch: &Change| c.fields.iter().any(|f| f.stamp.as_ref() == Some(&ch.field));
+    for ch in changes.iter_mut().filter(|ch| merged(ch) && stamps(ch)) {
+        if ch.value != Value::Null {
+            ch.value = Value::Int(0);
         }
-        let stamps = c.fields.iter().any(|f| f.stamp.as_ref() == Some(&ch.field));
-        let kept = stamps && ch.value != Value::Null;
-        ch.value = Value::Int(0);
-        kept
-    });
+    }
+    if changes.iter().any(|ch| merged(ch) && !stamps(ch)) {
+        let needed = tables::never_null(db, c)?;
+        changes.retain(|ch| !merged(ch) || stamps(ch) || needed.contains(&ch.field));
+    }
+    changes.retain(|ch| !(merged(ch) && stamps(ch) && ch.value == Value::Null));
+    Ok(())
 }
 
 /// The stamp a field holds, if it holds one.
@@ -840,7 +843,7 @@ impl Replica {
                 let mut recorded =
                     plan::record(&self.schema, &name, &found, old.as_ref(), new, clock);
                 if item.made {
-                    unclaimed(c, new.is_some_and(|n| n.known), &mut recorded);
+                    unclaimed(db, c, new.is_some_and(|n| n.known), &mut recorded)?;
                 } else if let Some(row) = &after {
                     let written = u64::try_from(item.at).unwrap_or(0);
                     self.date_by_stamps(cx, c, row, written, &mut recorded)?;
