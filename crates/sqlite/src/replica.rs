@@ -375,7 +375,8 @@ pub enum HeldReason {
     /// this connection stores (`SQLITE_LIMIT_LENGTH`), lowered below what other devices write. The
     /// rest of its row is written, but for the other fields of a set it changes with, and what is
     /// not is kept until an apply on a connection that stores it, which takes it in; the entity is
-    /// reported until then, whatever is written to the field meanwhile. Meanwhile an edit of another field of the set, which would
+    /// reported until then while it is shown, whatever is written to the field meanwhile. A row held
+    /// for another reason says that one. Meanwhile an edit of another field of the set, which would
     /// send what the row holds in place of the value, waits as [`TooLarge`]. The code is also that
     /// of a row whose values this connection stores, but not the kernel's record of them all.
     /// The database's error message may contain application data and is omitted.
@@ -4574,16 +4575,26 @@ impl Replica {
             if self.registry.index(&collection).is_none() {
                 continue;
             }
-            let canonical = session.target(&collection, gid);
-            let gid = canonical.map_or(gid, |t| t.canonical);
+            let target = session.target(&collection, gid).ok();
+            // One that is not shown lacks nothing: it is reported once it is shown again.
+            if target.as_ref().is_some_and(|t| t.live.is_empty()) {
+                continue;
+            }
+            let gid = target.map_or(gid, |t| t.canonical);
             let reason = Some(HeldReason::Sqlite {
                 code: libsqlite3_sys::SQLITE_TOOBIG,
             });
-            // A row held as well, as one that cannot be without the value is, waits for it.
+            // A row that cannot be without the value waits for it. One held for something else
+            // says that, which the application may have to settle first.
+            let without = Some(HeldReason::Sqlite {
+                code: libsqlite3_sys::SQLITE_CONSTRAINT_NOTNULL,
+            });
             let mut also = false;
             for h in &mut held {
                 if h.collection == collection && h.gid == gid {
-                    h.reason = reason;
+                    if h.reason.is_none() || h.reason == without {
+                        h.reason = reason;
+                    }
                     also = true;
                 }
             }

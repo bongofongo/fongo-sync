@@ -290,6 +290,46 @@ async fn an_edit_whose_two_texts_are_too_long_for_one_record_is_sent() {
     }
 }
 
+/// A row that waits for a reason of its own says that one while a value of it is kept too; and one
+/// deleted meanwhile is reported no more.
+#[tokio::test]
+async fn a_row_with_a_value_too_long_says_what_else_it_waits_for_and_nothing_once_deleted() {
+    const UNIQUE: &[&str] =
+        &["CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)"];
+    let items = || {
+        Registry::new(vec![
+            Collection::minted("items", "items", "id")
+                .field("code")
+                .field("title"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(5);
+    let mut one = Peer::in_world(&world, 1, UNIQUE, items()).await;
+    let mut other = Peer::in_world(&world, 2, UNIQUE, items()).await;
+    one.run(&format!(
+        "INSERT INTO items VALUES (1, 'a', printf('%.*c', {LONG}, 'x'))"
+    ))
+    .await;
+    let mut hub = Vec::new();
+    let sent = one.push(&mut hub).await;
+    limit_length(&mut other.conn, LOW).await;
+    other.run("INSERT INTO items VALUES (7, 'a', 'here')").await;
+    let code = ffi::SQLITE_CONSTRAINT_UNIQUE;
+    let taken = [Some(HeldReason::Sqlite { code })];
+    assert_eq!(reasons(&apply(&mut other, &sent).await), taken);
+    other.run("UPDATE items SET code = 'b'").await;
+    assert_eq!(reasons(&apply(&mut other, &[]).await), TOOBIG);
+    world.later(5);
+    one.run("DELETE FROM items").await;
+    let deleted = one.push(&mut hub).await;
+    assert_eq!(reasons(&apply(&mut other, &deleted).await), []);
+    limit_length(&mut other.conn, HIGH).await;
+    assert_eq!(reasons(&apply(&mut other, &[]).await), []);
+    assert_eq!(other.int("SELECT count(*) FROM items").await, 1);
+    assert_eq!(other.int("SELECT count(*) FROM fongo_found").await, 0);
+}
+
 /// Where part of a write to a set came before the value too long, and shows, an edit of that part
 /// waits for the value too.
 #[tokio::test]
