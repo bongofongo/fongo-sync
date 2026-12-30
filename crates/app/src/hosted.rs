@@ -702,6 +702,14 @@ impl<H: Hooks> Library<H> {
     /// A link's tokens are for the library it was made for, so the old link cannot make the new
     /// library.
     ///
+    /// What only the old library's server holds is given up without a check as the library moves, as
+    /// by [`Library::remake`]: files this device does not hold, and changes of other devices it has
+    /// not read. With `force`, which goes ahead though the server may still serve the library, sync
+    /// and fetch those files first, with the checks [`Library::leave`] lists. The old recovery code,
+    /// or a device still on the old library, can still reach what was left there while the server
+    /// keeps it, so have the user save that code first
+    /// ([`Credentials::recovery_code`]): the move replaces it.
+    ///
     /// `seen` is the library the caller saw this one sync with, and `from` reaches its server,
     /// which is asked first whether it still serves it, unless `force`, as [`Library::remake`]
     /// asks. The new library's credentials are stored first, beside the device's own, so that

@@ -3914,14 +3914,17 @@ mod last_copy {
     }
 
     #[tokio::test]
-    #[ignore = "data-loss risk A2: leaving on the last device gives up a file only the server holds"]
+    #[ignore = "data-loss risk A2: leaving on the last device returns Ok without telling that a file only the server holds is reachable only with the recovery code from then on"]
     async fn a_last_device_that_leaves_does_not_give_up_a_file_only_the_server_holds() {
         let server = serving_files();
         let [a] = devices(&server, "leave-evicted").await;
         let file = a.add_evicted(&server).await;
         let left = a.library.leave(&a.identity).await;
         let read = a.read(&server, file).await;
-        assert!(read.is_some(), "nobody can read the file; left: {left:?}");
+        assert!(
+            read.is_some(),
+            "only the recovery code still reaches the file, and leaving did not tell: {left:?}"
+        );
     }
 
     #[tokio::test]
@@ -3946,14 +3949,17 @@ mod last_copy {
     }
 
     #[tokio::test]
-    #[ignore = "data-loss risk C3: a forced remake gives up a file only the old server holds"]
+    #[ignore = "data-loss risk C3: a forced remake returns Ok without telling that a file only the old server holds is reachable only with the old recovery code from then on"]
     async fn a_forced_remake_does_not_give_up_a_file_only_the_old_server_holds() {
         let server = serving_files();
         let [a] = devices(&server, "remake-evicted").await;
         let file = a.add_evicted(&server).await;
         let made = a.remake(&server).await.map(drop);
         let read = a.read(&server, file).await;
-        assert!(read.is_some(), "nobody can read the file; remade: {made:?}");
+        assert!(
+            read.is_some(),
+            "only the old recovery code still reaches the file, and remaking did not tell: {made:?}"
+        );
     }
 
     #[tokio::test]
@@ -3975,7 +3981,7 @@ mod last_copy {
 
     /// The file is named in the old library only after the other device left it.
     #[tokio::test]
-    #[ignore = "data-loss risk C3: a follow gives up a file only the old server holds"]
+    #[ignore = "data-loss risk C3: a follow returns Ok without telling that a file only the old server holds is reachable only with the old recovery code, or from a device still on the old library"]
     async fn a_follow_does_not_give_up_a_file_only_the_old_server_holds() {
         let server = serving_files();
         let [a, b] = devices(&server, "follow-evicted").await;
@@ -3985,7 +3991,8 @@ mod last_copy {
         let read = b.read(&server, file).await;
         assert!(
             read.is_some(),
-            "nobody can read the file; followed: {followed:?}"
+            "only the old recovery code, or a device still on the old library, still reaches the \
+             file, and following did not tell: {followed:?}"
         );
     }
 

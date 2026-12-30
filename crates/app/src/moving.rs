@@ -63,8 +63,11 @@ impl<H: Hooks> Library<H> {
     /// What only the old library's server holds does not move, and its credentials are replaced: a
     /// file a row here names that this device let go of ([`Library::may_drop`]) or never fetched,
     /// and changes of other devices this one has not read. Where the server still serves the
-    /// library, as `asked.force` allows, sync and fetch those files first: nothing here checks for
-    /// them, or says that they are given up.
+    /// library, as `asked.force` allows, sync and fetch those files first, with the checks
+    /// [`Library::leave`] lists: nothing here checks for them, or says that they are given up. While
+    /// the old server keeps the library, its recovery code, or a device still on it, can still
+    /// reach what was left there. The code goes with the credentials, so have the user save the old
+    /// one before the move ([`Credentials::recovery_code`]).
     ///
     /// The new library's server may accept less in one change than the old one did. The move goes
     /// ahead all the same, and where the device holds a longer value, each sync after it receives
@@ -150,8 +153,12 @@ impl<H: Hooks> Library<H> {
     /// Every change here is sent to the new library by its first syncs, what the old library took
     /// and what it never did, but for a value its server finds too long, as after
     /// [`Library::remake`]. What only the old library's server holds is given up as there, without
-    /// a check: where it still serves the library, sync and fetch the files wanted first. `seen` is the library the caller saw this one sync with, as
-    /// [`Remake::seen`]; [`MembershipError::AlreadyOn`] where it syncs with the one the code names.
+    /// a check: where it still serves the library, sync and fetch the files wanted first, with the
+    /// checks [`Library::leave`] lists. The old library's recovery code, or a device still on it,
+    /// can still reach what was left there while the server keeps it, so have the user save the old
+    /// code before this ([`Credentials::recovery_code`]): `recovery_code` is the new library's.
+    /// `seen` is the library the caller saw this one sync with, as [`Remake::seen`];
+    /// [`MembershipError::AlreadyOn`] where it syncs with the one the code names.
     ///
     /// As [`Library::remake`]: the credentials are stored beside the device's own before the
     /// server is asked, the database moves only once the server registered them, a call that

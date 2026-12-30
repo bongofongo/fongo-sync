@@ -470,11 +470,30 @@ impl<H: Hooks> Library<H> {
     /// If removal itself fails while the kernel is installed, the library tries
     /// to restore the loaded identity only if a fresh read confirms it is gone.
     ///
-    /// What was not sent is dropped, edits and deletions alike: the rows here stay as they are, and
-    /// no other device learns of them. A file a row here names that this device let go of
+    /// What was not sent is lost to the library for good, edits and deletions alike: the rows here
+    /// stay as they are, no other device learns of them, and joining again does not send them as
+    /// the changes they were. Queued uploads are dropped, so a file whose bytes only this device
+    /// holds never reaches the others. A file a row here names that this device let go of
     /// ([`Library::may_drop`]) or never fetched stays on the server, out of this device's reach;
-    /// where this was the last device, only the recovery code still reads it. Nothing here checks
-    /// for either, or says how much: sync and fetch those files first.
+    /// where this was the last device, only the recovery code still reads it, so have the user save
+    /// that first ([`Credentials::recovery_code`]).
+    ///
+    /// Nothing here checks for any of this, or says that it was given up. Before it leaves, an
+    /// application can make sure that nothing is, with no write in between:
+    ///
+    /// - everything is read: the last [`Library::sync`] succeeded, its
+    ///   [`Synced::needs_another_round`](crate::Synced::needs_another_round) is false, and its
+    ///   [`Synced::last`](crate::Synced::last) report has neither
+    ///   [`blocked`](fongo_sync_client::SyncReport::blocked) nor
+    ///   [`newer`](fongo_sync_client::SyncReport::newer);
+    /// - everything is sent:
+    ///   [`Replica::nothing_pending`](fongo_sync_client::sqlite::Replica::nothing_pending) of
+    ///   [`Library::replica`] is true;
+    /// - every file is uploaded, parked ones included: [`Library::queued_uploads`] is empty;
+    /// - every file is held here: page through
+    ///   [`Replica::files`](fongo_sync_client::sqlite::Replica::files), ask
+    ///   [`FileStore::open`](fongo_sync_client::FileStore::open) for each, and
+    ///   [`Library::fetch`] those the store does not have.
     ///
     /// Next removes change capture and the kernel and client tables, then any
     /// identity saved for a move, then the notices ([`Library::notices`]) and the
