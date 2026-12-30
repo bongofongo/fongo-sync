@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use fongo_sync_sqlite::core::model;
-use fongo_sync_sqlite::core::{Change, DELETED, Strategy};
+use fongo_sync_sqlite::core::{Change, DELETED, Strategy, Value};
 use fongo_sync_sqlite::{
     Collection, Error, HeldReason, LocalDefault, Made, Registry, Replica, Resume,
 };
@@ -654,6 +654,79 @@ async fn a_field_an_application_trigger_sets_during_an_apply_is_not_sent_with_a_
                 .to_vec()
         )
     );
+}
+
+// Two replicas that make the same record while apart, each with its own value of a field that
+// reports conflicts.
+
+/// Item `a` titled 'one' on one replica and later 'two' on another, which then learns of the
+/// first's: each makes the item itself, or, where it `stood` before, edits it. The second is told
+/// of the title that lost.
+async fn told_of_the_title_that_lost(registry: fn() -> Registry, stood: bool) {
+    let schema =
+        &["CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, title TEXT)"];
+    let world = World::new(5);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, schema, registry).await;
+    if stood {
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'base')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        world.later(5);
+    }
+    let write = |title: &str| match stood {
+        true => format!("UPDATE items SET title = '{title}'"),
+        false => format!("INSERT INTO items VALUES (1, 'a', '{title}')"),
+    };
+    peers[0].run(&write("one")).await;
+    peers[0].push(&mut hub).await;
+    world.later(5);
+    peers[1].run(&write("two")).await;
+    let conflicts = peers[1].pull(&hub).await.conflicts;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, ITEM_ROWS).await, ["a two"]);
+    let told: Vec<_> = conflicts
+        .into_iter()
+        .map(|c| (c.field, c.local, c.remote, c.remote_won))
+        .collect();
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(
+        told,
+        [("title".to_string(), text("two"), text("one"), false)],
+        "the item stood before: {stood}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "data-loss risk K3: no base is remembered for a created row, so no conflict is found"]
+async fn a_natural_key_record_created_on_two_replicas_reports_the_text_that_lost() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("items", "items", &["code"])
+                .field("code")
+                .field_reporting_conflicts("title"),
+        ])
+        .unwrap()
+    };
+    told_of_the_title_that_lost(registry, true).await;
+    told_of_the_title_that_lost(registry, false).await;
+}
+
+#[tokio::test]
+#[ignore = "data-loss risk K3: no base is remembered for a created row, so no conflict is found"]
+async fn an_identity_joined_record_created_on_two_replicas_reports_the_text_that_lost() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("items", "items", "id")
+                .field("code")
+                .field_reporting_conflicts("title")
+                .identity(&["code"]),
+        ])
+        .unwrap()
+    };
+    told_of_the_title_that_lost(registry, true).await;
+    told_of_the_title_that_lost(registry, false).await;
 }
 
 // A field a replica's registry lacks, declared later.
