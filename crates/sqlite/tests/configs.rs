@@ -931,6 +931,99 @@ async fn a_row_an_application_trigger_deletes_as_it_is_written_waits() {
     }
 }
 
+/// A trigger's REPLACE that removes a row at another key, for a unique value both have, runs no
+/// delete trigger. Where the row holds an edit held back, the write that sets it off waits for it.
+#[tokio::test]
+async fn a_write_whose_trigger_would_replace_a_row_with_an_edit_held_back_waits_for_it() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+    peers[0]
+        .run("INSERT INTO items VALUES (1, 'a', 'one', NULL)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             INSERT OR REPLACE INTO items (code, title) VALUES ('a', 'grey'); END",
+        )
+        .await;
+    peers[0]
+        .run("INSERT INTO tags VALUES ('t', 'red', NULL)")
+        .await;
+    let tag = peers[0].push(&mut hub).await;
+    world.later(5);
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    other
+        .run("UPDATE items SET title = CAST(x'6dff' AS TEXT)")
+        .await;
+    for _ in 0..3 {
+        let applied = other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        assert_eq!(applied.unsendable.len(), 1);
+        assert_eq!(reasons_of(&applied), [ANSWERED]);
+        let held_back = "SELECT count(*) FROM items WHERE title = CAST(x'6dff' AS TEXT)";
+        assert_eq!(other.int(held_back).await, 1);
+        assert!(sent_by(other).await.is_empty());
+    }
+    world.later(5);
+    other.run("UPDATE items SET title = 'mine'").await;
+    let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    one.apply(&sent_by(other).await).await;
+    for peer in [one, other] {
+        assert_eq!(peer.lines(ITEM_ROWS).await, ["a mine"]);
+        assert_eq!(peer.lines(TAG_ROWS).await, ["t red -"]);
+    }
+}
+
+/// The apply that waits for the edit is stopped at each of its statements in turn, and made again:
+/// the edit held back is still there, still held, and sent once it can be.
+#[tokio::test]
+async fn an_apply_waiting_for_an_edit_held_back_stopped_at_any_statement_keeps_the_edit() {
+    let mut n = 0;
+    loop {
+        n += 1;
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+        peers[0]
+            .run("INSERT INTO items VALUES (1, 'a', 'one', NULL)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        peers[0]
+            .run("INSERT INTO tags VALUES ('t', 'red', NULL)")
+            .await;
+        let tag = peers[0].push(&mut hub).await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        for sql in [
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             INSERT OR REPLACE INTO items (code, title) VALUES ('a', 'grey'); END",
+            "UPDATE items SET title = CAST(x'6dff' AS TEXT)",
+        ] {
+            other.run(sql).await;
+        }
+        let statements = Statements::watch(&mut other.conn).await;
+        statements.stop_at(n);
+        let stopped = other.replica.apply(&mut other.conn, &tag).await.is_err();
+        statements.stop_at(0);
+        let applied = other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        assert_eq!(applied.unsendable.len(), 1, "stopped at {n}");
+        assert_eq!(reasons_of(&applied), [ANSWERED], "stopped at {n}");
+        other.run("UPDATE items SET note = 'mine'").await;
+        other
+            .run("UPDATE items SET title = replace(CAST(title AS TEXT), CAST(x'ff' AS TEXT), 'y')")
+            .await;
+        one.apply(&sent_by(other).await).await;
+        assert_eq!(one.lines(ITEM_ROWS).await, ["a my"], "stopped at {n}");
+        if !stopped {
+            assert!(n > 30, "{n}");
+            return;
+        }
+    }
+}
+
 /// An edit held back, here for text that is not UTF-8, is nowhere but in its row. A write that
 /// would have a trigger overwrite it, or delete the row, waits until it is collected.
 #[tokio::test]

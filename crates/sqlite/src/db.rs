@@ -582,6 +582,9 @@ impl Db {
         self.exec("SAVEPOINT fongo_rehearsal", &[])?;
         meta_set(self, APPLYING, Value::Int(0))?;
         let before = marks::written(self)?;
+        // A REPLACE runs no delete trigger for a row it removes at another key, which only a mark
+        // made before the write tells of, and none is where the row has one. So no row has.
+        self.exec("DELETE FROM main.fongo_dirty", &[])?;
         self.settings.take();
         let out = match self.exec(sql, params) {
             Ok(_) => Some(seen(self, before)?),
