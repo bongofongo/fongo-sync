@@ -1639,7 +1639,8 @@ Leaving a library, moving from it and removing this device from it are refused, 
 changed here or on the server, while something would be lost: `Error::WouldLose`, or
 `MembershipError::WouldLose` from `Library::leave`, `remake`, `follow`, `remove_this_device`,
 `start_remake_link` and `poll_link`. It counts the rows with `changes` not sent or not yet written
-here (a move takes those along, and counts none), the `files` this device does not hold, or, as it
+here (a move takes those along, and counts only a row waiting for a value longer than the connection
+stores), the `files` this device does not hold, or, as it
 leaves, that the server does not have complete, and the envelopes `unread` in the log. Where the
 server cannot say, as offline or once it removed the device, `unread` is `None`, or the call fails
 with why (`MembershipError::NotChecked`); a library the server deleted has nothing left to lose.

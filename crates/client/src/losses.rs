@@ -87,7 +87,9 @@ pub async fn check_leave<T: Transport, S: FileStore>(
 /// [`Error::WouldLose`].
 ///
 /// A move carries every change here with it, sent or not, and every file `store` holds. So
-/// `changes` is always 0, and `files` counts the contents the state names that `store` does not
+/// `changes` counts only the rows that wait for a value longer than the connection it came on
+/// stores ([`Replica::long_rows`]), which a sync on a connection that stores it takes in: the move
+/// would not send that value. And `files` counts the contents the state names that `store` does not
 /// hold: only the library's server, or another device, has those. `unread` is as there. A library
 /// the server says it deleted, or has not, has neither, so a move from it always may go ahead.
 ///
@@ -169,7 +171,8 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
     let state = state::existing(conn, library).await?;
     let changes = match leaving {
         true => replica.pending_rows(conn).await?,
-        false => 0,
+        // What a move does not resend.
+        false => replica.long_rows(conn).await?,
     };
     let rpc = Rpc {
         transport,

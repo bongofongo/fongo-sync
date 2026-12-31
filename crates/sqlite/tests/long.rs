@@ -104,6 +104,37 @@ async fn written_long(world: &World) -> (Vec<Peer>, Vec<Change>) {
     (peers, sent)
 }
 
+/// A value too long here waits outside the merge, so an uninstall would drop it and a resend does
+/// not send it: its row counts as pending, once, until a connection that stores the value takes it
+/// in.
+#[tokio::test]
+async fn a_row_with_a_value_too_long_here_is_pending_until_it_is_taken_in() {
+    let world = World::new(5);
+    let (mut peers, sent) = written_long(&world).await;
+    let other = &mut peers[1];
+    other.replica.collect(&mut other.conn).await.unwrap();
+    let outbox = other.replica.outbox(&mut other.conn, u32::MAX).await;
+    let through = outbox.unwrap().through;
+    (other.replica.acknowledge(&mut other.conn, through).await).unwrap();
+    assert_eq!(
+        other.replica.pending_rows(&mut other.conn).await.unwrap(),
+        0
+    );
+    let applied = apply(other, &sent).await;
+    assert_eq!(reasons(&applied), TOOBIG);
+    assert_eq!(
+        other.replica.pending_rows(&mut other.conn).await.unwrap(),
+        1
+    );
+    assert_eq!(other.replica.long_rows(&mut other.conn).await.unwrap(), 1);
+    limit_length(&mut other.conn, HIGH).await;
+    apply(other, &[]).await;
+    assert_eq!(
+        other.replica.pending_rows(&mut other.conn).await.unwrap(),
+        0
+    );
+}
+
 /// A set one value of which is too long here waits whole, so the row shows the set as it was; and
 /// an edit of the set made meanwhile is held back and reported, not sent with what the row holds
 /// for want of that value. Once the value can be stored the edit goes with it, and every replica

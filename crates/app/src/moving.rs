@@ -86,7 +86,9 @@ impl<H: Hooks> Library<H> {
     ///   names its files until [`Library::purge`] clears them.
     /// - `unread`: envelopes of the old library's log this device has not read, as
     ///   [`Library::leave`] counts them.
-    /// - `changes` is always 0: what was not sent moves with the rest.
+    /// - `changes`: rows that wait for a received value longer than this library's connections store
+    ///   (`SQLITE_LIMIT_LENGTH`), which would not reach the new library. A sync on a connection that
+    ///   stores it takes it in. Otherwise 0: what was not sent moves with the rest.
     ///
     /// Where the server says that it deleted the library, or has none of it, there is nothing to
     /// give up. Where that cannot be told, [`MembershipError::NotChecked`], and nothing is changed

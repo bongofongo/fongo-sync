@@ -1316,6 +1316,40 @@ async fn what_would_be_lost_is_counted_and_a_refusal_changes_nothing() {
     assert_eq!(a.rows().await, b.rows().await);
 }
 
+/// A value longer than the connection stores waits outside the merge, which a move resends: it
+/// counts for a move as for a leave, until a connection that stores it takes it in.
+#[tokio::test]
+async fn a_value_too_long_for_the_connection_is_not_left_behind_by_a_move() {
+    let server = Server::new();
+    let (mut a, mut b) = two_level(&server).await;
+    a.run("UPDATE notes SET body = printf('%.*c', 200000, 'x')")
+        .await;
+    a.sync(&server).await.unwrap();
+    limit_length(&mut b.conn, 50_000).await;
+    b.sync(&server).await.unwrap();
+    b.would_lose(&server, (1, 0, Some(0)), (1, 0, Some(0)))
+        .await;
+    limit_length(&mut b.conn, 1_000_000_000).await;
+    b.sync(&server).await.unwrap();
+    b.check_leave(&server).await.unwrap();
+    let _ = b.check_move(&server).await.unwrap();
+    assert_eq!(b.rows().await, a.rows().await);
+}
+
+/// Lowers, or raises, the longest text or blob `conn` stores to `bytes`.
+async fn limit_length(conn: &mut SqliteConnection, bytes: std::ffi::c_int) {
+    use libsqlite3_sys as ffi;
+    let mut handle = conn.lock_handle().await.unwrap();
+    // SAFETY: the handle is open and locked.
+    unsafe {
+        ffi::sqlite3_limit(
+            handle.as_raw_handle().as_ptr(),
+            ffi::SQLITE_LIMIT_LENGTH,
+            bytes,
+        )
+    };
+}
+
 /// A move takes the check it was given for as far as the log was read then: with more read since,
 /// which may name files nothing looked for, it is refused and changes nothing.
 #[tokio::test]
