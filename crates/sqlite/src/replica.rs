@@ -1419,6 +1419,9 @@ pub(crate) struct Ctx<'d> {
     pub sequence: Option<bool>,
     /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
     pub cascades: Option<Vec<tables::Cascade>>,
+    /// Whether anything was kept of a row a trigger made ([`crate::collect::any_made`]), read at the
+    /// operation's first delete.
+    pub kept: Option<bool>,
     /// What [`tables::cascades_beyond`] finds, read once a delete changed another synced row.
     pub beyond: Option<BTreeSet<(usize, usize)>>,
     /// Whether a delete waits for a row that is to go too, so that another round may make it.
@@ -1526,6 +1529,7 @@ impl<'d> Ctx<'d> {
             recorded: Vec::new(),
             sequence: None,
             cascades: None,
+            kept: None,
             beyond: None,
             follows_on: false,
             others: None,

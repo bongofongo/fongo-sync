@@ -11,7 +11,7 @@ use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
-use crate::collect::{Edits, Found, forget_made, keep_made, kept_made, marked_at};
+use crate::collect::{Edits, Found, any_made, forget_made, keep_made, kept_made, marked_at};
 use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::follow::{Moved, Standing, Writer};
@@ -2097,8 +2097,15 @@ impl Replica {
             "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
             &at,
         )?;
-        // As in `take_stray`.
-        forget_made(db, &c.name, &key)?;
+        // As in `take_stray`. This operation keeps nothing of a row that is mapped, so what there
+        // was at its first delete is all there can be.
+        let any = match cx.kept {
+            Some(any) => any,
+            None => *cx.kept.insert(any_made(db)?),
+        };
+        if any {
+            forget_made(db, &c.name, &key)?;
+        }
         if rows.pinning {
             self.unpin(cx, &c.name, &key, None)?;
         }

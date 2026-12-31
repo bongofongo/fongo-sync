@@ -284,6 +284,15 @@ pub(crate) fn kept_made(db: &Db, only: Option<&str>) -> Result<BTreeMap<(String,
     Ok(kept)
 }
 
+/// Whether [`keep_made`] kept anything of any row. One statement.
+pub(crate) fn any_made(db: &Db) -> Result<bool> {
+    let kept = db.query(
+        "SELECT 1 FROM main.fongo_found WHERE batch = ?1 LIMIT 1",
+        &[Value::Int(WAITING)],
+    )?;
+    Ok(!kept.is_empty())
+}
+
 /// Forgets what [`keep_made`] kept of a row, and says whether it kept any. One statement.
 pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<bool> {
     let forgotten = db.exec(
