@@ -689,18 +689,18 @@ kernel's widest statement binds, 11, or than writing a row of a collection binds
 plus one per local default given as a value and one for a minted key, or, for a natural key, the
 more of those defaults and its columns. A connection that lowers the limit after the install
 holds the rows it cannot write, each reported in `Applied::held` with
-`HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. One
-that lowers `SQLITE_LIMIT_LENGTH` below a text or blob another device sent keeps that value aside,
-with the other values of the same write to a set, writes the rest of its row, and has every apply
-report the row as held with `SQLITE_TOOBIG`, until an apply on a connection that stores it takes it
-in. An edit of another field of such a set waits meanwhile, reported in `too_large`, as sending it
-would clear the value everywhere. So does a row written on such a connection that the kernel's own
-record of it, somewhat longer than the row, does not fit. A natural row given another key meanwhile,
-or a minted one removed and made again at its id, waits too, its removal with it, and takes the
-value along once it can. A minted row given another id, a row removed and made again at another key,
-and one given another key while capture is suspended do not wait: the removal takes the value with
-it everywhere. A resend does not carry a value kept so. The
-triggers an install lays capture a key changed through any name of the rowid
+`HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them.
+
+A connection that stores less in a value than SQLite does by default, 1,000,000,000 bytes, or than
+the SQLite linked was compiled to where that is less, could not keep whole all that other devices
+write. Every call that writes, uninstalling included, refuses one whose `SQLITE_LIMIT_LENGTH` was
+lowered, whenever it was, with `Error::LengthLimit` and before it changes anything; those that only
+read do not. Leave the limit alone, or raise it, on every connection given to the kernel. The
+kernel does not see the application's other connections to the same database, and they must not
+lower it either: on one, SQLite refuses to read or update a row longer than the limit, with
+`SQLITE_TOOBIG`, but deletes and replaces it, and that is sent. A database that an earlier build
+wrote on such a connection may keep such values aside, their rows held with `SQLITE_TOOBIG`: the
+first apply with the limit raised takes them in, with every edit that waited for them. The triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again.
 

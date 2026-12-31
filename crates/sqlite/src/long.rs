@@ -1,5 +1,7 @@
-//! Received values longer than this connection stores (`SQLITE_LIMIT_LENGTH`, which an application
-//! may lower). One passed over would not come again: whoever applied it asks only for later
+//! Received values longer than this connection stores (`SQLITE_LIMIT_LENGTH`). A connection an
+//! application lowered it on is refused ([`Error::LengthLimit`]), so none comes but where SQLite is
+//! compiled to store less than another device's; earlier builds kept those that came on one so, and
+//! what they kept is still taken in here. One passed over would not come again: whoever applied it asks only for later
 //! changes. So each is kept in pieces that fit, and every apply reports its entity as held, until
 //! one on a connection that stores it takes it in as if it had come then: the merge does not mind
 //! the order.

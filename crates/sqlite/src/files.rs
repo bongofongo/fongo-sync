@@ -1180,10 +1180,11 @@ impl Replica {
     }
 
     /// How many rows wait for a value longer than the connection it came on stores
-    /// (`SQLITE_LIMIT_LENGTH`). The value is kept aside until an apply on a connection that stores
-    /// it takes it in, so until then [`Replica::resend`] does not send it. [`Replica::pending_rows`]
-    /// counts these rows too. Refused while capture is suspended; 0 with no kernel tables. A read
-    /// that writes nothing.
+    /// (`SQLITE_LIMIT_LENGTH`), as an earlier build, which did not refuse a connection the limit was
+    /// lowered on ([`crate::Error::LengthLimit`]), left them. The value is kept aside until an apply
+    /// on a connection that stores it takes it in, so until then [`Replica::resend`] does not send
+    /// it. [`Replica::pending_rows`] counts these rows too. Refused while capture is suspended; 0
+    /// with no kernel tables. A read that writes nothing.
     pub async fn long_rows(&self, conn: &mut SqliteConnection) -> Result<u64> {
         with_db(conn, |db| {
             db.reading(|db| match self.ready(db)?.state {

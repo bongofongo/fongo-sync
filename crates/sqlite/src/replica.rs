@@ -113,8 +113,9 @@ pub struct Collected {
 /// A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
 /// reported in [`Applied::held`], until the write fits. A delete then removes the row.
-/// A row is held so, too, where the connection is what stores too little (`SQLITE_LIMIT_LENGTH`,
-/// which the application may lower): for the kernel's record of the row, a few hundred bytes longer
+/// A row is held so, too, where the connection is what stores too little (`SQLITE_LIMIT_LENGTH`;
+/// one an application lowered is refused, [`Error::LengthLimit`], so only near the most the SQLite
+/// linked stores, 1,000,000,000 bytes by default): for the kernel's record of the row, a few hundred bytes longer
 /// than the row and more with each field, or, where a write to a set would go without it, for a
 /// value received for another field of the set ([`HeldReason::Sqlite`]). Then `max` is that limit,
 /// and `bytes` the length of the record or of the value.
@@ -374,7 +375,10 @@ pub enum HeldReason {
     /// So is a write that a trigger would answer with a synced row that cannot be recorded, made
     /// once the trigger no longer does.
     /// `SQLITE_TOOBIG` is the code of an entity a change of which holds a text or blob longer than
-    /// this connection stores (`SQLITE_LIMIT_LENGTH`), lowered below what other devices write. The
+    /// the connection it came on stores (`SQLITE_LIMIT_LENGTH`). Every call that writes refuses a
+    /// connection that limit was lowered on ([`Error::LengthLimit`]), so an earlier build, which did
+    /// not, received the value, or it is longer than the SQLite linked was compiled to store. The
+    /// application's other connections to the database must not lower the limit either. The
     /// rest of its row is written, but for the other fields of a set it changes with, and what is
     /// not is kept until an apply on a connection that stores it, which takes it in; the entity is
     /// reported until then while it is shown, whatever is written to the field meanwhile. A row held
