@@ -576,11 +576,14 @@ impl<H: Hooks> Library<H> {
     /// removed.
     ///
     /// Where sync is installed and `store` holds no identity, as when
-    /// [`leave_and_discard`](Library::leave_and_discard) was interrupted, no server can be asked and
-    /// only `changes` are looked for: where there are any, [`MembershipError::WouldLose`] with
-    /// `unread` `None`, and otherwise this finishes the leave. What only the server holds is out of
-    /// this device's reach by then but for the recovery code, with which it can join again only
-    /// once it left.
+    /// [`leave_and_discard`](Library::leave_and_discard) was interrupted, or only the database came
+    /// back from a backup, no server can be asked. Then `changes` are looked for, and of `files`
+    /// what can be told here: those a row names that `files` lacks, those queued for upload and
+    /// those sent whose claim the server does not have yet
+    /// ([`fongo_sync_client::check_leave_offline`]). Where there are any,
+    /// [`MembershipError::WouldLose`] with `unread` `None`, and otherwise this finishes the leave.
+    /// What only the server holds is out of this device's reach by then but for the recovery code,
+    /// with which it can join again only once it left.
     ///
     /// The files a row names stay with the application's store. Have the user save the recovery
     /// code before the last device leaves ([`Credentials::recovery_code`]): only it reads the
@@ -654,16 +657,30 @@ impl<H: Hooks> Library<H> {
         if let Losses::Refuse { from, files } = losses
             && !absent
         {
-            // Without credentials nothing of the library can be asked for, now or later, so what
-            // this device has not sent is all there is to give up.
-            let mut unread = None;
-            if let Some(identity) = loaded.map_err(MembershipError::Store)? {
-                let (replica, credentials) = (self.replica(), &identity.credentials);
-                fongo_sync_client::check_leave(&mut conn, replica, from, credentials, files, now)
+            let replica = self.replica();
+            let unread = match loaded.map_err(MembershipError::Store)? {
+                Some(Identity { credentials, .. }) => {
+                    fongo_sync_client::check_leave(
+                        &mut conn,
+                        replica,
+                        from,
+                        &credentials,
+                        files,
+                        now,
+                    )
                     .await
                     .map_err(losing)?;
-                unread = Some(0);
-            }
+                    Some(0)
+                }
+                // Nothing of the library can be asked for, now or later, so what is here is all
+                // there is to give up.
+                None => {
+                    fongo_sync_client::check_leave_offline(&mut conn, replica, files)
+                        .await
+                        .map_err(losing)?;
+                    None
+                }
+            };
             // The credentials go only once this found, in the transaction that uninstalls, that
             // nothing was written since: a refusal then never depends on putting them back. Where
             // this stops between the two, they are left over, which the next leave removes.

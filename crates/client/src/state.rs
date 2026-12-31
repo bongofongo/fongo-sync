@@ -636,12 +636,20 @@ pub(crate) async fn existing_queue(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<bool, Error> {
+    if !queues(conn).await? {
+        return Ok(false);
+    }
+    check_moved(conn, library).await?;
+    Ok(true)
+}
+
+/// Upgrades the client's tables where there are any, and says whether there are.
+pub(crate) async fn queues(conn: &mut SqliteConnection) -> Result<bool, Error> {
     match layout(conn).await? {
         Layout::None => return Ok(false),
         Layout::Current => {}
         _ => prepare(conn).await?,
     }
-    check_moved(conn, library).await?;
     Ok(true)
 }
 

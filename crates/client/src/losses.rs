@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use fongo_sync_protocol::api::Capabilities;
-use fongo_sync_protocol::{BlobId, ContentHash, LibraryId};
+use fongo_sync_protocol::{BlobId, ContentHash, FileRef, LibraryId};
 use fongo_sync_sqlite::Replica;
 use sqlx::SqliteConnection;
 
@@ -93,6 +93,57 @@ pub async fn check_leave<T: Transport, S: FileStore>(
         .map(drop)
 }
 
+/// [`check_leave`] for a device whose credentials are gone, as where only its database came back
+/// from a backup, so that no server can be asked: `Ok` where nothing found here would be lost, and
+/// otherwise [`Error::WouldLose`] with `unread` `None`. What the server holds that this device has
+/// not is not known, and `Ok` does not say that there is none.
+///
+/// `changes` is as there. `files` counts the contents the state names that `store` lacks, those
+/// queued for upload that the state names or `store` holds, refused ones included, and the files
+/// this device has yet to claim. A file to claim is known only by the library's name for it, so one
+/// that is also queued or lacking counts twice. An upload the server has already, of which this
+/// device did not learn, counts too.
+///
+/// It holds for the moment it looks, changes nothing and requires what [`check_leave`] does.
+pub async fn check_leave_offline<S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    store: &S,
+) -> Result<(), Error> {
+    check_ready(conn, replica).await?;
+    let queues = state::queues(conn).await?;
+    let changes = replica.pending_rows(conn).await?;
+    let held = named(conn, replica, store).await?;
+    let mut lost: HashSet<ContentHash> = (held.iter())
+        .filter(|(_, here)| !**here)
+        .map(|(hash, _)| *hash)
+        .collect();
+    let mut unclaimed = 0;
+    if queues {
+        for file in uploads(conn, None).await? {
+            if held.contains_key(&file.hash)
+                || store.open(&file).await.map_err(store_error)?.is_some()
+            {
+                lost.insert(file.hash);
+            }
+        }
+        let ids: i64 =
+            sqlx::query_scalar("SELECT count(DISTINCT id) FROM main.fongo_client_unclaimed")
+                .fetch_one(&mut *conn)
+                .await?;
+        unclaimed = queue::count_of(ids)?;
+    }
+    let files = lost.len() as u64 + unclaimed;
+    if changes == 0 && files == 0 {
+        return Ok(());
+    }
+    Err(Error::WouldLose {
+        changes,
+        files,
+        unread: None,
+    })
+}
+
 /// Whether this device can move from the library of `credentials` to another without losing
 /// anything, as [`check_leave`] asks it of leaving: the grounds [`crate::move_to_library`] takes, or
 /// [`Error::WouldLose`].
@@ -169,13 +220,7 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
     now: impl Fn() -> u64 + Sync,
     leaving: bool,
 ) -> Result<Survey, Error> {
-    crate::check_connection(conn).await?;
-    if !replica.installed(conn).await? {
-        return Err(fongo_sync_sqlite::Error::NotInstalled.into());
-    }
-    if replica.suspended(conn).await? {
-        return Err(fongo_sync_sqlite::Error::Suspended.into());
-    }
+    check_ready(conn, replica).await?;
     let library = credentials.library_id();
     // Before the files are listed, so that a sync which names more meanwhile is seen by the move.
     let state = state::existing(conn, library).await?;
@@ -193,18 +238,7 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
     let key = credentials.library().file_name_key();
     let mut held: BTreeMap<ContentHash, bool> = BTreeMap::new();
     if !matches!(served, Ok(Serves::Nothing)) {
-        let mut from = None;
-        loop {
-            let page = replica.files(conn, from.as_ref(), PAGE).await?;
-            for named in &page.files {
-                let here = store.open(&named.file).await.map_err(store_error)?;
-                *held.entry(named.file.hash).or_default() |= here.is_some();
-            }
-            from = page.next;
-            if from.is_none() {
-                break;
-            }
-        }
+        held = named(conn, replica, store).await?;
         lost.extend(
             held.iter()
                 .filter(|(_, here)| !**here)
@@ -213,15 +247,7 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
     }
     if leaving && state.is_some() {
         // The server is not asked about these, as what waits in the queue is not for it to know.
-        let queued: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT hash, size FROM main.fongo_client_uploads WHERE library = ? AND refusal IS NOT ?",
-        )
-        .bind(&library.0[..])
-        .bind(FileRefusal::NotOnServer.code())
-        .fetch_all(&mut *conn)
-        .await?;
-        for (hash, size) in queued {
-            let file = queue::file_of(hash, size)?;
+        for file in uploads(conn, Some(library)).await? {
             if !held.contains_key(&file.hash)
                 && store.open(&file).await.map_err(store_error)?.is_some()
             {
@@ -277,6 +303,58 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
             record: s.resets,
         }),
     })
+}
+
+/// Refuses a database what would be lost cannot be told of now.
+async fn check_ready(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), Error> {
+    crate::check_connection(conn).await?;
+    if !replica.installed(conn).await? {
+        return Err(fongo_sync_sqlite::Error::NotInstalled.into());
+    }
+    if replica.suspended(conn).await? {
+        return Err(fongo_sync_sqlite::Error::Suspended.into());
+    }
+    Ok(())
+}
+
+/// Each content the state names, and whether `store` holds it.
+async fn named<S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    store: &S,
+) -> Result<BTreeMap<ContentHash, bool>, Error> {
+    let mut held: BTreeMap<ContentHash, bool> = BTreeMap::new();
+    let mut from = None;
+    loop {
+        let page = replica.files(conn, from.as_ref(), PAGE).await?;
+        for named in &page.files {
+            let here = store.open(&named.file).await.map_err(store_error)?;
+            *held.entry(named.file.hash).or_default() |= here.is_some();
+        }
+        from = page.next;
+        if from.is_none() {
+            return Ok(held);
+        }
+    }
+}
+
+/// The files queued for upload to `library`, or to any, without the records of those found nowhere.
+async fn uploads(
+    conn: &mut SqliteConnection,
+    library: Option<LibraryId>,
+) -> Result<Vec<FileRef>, Error> {
+    let queued: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT hash, size FROM main.fongo_client_uploads
+          WHERE (?1 IS NULL OR library = ?1) AND refusal IS NOT ?2",
+    )
+    .bind(library.as_ref().map(|library| &library.0[..]))
+    .bind(FileRefusal::NotOnServer.code())
+    .fetch_all(&mut *conn)
+    .await?;
+    queued
+        .into_iter()
+        .map(|(hash, size)| queue::file_of(hash, size))
+        .collect()
 }
 
 /// Asks the server what it holds of the library past what this device read.

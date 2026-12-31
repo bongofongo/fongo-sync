@@ -1653,7 +1653,8 @@ upload and fetch, then call again. For a user who was told what would be lost an
 a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the
 call, a row written here is still found; an envelope another device appends to the old library, or a
 file the application drops from its store by itself, is not. The client crate has the look alone as
-`check_leave`.
+`check_leave`, and as `check_leave_offline` for a device whose credentials are gone, which counts
+the changes and what can be told of the files without the server.
 
 `list_devices` lists the library's devices, and `remove_device` removes another, such as a lost
 phone: the server refuses every request of the removed device, closes its

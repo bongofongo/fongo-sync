@@ -160,7 +160,8 @@
 //! [`move_to_library`]: it keeps its replica and entity ids and sends everything it holds there, so
 //! that rows the devices shared arrive once, and it syncs the old library no more. What it does not
 //! hold cannot move, so [`check_move`] looks for that first. A device that leaves for good, its
-//! replica uninstalled and its credentials dropped, asks [`check_leave`] before.
+//! replica uninstalled and its credentials dropped, asks [`check_leave`] before, or, where they are
+//! gone already, [`check_leave_offline`].
 //!
 //! # Devices and removal
 //!
@@ -240,7 +241,7 @@ pub use library::{
     DeviceOffer, Registered, WrapListing, add_device, create_library, create_library_with,
     create_library_with_entitlement, join_library, join_library_with,
 };
-pub use losses::{Checked, check_leave, check_move};
+pub use losses::{Checked, check_leave, check_leave_offline, check_move};
 pub use moving::{move_to_library, move_to_library_and_discard};
 pub use notify::{ChannelClosed, channel_closed, message_worth_syncing, worth_syncing};
 pub use queue::{

@@ -695,6 +695,67 @@ async fn a_migration_reports_a_broken_lock_path_without_running() {
     }
 }
 
+/// Where the credentials are gone, as when only the database came back from a backup, a leave still
+/// finds, without the server, the files it would lose: one whose upload waits, one this device has
+/// yet to claim and one its store lacks. It refuses then, changing nothing, and otherwise finishes.
+#[tokio::test]
+async fn a_leave_without_credentials_counts_the_files_that_need_no_server() {
+    use fongo_sync_app::MembershipError;
+
+    let server = TestServer::new();
+    server.offer_files(true);
+    let a = shelf("leave-files", new_library(&server).await.unwrap()).await;
+    let source = MemStore::new();
+    let cover = source.put(b"cover 1");
+    a.shelve(1).await;
+    a.sync(&server).await.unwrap();
+    let nowhere = IdentityFile::new(&a.dir);
+    let clock = || server.time();
+    let leave = || a.library.leave(&server, &nowhere, &source, clock);
+    let refused = async |why: &str| {
+        let requests = server.requests();
+        let left = leave().await;
+        assert!(
+            matches!(
+                left,
+                Err(MembershipError::WouldLose {
+                    changes: 0,
+                    files: 1,
+                    unread: None
+                })
+            ),
+            "{why}: {left:?}"
+        );
+        assert_eq!(server.requests(), requests, "{why}");
+    };
+    refused("an upload that waits").await;
+    assert_eq!(
+        a.count("SELECT count(*) FROM fongo_client_uploads").await,
+        1
+    );
+
+    a.library
+        .upload(&server, &a.credentials, &source, clock, 1)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    source.evict(&cover);
+    refused("a file the store lacks").await;
+    source.put(b"cover 1");
+    a.exec(
+        "INSERT INTO fongo_client_unclaimed (library, id, added)
+         SELECT library, randomblob(32), 1 FROM fongo_client_state",
+    )
+    .await;
+    refused("a file to claim").await;
+
+    a.exec("DELETE FROM fongo_client_unclaimed").await;
+    leave().await.unwrap();
+    let left = "SELECT count(*) FROM sqlite_master WHERE name LIKE 'fongo_client_%'";
+    assert_eq!(a.count(left).await, 0);
+    assert_eq!(a.count("SELECT count(*) FROM books").await, 1);
+}
+
 /// A held upload protects both the original library and an independent
 /// opener using the same state directory. Cancellation releases both guards.
 #[tokio::test]
