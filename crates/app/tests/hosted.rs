@@ -1926,7 +1926,8 @@ async fn a_remake_through_the_site_does_not_give_up_what_was_not_read() {
             Err(MembershipError::WouldLose {
                 changes: 0,
                 files: 0,
-                unread: Some(1)
+                unread: Some(1),
+                notices: 0
             })
         )
     };

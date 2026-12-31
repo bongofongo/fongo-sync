@@ -721,7 +721,8 @@ async fn a_leave_without_credentials_counts_the_files_that_need_no_server() {
                 Err(MembershipError::WouldLose {
                     changes: 0,
                     files: 1,
-                    unread: None
+                    unread: None,
+                    notices: 0
                 })
             ),
             "{why}: {left:?}"
@@ -4151,6 +4152,7 @@ mod last_copy {
                 changes,
                 files,
                 unread,
+                notices: 0,
             }) => (changes, files, unread),
             other => panic!("expected what would be lost, got {other:?}"),
         }

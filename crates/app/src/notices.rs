@@ -1024,6 +1024,26 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     tx.commit().await
 }
 
+/// How many notices not marked seen tell what nothing else does: a conflict, an envelope refused, or
+/// what the application told. The others say how things stand, which the rows held back, the files
+/// and the device's identity show by themselves. One only a newer build can read counts too, as a
+/// leave would drop it for that build as well.
+pub(crate) async fn untold(conn: &mut SqliteConnection) -> Result<u64, NoticesError> {
+    let Some(version) = readable(conn).await? else {
+        return Ok(0);
+    };
+    let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1
+            AND (kind IN ('conflict', 'refused') OR substr(kind, 1, length(?2)) = ?2)"
+    )))
+    .bind(version)
+    .bind(APPLICATION)
+    .fetch_one(conn)
+    .await
+    .map_err(NoticesError::Database)?;
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
 /// After leave, only the metadata table survives. Reading the revision
 /// must neither reset it to zero nor lay down the notices again.
 #[derive(Default)]

@@ -1673,7 +1673,9 @@ leaves, that the server does not have complete, and the envelopes `unread` in th
 that many, as one page of it is looked at. Where the
 server cannot say, as offline or once it removed the device, `unread` is `None`, or the call fails
 with why (`MembershipError::NotChecked`); of a library the server deleted, only what is here can be
-lost. What a newer version of the application sent and this one cannot write counts among `changes`
+lost. `Library::leave`, which forgets the notices, counts in `notices` those not marked seen that
+tell of a conflict or a refused envelope, or that the application told. What a newer version of the
+application sent and this one cannot write counts among `changes`
 as a device leaves only then, where `library_status` says that the library is not entitled, so that
 its server may delete it, or where the server cannot say: until then the server has it too.
 Files count whatever the other devices hold, since nothing says that those are still in use. Sync,
