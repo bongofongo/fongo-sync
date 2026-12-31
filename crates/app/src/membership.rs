@@ -952,12 +952,15 @@ impl<H: Hooks> Library<H> {
     ///
     /// To go for good a device removes itself first and then leaves, since a leave drops the
     /// credentials it asks with. The server no longer answers it by then, so [`Library::leave`]
-    /// returns [`MembershipError::WouldLose`] where something was written here since, or where this
-    /// device keeps rows or fields this version cannot write, as this may be the last copy, and
-    /// otherwise [`MembershipError::NotChecked`] with [`Standing::DeviceRemoved`]: then
-    /// [`Library::leave_and_discard`] gives up nothing this call did not look for, but what others
-    /// sent since. This call counts neither those rows and fields, while the server holds the
-    /// library, nor the notices not seen, since it keeps both: only a leave gives them up. The files
+    /// returns [`MembershipError::WouldLose`] where something was written here since, where this
+    /// device keeps rows or fields this version cannot write, as this may be the last copy, or where
+    /// there are notices not seen, and otherwise [`MembershipError::NotChecked`] with
+    /// [`Standing::DeviceRemoved`]: then [`Library::leave_and_discard`] gives up nothing this call
+    /// did not look for, but what others sent since. This call does not count the notices, which it
+    /// keeps, nor those rows and fields while the server says that the library is entitled. Where
+    /// it is not, or the server offers no files and so cannot say, it is refused for them as a leave
+    /// is: update the application, or use [`Library::remove_this_device_and_discard`], which keeps
+    /// them here too. The files
     /// it uploaded that nothing it sent names stay on the server, whether it removes itself or only leaves, until the server has a grace period for them
     /// ([`fongo_sync_client::remove_this_device`]). Call again after a lost answer. Takes the turn
     /// and the sync lock as [`Library::sync`] does, and keeps transfers out while it looks.

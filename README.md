@@ -709,7 +709,8 @@ it is
 
 - given another key, and `rescan` runs before the value is taken in;
 - given another key, and another row is made at the old one;
-- written with `INSERT OR REPLACE` with another value in every field that was not NULL.
+- written, where its key is minted, with `INSERT OR REPLACE` with another value in every field that
+  was not NULL. One with a natural key stays the same record, and the value waits on.
 
 The triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
@@ -1684,8 +1685,9 @@ healthy or not: otherwise the server has it too.
 Files count whatever the other devices hold, since nothing says that those are still in use. Sync,
 upload and fetch, then call again. For a user who was told what would be lost and chose it, each has
 a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the
-call, a row written here is still found; an envelope another device appends to the old library, or a
-file the application drops from its store by itself, is not. The client crate has the look alone as
+call, a row written here is still found, and a notice told once a leave has uninstalled is kept past
+it; an envelope another device appends to the old library, or a file the application drops from its
+store by itself, is not found. The client crate has the look alone as
 `check_leave`, and as `check_leave_offline` for a device whose credentials are gone, which counts
 the changes and what can be told of the files without the server.
 
@@ -1854,7 +1856,8 @@ sync tables first, in the transaction that finds nothing left to send, and the
 identity after them. If the process stops partway through either, call it again;
 where the identity is gone and the tables are not, `Library::leave` finishes
 only if it finds nothing here that would be lost: no edit that waits to be sent,
-no row or file that this device may be the last to hold, and no conflict unseen.
+no row or file that this device may be the last to hold, and no notice unseen of a conflict, of a
+refused envelope or of the application's own.
 
 The app checks the registry, client table layout and `Hooks::check_schema`
 in one read transaction before registering a destination for a remake or

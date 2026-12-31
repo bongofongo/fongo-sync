@@ -3025,6 +3025,7 @@ async fn an_older_app_does_not_leave_a_server_without_files_with_rows_it_cannot_
         ("no-files-entitled", without_notes(), false),
     ] {
         let server = TestServer::new();
+        server.offer_removal(true);
         let older = beside_a_newer_app(&server, name, registry).await;
         if lapsed {
             server.require_entitlement("renewal");
@@ -3032,18 +3033,24 @@ async fn an_older_app_does_not_leave_a_server_without_files_with_rows_it_cannot_
         }
         let clock = || server.time();
         let left = older.library.leave(&server, &older.store, &(), clock).await;
-        assert!(
-            matches!(
-                left,
-                Err(MembershipError::WouldLose {
-                    changes: 1,
-                    files: 0,
-                    unread: Some(0),
-                    notices: 0
-                })
-            ),
-            "{name}: {left:?}"
-        );
+        let removed = (older.library)
+            .remove_this_device(&server, &older.store, &(), clock)
+            .await
+            .map(drop);
+        for refused in [left, removed] {
+            assert!(
+                matches!(
+                    refused,
+                    Err(MembershipError::WouldLose {
+                        changes: 1,
+                        files: 0,
+                        unread: Some(0),
+                        notices: 0
+                    })
+                ),
+                "{name}: {refused:?}"
+            );
+        }
         assert_ne!(older.installed().await, Installed::Absent, "{name}");
         assert!(older.store.kept().is_some(), "{name}");
         older.library.leave_and_discard(&older.store).await.unwrap();
