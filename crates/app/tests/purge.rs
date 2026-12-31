@@ -757,6 +757,63 @@ async fn a_leave_without_credentials_counts_the_files_that_need_no_server() {
     assert_eq!(a.count("SELECT count(*) FROM books").await, 1);
 }
 
+/// What this version cannot write may be the last copy too where the credentials are gone, and is
+/// found where it came only after the leave looked: the transaction that uninstalls looks again.
+#[tokio::test]
+async fn a_leave_without_credentials_counts_a_row_it_cannot_write_that_came_after_its_look() {
+    use fongo_sync_app::MembershipError;
+
+    let server = TestServer::new();
+    server.offer_files(true);
+    let a = shelf("leave-late", new_library(&server).await.unwrap()).await;
+    let source = MemStore::new();
+    source.put(b"cover 1");
+    a.shelve(1).await;
+    a.sync(&server).await.unwrap();
+    a.library
+        .upload(&server, &a.credentials, &source, || server.time(), 1)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    let nowhere = IdentityFile::new(&a.dir);
+    let leave = || {
+        a.library
+            .leave(&server, &nowhere, &source, || server.time())
+    };
+
+    // The rows are counted before the files a row names are opened.
+    let looked = source.gate(store::Step::Open);
+    source.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+    let write = async {
+        looked.reached().await;
+        a.exec(
+            "INSERT INTO fongo_foreign (collection, gid, field, value, clock)
+             VALUES ('notes', randomblob(16), 'body', 'slow', '1')",
+        )
+        .await;
+        looked.release();
+    };
+    let (left, ()) = tokio::join!(leave(), write);
+    assert!(
+        matches!(
+            left,
+            Err(MembershipError::WouldLose {
+                changes: 1,
+                files: 0,
+                unread: None,
+                notices: 0
+            })
+        ),
+        "{left:?}"
+    );
+    let kernel = "SELECT count(*) FROM sqlite_master WHERE name = 'fongo_foreign'";
+    assert_eq!(a.count(kernel).await, 1);
+
+    a.exec("DELETE FROM fongo_foreign").await;
+    leave().await.unwrap();
+    assert_eq!(a.count(kernel).await, 0);
+}
+
 /// A held upload protects both the original library and an independent
 /// opener using the same state directory. Cancellation releases both guards.
 #[tokio::test]
