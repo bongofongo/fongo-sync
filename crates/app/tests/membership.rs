@@ -236,6 +236,10 @@ impl<H: Hooks> Shelf<H> {
 }
 
 async fn shelf_with<H: Hooks>(name: &str, titles: &[&str], hooks: H) -> Shelf<H> {
+    shelf_of(name, titles, hooks, registry()).await
+}
+
+async fn shelf_of<H: Hooks>(name: &str, titles: &[&str], hooks: H, registry: Registry) -> Shelf<H> {
     let dir = scratch(name);
     let database = dir.join("library.db");
     let mut conn = options(&database).connect().await.unwrap();
@@ -250,7 +254,7 @@ async fn shelf_with<H: Hooks>(name: &str, titles: &[&str], hooks: H) -> Shelf<H>
             .unwrap();
     }
     conn.close().await.unwrap();
-    let mut config = Config::new(options(&database), registry());
+    let mut config = Config::new(options(&database), registry);
     config.state_dir = Some(dir.clone());
     let library = Library::open(config, hooks, &()).await.unwrap().library;
     Shelf {
@@ -2911,6 +2915,92 @@ async fn a_leave_without_credentials_finishes_only_where_no_edit_waits() {
     assert_eq!(server.requests() - requests, asked);
     assert_eq!(shelf.installed().await, Installed::Absent);
     assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
+}
+
+/// A device whose app syncs with `registry`, older than the other's, holding all the other sent.
+async fn beside_a_newer_app(server: &TestServer, name: &str, registry: Registry) -> Shelf {
+    let newer = shelf(name, &["Middlemarch"]).await;
+    let made = newer.create(server).await.unwrap();
+    sqlx::query("INSERT INTO notes (book_id, body) SELECT id, 'slow' FROM books")
+        .execute(&mut newer.conn().await)
+        .await
+        .unwrap();
+    newer.sync(server).await.unwrap();
+    let older = shelf_of(name, &[], (), registry).await;
+    let code = made.credentials.recovery_code();
+    older.join(server, &code).await.unwrap();
+    older.sync(server).await.unwrap();
+    older.sync(server).await.unwrap();
+    assert_eq!(older.titles().await, ["Middlemarch"]);
+    older
+}
+
+fn without_notes() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field_reporting_conflicts("title"),
+    ])
+    .unwrap()
+}
+
+fn without_bodies() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field_reporting_conflicts("title"),
+        Collection::minted("notes", "notes", "id").owner("book_id", "books"),
+    ])
+    .unwrap()
+}
+
+/// What an older app received and cannot write is no loss while the server holds it: a synced
+/// device leaves without giving anything up.
+#[tokio::test]
+async fn an_older_app_that_is_synced_leaves_a_library_its_server_still_holds() {
+    for (name, registry) in [
+        ("older-collection", without_notes()),
+        ("older-field", without_bodies()),
+    ] {
+        let server = TestServer::new();
+        let older = beside_a_newer_app(&server, name, registry).await;
+        let clock = || server.time();
+        (older.library.leave(&server, &older.store, &(), clock).await)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(older.installed().await, Installed::Absent);
+    }
+}
+
+/// Leaves with nothing known to be on a server: once it deleted the library, while it cannot be
+/// reached, and without credentials to ask with. Each is refused for one row, changing nothing.
+async fn refused_for_the_last_copy(name: &str, registry: Registry) {
+    let server = TestServer::new();
+    let older = beside_a_newer_app(&server, name, registry).await;
+    let identity = older.store.kept().unwrap();
+    let refused = async |unread: Option<u64>, why: &str| {
+        let clock = || server.time();
+        let left = older.library.leave(&server, &older.store, &(), clock).await;
+        let Err(MembershipError::WouldLose {
+            changes: 1,
+            files: 0,
+            unread: found,
+        }) = left
+        else {
+            panic!("{why}: {left:?}");
+        };
+        assert_eq!(found, unread, "{why}");
+        assert_ne!(older.installed().await, Installed::Absent, "{why}");
+    };
+    older.store.remove().await.unwrap();
+    refused(None, "no credentials").await;
+    older.store.store(&identity).await.unwrap();
+    server.drop_at(Endpoint::Read, 1);
+    refused(None, "no answer").await;
+    server.delete_library(library_of(&identity));
+    refused(Some(0), "a deleted library").await;
+    older.library.leave_and_discard(&older.store).await.unwrap();
+}
+
+/// Rows of a collection an older app lacks, kept for its update, may be the last copy.
+#[tokio::test]
+async fn an_older_app_does_not_leave_with_the_last_copy_of_rows_it_cannot_write() {
+    refused_for_the_last_copy("last-rows", without_notes()).await;
 }
 
 /// A leave whose store keeps the identity it was told to remove stops before the kernel's

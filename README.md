@@ -1647,7 +1647,9 @@ here (a move takes those along, and counts only a row waiting for a value longer
 stores), the `files` this device does not hold, or, as it
 leaves, that the server does not have complete, and the envelopes `unread` in the log. Where the
 server cannot say, as offline or once it removed the device, `unread` is `None`, or the call fails
-with why (`MembershipError::NotChecked`); a library the server deleted has nothing left to lose.
+with why (`MembershipError::NotChecked`); of a library the server deleted, only what is here can be
+lost. What a newer version of the application sent and this one cannot write counts among `changes`
+as a device leaves only then, or where the server cannot say: until then the server has it too.
 Files count whatever the other devices hold, since nothing says that those are still in use. Sync,
 upload and fetch, then call again. For a user who was told what would be lost and chose it, each has
 a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the

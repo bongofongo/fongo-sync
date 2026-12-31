@@ -1179,7 +1179,7 @@ async fn a_move_on_a_connection_whose_transaction_sqlite_ended_is_refused() {
 }
 
 impl Dev {
-    async fn check_leave(&mut self, server: &Server) -> Result<(), Error> {
+    async fn check_leave(&mut self, server: &Server) -> Result<bool, Error> {
         let (conn, store) = (&mut self.conn, &self.store);
         let clock = || server.time();
         check_leave(conn, &self.replica, server, &self.credentials, store, clock).await
@@ -1259,7 +1259,7 @@ async fn two_level(server: &Server) -> (Dev, Dev) {
 async fn what_would_be_lost_is_counted_and_a_refusal_changes_nothing() {
     let server = Server::new();
     let (mut a, mut b) = two_level(&server).await;
-    a.check_leave(&server).await.unwrap();
+    assert!(a.check_leave(&server).await.unwrap());
     let _ = a.check_move(&server).await.unwrap();
 
     // An edit and a deletion not sent.
@@ -1433,7 +1433,7 @@ async fn what_the_server_cannot_say_is_refused_and_a_deleted_library_has_nothing
     let _ = a.check_move(&server).await.unwrap();
     let file = b.files().await[0];
     b.store.evict(&file);
-    b.check_leave(&server).await.unwrap();
+    assert!(!b.check_leave(&server).await.unwrap());
     let _ = b.check_move(&server).await.unwrap();
     server.behave();
 

@@ -386,6 +386,14 @@ pub(crate) enum Losses<'a, T, F> {
     Discard,
 }
 
+/// What a leave's look for losses, which found none, learnt of the server.
+struct Look {
+    /// The envelopes not read, or `None` where no server could be asked.
+    unread: Option<u64>,
+    /// Whether the server holds what this device received, so that dropping it here is no loss.
+    holds: bool,
+}
+
 /// The transport of a call that asks no server, of which there is none.
 enum Nowhere {}
 
@@ -540,7 +548,11 @@ impl<H: Hooks> Library<H> {
     ///   as they are, but no other device would learn of them, and joining again does not send them
     ///   as the changes they were. Values kept as this device's own, such as what a migration wrote
     ///   ([`Resume::Baseline`](fongo_sync_client::sqlite::Resume::Baseline)), are not sent and not
-    ///   counted.
+    ///   counted. Rows a newer version of the application sent that this one cannot write are kept
+    ///   for its update. They are no loss while the server holds the library, but count where it
+    ///   deleted it or cannot be asked, since this may be the last copy: have the user update the
+    ///   application, which then writes them, or choose to give them up with
+    ///   [`leave_and_discard`](Library::leave_and_discard).
     /// - `files`: files this device would lose or keep from the others: each that a row names unless
     ///   `files` holds it and the server has it complete, those queued for upload, and those sent
     ///   whose claim the server does not have yet. A file let go of ([`Library::may_drop`]) or never
@@ -558,7 +570,8 @@ impl<H: Hooks> Library<H> {
     /// capture is suspended; `unread` is `None` in place of that error where changes or files were
     /// found all the same. [`MembershipError::Store`] where the credentials to ask with cannot be
     /// read. Where the server says that it deleted the library,
-    /// there is nothing of it to give up; one that has no such library may only be another server.
+    /// only what is here can be lost, `changes` and the uploads that wait; one that has no such
+    /// library may only be another server.
     /// [`fongo_sync_client::check_leave`] says what is asked.
     ///
     /// The look is of that moment. What is written here after it is found in the transaction that
@@ -658,9 +671,9 @@ impl<H: Hooks> Library<H> {
             && !absent
         {
             let replica = self.replica();
-            let unread = match loaded.map_err(MembershipError::Store)? {
+            let look = match loaded.map_err(MembershipError::Store)? {
                 Some(Identity { credentials, .. }) => {
-                    fongo_sync_client::check_leave(
+                    let holds = fongo_sync_client::check_leave(
                         &mut conn,
                         replica,
                         from,
@@ -670,7 +683,10 @@ impl<H: Hooks> Library<H> {
                     )
                     .await
                     .map_err(losing)?;
-                    Some(0)
+                    Look {
+                        unread: Some(0),
+                        holds,
+                    }
                 }
                 // Nothing of the library can be asked for, now or later, so what is here is all
                 // there is to give up.
@@ -678,13 +694,16 @@ impl<H: Hooks> Library<H> {
                     fongo_sync_client::check_leave_offline(&mut conn, replica, files)
                         .await
                         .map_err(losing)?;
-                    None
+                    Look {
+                        unread: None,
+                        holds: false,
+                    }
                 }
             };
             // The credentials go only once this found, in the transaction that uninstalls, that
             // nothing was written since: a refusal then never depends on putting them back. Where
             // this stops between the two, they are left over, which the next leave removes.
-            self.uninstall_for_leave(&mut conn, Some(unread)).await?;
+            self.uninstall_for_leave(&mut conn, Some(look)).await?;
             self.forget_synced_as();
             store.remove().await.map_err(MembershipError::Store)?;
             if (store.load().await.map_err(MembershipError::Store)?).is_some() {
@@ -929,12 +948,12 @@ impl<H: Hooks> Library<H> {
         Ok(installed)
     }
 
-    /// Uninstalls; `refusing`, with the envelopes known not to be read, where rows not sent, such as
-    /// those written since the look and before this took the write lock, are not to be lost.
+    /// Uninstalls; after `look`, only where the rows it counted, such as those written since and
+    /// before this took the write lock, are none still.
     async fn uninstall_for_leave(
         &self,
         conn: &mut SqliteConnection,
-        refusing: Option<Option<u64>>,
+        look: Option<Look>,
     ) -> Result<(), MembershipError> {
         let _notices = self.notice_turn.lock().await;
         // Wait for writers and readers on SQLx's worker. Taking the lock
@@ -947,9 +966,12 @@ impl<H: Hooks> Library<H> {
         // The store ran outside the database lock. Recheck both layouts
         // before uninstall drops all fongo_client_ tables.
         if self.check_leave_layouts(&mut tx).await? != Installed::Absent {
-            if let Some(unread) = refusing {
-                let changes = (self.replica().pending_rows(&mut tx).await)
-                    .map_err(|error| MembershipError::NotChecked(error.into()))?;
+            if let Some(Look { unread, holds }) = look {
+                let changes = match holds {
+                    true => self.replica().pending_rows(&mut tx).await,
+                    false => self.replica().kept_rows(&mut tx).await,
+                }
+                .map_err(|error| MembershipError::NotChecked(error.into()))?;
                 if changes > 0 {
                     return Err(MembershipError::WouldLose {
                         changes,

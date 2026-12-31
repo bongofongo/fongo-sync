@@ -423,11 +423,11 @@ async fn an_older_registry_counts_what_it_cannot_interpret() {
     }
 }
 
-/// What was received for a collection the registry lacks was never written here: each row of one
-/// counts as pending, whatever it has changes of, but not once it is deleted, when it has nothing
-/// to write.
+/// What was received for a collection the registry lacks was never written here, but whoever sent it
+/// had a server take it: each row of one is kept, not pending, whatever it has changes of, but not
+/// once it is deleted, when it has nothing to write. Once resent it is pending until it is sent.
 #[tokio::test]
-async fn rows_received_for_a_collection_not_known_here_are_pending_until_deleted() {
+async fn rows_received_for_a_collection_not_known_here_are_kept_until_deleted() {
     let world = World::new(4);
     let newer = Replica::new(registry(2));
     let older = Replica::new(registry(0));
@@ -439,7 +439,7 @@ async fn rows_received_for_a_collection_not_known_here_are_pending_until_deleted
         .apply(&mut b, &sent(&newer, &mut a).await)
         .await
         .unwrap();
-    assert_eq!(older.pending_rows(&mut b).await.unwrap(), 0);
+    assert_eq!(older.kept_rows(&mut b).await.unwrap(), 0);
     for (sql, rows) in [
         (
             "INSERT INTO notes (book_id, body) VALUES (1, 'slow'), (1, 'long')",
@@ -452,10 +452,17 @@ async fn rows_received_for_a_collection_not_known_here_are_pending_until_deleted
         newer.collect(&mut a).await.unwrap();
         let changes = sent(&newer, &mut a).await;
         older.apply(&mut b, &changes).await.unwrap();
-        assert_eq!(older.pending_rows(&mut b).await.unwrap(), rows, "{sql}");
+        assert_eq!(older.kept_rows(&mut b).await.unwrap(), rows, "{sql}");
+        assert_eq!(older.pending_rows(&mut b).await.unwrap(), 0, "{sql}");
     }
+    // The book and both notes, the deleted one's deletion too.
+    older.resend(&mut b).await.unwrap();
+    assert_eq!(older.pending_rows(&mut b).await.unwrap(), 3);
+    assert_eq!(older.kept_rows(&mut b).await.unwrap(), 3);
+    sent(&older, &mut b).await;
+    assert_eq!(older.pending_rows(&mut b).await.unwrap(), 0);
     newer.install(&mut b).await.unwrap();
-    assert_eq!(newer.pending_rows(&mut b).await.unwrap(), 0);
+    assert_eq!(newer.kept_rows(&mut b).await.unwrap(), 0);
 }
 
 /// Before the field is declared, either of its two winners could matter. Once declared

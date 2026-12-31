@@ -44,12 +44,17 @@ pub(crate) struct Read {
 }
 
 /// Whether this device can give up the library of `credentials` for good, uninstalling its replica
-/// and dropping its credentials, without losing anything: `Ok` where it can, and otherwise
+/// and dropping its credentials, without losing anything: `Ok` where it can, `true` if the server
+/// holds the library and `false` if it says that it deleted it, and otherwise
 /// [`Error::WouldLose`], which counts what would be lost. It changes nothing, so after a refusal
 /// sync, [`crate::upload`] and [`crate::fetch`], and ask again.
 ///
 /// - `changes`: rows with something here that was never sent, or was received and never written
-///   here ([`Replica::pending_rows`]).
+///   here ([`Replica::pending_rows`]). What was received that this registry cannot write, as an
+///   older application's cannot, is no loss while the server answers and holds the log it came
+///   from. Otherwise, the library deleted or the server's part not known, this may be the last
+///   copy, and its rows count too ([`Replica::kept_rows`]): an application that can write them
+///   takes them in, or a move takes them along.
 /// - `files`: contents this device would lose or keep from the others. Each content the state names
 ///   ([`Replica::files`]) counts unless `store` holds it and the server answers that it has it
 ///   complete, whatever other devices hold: the server does not say which device is still in use,
@@ -71,8 +76,9 @@ pub(crate) struct Read {
 /// ([`Standing::LibraryDeleted`]) holds nothing to give up, so only `changes` and uploads still
 /// queued count then.
 ///
-/// It holds for the moment it looks. A row written after it is found by [`Replica::pending_rows`]
-/// in the transaction that uninstalls: ask again there. An envelope another device appends after
+/// It holds for the moment it looks. A row written after it is found in the transaction that
+/// uninstalls by [`Replica::pending_rows`], or, where this gave `false`, by
+/// [`Replica::kept_rows`]: ask again there. An envelope another device appends after
 /// it stays on the server, for the devices that remain and the recovery code.
 ///
 /// Asks for the capabilities, the envelope at the cursor and a page of the log, and which files the
@@ -86,11 +92,10 @@ pub async fn check_leave<T: Transport, S: FileStore>(
     credentials: &Credentials,
     store: &S,
     now: impl Fn() -> u64 + Sync,
-) -> Result<(), Error> {
-    survey(conn, replica, transport, credentials, store, now, true)
-        .await?
-        .verdict()
-        .map(drop)
+) -> Result<bool, Error> {
+    let found = survey(conn, replica, transport, credentials, store, now, true).await?;
+    let holds = found.holds;
+    found.verdict().map(|_| holds)
 }
 
 /// [`check_leave`] for a device whose credentials are gone, as where only its database came back
@@ -98,13 +103,14 @@ pub async fn check_leave<T: Transport, S: FileStore>(
 /// otherwise [`Error::WouldLose`] with `unread` `None`. What the server holds that this device has
 /// not is not known, and `Ok` does not say that there is none.
 ///
-/// `changes` is as there. `files` counts the contents the state names that `store` lacks, those
+/// `changes` is as there where the server's part is not known. `files` counts the contents the state names that `store` lacks, those
 /// queued for upload that the state names or `store` holds, refused ones included, and the files
 /// this device has yet to claim. A file to claim is known only by the library's name for it, so one
 /// that is also queued or lacking counts twice. An upload the server has already, of which this
 /// device did not learn, counts too.
 ///
-/// It holds for the moment it looks, changes nothing and requires what [`check_leave`] does.
+/// It holds for the moment it looks, changes nothing and requires what [`check_leave`] does. Ask
+/// again with [`Replica::kept_rows`] in the transaction that uninstalls.
 pub async fn check_leave_offline<S: FileStore>(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -112,7 +118,7 @@ pub async fn check_leave_offline<S: FileStore>(
 ) -> Result<(), Error> {
     check_ready(conn, replica).await?;
     let queues = state::queues(conn).await?;
-    let changes = replica.pending_rows(conn).await?;
+    let changes = replica.kept_rows(conn).await?;
     let held = named(conn, replica, store).await?;
     let mut lost: HashSet<ContentHash> = (held.iter())
         .filter(|(_, here)| !**here)
@@ -179,6 +185,8 @@ pub(crate) struct Survey {
     files: u64,
     /// The envelopes not read, or why the server's part is not known.
     pub(crate) unread: Result<u64, Error>,
+    /// Whether the server answered that it holds the log this device read.
+    holds: bool,
     read: Read,
 }
 
@@ -224,7 +232,7 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
     let library = credentials.library_id();
     // Before the files are listed, so that a sync which names more meanwhile is seen by the move.
     let state = state::existing(conn, library).await?;
-    let changes = match leaving {
+    let mut changes = match leaving {
         true => replica.pending_rows(conn).await?,
         // What a move does not resend.
         false => replica.long_rows(conn).await?,
@@ -234,6 +242,11 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
         now: &now,
     };
     let served = serves(&rpc, credentials, state.as_ref()).await;
+    // Without a record of having read its log, nothing received is known to be in it.
+    let holds = matches!(served, Ok(Serves::Log { .. })) && state.is_some();
+    if leaving && !holds {
+        changes = replica.kept_rows(conn).await?;
+    }
     let mut lost: HashSet<BlobId> = HashSet::new();
     let key = credentials.library().file_name_key();
     let mut held: BTreeMap<ContentHash, bool> = BTreeMap::new();
@@ -298,6 +311,7 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
         changes,
         files: lost.len() as u64,
         unread,
+        holds,
         read: state.map_or_else(Read::default, |s| Read {
             cursor: s.cursor,
             record: s.resets,
