@@ -3333,6 +3333,9 @@ async fn a_release_forgets_every_edit_sent_through_it_and_no_other() {
         // Some releases bring nothing, and some leave most of what is remembered.
         let last = a.int("SELECT max(seq) FROM fongo_bases").await;
         through += (last - through) * (round % 4) / 4;
+        // As once sent and acknowledged: the base of an edit still waiting stays.
+        a.run(&format!("DELETE FROM fongo_outbox WHERE seq <= {through}"))
+            .await;
         replica.release_bases(&mut a.conn, through).await.unwrap();
         expected.retain(|_, seq| *seq > through);
         let left: Vec<String> = expected.iter().map(|(c, s)| format!("{c} {s}")).collect();
@@ -3343,6 +3346,7 @@ async fn a_release_forgets_every_edit_sent_through_it_and_no_other() {
             left.len()
         );
     }
+    a.run("DELETE FROM fongo_outbox").await;
     replica.release_bases(&mut a.conn, i64::MAX).await.unwrap();
     assert_eq!(a.int("SELECT count(*) FROM fongo_bases").await, 0);
 }

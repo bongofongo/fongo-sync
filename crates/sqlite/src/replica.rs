@@ -3995,9 +3995,9 @@ impl Replica {
     /// with replicas that knew the old ones gives two copies of each row that has no identity.
     /// The outbox then counts from 1 again: a transport of the application's own must not
     /// [`Replica::release_bases`] afterwards through a position it read before, which would forget
-    /// the bases of changes made since. `fongo-sync-client` does not. Ends a suspension with the rest. Removes tables of an earlier layout too, whatever it
-    /// was, but refuses those of a later one ([`Error::NewerLayout`]), which may hold what this
-    /// build does not know to remove.
+    /// the bases of changes sent since. `fongo-sync-client` does not. Ends a suspension with the
+    /// rest. Removes tables of an earlier layout too, whatever it was, but refuses those of a later
+    /// one ([`Error::NewerLayout`]), which may hold what this build does not know to remove.
     pub async fn uninstall(&self, conn: &mut SqliteConnection) -> Result<()> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
@@ -5321,6 +5321,11 @@ impl Replica {
     /// syncs through `fongo-sync-client` need not; any other must, after sending: until it does,
     /// each later remote edit to a value written or found here is reported as a conflict, and one
     /// row is kept in `fongo_bases` for each such value of a field that reports conflicts.
+    ///
+    /// The base of an edit still in the outbox stays, whatever `through` says: a position read
+    /// before the kernel was uninstalled and installed anew, or an older copy of the database put
+    /// in its place, may be past edits made since. Of those it forgets the bases only once they
+    /// were sent, which may be before the log is read past them.
     pub async fn release_bases(&self, conn: &mut SqliteConnection, through: i64) -> Result<()> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
@@ -5331,12 +5336,16 @@ impl Replica {
                 // remembered again in place may stand out of order: what is past one of those is
                 // forgotten with it, once it is sent. What is kept for an apply to report is no
                 // edit, and stays whatever is released.
+                let sent = "(SELECT min(?1, coalesce(
+                                (SELECT min(seq) - 1 FROM main.fongo_outbox), ?1)))";
                 db.exec(
-                    "DELETE FROM main.fongo_bases
-                      WHERE seq <= ?1 AND collection <> ?2 AND rowid < coalesce(
-                            (SELECT rowid FROM main.fongo_bases
-                              WHERE seq > ?1 AND collection <> ?2 ORDER BY rowid LIMIT 1),
-                            9223372036854775807)",
+                    &format!(
+                        "DELETE FROM main.fongo_bases
+                          WHERE seq <= {sent} AND collection <> ?2 AND rowid < coalesce(
+                                (SELECT rowid FROM main.fongo_bases
+                                  WHERE seq > {sent} AND collection <> ?2 ORDER BY rowid LIMIT 1),
+                                9223372036854775807)"
+                    ),
                     &[Value::Int(through), Value::Text(OVERWRITTEN.into())],
                 )?;
                 Ok(())

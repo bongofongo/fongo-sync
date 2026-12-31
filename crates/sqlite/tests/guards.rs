@@ -216,6 +216,73 @@ async fn an_acknowledgment_of_what_a_database_held_before_drops_nothing_made_sin
     }
 }
 
+/// The base of an edit still waiting to be sent is kept, though a transport releases bases through a
+/// position it read before the database was rebuilt or an older copy of it put back: a change made
+/// elsewhere without knowing the edit is still reported as a conflict with it.
+#[tokio::test]
+async fn releasing_the_bases_of_what_a_database_held_before_keeps_those_of_edits_not_yet_sent() {
+    let registry = || {
+        let books = Collection::minted("books", "books", "id")
+            .field_reporting_conflicts("title")
+            .field("isbn");
+        Registry::new(vec![books]).unwrap()
+    };
+    for restored in [false, true] {
+        let world = World::new(47);
+        let (mut a, mut b) = (database(&world, 0).await, database(&world, 1).await);
+        let replica = Replica::new(registry());
+        replica.install(&mut a).await.unwrap();
+        replica.install(&mut b).await.unwrap();
+        run(&mut b, "INSERT INTO books (title) VALUES ('Emma')").await;
+        replica.collect(&mut b).await.unwrap();
+        let emma = sent(&replica, &mut b).await;
+        replica.apply(&mut a, &emma).await.unwrap();
+        let mut copy = world.copy(&mut a, 0).await;
+        for title in ["Romola", "Felix Holt", "Shirley"] {
+            run(
+                &mut a,
+                &format!("INSERT INTO books (title) VALUES ('{title}')"),
+            )
+            .await;
+        }
+        replica.collect(&mut a).await.unwrap();
+        let old = replica.outbox(&mut a, u32::MAX).await.unwrap();
+        if restored {
+            world.restore(&mut copy, &mut a).await;
+        } else {
+            replica.uninstall(&mut a).await.unwrap();
+            run(&mut a, "DELETE FROM books").await;
+            replica.install(&mut a).await.unwrap();
+            replica.apply(&mut a, &emma).await.unwrap();
+        }
+        run(&mut a, "UPDATE books SET title = 'Mine'").await;
+        replica.collect(&mut a).await.unwrap();
+        let new = replica.outbox(&mut a, u32::MAX).await.unwrap();
+        assert!(!new.changes.is_empty() && new.through <= old.through);
+
+        replica
+            .acknowledge(&mut a, old.through, &old.changes)
+            .await
+            .unwrap();
+        replica.release_bases(&mut a, old.through).await.unwrap();
+        run(&mut b, "UPDATE books SET title = 'Theirs'").await;
+        replica.collect(&mut b).await.unwrap();
+        let theirs = sent(&replica, &mut b).await;
+        let applied = replica.apply(&mut a, &theirs).await.unwrap();
+        assert_eq!(applied.conflicts.len(), 1, "restored: {restored}");
+
+        // Once it is sent, and the log read past it, its base goes.
+        let new = sent(&replica, &mut a).await;
+        assert!(sends(&new, "Mine"));
+        replica.release_bases(&mut a, old.through).await.unwrap();
+        run(&mut b, "UPDATE books SET title = 'Theirs again'").await;
+        replica.collect(&mut b).await.unwrap();
+        let theirs = sent(&replica, &mut b).await;
+        let applied = replica.apply(&mut a, &theirs).await.unwrap();
+        assert!(applied.conflicts.is_empty(), "restored: {restored}");
+    }
+}
+
 /// Rows found as their collection is first installed are dated from no wall clock, in their order,
 /// so an older copy of the database put back dates them again as the database it replaced did: a
 /// value written there before that install waits at the position and the clock of the one sent, and
