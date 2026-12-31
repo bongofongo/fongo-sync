@@ -478,22 +478,40 @@ impl<H: Hooks> Library<H> {
     /// where this was the last device, only the recovery code still reads it, so have the user save
     /// that first ([`Credentials::recovery_code`]).
     ///
-    /// Nothing here checks for any of this, or says that it was given up. Before it leaves, an
-    /// application can make sure that nothing is, with no write in between:
+    /// Nothing here checks for any of this, or says that it was given up. An application can check
+    /// first, in this order. These checks cover what the library can tell, in one process, at that
+    /// moment: a write made after or between them, by any process, is not covered.
     ///
-    /// - everything is read: the last [`Library::sync`] succeeded, its
+    /// - The log is read: the last [`Library::sync`] succeeded, its
     ///   [`Synced::needs_another_round`](crate::Synced::needs_another_round) is false, and its
     ///   [`Synced::last`](crate::Synced::last) report has neither
     ///   [`blocked`](fongo_sync_client::SyncReport::blocked) nor
-    ///   [`newer`](fongo_sync_client::SyncReport::newer);
-    /// - everything is sent:
+    ///   [`newer`](fongo_sync_client::SyncReport::newer). An envelope this device refused is
+    ///   passed over all the same: [`refused`](fongo_sync_client::SyncReport::refused) lists those
+    ///   of each round, and [`FilesReport::skipped`](fongo_sync_client::FilesReport::skipped) of
+    ///   the last report's `files` is true where this device has skipped one, or cannot tell.
+    /// - The files sent are claimed, where the library has any: that report's
+    ///   [`files`](fongo_sync_client::SyncReport::files) has `offered` true, and `refused` and
+    ///   `failed` `None`. A sync succeeds without its claims, and the server may then delete files
+    ///   the log names.
+    /// - The changes captured here are sent:
     ///   [`Replica::nothing_pending`](fongo_sync_client::sqlite::Replica::nothing_pending) of
-    ///   [`Library::replica`] is true;
-    /// - every file is uploaded, parked ones included: [`Library::queued_uploads`] is empty;
-    /// - every file is held here: page through
+    ///   [`Library::replica`] is true. It does not count values kept as this device's own, such as
+    ///   what a migration wrote ([`Resume::Baseline`](fongo_sync_client::sqlite::Resume::Baseline)),
+    ///   which are not sent, nor rows received that still wait to be written here
+    ///   ([`Applied::waiting`](fongo_sync_client::sqlite::Applied::waiting)).
+    /// - Every file is held here: page through
     ///   [`Replica::files`](fongo_sync_client::sqlite::Replica::files), ask
     ///   [`FileStore::open`](fongo_sync_client::FileStore::open) for each, and
     ///   [`Library::fetch`] those the store does not have.
+    /// - The files held are uploaded: a [`Library::upload`] run returned a
+    ///   [`TransferReport`](fongo_sync_client::TransferReport) with `offered` true, `stopped`
+    ///   `None`, and `parked`, `away` and `waiting` 0, and [`Library::queued_uploads`] is then
+    ///   empty. That list alone leaves out contents no run has looked at yet: one run looks at
+    ///   4,000 at most, and does not say whether more remain, so run it again where the library
+    ///   names more. It also leaves out files recorded as
+    ///   [`NotOnServer`](fongo_sync_client::FileRefusal::NotOnServer), held neither by the server
+    ///   nor here, which [`Library::file_status`] tells.
     ///
     /// Next removes change capture and the kernel and client tables, then any
     /// identity saved for a move, then the notices ([`Library::notices`]) and the
