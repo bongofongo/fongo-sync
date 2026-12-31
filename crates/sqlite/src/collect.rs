@@ -1374,7 +1374,9 @@ impl Replica {
                         }
                     }
                     for (f, _) in own.get(&i).into_iter().flatten() {
-                        image::mark_stray(&mut image, f);
+                        if !item.was.as_ref().is_some_and(|was| image::kept(was, f)) {
+                            image::mark_stray(&mut image, f);
+                        }
                     }
                     // A row a merge gave up stays given up.
                     let doomed =

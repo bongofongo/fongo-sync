@@ -3908,13 +3908,23 @@ impl Replica {
                         !same(was, row.get(&f.name).unwrap_or(&Value::Null))
                     };
                     let changed = c.fields.iter().any(differs);
+                    // What the user kept is told from what the trigger put there.
+                    let baseline = || {
+                        let mut kept = row.clone();
+                        for f in &c.fields {
+                            if differs(f) || image::kept(was, &f.name) {
+                                image::mark_kept(&mut kept, &f.name);
+                            }
+                        }
+                        kept
+                    };
                     let marked = marked_at(db, &c.name, key)?.map(|(seq, _)| seq);
                     match (marked, how) {
                         (None, _) if !changed => mark_made(db, &c.name, key)?,
                         // Nothing says that a user's edit was captured, which a mark set aside may
                         // have.
                         (None, Resume::Baseline) if !untrusted.contains(&idx) => {
-                            keep_made(db, &c.name, key, row)?;
+                            keep_made(db, &c.name, key, &baseline())?;
                             mark_made(db, &c.name, key)?;
                         }
                         (Some(0), Resume::Send) if changed => {
@@ -3932,7 +3942,7 @@ impl Replica {
                         }
                         // As it is now it is this replica's baseline, and still no one's choice.
                         (Some(0), Resume::Baseline) if changed => {
-                            keep_made(db, &c.name, key, row)?;
+                            keep_made(db, &c.name, key, &baseline())?;
                         }
                         _ => {}
                     }

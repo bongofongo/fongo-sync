@@ -1655,6 +1655,40 @@ async fn a_write_whose_trigger_would_raise_a_kept_value_that_follows_anothers_wa
     }
 }
 
+/// A value the user kept on resuming in a row a trigger had made is the user's, also once the user
+/// has given the row an identity, and a write whose trigger would raise it waits.
+#[tokio::test]
+async fn a_value_the_user_kept_before_a_row_had_an_identity_is_not_the_triggers_to_change() {
+    let then = "raises AFTER INSERT ON visits BEGIN
+                UPDATE scores SET best = NEW.n WHERE NEW.n > COALESCE(best, 0)";
+    let mut n = 0;
+    loop {
+        n += 1;
+        let mut hub = Vec::new();
+        let (_world, mut one, mut other) = visited_over(&VISITS, then, Some(10), &mut hub).await;
+        one.run("INSERT INTO visits VALUES (12)").await;
+        let visit = one.push(&mut hub).await;
+        let statements = Statements::watch(&mut other.conn).await;
+        statements.stop_at(n);
+        let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
+        statements.stop_at(0);
+        for _ in 0..2 {
+            let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+            assert_eq!(other.lines(BESTS).await, ["z 10 -"], "{n}");
+            assert_eq!(other.lines(KEPT).await, ["[1] best 10"], "{n}");
+            let [held] = applied.held.as_slice() else {
+                panic!("{n}: {:?}", applied.held);
+            };
+            let code = libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER;
+            assert_eq!(held.reason, Some(HeldReason::Sqlite { code }), "{n}");
+        }
+        if !stopped {
+            assert!(n > 20, "{n}");
+            break;
+        }
+    }
+}
+
 /// Once the user keeps another value there on resuming, it is the user's, and a write whose
 /// trigger would overwrite it waits.
 #[tokio::test]
