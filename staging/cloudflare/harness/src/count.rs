@@ -16,6 +16,8 @@ pub const READ_LOG: &str = "GET /v1/libraries/{library}/batches";
 pub const APPEND: &str = "POST /v1/libraries/{library}/batches";
 pub const APPEND_CLAIMING: &str = "POST /v1/libraries/{library}/batches/claiming";
 pub const SEND_CHUNK: &str = "POST /v1/libraries/{library}/blobs/{blob}/chunks/{n}";
+pub const QUERY: &str = "POST /v1/libraries/{library}/blobs/query";
+pub const CLAIM: &str = "POST /v1/libraries/{library}/blobs/claim";
 pub const READ_CHUNK: &str = "GET /v1/libraries/{library}/blobs/{blob}/chunks/{n}";
 
 /// What was asked of one route, or of all of them.
@@ -71,6 +73,11 @@ impl Log {
     /// What was asked of `route` since the last [`Log::take`].
     pub fn of(&self, route: &str) -> Tally {
         self.routes.get(route).cloned().unwrap_or_default()
+    }
+
+    /// The routes asked since the last [`Log::take`].
+    pub fn routes(&self) -> impl Iterator<Item = &str> {
+        self.routes.keys().map(String::as_str)
     }
 
     /// What was asked of all routes since the last [`Log::take`].

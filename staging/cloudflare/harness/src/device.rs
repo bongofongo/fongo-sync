@@ -10,9 +10,14 @@ use fongo_sync_app::{
     BoxError, Config, CredentialStore, DirectoryStore, Hooks, IdentityFile, Library, Migrations,
     SyncError, Synced,
 };
-use fongo_sync_client::protocol::{FileRef, LibraryId};
+use fongo_sync_client::protocol::api::{ReadBatches, Route};
+use fongo_sync_client::protocol::{
+    DeviceId, FileRef, LibraryId, random_request_nonce, sign_request,
+};
 use fongo_sync_client::sqlite::{Collection, Registry};
-use fongo_sync_client::{Credentials, FileReader, FileStore, TransferReport, Transport};
+use fongo_sync_client::{
+    Credentials, FileReader, FileStore, Method, Request, TransferReport, Transport, list_devices,
+};
 use fongo_sync_http::{HttpTransport, Origin};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{Connection, Row};
@@ -83,6 +88,15 @@ pub struct Rows {
     pub notes: BTreeMap<String, Note>,
 }
 
+/// What a library's server holds of it: its log and its account of the files, byte for byte, and
+/// its devices, each with whether it was removed.
+#[derive(PartialEq, Eq)]
+pub struct OnServer {
+    log: Vec<u8>,
+    status: Vec<u8>,
+    pub devices: Vec<(DeviceId, bool)>,
+}
+
 /// Where the devices of a run live, and the server they sync through.
 pub struct Place {
     pub dir: PathBuf,
@@ -101,7 +115,7 @@ pub struct Device {
     pub files: DirectoryStore,
     pub server: Counted<HttpTransport>,
     /// The server as the identity names it.
-    address: String,
+    pub address: String,
     key: [u8; 32],
     clock: Clock,
 }
@@ -181,6 +195,76 @@ impl Device {
 
     pub fn now(&self) -> u64 {
         self.clock.now()
+    }
+
+    /// A token that lets this device create `library`, good for an hour.
+    pub fn token(&self, library: LibraryId) -> String {
+        token(&self.key, library, self.clock.now() + TOKEN_SECS)
+    }
+
+    /// Asks the server for one thing, signed with `credentials`, and gives the answer's body.
+    pub async fn ask_as(
+        &self,
+        credentials: &Credentials,
+        method: Method,
+        target: String,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, Failure> {
+        let (key, nonce) = (credentials.device(), random_request_nonce()?);
+        let auth = sign_request(key, method.as_str(), &target, &body, self.now(), nonce);
+        let headers = auth.headers().into();
+        let request = Request {
+            method,
+            target,
+            headers,
+            body,
+        };
+        let answer = self.server.send(request).await?;
+        ensure!(
+            answer.status == 200,
+            "the server answered {}",
+            answer.status
+        );
+        Ok(answer.body)
+    }
+
+    /// What the server holds of the library of `credentials`, as far as a device can see it. The
+    /// log has to fit in one page.
+    pub async fn on_server(&self, credentials: &Credentials) -> Result<OnServer, Failure> {
+        let library = credentials.library_id();
+        let read = ReadBatches {
+            after: 0,
+            limit: None,
+            have: None,
+        };
+        let log = self
+            .ask_as(credentials, Method::Get, read.target(library), Vec::new())
+            .await?;
+        let status = Route::Status(library).path();
+        let status = self
+            .ask_as(credentials, Method::Get, status, Vec::new())
+            .await?;
+        let listed = list_devices(&self.server, credentials, || self.now()).await?;
+        let devices = listed.devices.iter().map(|d| (d.id, d.removed)).collect();
+        Ok(OnServer {
+            log,
+            status,
+            devices,
+        })
+    }
+
+    /// Rebuilds this device from the server, as `fongo_sync_client::resend_all` tells an
+    /// application it can: the next sync reads the log from its start into empty tables.
+    pub async fn rebuild(&self) -> Result<(), Failure> {
+        let mut db = self.library.connect().await?;
+        let replica = self.library.replica();
+        replica.uninstall(&mut db).await?;
+        for sql in ["DELETE FROM notes", "DELETE FROM folders"] {
+            sqlx::query(sql).execute(&mut db).await?;
+        }
+        replica.install(&mut db).await?;
+        db.close().await?;
+        Ok(())
     }
 
     pub async fn sync(&self) -> Result<Synced, SyncError> {
@@ -266,13 +350,24 @@ impl Device {
 
     /// Uploads what is due over `server`, and fails unless that is one file and all of it went.
     pub async fn upload(&self, server: &impl Transport) -> Result<TransferReport, Failure> {
+        let report = self.upload_due(server).await?;
+        ensure!(
+            report.done == 1,
+            "{}: the upload ended as {report:?}",
+            self.name
+        );
+        Ok(report)
+    }
+
+    /// Uploads what is due over `server`, and fails unless nothing is left of it.
+    pub async fn upload_due(&self, server: &impl Transport) -> Result<TransferReport, Failure> {
         let (credentials, now) = (self.credentials().await?, || self.clock.now());
         let report = self
             .library
             .upload(server, &credentials, &self.files, now, 10)
             .await?;
         ensure!(
-            (report.done, report.parked, report.waiting) == (1, 0, 0),
+            (report.parked, report.waiting) == (0, 0),
             "{}: the upload ended as {report:?}",
             self.name
         );
@@ -281,13 +376,25 @@ impl Device {
 
     /// Downloads what is due over `server`, and fails unless that is one file and all of it came.
     pub async fn download(&self, server: &impl Transport) -> Result<TransferReport, Failure> {
+        let report = self.download_due(server).await?;
+        ensure!(
+            report.done == 1,
+            "{}: the download ended as {report:?}",
+            self.name
+        );
+        Ok(report)
+    }
+
+    /// Downloads what is due over `server`, and fails unless nothing is left of it. The files that
+    /// it counts may be held already.
+    pub async fn download_due(&self, server: &impl Transport) -> Result<TransferReport, Failure> {
         let (credentials, now) = (self.credentials().await?, || self.clock.now());
         let report = self
             .library
             .download(server, &credentials, &self.files, now, 10)
             .await?;
         ensure!(
-            (report.done, report.parked, report.waiting) == (1, 0, 0),
+            (report.parked, report.waiting) == (0, 0),
             "{}: the download ended as {report:?}",
             self.name
         );

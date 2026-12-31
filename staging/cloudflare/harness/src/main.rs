@@ -12,6 +12,8 @@
 //!                                           devices that edit at random, files too, and then agree
 //! fongo-sync-staging-check lost <program>   what is left once R2 has lost an object
 //! fongo-sync-staging-check late             files uploaded some time after their rows
+//! fongo-sync-staging-check refuse           a leave and a move that would lose something
+//! fongo-sync-staging-check rebuild          the files of a device that is rebuilt from the server
 //! fongo-sync-staging-check expiry           tokens that have run out
 //! fongo-sync-staging-check ended <library>  whether that library's time is up
 //! fongo-sync-staging-check token <library>  a token for that library id, good for an hour
@@ -32,6 +34,8 @@ mod late;
 mod lost;
 mod pages;
 mod phases;
+mod rebuild;
+mod refuse;
 mod relay;
 mod scheduled;
 mod soak;
@@ -232,6 +236,8 @@ async fn run() -> Result<bool, Failure> {
             scenario(lost).await
         }
         ["late"] => scenario(late::scenario).await,
+        ["refuse"] => scenario(refuse::scenario).await,
+        ["rebuild"] => scenario(rebuild::scenario).await,
         ["expiry"] => scenario(expiry::scenario).await,
         ["ended", library] => {
             let library = LibraryId::from_hex(library).ok_or("a library id is 32 hex digits")?;
@@ -247,7 +253,8 @@ async fn run() -> Result<bool, Failure> {
         }
         _ => Err(
             "usage: fongo-sync-staging-check [sync | pages | cut | writers | scheduled | \
-                  soak [<minutes> [<devices> [<seed>]]] | lost <program> | late | expiry | ended <library id> | token <library id>]"
+                  soak [<minutes> [<devices> [<seed>]]] | lost <program> | late | refuse | rebuild | \
+                  expiry | ended <library id> | token <library id>]"
                 .into(),
         ),
     }

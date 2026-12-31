@@ -5,10 +5,9 @@
 use std::process::Command;
 
 use fongo_sync_app::{SyncError, Synced};
-use fongo_sync_client::Error;
+use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::{BatchPage, ErrorCode, ReadBatches};
-use fongo_sync_client::protocol::{LibraryId, random_request_nonce, sign_request};
-use fongo_sync_client::{Method, Request, Transport};
+use fongo_sync_client::{Error, Method};
 
 use crate::Failure;
 use crate::count::locked;
@@ -54,22 +53,7 @@ async fn ask(
     body: Vec<u8>,
 ) -> Result<Vec<u8>, Failure> {
     let credentials = device.credentials().await?;
-    let (key, nonce) = (credentials.device(), random_request_nonce()?);
-    let auth = sign_request(key, method.as_str(), &target, &body, device.now(), nonce);
-    let headers = auth.headers().into();
-    let request = Request {
-        method,
-        target,
-        headers,
-        body,
-    };
-    let answer = device.server.send(request).await?;
-    ensure!(
-        answer.status == 200,
-        "the server answered {}",
-        answer.status
-    );
-    Ok(answer.body)
+    device.ask_as(&credentials, method, target, body).await
 }
 
 /// Whether the server said that it failed, which is what it answers for a body it cannot read.

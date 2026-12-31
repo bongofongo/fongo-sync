@@ -145,6 +145,8 @@ fail as it does:
 | `soak [<minutes> [<devices> [<seed>]]]` | devices, 4 for 30 minutes unless told otherwise, that edit at random, files too, with some syncs broken off; then all of them have to agree, [below](#a-soak) | 6,200 | 31 min |
 | `lost <program>` | R2 loses an envelope between two others, which is then sent again by hand, and a file's chunk; needs `r2` and a way to delete objects, [below](#an-object-that-r2-lost) | 68 | 13 s |
 | `late` | A sends the row that names a file and uploads the file 5 or 40 seconds later, three times each; B asks for it at once, and again when its client is due to; once more, asking only as the reports suggest. Then what asking too early costs | 143 | 6 min |
+| `refuse` | a leave and a remake that would lose edits, uploads, files or envelopes not read are refused with their counts; once a sync and the transfers left nothing to lose they are done, [below](#what-would-be-lost-and-a-device-rebuilt) | 138 | 15 s |
+| `rebuild` | a device is rebuilt from the server while an append of its own is held up; it claims the files its envelopes name, and every file a row names is fetched by a third device, [below](#what-would-be-lost-and-a-device-rebuilt) | 98 | 14 s |
 | `expiry` | creates with tokens that have run out, run out meanwhile, or are good for too long | 28 | 20 s |
 | `ended <library id>` | asks whether a library's time is up; exits with 0 if it is and 1 if not | 3 | |
 
@@ -152,6 +154,28 @@ fail as it does:
 and breaks the connection after as many as it is told to. For `https://` the relay is a proxy, so
 TLS stays between client and server. The tables count a request that was cut with its whole body;
 the line of each phase says what really passed.
+
+### What would be lost, and a device rebuilt
+
+`refuse`: A has two rows not sent, a file whose upload waits, and has not read an envelope of B's that
+names another file. `Library::leave` has to count 2 rows, 1 file and 1 envelope, and `Library::remake`
+the envelope alone, since a move takes along what was not sent. Then nothing may have changed: A's rows,
+credentials and queued upload, and the library's log, storage and devices on the server, where the
+refused calls may have asked for nothing but reads and one query. After a sync the files are left to
+lose; after an upload and a download the plain `leave` is done. B's `remake` is refused in the same way until it
+has read and fetched all; then it moves with a row not sent and an upload waiting, and C, which joins the new library,
+has to get every row and every file. The server's tokens are for one library's id, and `remake` tells
+that to nobody beforehand, so the harness stores the credentials the move is to use itself
+(`CredentialStore::store_next`), which `remake` takes up.
+
+`rebuild`: A sends files, and then an envelope that names a file of B's too. The harness refuses its claims with
+`library_full` and holds the plain append up, so the server gets neither. A is rebuilt as
+`fongo_sync_client::resend_all` tells an application it can (uninstall, delete the rows, install), and its next
+sync has to claim every file its envelopes name before it settles. B lets its file go and retires it,
+and both settle past that. Only then does the harness let the held append through: A has to claim
+the file again as it reads it. In the end C joins and has to get each file a row names, byte for byte.
+**This server deletes no file before its library ends**, so a claim that was not made would show in
+the counts of claims that the scenario checks, never as a lost file.
 
 ### A soak
 
