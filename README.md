@@ -1432,7 +1432,11 @@ value or the record brings one. Unlike a value `Resume::Baseline` kept, it is th
 raise, in the row where it is. A write whose trigger would lower or clear it, delete the row, give
 it another id, or change its identity and the value at once, waits, reported as
 `SQLITE_CONSTRAINT_TRIGGER`, as nothing else holds the value; so does one that would raise it where
-its column has an `ON UPDATE` action, as `HeldReason::StillReferenced`. Where such a row is
+its column has an `ON UPDATE` action, as `HeldReason::StillReferenced`. Where the row is found to
+be one record with another and is the one removed, the value goes to the row that stays, unless
+that one is to show as great a one. Where it cannot, or the row removed holds a value
+`Resume::Baseline` kept and the row that stays is to show another, the removal waits, reported so
+too, until the user writes the value in the row to be removed. Where such a row is
 too long for the kernel to keep what the trigger put in it, the write that set the trigger off
 waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
 three runs, each write of the last made twice, but only where a write set off a trigger or action
