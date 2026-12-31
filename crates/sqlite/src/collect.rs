@@ -245,8 +245,13 @@ const MADE: i64 = -1;
 const WAITING: i64 = -2;
 
 /// Keeps `row`, as a trigger made it at `key` of `collection` or as the kernel changed it since,
-/// so that a later collect tells what the user changed in it. One statement.
+/// so that a later collect tells what the user changed in it. One too long to keep is left as it
+/// was kept before, if it was: the row is reported for as long as it cannot be sent, and failing
+/// here would stop every other with it, each time. One statement.
 pub(crate) fn keep_made(db: &Db, collection: &str, key: &str, row: &Row) -> Result<()> {
+    if image::too_long(collection, key, row, db.length_limit()).is_some() {
+        return Ok(());
+    }
     db.exec(
         "INSERT OR REPLACE INTO main.fongo_found (collection, key, batch, gid, seq, image)
          VALUES (?1, ?2, ?3, NULL, 0, ?4)",

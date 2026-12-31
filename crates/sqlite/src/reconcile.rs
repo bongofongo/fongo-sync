@@ -1438,18 +1438,29 @@ impl Replica {
             !strays.iter().any(itself)
         });
         // One that cannot be recorded, or what the trigger put in it kept, could never be told from
-        // the user's.
-        let lost = |at: &(usize, String)| {
-            rehearsed[at].as_ref().is_some_and(|row| {
-                let name = &self.collection(at.0).name;
-                match self.shared_record(at.0, row) {
-                    true => unsendable.contains(at),
-                    false => image::too_long(name, &at.1, row, db.length_limit()).is_some(),
-                }
-            })
+        // the user's. Nor could one there before that this write changes, whose image is to take it
+        // or which is then kept, or recorded, anew.
+        let row_now = |at: &(usize, String)| rehearsed.get(at).and_then(Option::as_ref);
+        let too_long = |at: &(usize, String), row: &Row| {
+            image::too_long(&self.collection(at.0).name, &at.1, row, db.length_limit()).is_some()
         };
-        if made.iter().any(lost) {
-            return Ok(None);
+        let unsent = |at: &(usize, String), row: &Row| {
+            unsendable.contains(at) && self.shared_record(at.0, row)
+        };
+        for at in &made {
+            if row_now(at).is_some_and(|row| too_long(at, row) || unsent(at, row)) {
+                return Ok(None);
+            }
+        }
+        for stray in &strays {
+            let at = (stray.idx, stray.to.clone());
+            if let Some(now) = row_now(&at).filter(|now| !stray.changed(now).is_empty())
+                && (too_long(&at, now)
+                    || unsent(&at, now)
+                        && mapping(db, &self.collection(stray.idx).name, &stray.key)?.is_none())
+            {
+                return Ok(None);
+            }
         }
         for stray in &strays {
             cx.looked_at(&self.collection(stray.idx).name, &stray.key);
