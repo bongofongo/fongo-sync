@@ -3231,6 +3231,104 @@ async fn a_notice_not_shown_holds_a_leave_back_wherever_it_is_found() {
     assert!(shelf.library.notices().await.unwrap().is_empty());
 }
 
+/// A store whose removals the application tells a notice in, as another task of it may while the
+/// store waits for a keychain.
+struct TellsOnRemove<'a> {
+    shelf: &'a Shelf,
+    /// In the removal of the identity saved for a move, the last thing before the notices go.
+    next: bool,
+}
+
+impl TellsOnRemove<'_> {
+    async fn tell(&self, next: bool) -> Result<(), BoxError> {
+        if next == self.next {
+            self.shelf.library.tell("import", "1", "half").await?;
+        }
+        Ok(())
+    }
+}
+
+impl CredentialStore for TellsOnRemove<'_> {
+    async fn load(&self) -> Result<Option<Identity>, BoxError> {
+        self.shelf.store.load().await
+    }
+
+    async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
+        self.shelf.store.store(identity).await
+    }
+
+    async fn remove(&self) -> Result<(), BoxError> {
+        self.tell(false).await?;
+        self.shelf.store.remove().await
+    }
+
+    async fn load_next(&self) -> Result<Option<Identity>, BoxError> {
+        self.shelf.store.load_next().await
+    }
+
+    async fn store_next(&self, identity: &Identity) -> Result<(), BoxError> {
+        self.shelf.store.store_next(identity).await
+    }
+
+    async fn remove_next(&self) -> Result<(), BoxError> {
+        self.tell(true).await?;
+        self.shelf.store.remove_next().await
+    }
+}
+
+/// Once a leave found every notice seen and uninstalled, one told while the store removes the
+/// identity is kept as the leave finishes, alone, and holds the next leave back until it is seen.
+/// So where the library did not sync. A leave that gives up what it loses forgets it.
+#[tokio::test]
+async fn a_notice_told_while_a_leave_removes_the_identity_is_kept() {
+    let server = TestServer::new();
+    let clock = || server.time();
+    for next in [false, true] {
+        let shelf = shelf("told-on-remove", &["Middlemarch"]).await;
+        shelf.create(&server).await.unwrap();
+        shelf.sync(&server).await.unwrap();
+        let store = TellsOnRemove {
+            shelf: &shelf,
+            next,
+        };
+        let badge = shelf.library.notices_changed();
+        for syncs in [true, false] {
+            let seen = shelf.library.tell("import", "0", "done").await.unwrap();
+            shelf.library.mark_seen(&[seen]).await.unwrap();
+            assert_eq!(shelf.installed().await == Installed::Absent, !syncs);
+            shelf
+                .library
+                .leave(&server, &store, &(), clock)
+                .await
+                .unwrap();
+            assert_eq!(shelf.installed().await, Installed::Absent);
+            assert!(shelf.store.kept().is_none());
+            let told = shelf.library.notices().await.unwrap();
+            let [notice] = &told[..] else {
+                panic!("{next}, {syncs}: {told:?}");
+            };
+            assert!(!notice.seen, "{next}, {syncs}");
+            assert!(
+                matches!(&notice.told, Told::Application { key, .. } if key == "1"),
+                "{next}, {syncs}: {told:?}"
+            );
+            assert_eq!(badge.borrow().count, 1, "{next}, {syncs}");
+            assert!(shelf.library.found().await.unwrap().is_none());
+
+            let left = shelf.library.leave(&server, &shelf.store, &(), clock).await;
+            assert!(
+                matches!(left, Err(MembershipError::WouldLose { notices: 1, .. })),
+                "{next}, {syncs}: {left:?}"
+            );
+            shelf.library.mark_seen(&[notice.shown()]).await.unwrap();
+            assert_eq!(badge.borrow().count, 0, "{next}, {syncs}");
+        }
+        shelf.library.leave_and_discard(&store).await.unwrap();
+        assert!(shelf.library.notices().await.unwrap().is_empty(), "{next}");
+        assert_eq!(badge.borrow().count, 0, "{next}");
+    }
+}
+
 /// A leave whose store keeps the identity it was told to remove stops before the kernel's
 /// tables, and the library syncs as before.
 #[tokio::test]

@@ -451,11 +451,18 @@ fn leaving(error: ClientError, notices: u64) -> MembershipError {
 
 /// The notices a leave would forget unseen ([`notices::untold`]).
 async fn unseen_notices(conn: &mut SqliteConnection) -> Result<u64, MembershipError> {
-    notices::untold(conn).await.map_err(|error| match error {
+    notices::untold(conn).await.map_err(of_notices)
+}
+
+/// Why the notices could not be counted or forgotten.
+fn of_notices(error: NoticesError) -> MembershipError {
+    match error {
         NoticesError::Newer { found } => MembershipError::NewerKernel { found },
         NoticesError::Database(error) => MembershipError::Database(error),
-        NoticesError::RevisionExhausted => unreachable!("counting takes no revision"),
-    })
+        NoticesError::RevisionExhausted => {
+            unreachable!("neither counting nor forgetting takes a revision")
+        }
+    }
 }
 
 /// What the device asks the server.
@@ -636,6 +643,10 @@ impl<H: Hooks> Library<H> {
     /// does not sync has only `notices` to lose: nothing is asked, `unread` is `None`, and with none
     /// unseen stored identities and notices are removed.
     ///
+    /// A notice of those `notices` counts that is told once the look for them is over, while `store`
+    /// removes the identity, is not forgotten: this returns `Ok` and [`Library::notices`] still
+    /// lists it, unseen. Show it then; a later leave is refused for it until it is marked seen.
+    ///
     /// Where sync is installed and `store` holds no identity, as when
     /// [`leave_and_discard`](Library::leave_and_discard) was interrupted, or only the database came
     /// back from a backup, no server can be asked. Then `changes` are looked for, and of `files`
@@ -715,9 +726,10 @@ impl<H: Hooks> Library<H> {
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
         let absent = self.check_leave_layouts(&mut conn).await? == Installed::Absent;
         let loaded = store.load().await;
-        let unseen = match losses {
-            Losses::Refuse { .. } => unseen_notices(&mut conn).await?,
-            Losses::Discard => 0,
+        let refuses = matches!(losses, Losses::Refuse { .. });
+        let unseen = match refuses {
+            true => unseen_notices(&mut conn).await?,
+            false => 0,
         };
         // Nothing of a library that does not sync is looked for, but its notices are forgotten too.
         if absent && unseen > 0 {
@@ -770,7 +782,7 @@ impl<H: Hooks> Library<H> {
             if (store.load().await.map_err(MembershipError::Store)?).is_some() {
                 return Err(MembershipError::NotRemoved);
             }
-            return self.forget_left(&mut conn, store).await;
+            return self.forget_left(&mut conn, store, refuses).await;
         }
         let (identity, restore) = if loaded.is_err() && !absent {
             // A locked keychain leaves no identity to restore. Check for
@@ -823,22 +835,24 @@ impl<H: Hooks> Library<H> {
             }
         }
         result?;
-        self.forget_left(&mut conn, store).await
+        self.forget_left(&mut conn, store, refuses).await
     }
 
     /// Forgets what is kept beside the identity and the kernel's tables, both gone, of a library
-    /// left.
+    /// left. With `keep_untold`, a notice told since the leave found none unseen stays: the notice
+    /// turn is not held while the store works, which may wait for the user or itself tell one.
     async fn forget_left<S: CredentialStore>(
         &self,
         conn: &mut SqliteConnection,
         store: &S,
+        keep_untold: bool,
     ) -> Result<(), MembershipError> {
         self.forget_synced_as();
         drop_next(store).await?;
         let _notices = self.notice_turn.lock().await;
-        notices::forget(conn)
+        notices::forget(conn, keep_untold)
             .await
-            .map_err(MembershipError::Database)?;
+            .map_err(of_notices)?;
         let _ = self.refresh_unseen(conn).await;
         Ok(())
     }

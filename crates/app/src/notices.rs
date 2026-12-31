@@ -984,18 +984,58 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
 /// transaction. The version stays, in a table of this layout holding nothing else, so that no
 /// telling after it takes the revision of one shown before it, and a mark made before it marks
 /// none told after.
-pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+///
+/// With `keep_untold`, those [`untold`] counts stay, for a leave that gives nothing up: it found none
+/// before it asked the credential store to remove the identity, and one told since was not shown.
+/// Notices of a newer layout then all stay, and it fails.
+pub(crate) async fn forget(
+    conn: &mut SqliteConnection,
+    keep_untold: bool,
+) -> Result<(), NoticesError> {
+    let mut tx = conn
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(NoticesError::Database)?;
+    if keep_untold && untold(&mut tx).await? > 0 {
+        forget_told(&mut tx).await
+    } else {
+        forget_all(&mut tx).await
+    }
+    .map_err(NoticesError::Database)?;
+    tx.commit().await.map_err(NoticesError::Database)
+}
+
+/// Removes all but the notices [`untold`] counts. The version goes on, since a count published at
+/// one version is taken to hold for as long as it stands.
+async fn forget_told(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM main.{NOTICES} WHERE NOT ({UNTOLD})"
+    )))
+    .bind(APPLICATION)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM main.fongo_app_meta WHERE key = ?")
+        .bind(FOUND_KEY)
+        .execute(&mut *conn)
+        .await?;
+    let version: i64 = sqlx::query_scalar("SELECT value FROM main.fongo_app_meta WHERE key = ?")
+        .bind(VERSION_KEY)
+        .fetch_one(&mut *conn)
+        .await?;
+    set_version(conn, version.saturating_add(1)).await
+}
+
+async fn forget_all(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     let meta: i64 =
         sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?")
             .bind(META)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?;
     let version: Option<i64> = if meta > 0 {
         Some(
             sqlx::query_scalar("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM main.fongo_app_meta WHERE key = ?), 0)")
             .bind(VERSION_KEY)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?,
         )
     } else {
@@ -1005,24 +1045,28 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
         "DROP TABLE IF EXISTS main.fongo_app_notices",
         "DROP TABLE IF EXISTS main.fongo_app_meta",
     ] {
-        sqlx::query(sql).execute(&mut *tx).await?;
+        sqlx::query(sql).execute(&mut *conn).await?;
     }
     if let Some(version) = version {
         sqlx::query(
             "CREATE TABLE main.fongo_app_meta (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID",
         )
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         sqlx::query("INSERT INTO main.fongo_app_meta (key, value) VALUES (?1, ?2), (?3, ?4)")
             .bind(LAYOUT_KEY)
             .bind(LAYOUT)
             .bind(VERSION_KEY)
             .bind(version)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
     }
-    tx.commit().await
+    Ok(())
 }
+
+/// Which notices [`untold`] counts, of the application's own whose kinds begin with `?1`.
+const UNTOLD: &str =
+    "seen < rev AND (kind IN ('conflict', 'refused') OR substr(kind, 1, length(?1)) = ?1)";
 
 /// How many notices not marked seen tell what nothing else does: a conflict, an envelope refused, or
 /// what the application told. The others say how things stand, which the rows held back, the files
@@ -1033,11 +1077,10 @@ pub(crate) async fn untold(conn: &mut SqliteConnection) -> Result<u64, NoticesEr
         return Ok(0);
     };
     let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT count(*) FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1
-            AND (kind IN ('conflict', 'refused') OR substr(kind, 1, length(?2)) = ?2)"
+        "SELECT count(*) FROM main.{NOTICES} WHERE {UNTOLD} AND rev <= ?2"
     )))
-    .bind(version)
     .bind(APPLICATION)
+    .bind(version)
     .fetch_one(conn)
     .await
     .map_err(NoticesError::Database)?;
@@ -2418,7 +2461,7 @@ mod tests {
             }
 
             // A leave can empty the inbox without advancing its revision.
-            forget(&mut conn).await.unwrap();
+            forget(&mut conn, false).await.unwrap();
             create(&mut conn).await.unwrap();
             library
                 .tell_and_refresh(&mut conn, &tell("new"))
@@ -2578,7 +2621,7 @@ mod tests {
         conn.lock_handle().await.unwrap().remove_progress_handler();
         // Another process can leave and rejoin between two refreshes
         // without advancing the last telling's number.
-        forget(&mut conn).await.unwrap();
+        forget(&mut conn, false).await.unwrap();
         create(&mut conn).await.unwrap();
         library.publish_unseen(&mut conn).await;
         assert_eq!(
