@@ -1594,8 +1594,9 @@ impl Replica {
                     let to = |s: &Stray| s.idx == at.0 && s.to == at.1;
                     rehearsed.contains_key(at) || strays.iter().any(to)
                 };
+                let goes = |at: &(usize, String)| matches!(rehearsed.get(at), Some(None));
                 db.exec("SAVEPOINT fongo_again", &[])?;
-                let written = self.write_marking(db, (sql, params), reached)?;
+                let written = self.write_marking(db, (sql, params), reached, goes)?;
                 let mut taken = written.is_none();
                 if matches!(written, Some(ApplicationWrite::Changed(_))) {
                     for stray in &strays {
@@ -1644,6 +1645,10 @@ impl Replica {
     /// `reached` tells of: nothing was read of what such a row held. The statements are as many
     /// however many such rows there are.
     ///
+    /// No mark tells of a row a REPLACE removes through an index capture cannot look in
+    /// ([`Db::untold`]). So of a collection with one, `None` too where such a row was there
+    /// before the write and is not after, but for those that `goes` says it was seen to remove.
+    ///
     /// The marks there were are put aside meanwhile, under names no collection has: a REPLACE runs
     /// no delete trigger, and tells of no row it removes that has a mark ([`Db::rehearse`]).
     fn write_marking(
@@ -1651,15 +1656,29 @@ impl Replica {
         db: &Db,
         (sql, params): (&str, &[Value]),
         reached: impl Fn(&(usize, String)) -> bool,
+        goes: impl Fn(&(usize, String)) -> bool,
     ) -> Result<Option<ApplicationWrite>> {
         let count = meta_get(db, WRITTEN)?;
         db.exec(
             "UPDATE main.fongo_dirty SET collection = '$' || collection",
             &[],
         )?;
+        let mut absent = Vec::new();
+        for idx in db.untold.borrow().iter().copied() {
+            absent.push((idx, tables::absent(db, self.collection(idx))?));
+        }
         meta_set(db, APPLYING, Value::Int(0))?;
         let written = db.write_application(sql, params)?;
         meta_set(db, APPLYING, Value::Int(1))?;
+        for (idx, before) in absent {
+            let now = tables::absent(db, self.collection(idx))?;
+            if now
+                .into_iter()
+                .any(|key| !before.contains(&key) && !goes(&(idx, key)))
+            {
+                return Ok(None);
+            }
+        }
         for r in db.query(
             "SELECT d.collection, CAST(d.key AS BLOB) FROM main.fongo_dirty AS d
               WHERE substr(d.collection, 1, 1) <> '$'

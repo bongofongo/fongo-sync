@@ -89,6 +89,11 @@ pub(crate) struct Db {
     /// written them since they were read whole; see [`Db::hold_settings`].
     settings: RefCell<Option<BTreeMap<String, Value>>>,
     capture: Cell<Capture>,
+    /// The collections, by index, of which a REPLACE may remove a row that no trigger tells of: with
+    /// `recursive_triggers` off it runs no delete trigger, and capture cannot look for the row in a
+    /// unique index on an expression it does not read. [`crate::tables::others_write`] finds them,
+    /// before any write is rehearsed.
+    pub(crate) untold: RefCell<Vec<usize>>,
     /// Whether the database was found to have a journal; see [`Db::journaled`].
     journaled: Cell<bool>,
     /// Whether a connection that stores less than any value may write; see [`Db::stores_all`].
@@ -112,6 +117,7 @@ impl Db {
             spoiled: Cell::new(None),
             settings: RefCell::new(None),
             capture: Cell::new(Capture::On),
+            untold: RefCell::new(Vec::new()),
             journaled: Cell::new(false),
             #[cfg(feature = "testing")]
             lowered: Cell::new(false),

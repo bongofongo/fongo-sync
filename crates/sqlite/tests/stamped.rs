@@ -2194,6 +2194,145 @@ async fn an_edit_that_waits_stays_where_a_trigger_replaces_its_row_only_the_seco
     assert!(turned > 1 && made > 1, "{turned} {made}");
 }
 
+/// SQLite tells no trigger of a row a REPLACE removes through a unique index on an expression, where
+/// `recursive_triggers` is off, and capture can look for none there. A trigger that removes so the
+/// row of a value the user kept, or of an edit that waits to be sent, takes neither: its write
+/// waits and is reported, also where it changes another row that capture does see, and whatever the
+/// key. So too where the apply is stopped at any statement and made again.
+#[tokio::test]
+async fn a_row_a_trigger_replaces_through_an_index_capture_cannot_see_keeps_what_only_it_holds() {
+    let marks = "SELECT key || ' ' || at || ' ' || seq || ' ' || gone FROM fongo_dirty";
+    let rows = "SELECT code || ' ' || best || ' ' || length(note) FROM scores ORDER BY code";
+    for (key, known, z) in [
+        ("INTEGER", false, "2"),
+        ("INTEGER", true, "2"),
+        ("REAL", false, "0.3"),
+    ] {
+        let scores = format!(
+            "CREATE TABLE scores (id {key} NOT NULL PRIMARY KEY, code TEXT, kind TEXT,
+             best INTEGER, note TEXT)"
+        );
+        let index = "CREATE UNIQUE INDEX sx ON scores (code || '/' || kind)";
+        let schema = [VISITS[0], &scores, index];
+        let of_scores = match key {
+            "INTEGER" => Collection::minted("scores", "scores", "id"),
+            _ => Collection::natural("scores", "scores", &["id"]).field("id"),
+        };
+        let of_scores = of_scores
+            .field("code")
+            .field("kind")
+            .field_with("best", Merge::Lww)
+            .field("note");
+        let registry = Registry::new(vec![
+            Collection::natural("visits", "visits", &["n"]).field("n"),
+            match known {
+                true => of_scores.identity(&["code", "kind"]),
+                false => of_scores,
+            },
+        ])
+        .unwrap();
+        for takes in [
+            "INSERT OR REPLACE INTO scores (id, code, kind, best) VALUES (50, 'z', 'k', 3)",
+            "UPDATE OR REPLACE scores SET code = 'z' WHERE code = 'y'",
+        ] {
+            for pinned in [true, false] {
+                let world = World::new(6);
+                let mut hub = Vec::new();
+                let mut one = Peer::in_world(&world, 1, &schema, registry.clone()).await;
+                let mut from = Peer::in_world(&world, 2, &schema, registry.clone()).await;
+                from.run(&format!(
+                    "CREATE TRIGGER takes AFTER INSERT ON visits BEGIN {takes}; END"
+                ))
+                .await;
+                one.run(&format!(
+                    "INSERT INTO scores VALUES (1, 'y', 'k', 1, 'b1'), ({z}, 'z', 'k', 2, 'b2')"
+                ))
+                .await;
+                let found = one.push(&mut hub).await;
+                from.replica.apply(&mut from.conn, &found).await.unwrap();
+                world.later(5_000);
+                if pinned {
+                    from.replica.suspend(&mut from.conn).await.unwrap();
+                    from.run("UPDATE scores SET best = 9 WHERE code = 'z'")
+                        .await;
+                    let resumed = from.replica.resume(&mut from.conn, Resume::Baseline);
+                    resumed.await.unwrap();
+                } else {
+                    limit(&mut from, Some(2_000)).await;
+                    from.run("UPDATE scores SET note = printf('%.*c', 5000, 'n') WHERE code = 'z'")
+                        .await;
+                }
+                assert!(sent_by(&mut from).await.is_empty());
+                let shown = match pinned {
+                    true => ["y 1 2", "z 9 2"],
+                    false => ["y 1 2", "z 2 5000"],
+                };
+                let (kept, edits) = (from.lines(KEPT).await, from.lines(marks).await);
+                assert_eq!((kept.len(), edits.len()), (pinned.into(), (!pinned).into()));
+                one.run("INSERT INTO visits VALUES (12)").await;
+                let visit = one.push(&mut hub).await;
+                // Where SQLite does tell of the row, that is as it was.
+                let mut told = from.copy(&world, 5).await;
+                told.run("PRAGMA recursive_triggers = ON").await;
+                let applied = told.replica.apply(&mut told.conn, &visit).await.unwrap();
+                assert_eq!((applied.held.len(), told.lines(rows).await.len()), (1, 2));
+                assert_eq!(told.lines(rows).await, shown, "{key}, {known}, {takes}");
+                // One that removes neither is made beside them.
+                let mut free = from.copy(&world, 6).await;
+                let elsewhere = takes.replace("'z'", "'x'");
+                free.run("DROP TRIGGER takes").await;
+                free.run(&format!(
+                    "CREATE TRIGGER takes AFTER INSERT ON visits BEGIN {elsewhere}; END"
+                ))
+                .await;
+                let applied = free.replica.apply(&mut free.conn, &visit).await.unwrap();
+                assert!(applied.held.is_empty(), "{elsewhere}: {:?}", applied.held);
+                assert_eq!(free.int("SELECT count(*) FROM visits").await, 1);
+                assert!(free.lines(rows).await.contains(&shown[1].to_string()));
+                assert_eq!(free.lines(KEPT).await, kept, "{elsewhere}");
+                assert_eq!(free.lines(marks).await, edits, "{elsewhere}");
+                for n in 0.. {
+                    let at = format!("{key}, {known}, {takes}, {pinned}, stopped at {n}");
+                    let mut other = from.copy(&world, 3).await;
+                    let statements = Statements::watch(&mut other.conn).await;
+                    statements.stop_at(n);
+                    let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
+                    statements.stop_at(0);
+                    for _ in 0..2 {
+                        let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+                        assert_eq!(other.lines(rows).await, shown, "{at}");
+                        assert_eq!(other.lines(KEPT).await, kept, "{at}");
+                        assert_eq!(other.lines(marks).await, edits, "{at}");
+                        assert_eq!(other.int("SELECT count(*) FROM visits").await, 0, "{at}");
+                        let [held] = applied.held.as_slice() else {
+                            panic!("{at}: {:?}", applied.held);
+                        };
+                        let code = libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER;
+                        assert_eq!(held.collection, "visits", "{at}");
+                        assert_eq!(held.reason, Some(HeldReason::Sqlite { code }), "{at}");
+                    }
+                    if n == 0 || !stopped {
+                        // Nothing says the row went: the edit alone is sent, once it can be.
+                        limit(&mut other, None).await;
+                        let own = sent_by(&mut other).await;
+                        let mut last = one.copy(&world, 4).await;
+                        last.apply(&own).await;
+                        let has = match pinned {
+                            true => ["y 1 2", "z 2 2"],
+                            false => shown,
+                        };
+                        assert_eq!(last.lines(rows).await, has, "{at}");
+                    }
+                    if n > 0 && !stopped {
+                        assert!(n > 20, "{at}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Two replicas of the tables `schema` makes. The first wrote the score y, as good as `best`, if
 /// anything, which the second has. There a visit of 9 made another, to which the user gives the
 /// code z as the first gives it to y, so that the two are one record. Returned with what the first

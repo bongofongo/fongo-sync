@@ -7,7 +7,7 @@ use fongo_sync_core::Value;
 use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::Columns;
 
-use crate::db::{Db, as_int, as_text, main_table, quoted};
+use crate::db::{Db, as_blob, as_int, as_text, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::key_text;
 use crate::registry::{Collection, Field, Key, Kind, LocalDefault, Registry};
@@ -790,10 +790,16 @@ fn index_term(mut sql: &str, mut position: i64) -> Option<Vec<&str>> {
 /// before SQLite checks the row. Arbitrary expressions can fail for rows
 /// outside a partial index or depend on column affinity that NEW lacks.
 /// The enclosing index supplies the collation independently through xinfo.
-fn unary_term<'a>(
-    mut tokens: &[&str],
-    info: &'a [ColumnInfo],
-) -> Option<(&'a str, String, String)> {
+fn unary_term<'a>(tokens: &[&str], info: &'a [ColumnInfo]) -> Option<(&'a str, String, String)> {
+    let (name, calls, count) = unary_call(tokens)?;
+    let column = info
+        .iter()
+        .find(|col| col.name.eq_ignore_ascii_case(name))?;
+    Some((&column.name, calls, ")".repeat(count)))
+}
+
+/// What [`unary_term`] reads of a term alone: the name in it, the functions called and their count.
+fn unary_call<'t>(mut tokens: &[&'t str]) -> Option<(&'t str, String, usize)> {
     let mut calls = String::new();
     let mut count = 0;
     while let [function, "(", rest @ ..] = tokens {
@@ -824,15 +830,86 @@ fn unary_term<'a>(
     {
         return None;
     }
-    let name = match column.as_bytes().first()? {
-        b'"' | b'`' | b'[' => &column[1..column.len() - 1],
-        b'\'' => return None,
-        _ => column,
+    Some((column_name(column)?, calls, count))
+}
+
+/// The name a token of an index's definition is, unless it is a string.
+fn column_name(token: &str) -> Option<&str> {
+    match token.as_bytes().first()? {
+        b'"' | b'`' | b'[' => Some(&token[1..token.len() - 1]),
+        b'\'' => None,
+        _ => Some(token),
+    }
+}
+
+/// Whether [`conflicts`] cannot look for a row in a unique index, by its text and its table's: a
+/// term is neither a column nor what [`unary_term`] reads. It may say so of one that can be looked
+/// in, never the reverse.
+pub(crate) fn unseen_index(sql: &str, table_sql: &str) -> bool {
+    let table_sql = table_sql.to_ascii_lowercase();
+    let column = |name: &str| {
+        !name.starts_with(|c: char| c.is_ascii_digit())
+            && table_sql.contains(&name.to_ascii_lowercase())
     };
-    let column = info
-        .iter()
-        .find(|col| col.name.eq_ignore_ascii_case(name))?;
-    Some((&column.name, calls, ")".repeat(count)))
+    let word = |token: &str, word: &str| token.eq_ignore_ascii_case(word);
+    for position in 0.. {
+        let Some(term) = index_term(sql, position) else {
+            return position == 0;
+        };
+        let alone = match term.as_slice() {
+            [name, rest @ ..] => {
+                let rest = match rest {
+                    [collate, _, rest @ ..] if word(collate, "collate") => rest,
+                    rest => rest,
+                };
+                let ordered = matches!(rest, [s] if word(s, "asc") || word(s, "desc"));
+                (rest.is_empty() || ordered)
+                    .then(|| column_name(name))
+                    .flatten()
+            }
+            [] => None,
+        };
+        let name = alone.or_else(|| unary_call(&term).map(|(name, ..)| name));
+        if !name.is_some_and(column) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The rows of `c` with a value kept as this replica's own, or with a mark put aside under the
+/// collection's name after a `$`, that are not in its table, by key.
+pub(crate) fn absent(db: &Db, c: &Collection) -> Result<BTreeSet<String>> {
+    let at = |(i, column): (usize, &&str)| {
+        let part = format!("json_extract(k.key, '$[{i}]')");
+        format!(
+            "t.{} = CASE WHEN json_valid(k.key) THEN {part} END",
+            quoted(column)
+        )
+    };
+    let at: Vec<String> = c.key_columns().iter().enumerate().map(at).collect();
+    let mut absent = BTreeSet::new();
+    for r in db.query(
+        &format!(
+            "SELECT CAST(k.key AS BLOB)
+               FROM (SELECT key FROM main.fongo_pins WHERE collection = ?1
+                     UNION SELECT key FROM main.fongo_dirty WHERE collection = '$' || ?1) AS k
+              WHERE NOT EXISTS (SELECT 1 FROM {} AS t WHERE {} AND {} = k.key)",
+            main_table(&c.table),
+            at.join(" AND "),
+            key_json(c, "t.")
+        ),
+        &[Value::Text(c.name.clone())],
+    )? {
+        // A key that is not one of `c` names no row, and SQLite may read a real in one otherwise
+        // than it was written.
+        if let Ok(key) = std::str::from_utf8(as_blob(&r[0])?)
+            && !(is_key(c, key) && read_row(db, c, key)?.is_some())
+        {
+            absent.insert(key.to_string());
+        }
+    }
+    Ok(absent)
 }
 
 /// Collect possible dependencies from each column definition. Include
@@ -1876,13 +1953,15 @@ fn sql_text(name: &str) -> String {
 /// besides: a trigger of the application's may, or a foreign key's action that the kernel does not
 /// see to itself. It may say so of a schema where none does, never the reverse. Triggers that write
 /// only other tables, as those that keep an FTS5 index do, or only columns that are not synced, do
-/// not count. Two statements.
+/// not count. It also has `db` know which collections may lose a row untold ([`Db::untold`]). Two
+/// statements, and a third where there is an index that [`unseen_index`] says it of.
 pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
     let synced = |table: &str| {
         let mut all = registry.collections().iter();
         all.find(|c| c.table.eq_ignore_ascii_case(table))
     };
     let mut keys = Vec::new();
+    let mut untold = BTreeSet::new();
     for r in db.query(
         r#"SELECT m.name, k."table",
                   COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(k."table", 'main') AS p
@@ -1893,9 +1972,24 @@ pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
                            WHERE x.name = k."to" COLLATE NOCASE AND x.hidden > 1)
              FROM main.sqlite_master AS m
              CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
-            WHERE m.type = 'table' AND instr(lower(m.sql), 'references')"#,
+            WHERE m.type = 'table' AND instr(lower(m.sql), 'references')
+           UNION ALL
+           SELECT i.tbl_name, i.sql, t.sql, NULL, NULL, NULL
+             FROM main.sqlite_master AS i
+             JOIN main.sqlite_master AS t ON t.type = 'table' AND t.name = i.tbl_name COLLATE NOCASE
+            WHERE i.type = 'index' AND i.sql LIKE 'CREATE UNIQUE INDEX %'"#,
         &[],
     )? {
+        if r[3] == Value::Null {
+            let table = as_text(&r[0])?;
+            let of = |c: &Collection| c.table.eq_ignore_ascii_case(table);
+            if let Some(idx) = registry.collections().iter().position(of)
+                && unseen_index(as_text(&r[1])?, as_text(&r[2])?)
+            {
+                untold.insert(idx);
+            }
+            continue;
+        }
         let text = |i: usize| as_text(&r[i]).map(str::to_ascii_lowercase);
         let (updates, deletes) = (as_int(&r[3])? == 1, as_int(&r[4])? == 1);
         if updates || deletes {
@@ -1904,6 +1998,13 @@ pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
             keys.push((text(0)?, text(1)?, text(2)?, updates, deletes, computed));
         }
     }
+    if !untold.is_empty() {
+        let set = db.query("PRAGMA recursive_triggers", &[])?;
+        if set.first().is_some_and(|r| r[0] == Value::Int(1)) {
+            untold.clear();
+        }
+    }
+    db.untold.replace(untold.into_iter().collect());
     // The synced tables, and those a write to which may reach one through foreign keys.
     let mut reach: BTreeSet<String> = registry
         .collections()
@@ -2182,5 +2283,39 @@ fn a_trigger_is_known_by_the_tables_and_columns_it_writes() {
         "DELETE FROM log WHERE id IN (SELECT id FROM books) -- UPDATE books SET status = 1",
     ] {
         assert!(!writes(body), "{body}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unseen_index;
+
+    #[test]
+    fn a_unique_index_is_unseen_where_a_term_is_neither_a_column_nor_a_call_capture_reads() {
+        let table = r#"CREATE TABLE t (code TEXT, "odd name" TEXT, kind TEXT, n INTEGER)"#;
+        for (terms, unseen) in [
+            ("code", false),
+            ("code, kind", false),
+            (r#""code" COLLATE NOCASE DESC, [odd name], `n` ASC"#, false),
+            ("code) WHERE (n > 1 AND code || kind <> ''", false),
+            ("lower(trim(code)), kind", false),
+            ("code -- why || not\n, kind /* a || b */", false),
+            ("code || '/' || kind", true),
+            ("kind, code || n", true),
+            ("substr(code, 1, 2)", true),
+            ("lower(code) || kind", true),
+            ("lower(code || kind)", true),
+            ("lower('code')", true),
+            ("code ISNULL", true),
+            ("NOT n", true),
+            ("(code)", true),
+            ("code, 1", true),
+            ("code, 'kind'", true),
+            ("code, TRUE", true),
+            ("-n", true),
+        ] {
+            let index = format!(r#"CREATE UNIQUE INDEX "x (y" ON t ({terms})"#);
+            assert_eq!(unseen_index(&index, table), unseen, "{terms}");
+        }
     }
 }
