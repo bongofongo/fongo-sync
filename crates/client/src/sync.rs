@@ -1532,7 +1532,8 @@ pub(crate) struct Steps<'a, A> {
     pub(crate) unclaimed: bool,
     /// Those of them the server has refused to claim in this sync.
     pub(crate) refused_claims: HashSet<BlobId>,
-    /// Those of them refused for want of room that the server does not hold complete either.
+    /// Those of them refused for want of room that the server does not hold complete either, which
+    /// it may have an upload of all the same.
     pub(crate) absent_claims: HashSet<BlobId>,
     /// The devices of the library, as the server listed them to this one during this sync, until
     /// the next commit of the pull keeps them.

@@ -18,8 +18,8 @@
 //!   this device's names that the database does not know of are kept to claim in the transaction
 //!   that moves the cursor past it ([`keep_unrecorded`]), every one, as an edit not sent yet may be
 //!   all that replaces its value. They are claimed as the others are. Only one the server has no
-//!   room to record and does not hold, and so cannot delete, is forgotten unclaimed, where a state
-//!   with nothing unsent does not refer to it ([`forget_replaced`]).
+//!   record of, neither the file nor an upload of it, and no room for one, is forgotten unclaimed,
+//!   where a state with nothing unsent does not refer to it ([`forget_replaced`]).
 //! - Every operation of a sync that merges reports the contents its state stopped referring to,
 //!   which are kept as candidates in the transaction of that operation. An envelope refused or
 //!   stepped past is recorded as skipped in the transaction that moves the cursor past it; from
@@ -1056,7 +1056,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     let max = id_limit(caps);
     claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
     // Some refused before anything was sent may be replaced only by what was.
-    forget_replaced(conn, steps, credentials).await?;
+    forget_replaced(rpc, conn, steps, credentials, report).await?;
     let resets = *steps.resets;
     steps.turned = false;
     let snap = snapshot(conn, steps.replica, resets, library, max * DUE_LISTS, now).await?;
@@ -1108,17 +1108,27 @@ pub(crate) async fn claim_early<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     report: &mut FilesReport,
 ) -> Result<(), Error> {
     let max = id_limit(caps);
-    match claim_unclaimed(rpc, conn, steps, credentials, max, report).await {
+    let claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await;
+    unless_failed(claimed)?;
+    unless_failed(forget_replaced(rpc, conn, steps, credentials, report).await)
+}
+
+/// Passes over the failure of a request about files that a later one makes again.
+fn unless_failed(result: Result<(), Error>) -> Result<(), Error> {
+    match result {
         Err(
             Error::Transport(_)
             | Error::Server { .. }
             | Error::ClockSkew
             | Error::MalformedResponse(_),
-        ) => {}
-        claimed => claimed?,
+        ) => Ok(()),
+        result => result,
     }
-    forget_replaced(conn, steps, credentials).await
 }
+
+/// Most files [`forget_replaced`] claims by themselves at once: a device rebuilt from a long log may
+/// have many to forget, and the rest wait for the next look, the device not settling until then.
+const CLAIMED_ALONE: usize = 64;
 
 /// Forgets, of the files kept to claim for envelopes in the log, those this sync found
 /// absent ([`Steps::absent_claims`]) that the state does not refer to, where nothing is unsent.
@@ -1128,10 +1138,17 @@ pub(crate) async fn claim_early<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 /// of such a file, one it deleted long ago for example, and would refuse it for good, and the
 /// device would never settle again. One the server holds is claimed though it was replaced: another
 /// device may have copied the reference before it was, and not have sent that yet.
-async fn forget_replaced<A: Apply>(
+///
+/// So is one still being uploaded, which the server does not hold complete either. It refuses a
+/// list whole over one id it has no record of and no room for, but has a record of each upload under
+/// way, so each file is claimed by itself first and forgotten only where that is refused too. One
+/// whose answer does not come, or says anything else, stays to be claimed.
+async fn forget_replaced<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     credentials: &Credentials,
+    report: &mut FilesReport,
 ) -> Result<(), Error> {
     if steps.absent_claims.is_empty() {
         return Ok(());
@@ -1140,18 +1157,29 @@ async fn forget_replaced<A: Apply>(
     let mut tx = reading(conn).await?;
     let replaced = replaced(&mut tx, steps, credentials).await;
     tx.rollback().await?;
-    let replaced = replaced?;
-    if replaced.is_empty() {
-        return Ok(());
-    }
-    // One kept again since is of an envelope the state read here may not have held.
-    write(conn, steps, async |tx: &mut SqliteConnection| {
-        for (id, added) in &replaced {
-            forget_unclaimed(tx, library, id, *added).await?;
+    let mut done = Vec::new();
+    let mut failed = Ok(());
+    for (id, added) in replaced?.into_iter().take(CLAIMED_ALONE) {
+        match claim_list(rpc, credentials, &[id], report).await {
+            Ok(false) if report.refused != Some(ErrorCode::LibraryFull) => break,
+            Ok(_) => done.push((id, added)),
+            Err(error) => {
+                failed = Err(error);
+                break;
+            }
         }
-        Ok(())
-    })
-    .await
+    }
+    if !done.is_empty() {
+        // One kept again since is of an envelope the state read here may not have held.
+        write(conn, steps, async |tx: &mut SqliteConnection| {
+            for (id, added) in &done {
+                forget_unclaimed(tx, library, id, *added).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    failed
 }
 
 /// The ids [`forget_replaced`] forgets, each with its count, from one read of the database. The
@@ -1374,7 +1402,7 @@ async fn claim_list<T: Transport, N: Fn() -> u64 + Sync>(
 /// Claims those of `ids`, a list the server refused to claim, that it holds complete, and returns
 /// them. It refuses a list whole over one id it has no room to record, but it has a record of each
 /// file it holds complete, and those alone can it delete: the others lose nothing by waiting, and
-/// are added to `absent`.
+/// are added to `absent`, one still being uploaded among them.
 async fn claim_held<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,

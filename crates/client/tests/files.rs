@@ -4715,6 +4715,104 @@ async fn files_a_rebuilt_devices_history_no_longer_names_do_not_keep_it_from_set
     }
 }
 
+/// A file another device is still uploading, sent plainly beside one the server has no room to
+/// record and replaced since, is claimed by itself before the device forgets it, whichever of its
+/// requests about files fails first: another device may have copied the reference and not have sent
+/// the copy. The upload then ends, and a retirement every device had settled past before the file
+/// was named again arrives only then.
+#[tokio::test]
+async fn a_file_still_uploading_is_claimed_beside_one_the_server_has_no_room_for() {
+    for fails in 0.. {
+        let mut w = library(None, 1090).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let uploading = |on: bool| {
+            server.with(|s| {
+                let complete = &mut s.libraries.get_mut(&id).unwrap().files.complete;
+                assert!(if on {
+                    complete.remove(&y)
+                } else {
+                    complete.insert(y)
+                });
+            });
+        };
+        uploading(true);
+        let z = &mut w.devices[1];
+        let emma = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        z.run(emma, Some(content(3))).await;
+        z.sync(&server).await.unwrap();
+        z.run("UPDATE books SET cover = ?", Some(content(4))).await;
+        for _ in 0..2 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+        }
+        let through = server.log(id).len() as u64;
+        let settled = server.files(id).settled;
+        assert!(settled.len() == 3 && settled.values().all(|at| *at == through));
+
+        server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+        let a = &mut w.devices[0];
+        for (title, k) in [("Persuasion", 3), ("Shirley", 20)] {
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, Some(content(k))).await;
+        }
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.files.plain, report.files.settled), (1, None));
+        let at = server.log(id).len() as u64;
+        let b = &mut w.devices[2];
+        b.sync(&server).await.unwrap();
+        let copied = "UPDATE books SET cover = (SELECT cover FROM books WHERE title = 'Persuasion')
+                       WHERE title = 'Emma'";
+        b.run(copied, None).await;
+        let z = &mut w.devices[1];
+        z.sync(&server).await.unwrap();
+        let replaced = "UPDATE books SET cover = NULL WHERE title != 'Emma'";
+        z.run(replaced, None).await;
+        z.sync(&server).await.unwrap();
+
+        let mut asked = 0;
+        let failed = Arc::new(Mutex::new(false));
+        let noted = failed.clone();
+        server.respond(move |r| {
+            asked += usize::from(r.target.contains("/blobs/"));
+            let now = r.target.contains("/blobs/") && asked == fails;
+            *noted.lock().unwrap() |= now;
+            now.then(|| refusal(ErrorCode::Internal))
+        });
+        let a = &mut w.devices[0];
+        for _ in 0..2 {
+            a.sync(&server).await.unwrap();
+        }
+        server.behave();
+        assert!(unclaimed(&mut a.conn).await.is_empty(), "{fails}");
+        uploading(false);
+        server.with(|s| {
+            let retirement = support::blobs::Retirement {
+                through,
+                arrived: s.now,
+                device: w.devices[1].credentials.device_id(),
+            };
+            let files = &mut s.libraries.get_mut(&id).unwrap().files;
+            files.retire(y, retirement);
+        });
+        server.advance(8 * DAY);
+        let deleted = server.sweep(id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{fails}: {deleted:?}");
+        assert!(server.files(id).claimed_at(&y) >= at, "{fails}");
+        server.with(|s| s.max_records = None);
+        assert_kept(&mut w, y).await;
+        for device in &mut w.devices {
+            assert!(device.shown().await.contains(&content(3)), "{fails}");
+        }
+        if fails > 0 && !*failed.lock().unwrap() {
+            assert!(fails > 4, "{fails}");
+            break;
+        }
+    }
+}
+
 /// Files the server has no room to record keep the device from settling, but not the others it has
 /// to claim from being claimed, in the same list or in one after theirs.
 #[tokio::test]
