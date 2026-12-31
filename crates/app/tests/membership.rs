@@ -2951,8 +2951,8 @@ fn without_bodies() -> Registry {
     .unwrap()
 }
 
-/// What an older app received and cannot write is no loss while the server holds it: a synced
-/// device leaves without giving anything up.
+/// What an older app received and cannot write is no loss while the server says that it holds the
+/// library and that it is paid for: a synced device leaves without giving anything up.
 #[tokio::test]
 async fn an_older_app_that_is_synced_leaves_a_library_its_server_still_holds() {
     for (name, registry) in [
@@ -2960,6 +2960,7 @@ async fn an_older_app_that_is_synced_leaves_a_library_its_server_still_holds() {
         ("older-field", without_bodies()),
     ] {
         let server = TestServer::new();
+        server.offer_files(true);
         let older = beside_a_newer_app(&server, name, registry).await;
         let clock = || server.time();
         (older.library.leave(&server, &older.store, &(), clock).await)
@@ -3010,6 +3011,42 @@ async fn an_older_app_does_not_leave_a_lapsed_library_with_rows_it_cannot_write(
         } else {
             older.library.leave_and_discard(&older.store).await.unwrap();
         }
+        assert_eq!(older.installed().await, Installed::Absent, "{name}");
+    }
+}
+
+/// A server without files has no way to say that a library lapsed, so it may have: what an older app
+/// received and cannot write counts there whether it did or not, and the user may give it up.
+#[tokio::test]
+async fn an_older_app_does_not_leave_a_server_without_files_with_rows_it_cannot_write() {
+    for (name, registry, lapsed) in [
+        ("no-files-collection", without_notes(), true),
+        ("no-files-field", without_bodies(), true),
+        ("no-files-entitled", without_notes(), false),
+    ] {
+        let server = TestServer::new();
+        let older = beside_a_newer_app(&server, name, registry).await;
+        if lapsed {
+            server.require_entitlement("renewal");
+            server.lapse();
+        }
+        let clock = || server.time();
+        let left = older.library.leave(&server, &older.store, &(), clock).await;
+        assert!(
+            matches!(
+                left,
+                Err(MembershipError::WouldLose {
+                    changes: 1,
+                    files: 0,
+                    unread: Some(0),
+                    notices: 0
+                })
+            ),
+            "{name}: {left:?}"
+        );
+        assert_ne!(older.installed().await, Installed::Absent, "{name}");
+        assert!(older.store.kept().is_some(), "{name}");
+        older.library.leave_and_discard(&older.store).await.unwrap();
         assert_eq!(older.installed().await, Installed::Absent, "{name}");
     }
 }

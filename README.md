@@ -1679,7 +1679,8 @@ lost. `Library::leave`, which forgets the notices, counts in `notices` those not
 tell of a conflict or a refused envelope, or that the application told. What a newer version of the
 application sent and this one cannot write counts among `changes`
 as a device leaves only then, where `library_status` says that the library is not entitled, so that
-its server may delete it, or where the server cannot say: until then the server has it too.
+its server may delete it, or where the server cannot say, as one that offers no files never can,
+healthy or not: otherwise the server has it too.
 Files count whatever the other devices hold, since nothing says that those are still in use. Sync,
 upload and fetch, then call again. For a user who was told what would be lost and chose it, each has
 a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the

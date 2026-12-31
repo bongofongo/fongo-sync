@@ -593,7 +593,9 @@ impl<H: Hooks> Library<H> {
     ///   ([`fongo_sync_client::library_status`]), or cannot be asked, since this may be the last
     ///   copy: have the user renew the subscription or update the
     ///   application, which then writes them, or choose to give them up with
-    ///   [`leave_and_discard`](Library::leave_and_discard).
+    ///   [`leave_and_discard`](Library::leave_and_discard). A server that offers no files cannot say
+    ///   whether the library is entitled, so there they always count, though all is well with it:
+    ///   only an update or `leave_and_discard` lets such a device go.
     /// - `files`: files this device would lose or keep from the others: each that a row names unless
     ///   `files` holds it and the server has it complete, those queued for upload, and those sent
     ///   whose claim the server does not have yet. A file let go of ([`Library::may_drop`]) or never

@@ -51,11 +51,12 @@ pub(crate) struct Read {
 ///
 /// - `changes`: rows with something here that was never sent, or was received and never written
 ///   here ([`Replica::pending_rows`]). What was received that this registry cannot write, as an
-///   older application's cannot, is no loss while the server answers and holds the log it came
-///   from. Otherwise, the library deleted, not entitled ([`crate::library_status`]), so that its
-///   server may delete it though it still answers, or the server's part not known, this may be the
-///   last copy, and its rows count too ([`Replica::kept_rows`]): an application that can write them
-///   takes them in, or a move takes them along.
+///   older application's cannot, is no loss while the server holds the log it came from and says
+///   that the library is entitled ([`crate::library_status`]). Otherwise, the library deleted, not
+///   entitled, so that its server may delete it though it still answers, or the server's part not
+///   known, this may be the last copy, and its rows count too ([`Replica::kept_rows`]): an
+///   application that can write them takes them in, or a move takes them along. A server that offers
+///   no files offers no status, so on one they always count, on a healthy one too.
 /// - `files`: contents this device would lose or keep from the others. Each content the state names
 ///   ([`Replica::files`]) counts unless `store` holds it and the server answers that it has it
 ///   complete, whatever other devices hold: the server does not say which device is still in use,
@@ -85,8 +86,8 @@ pub(crate) struct Read {
 ///
 /// Asks for the capabilities, the envelope at the cursor and a page of the log, and which files the
 /// server has complete, all the state names, so that it learns nothing of what the store holds; and,
-/// where this device keeps something this registry cannot write, for the library's status. A server
-/// that offers no files offers no status, so that one is taken to go on holding the library.
+/// where this device keeps something this registry cannot write and the server offers files, for the
+/// library's status.
 /// Opens every file named. Requires a connection with no open transaction, and no sync or transfer
 /// of the library running.
 pub async fn check_leave<T: Transport, S: FileStore>(
@@ -189,8 +190,8 @@ pub(crate) struct Survey {
     files: u64,
     /// The envelopes not read, or why the server's part is not known.
     pub(crate) unread: Result<u64, Error>,
-    /// Whether the server answered that it holds the log this device read, and nothing says that it
-    /// may delete it for want of an entitlement.
+    /// Whether the server answered that it holds the log this device read and, where this device keeps
+    /// something this registry cannot write, that the library is entitled.
     holds: bool,
     read: Read,
 }
@@ -253,13 +254,13 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
         let kept = replica.kept_rows(conn).await?;
         // A library that is not entitled is still read, but its server may delete it. Asked only
         // where that would make a loss.
-        if holds && kept > changes && matches!(&served, Ok(Serves::Log { caps, .. }) if caps.blobs)
-        {
-            match crate::status::status(&rpc, credentials).await {
-                Ok(status) => holds = status.entitled,
-                Err(error) => {
-                    holds = false;
-                    served = Err(error);
+        if holds && kept > changes {
+            holds = false;
+            // Without files a server has no status to ask for, though it may delete a library too.
+            if matches!(&served, Ok(Serves::Log { caps, .. }) if caps.blobs) {
+                match crate::status::status(&rpc, credentials).await {
+                    Ok(status) => holds = status.entitled,
+                    Err(error) => served = Err(error),
                 }
             }
         }
