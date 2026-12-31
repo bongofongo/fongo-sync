@@ -5,14 +5,15 @@ server and must hold synthetic data only.** It deletes every library, files incl
 after its creation.
 
 It serves protocol version 1 as [docs/self-hosting.md](../../docs/self-hosting.md) describes it at
-commit `fa12c8e`: everything but notifications. That includes the conditional read, `read_have`: a
+commit `8e4d52f`: everything but notifications. That includes the conditional read, `read_have`: a
 device names the hash of the envelope at its cursor, and where the server stores that one it sends only
 what follows. It is plain JavaScript with no dependencies.
 
-**The server as of `f4f0cbf` is deployed with each store. Both deployments passed the conformance
-suite of `fa12c8e`, which is that of `84df51f` too, and devices with the client of `84df51f` synced
-through both.** The server has not changed since. [What has been checked](#what-has-been-checked)
-says what that leaves open.
+**The server is that of `f4f0cbf`, deployed again on 31 December 2026 with each store. Devices with the
+client of `8e4d52f` synced through both deployments, and both passed the conformance suite of that commit, the
+one with R2 at its second run: in the first one append was answered `internal`, for a reason not found.**
+What the contract has come to say between `fa12c8e` and `8e4d52f` binds devices, not servers: when a device may
+forget a claim, and what is claimed after a rebuild. [What has been checked](#what-has-been-checked) says what that leaves open.
 
 | Path | What it is |
 |---|---|
@@ -500,7 +501,7 @@ limits, R2 pricing and Workers limits, as read on 28 December 2026.
 
 On a computer with Node 26, on 24 to 28 December 2026:
 
-- `npm test`: 162 tests, all passing, most of them once for each store. They cover the pinned byte
+- `npm test`: 162 tests, 164 since 31 December, all passing, most of them once for each store. They cover the pinned byte
   layouts and what the suite cannot see from outside: the clock, stops between two writes, races,
   full logs and allowances, expiry, bodies that arrive slowly or never, and requests without a token.
 - Faults put into the server on purpose, one at a time. Of 150, the tests as they were caught 79.
@@ -538,6 +539,11 @@ On a computer with Node 26, on 24 to 28 December 2026:
 - On 28 December, 18:09 to 19:18 CST (29 December in UTC), with the client and suite of `180cc51`, against
   the same two deployments: the suite with 79 passed, 0 failed and 16 skipped on both, every scenario passed
   on both, files sent after their rows timed, and two soaks on each; [below](#the-client-of-180cc51).
+- On 31 December, 08:20 to 09:08 UTC, with the client and suite of `8e4d52f`, both deployments made anew from the
+  same code: every scenario but `late` passed on both, and a soak of half an hour on each; the suite with 79
+  passed, 0 failed and 16 skipped with `durable-object`, and with `r2` one failure and then the same twice;
+  [below](#the-client-of-8e4d52f). Before that all of it, `late` and five minutes of `soak` too, passed with each
+  store on workerd under `wrangler dev --local`, and `npm test` with 164 of 164, two of them new.
 - The conformance suite of `03f771f`, through the real client and `HttpTransport` over plain HTTP on
   loopback, against `07c1bec`: 76 passed, 0 failed, 15 skipped, with each store. The three checks more
   than in the suite of `acc8853`, which the lines below about `6f707fc` and `f61a6dc` are of, are those
@@ -910,6 +916,84 @@ It counts some minutes late.
 Not run with this client: anything on workerd or, but for a few minutes of `soak` and `late` to try the
 harness, on the stand-ins; the end of a library; a file whose upload ends past the second wait, so the waits of 4 and
 16 minutes were not seen to run out; and notifications, which this server lacks.
+
+### The client of `8e4d52f`
+
+On 31 December 2026, on Cloudflare, against the server of `f4f0cbf`, deployed again at 08:20 UTC as version
+`d05bd0d0` with `durable-object` and `ec98ba14` with `r2`. Both stores were run at the same time, on a computer
+whose clock was right: its offset was 0 s in every run.
+
+| Scenario | Store | Requests with `180cc51` | Requests | Bytes up | Bytes down | Seconds | of them waiting |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `sync` | `durable-object` | 76 | 76 | 6,381,655 | 12,776,460 | 22 | 6 |
+| | `r2` | 76 | 76 | 6,381,655 | 12,776,460 | 25 | 8 |
+| `pages` | `durable-object` | 374 | 374 | 5,455,153 | 10,955,796 | 63 | 15 |
+| | `r2` | 374 | 374 | 5,455,153 | 10,955,796 | 80 | 42 |
+| `cut` | `durable-object` | 48 | 48 | 27,264,981 | 14,687,762 | 53 | 7 |
+| | `r2` | 48 | 48 | 27,264,981 | 14,687,762 | 58 | 9 |
+| `writers` | `durable-object` | 1,775 | 1,672 | 317,901 | 1,591,692 | 185 | 56 |
+| | `r2` | 1,391 | 1,353 | 258,582 | 1,389,316 | 186 | 192 |
+| `scheduled` | `durable-object` | 186 | 181 | 16,826 | 60,555 | 270 | 7 |
+| | `r2` | 173 | 178 | 16,614 | 61,025 | 270 | 19 |
+| `lost` | `r2` | 68 | 68 | 307,659 | 17,105 | 14 | 6 |
+| `expiry` | `durable-object` | 28 | 28 | 3,876 | 7,574 | 19 | 1 |
+| | `r2` | 28 | 28 | 3,876 | 7,574 | 19 | 2 |
+| `refuse` | `durable-object` | new | 138 | 710,581 | 748,222 | 12 | 6 |
+| | `r2` | new | 138 | 710,581 | 748,222 | 20 | 12 |
+| `rebuild` | `durable-object` | new | 98 | 508,016 | 425,374 | 11 | 5 |
+| | `r2` | new | 98 | 508,016 | 425,374 | 16 | 8 |
+
+- Where the content is fixed, requests and bytes are again the same to the byte as with `180cc51`, on workerd
+  too. `writers` and `scheduled` do as much as fits into their time. In `writers` no sync failed, and 529 and
+  427 appends made logs of 529 and 427 envelopes.
+- **The first run of the suite with `r2` failed**, begun within a minute of the deployment: one of the many small
+  appends of the check "a page holds no more envelopes than max_page_batches" was answered `internal` with
+  status 500. The server answers so for whatever throws, a failed write to R2 included. Its messages were not
+  being watched then, so what threw is not known. Two more runs passed, with `wrangler tail` showing no error.
+  A device whose append is answered so keeps its changes and sends them with a later sync.
+- **What would be lost is counted right**, and a refused `leave` or `remake` asked the server for nothing but
+  reads and one query, and changed neither the device nor the library. *Derived*: a refusal costs three
+  requests, and one more where the server is asked which files it has complete, as for a `leave`.
+- **A rebuilt device claims its files.** It claimed the four files its envelopes in the log name and that of the
+  append still held up, which the client goes on remembering through a rebuild, in one request, and the last of
+  these again once the append had arrived. In the tables of the local server that claim lies above the
+  retirement of the file, which is void by it, so a server that deletes would keep the file. The one retirement
+  left standing there is of the file that no row names any more.
+- `ended` said of a library of the same day on each store that it lives. The alarms are not due before 3 January.
+
+**A soak of half an hour on each store**, four devices, both at once with the same seed. "Before" are the soaks of
+30 minutes with `180cc51`, which had another seed:
+
+| | `durable-object`, before | `durable-object` | `r2`, before | `r2` |
+|---|---:|---:|---:|---:|
+| seed | 20261229 | 20261231 | 20261229 | 20261231 |
+| edits | 1,392 | 1,346 | 1,348 | 1,269 |
+| syncs done, dropped, and with an append's answer lost | 785, 103, 58 | 757, 98, 57 | 756, 103, 56 | 723, 94, 52 |
+| conflicts told over an edited field | 31 | 33 | 34 | 28 |
+| work told lost to a deletion | 51 | 47 | 44 | 56 |
+| rows held back | 0 | 0 | 0 | 0 |
+| envelopes in the log | 660 | 649 | 647 | 616 |
+| files sent, and received, by the four | 176, 683 | 184, 715 | 170, 653 | 176, 687 |
+| files not there yet when asked for | 49 | 56 | 58 | 49 |
+| still missing at the end and asked for with `fetch` | 0 | 3 | 3 | 0 |
+| requests | 6,103 | 6,162 | 5,940 | 5,835 |
+| bytes up | | 7,912,755 | | 7,514,701 |
+| bytes down | | 26,355,557 | | 24,856,482 |
+| rows and files on all five in the end | 190, 27 | 216, 30 | 178, 34 | 198, 35 |
+
+- **All five devices held the same rows and every file they name, with its hash**, on both, and no upload or
+  download was left for those files. No sync or transfer failed by itself.
+- All 103 reports of work lost to a deletion were traced to an edit and a deletion that had not seen each other. In the five
+  minutes on workerd one of 12 was printed as `NOT EXPLAINED`. By the log it was a note moved on C 4.7 s after B had
+  deleted it, unseen: the trace misses a pair where the deleted note had lost its folder to the folder's own
+  deletion, which is recorded for the device that deleted the folder alone.
+- `wrangler tail` showed two errors in the object with `r2` and none with `durable-object`: both were requests
+  that the soak itself gave up.
+
+The harness counted 17,000 requests for both Workers, and with some 590 for each of the four runs of the suite it
+comes to 19,400.
+
+Not run with this client: `late` on Cloudflare; the end of a library; and notifications, which this server lacks.
 
 A reviewer that had not written the server, another instance of the same kind of AI model, read it
 against the contract and Cloudflare's documentation and tried to break it. It found a way to replay
