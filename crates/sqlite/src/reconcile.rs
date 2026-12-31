@@ -3,20 +3,21 @@
 //! `plan::order` gives. A row the plan reports stuck, and a write the database refuses, is held:
 //! its row and image stay as they were and it is tried again by every later operation.
 
+use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
-use fongo_sync_core::{ALIAS, Change, Gid, Value};
+use fongo_sync_core::{ALIAS, Change, Gid, Strategy, Value};
 
 use crate::collect::{Edits, Found, any_made, forget_made, keep_made, kept_made, marked_at};
 use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::follow::{Moved, Standing, Writer};
 use crate::image;
-use crate::registry::{Key, LocalDefault};
+use crate::registry::{Field, Key, LocalDefault};
 use crate::replica::{Ctx, HeldReason, RETRY_ROUNDS, Replica, key_fields, mapping, rows_of, same};
 use crate::store::Facts;
 use crate::tables::{self, local_of, minted_key, where_key};
@@ -353,6 +354,17 @@ impl Rows {
         }
         Some(action)
     }
+}
+
+/// The values the row at `key` keeps as this replica's own, by field, as it shows them. One
+/// statement.
+fn kept_own(db: &Db, collection: &str, key: &str) -> Result<Row> {
+    let pins = db.query(
+        "SELECT field, shown FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+        &[Value::Text(collection.into()), Value::Text(key.into())],
+    )?;
+    let kept = |r: &Vec<Value>| Ok((as_text(&r[0])?.to_string(), r[1].clone()));
+    pins.iter().map(kept).collect()
 }
 
 /// Whether the row at `key` keeps field `f` as this replica's own value.
@@ -1279,7 +1291,8 @@ impl Replica {
     /// Where the change would overwrite or remove a local edit not collected yet, or a value kept
     /// as this replica's own ([`Resume::Baseline`](crate::Resume::Baseline)), which are nowhere
     /// else, the write is not made, and `None` returned: its row waits until that edit is
-    /// collected, or the value given up.
+    /// collected, or the value given up. A trigger may raise a greatest value it put there itself
+    /// ([`Replica::raises`]).
     ///
     /// Which rows changed is found by rehearsing the write with the capture triggers marking. Only
     /// an operation in which a write was seen to change more rows than its own does so, and only
@@ -1618,7 +1631,8 @@ impl Replica {
     }
 
     /// Whether a change to a row, which then holds `now`, takes away a local edit that is not
-    /// collected, or where any row is `pinning` one, a value kept as this replica's own.
+    /// collected, or where any row is `pinning` one, a value kept as this replica's own, but for a
+    /// greatest value a trigger put there that is only raised ([`Replica::raises`]).
     fn overwrites(
         &self,
         db: &Db,
@@ -1636,12 +1650,13 @@ impl Replica {
             return Ok(false);
         }
         if pinning {
-            for r in db.query(
-                "SELECT field FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
-                &[Value::Text(name.clone()), Value::Text(stray.key.clone())],
-            )? {
-                let field = as_text(&r[0])?;
-                if changed.iter().any(|f| f == field) {
+            let mut pins = kept_own(db, name, &stray.key)?;
+            pins.retain(|f, _| changed.contains(f));
+            if !pins.is_empty() {
+                let Some(Some(now)) = now else {
+                    return Ok(true);
+                };
+                if !self.raises(db, stray, now, &changed, &pins)? {
                     return Ok(true);
                 }
             }
@@ -1654,6 +1669,42 @@ impl Replica {
         };
         let edited = |f: &String| !same(&stray.was[f], m.image.get(f).unwrap_or(&Value::Null));
         Ok(!matches!(now, Some(Some(_))) || changed.iter().any(edited))
+    }
+
+    /// Whether a change to a row, which then holds `now`, does no more to `pins`, the values kept
+    /// as this replica's own among the fields `changed`, than raise greatest values that a trigger
+    /// of the application's put there: that is the trigger's to do again, and what it puts there is
+    /// kept in its turn. Nothing else holds such a value, so it is not to go or to fall, nor to
+    /// be taken for that of a row the trigger puts in its place, which another identity tells. What
+    /// the user kept ([`Resume::Baseline`](crate::Resume::Baseline)), the image does not note as a
+    /// trigger's.
+    fn raises(
+        &self,
+        db: &Db,
+        stray: &Stray,
+        now: &Row,
+        changed: &[String],
+        pins: &Row,
+    ) -> Result<bool> {
+        let c = self.collection(stray.idx);
+        if c.identity.iter().flatten().any(|f| changed.contains(f)) {
+            return Ok(false);
+        }
+        let Some(m) = mapping(db, &c.name, &stray.key)? else {
+            return Ok(false);
+        };
+        let greatest = |f: &String| {
+            let is = |k: &Field| k.name == *f && k.strategy == Strategy::Max;
+            c.fields.iter().any(is)
+        };
+        Ok(pins.iter().all(|(f, kept)| {
+            greatest(f)
+                && image::strays(&m.image, &stray.was).any(|s| s == f)
+                && same(&stray.was[f], kept)
+                && now
+                    .get(f)
+                    .is_some_and(|now| now.total_cmp(kept) == Ordering::Greater)
+        }))
     }
 
     /// Has the image of a row take what a write changed in it besides, or its mapping go with it.
@@ -1700,6 +1751,20 @@ impl Replica {
             }
             image::baseline(&mut image, &f, now[&f].clone())?;
             image::mark_stray(&mut image, &f);
+            // What a trigger put there before, kept as this replica's own, is now this.
+            if rows.pinning {
+                self.saw_unpinned(cx, &c.name, &stray.key, Some(&f))?;
+                db.exec(
+                    "UPDATE main.fongo_pins SET shown = ?4
+                      WHERE collection = ?1 AND key = ?2 AND field = ?3",
+                    &[
+                        Value::Text(c.name.clone()),
+                        Value::Text(stray.key.clone()),
+                        Value::Text(f.clone()),
+                        now[&f].clone(),
+                    ],
+                )?;
+            }
             took = true;
         }
         if took {
@@ -1848,6 +1913,23 @@ impl Replica {
             return Ok(false);
         };
         let mut image = self.load_image(db, rows, i)?.unwrap_or_default();
+        let mut values = values;
+        // The plan has the row hold what it kept as this replica's own when the plan was made. A
+        // trigger may have raised that since, and what it is now stays. A value the row is only to
+        // hold for a while is not the one the plan has for it.
+        if rows.pinning && db.watching() {
+            for (f, kept) in kept_own(db, &c.name, &key)? {
+                let due = cx.followers.target(i).and_then(|t| t.get(&f));
+                if kept == Value::Null || due.is_none() || values.get(&f) != due {
+                    continue;
+                }
+                if image.get(&f).is_some_and(|shown| same(shown, &kept)) {
+                    values.remove(&f);
+                } else {
+                    values.insert(f, kept);
+                }
+            }
+        }
         let mut gave = Vec::new();
         for f in values.keys() {
             image::clear_stray(&mut image, f);
@@ -1859,7 +1941,6 @@ impl Replica {
         }
         // Adopting, a field the application wrote since is left as it wrote it: the image takes
         // the target, so the collect after finds the application's value as its edit.
-        let mut values = values;
         // So is a field of a row collecting held back whole, for its size or as unsendable, or
         // left waiting behind one: the write it holds back is the application's, collected once
         // it can be sent.

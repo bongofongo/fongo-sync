@@ -5,7 +5,7 @@
 mod support;
 
 use fongo_sync_sqlite::core::{Change, Strategy as Merge, Value};
-use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
+use fongo_sync_sqlite::{Collection, Error, HeldReason, Registry, Replica, Resume};
 use support::peer::{Peer, later, same_everywhere, settle};
 use support::statements::Statements;
 use support::world::World;
@@ -1356,6 +1356,334 @@ async fn a_greatest_value_a_trigger_made_stays_in_the_row_the_user_gives_an_iden
             return;
         }
     }
+}
+
+/// Visits, and scores known by a code, whose best is merged by greatest value.
+const VISITS: [&str; 2] = [
+    "CREATE TABLE visits (n INTEGER NOT NULL PRIMARY KEY)",
+    "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT UNIQUE, best INTEGER,
+         note TEXT UNIQUE)",
+];
+
+/// The same, each best the number of a rank, which it follows where that changes.
+const RANKED: [&str; 3] = [
+    VISITS[0],
+    "CREATE TABLE ranks (n INTEGER PRIMARY KEY)",
+    "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT UNIQUE,
+         best INTEGER REFERENCES ranks (n) ON UPDATE CASCADE, note TEXT UNIQUE)",
+];
+
+const BESTS: &str =
+    "SELECT code || ' ' || COALESCE(best, '-') || ' ' || COALESCE(note, '-') FROM scores
+      ORDER BY code DESC";
+
+const KEPT: &str = "SELECT key || ' ' || field || ' ' || shown FROM fongo_pins";
+
+/// Two replicas of [`VISITS`]. At the second a visit of 9 makes a score, to which the user has
+/// given a code, and there is the trigger `then` besides.
+async fn visited(then: &str, hub: &mut Vec<Change>) -> (World, Peer, Peer) {
+    visited_over(&VISITS, then, None, hub).await
+}
+
+/// [`visited`], of the tables `schema` makes, where the user keeps `best`, if any, on resuming
+/// before the score has a code.
+async fn visited_over(
+    schema: &[&str],
+    then: &str,
+    best: Option<i64>,
+    hub: &mut Vec<Change>,
+) -> (World, Peer, Peer) {
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("visits", "visits", &["n"]).field("n"),
+            Collection::minted("scores", "scores", "id")
+                .field("code")
+                .field_with("best", Merge::Max)
+                .field("note")
+                .identity(&["code"]),
+        ])
+        .unwrap()
+    };
+    let world = World::new(6);
+    let mut one = Peer::in_world(&world, 1, schema, registry()).await;
+    let mut other = Peer::in_world(&world, 2, schema, registry()).await;
+    other
+        .run(&format!(
+            "CREATE TRIGGER makes AFTER INSERT ON visits WHEN NEW.n = 9 BEGIN
+             INSERT INTO scores (best) VALUES (NEW.n); END;
+             CREATE TRIGGER {then}; END"
+        ))
+        .await;
+    one.run("INSERT INTO visits VALUES (9)").await;
+    let visit = one.push(hub).await;
+    if schema.len() == RANKED.len() {
+        other.run("INSERT INTO ranks VALUES (9), (12)").await;
+    }
+    other.replica.apply(&mut other.conn, &visit).await.unwrap();
+    if let Some(best) = best {
+        // A row that waits, here for its size, is not sent on resuming.
+        let replica = other.replica.clone();
+        let limited = replica.record_max_envelope(&mut other.conn, Some(2_000));
+        assert!(limited.await.unwrap());
+        other.replica.suspend(&mut other.conn).await.unwrap();
+        other
+            .run(&format!(
+                "UPDATE scores SET best = {best}, note = printf('%.*c', 5000, 'n')"
+            ))
+            .await;
+        let resumed = other.replica.resume(&mut other.conn, Resume::Baseline);
+        resumed.await.unwrap();
+        let limited = replica.record_max_envelope(&mut other.conn, None);
+        assert!(limited.await.unwrap());
+        other.run("UPDATE scores SET note = NULL").await;
+    }
+    world.later(5_000);
+    other.run("UPDATE scores SET code = 'z'").await;
+    let sent = sent_by(&mut other).await;
+    assert!(sent.iter().all(|c| c.field != "best"), "{sent:?}");
+    one.apply(&sent).await;
+    assert_eq!(one.lines(BESTS).await, ["z - -"]);
+    let best = best.unwrap_or(9);
+    assert_eq!(other.lines(BESTS).await, [format!("z {best} -")]);
+    assert_eq!(other.lines(KEPT).await, [format!("[1] best {best}")]);
+    world.later(5_000);
+    (world, one, other)
+}
+
+/// The greatest value a trigger put in a row the user then gave an identity is the trigger's to
+/// raise, unlike one the user kept: the write that has it do so is made, whether it is of another
+/// row or of that one, and what the trigger puts there stays as this replica's own. So too where
+/// the apply is stopped at any statement and made again, and where it is made twice.
+#[tokio::test]
+async fn a_greatest_value_a_trigger_made_in_a_row_given_an_identity_gives_way_to_the_trigger() {
+    let cases = [
+        (
+            "raises AFTER INSERT ON visits BEGIN
+             UPDATE scores SET best = NEW.n WHERE NEW.n > COALESCE(best, 0)",
+            "INSERT INTO visits VALUES (12)",
+            "z 12 -",
+        ),
+        (
+            "raises AFTER UPDATE OF note ON scores BEGIN
+             UPDATE scores SET best = 12 WHERE id = NEW.id",
+            "UPDATE scores SET note = 'n'",
+            "z 12 n",
+        ),
+        // The row is written anew where it was, as the same score.
+        (
+            "raises AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN
+             INSERT OR REPLACE INTO scores (id, code, best) VALUES (1, 'z', NEW.n)",
+            "INSERT INTO visits VALUES (12)",
+            "z 12 -",
+        ),
+    ];
+    for (then, write, expected) in cases {
+        let mut n = 0;
+        loop {
+            n += 1;
+            let at = format!("{then}, stopped at {n}");
+            let mut hub = Vec::new();
+            let (world, mut one, mut other) = visited(then, &mut hub).await;
+            one.run(write).await;
+            let sent = one.push(&mut hub).await;
+            let statements = Statements::watch(&mut other.conn).await;
+            statements.stop_at(n);
+            let stopped = other.replica.apply(&mut other.conn, &sent).await.is_err();
+            statements.stop_at(0);
+            for _ in 0..2 {
+                let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+                assert!(applied.held.is_empty(), "{at}: {:?}", applied.held);
+                assert_eq!(other.lines(BESTS).await, [expected], "{at}");
+                assert_eq!(other.lines(KEPT).await, ["[1] best 12"], "{at}");
+            }
+            let own = sent_by(&mut other).await;
+            assert!(own.is_empty(), "{at}: {own:?}");
+            // What another replica then writes shows.
+            world.later(5_000);
+            one.run("UPDATE scores SET best = 3, note = 'm'").await;
+            let theirs = one.push(&mut hub).await;
+            let applied = other.replica.apply(&mut other.conn, &theirs).await.unwrap();
+            assert!(applied.held.is_empty(), "{at}: {:?}", applied.held);
+            if !then.contains("OF note") {
+                assert_eq!(other.lines(BESTS).await, ["z 3 m"], "{at}");
+            }
+            assert!(other.lines(KEPT).await.is_empty(), "{at}");
+            if !stopped {
+                assert!(n > 20, "{at}");
+                break;
+            }
+        }
+    }
+}
+
+/// Where the trigger would take that value from the row, and leave no greater one of the same score
+/// there, the write waits and is reported, as nothing else holds the value: not where the row goes,
+/// for good or to be made anew, not where another comes to its place, and not where the value goes
+/// or falls. The value is then as it was, and once the user has written another the write is made.
+/// So too where the apply is stopped at any statement and made again.
+#[tokio::test]
+async fn a_write_whose_trigger_would_take_a_greatest_value_kept_in_a_row_away_waits() {
+    for then in [
+        "INSERT OR REPLACE INTO scores (code, best) VALUES ('z', NEW.n)",
+        "INSERT OR REPLACE INTO scores (id, code) VALUES (1, 'z')",
+        "INSERT OR REPLACE INTO scores (id, code, best) VALUES (1, 'y', NEW.n)",
+        "UPDATE scores SET id = 5, best = NEW.n",
+        "UPDATE scores SET id = 5",
+        "UPDATE scores SET code = 'y', best = NEW.n",
+        "UPDATE scores SET best = NULL",
+        "UPDATE scores SET best = 5",
+        "DELETE FROM scores",
+    ] {
+        let mut n = 0;
+        loop {
+            n += 1;
+            let at = format!("{then}, stopped at {n}");
+            let mut hub = Vec::new();
+            let then = format!("takes AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN {then}");
+            let (world, mut one, mut other) = visited(&then, &mut hub).await;
+            one.run("INSERT INTO visits VALUES (12)").await;
+            let visit = one.push(&mut hub).await;
+            let statements = Statements::watch(&mut other.conn).await;
+            statements.stop_at(n);
+            let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
+            statements.stop_at(0);
+            for _ in 0..2 {
+                let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+                assert_eq!(other.lines(BESTS).await, ["z 9 -"], "{at}");
+                assert_eq!(other.lines(KEPT).await, ["[1] best 9"], "{at}");
+                assert_eq!(other.lines("SELECT n || '' FROM visits").await, ["9"]);
+                let [held] = applied.held.as_slice() else {
+                    panic!("{at}: {:?}", applied.held);
+                };
+                let code = libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER;
+                assert_eq!(held.reason, Some(HeldReason::Sqlite { code }), "{at}");
+            }
+            // Written by the user, the value is sent, and then no longer keeps the visit waiting.
+            world.later(5_000);
+            other.run("UPDATE scores SET best = 10").await;
+            let own = sent_by(&mut other).await;
+            assert!(own.iter().any(|c| c.value == Value::Int(10)), "{own:?}");
+            let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+            assert!(applied.held.is_empty(), "{at}: {:?}", applied.held);
+            assert_eq!(other.int("SELECT count(*) FROM visits").await, 2, "{at}");
+            one.apply(&own).await;
+            assert_eq!(one.lines(BESTS).await, ["z 10 -"], "{at}");
+            if !stopped {
+                assert!(n > 20, "{at}");
+                break;
+            }
+        }
+    }
+}
+
+/// A row whose own write is tried again in a later round of the apply, as one whose note another
+/// row has yet to give up, keeps what a trigger raised its greatest value to in an earlier one. So
+/// too where the apply is stopped at any statement and made again.
+#[tokio::test]
+async fn a_greatest_value_a_trigger_raised_stays_where_the_row_is_written_in_a_later_round() {
+    let then = "raises AFTER INSERT ON visits BEGIN
+                UPDATE scores SET best = NEW.n WHERE code = 'z' AND NEW.n > COALESCE(best, 0)";
+    let mut n = 0;
+    loop {
+        n += 1;
+        let mut hub = Vec::new();
+        let (world, mut one, mut other) = visited(then, &mut hub).await;
+        one.run("UPDATE scores SET note = 'a'").await;
+        one.run("INSERT INTO scores (code, note) VALUES ('y', 'b')")
+            .await;
+        let noted = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &noted).await.unwrap();
+        assert_eq!(other.lines(BESTS).await, ["z 9 a", "y - b"]);
+        world.later(5_000);
+        one.run("INSERT INTO visits VALUES (12)").await;
+        for (note, code) in [("NULL", "z"), ("'a'", "y"), ("'b'", "z")] {
+            one.run(&format!(
+                "UPDATE scores SET note = {note} WHERE code = '{code}'"
+            ))
+            .await;
+        }
+        let sent = one.push(&mut hub).await;
+        let statements = Statements::watch(&mut other.conn).await;
+        statements.stop_at(n);
+        let stopped = other.replica.apply(&mut other.conn, &sent).await.is_err();
+        statements.stop_at(0);
+        for _ in 0..2 {
+            let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+            assert!(applied.held.is_empty(), "{n}: {:?}", applied.held);
+            assert_eq!(other.lines(BESTS).await, ["z 12 b", "y - a"], "{n}");
+            assert_eq!(other.lines(KEPT).await, ["[1] best 12"], "{n}");
+        }
+        assert!(sent_by(&mut other).await.is_empty(), "{n}");
+        if !stopped {
+            assert!(n > 20, "{n}");
+            break;
+        }
+    }
+}
+
+/// A greatest value whose column follows another row's by an `ON UPDATE` action is not the
+/// trigger's to raise, as nothing would tell that the row is off what it is due: the write waits,
+/// and is reported. So too where the apply is stopped at any statement and made again.
+#[tokio::test]
+async fn a_write_whose_trigger_would_raise_a_kept_value_that_follows_anothers_waits() {
+    let then = "raises AFTER INSERT ON visits BEGIN
+                UPDATE scores SET best = NEW.n WHERE NEW.n > COALESCE(best, 0)";
+    let mut n = 0;
+    loop {
+        n += 1;
+        let mut hub = Vec::new();
+        let (_world, mut one, mut other) = visited_over(&RANKED, then, None, &mut hub).await;
+        one.run("INSERT INTO visits VALUES (12)").await;
+        let visit = one.push(&mut hub).await;
+        let statements = Statements::watch(&mut other.conn).await;
+        statements.stop_at(n);
+        let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
+        statements.stop_at(0);
+        for _ in 0..2 {
+            let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+            let [held] = applied.held.as_slice() else {
+                panic!("{n}: {:?}", applied.held);
+            };
+            assert_eq!(held.reason, Some(HeldReason::StillReferenced), "{n}");
+            assert_eq!(other.lines(BESTS).await, ["z 9 -"], "{n}");
+            assert_eq!(other.lines(KEPT).await, ["[1] best 9"], "{n}");
+        }
+        if !stopped {
+            assert!(n > 20, "{n}");
+            break;
+        }
+    }
+}
+
+/// Once the user keeps another value there on resuming, it is the user's, and a write whose
+/// trigger would overwrite it waits.
+#[tokio::test]
+async fn a_value_the_user_keeps_in_place_of_a_triggers_is_not_the_triggers_to_change() {
+    let mut hub = Vec::new();
+    let then = "raises AFTER INSERT ON visits BEGIN
+                UPDATE scores SET best = NEW.n WHERE NEW.n > COALESCE(best, 0)";
+    let (_world, mut one, mut other) = visited(then, &mut hub).await;
+    other.replica.suspend(&mut other.conn).await.unwrap();
+    other.run("UPDATE scores SET best = 10").await;
+    let resumed = other.replica.resume(&mut other.conn, Resume::Baseline);
+    resumed.await.unwrap();
+    one.run("INSERT INTO visits VALUES (12)").await;
+    let visit = one.push(&mut hub).await;
+    for _ in 0..2 {
+        let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+        let [held] = applied.held.as_slice() else {
+            panic!("{:?}", applied.held);
+        };
+        let code = libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER;
+        assert_eq!(held.reason, Some(HeldReason::Sqlite { code }));
+        assert_eq!(other.lines(BESTS).await, ["z 10 -"]);
+    }
+    // Given up, it no longer keeps the visit waiting.
+    other.run("UPDATE scores SET best = 11").await;
+    let own = sent_by(&mut other).await;
+    assert!(own.iter().any(|c| c.value == Value::Int(11)), "{own:?}");
+    let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
 }
 
 /// How the user's edit of a row a trigger made comes to the kernel.
