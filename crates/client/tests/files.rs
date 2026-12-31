@@ -35,8 +35,8 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica, Resume};
 use fongo_sync_client::{
     Apply, Credentials, Error, FileRefusal, FileStatus, Method, Pace, Request, Response,
     SyncReport, Transport, TransportError, add_device, create_library_with, download, fetch,
-    file_status, join_library_with, may_drop, move_to_library, note_files, remove_device,
-    remove_this_device, sync, sync_with, upload,
+    file_status, join_library_with, may_drop, move_to_library_and_discard, note_files,
+    remove_device, remove_this_device_and_discard, sync, sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
@@ -373,15 +373,9 @@ impl Device {
 
     async fn leave(&mut self, server: &Server) {
         let clock = || server.time();
-        let removal = remove_this_device(
-            &mut self.conn,
-            &self.replica,
-            &self.wire,
-            &self.credentials,
-            clock,
-        )
-        .await
-        .unwrap();
+        let removal = remove_this_device_and_discard(&self.wire, &self.credentials, clock)
+            .await
+            .unwrap();
         assert_eq!(removal, fongo_sync_client::Removal::ThisDevice);
     }
 
@@ -709,8 +703,7 @@ impl World {
             }
             let gone = &mut self.devices[d];
             let clock = || server.time();
-            let (conn, own) = (&mut gone.conn, &gone.credentials);
-            let removal = remove_this_device(conn, &gone.replica, &*server, own, clock)
+            let removal = remove_this_device_and_discard(&*server, &gone.credentials, clock)
                 .await
                 .unwrap();
             assert_eq!(removal, fongo_sync_client::Removal::ThisDevice);
@@ -3514,7 +3507,7 @@ async fn a_move_forgets_the_files_no_envelope_named() {
     assert_eq!(a.remembered().await.len(), 1);
     let to = Credentials::for_new_library().unwrap();
     let from = a.library();
-    move_to_library(&mut a.conn, &a.replica, from, to.library_id())
+    move_to_library_and_discard(&mut a.conn, &a.replica, from, to.library_id())
         .await
         .unwrap();
     assert!(a.remembered().await.is_empty());
@@ -3580,7 +3573,7 @@ async fn a_device_that_moved_here_reports_though_it_knows_of_no_file() {
         .await
         .unwrap();
     let from = a.library();
-    move_to_library(&mut a.conn, &a.replica, from, to.library_id())
+    move_to_library_and_discard(&mut a.conn, &a.replica, from, to.library_id())
         .await
         .unwrap();
     a.credentials = to;

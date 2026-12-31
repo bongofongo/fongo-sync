@@ -753,7 +753,7 @@ async fn a_mark_made_before_a_leave_marks_nothing_told_after_it() {
     let up_to = before.iter().map(|n| n.rev).max().unwrap();
     let first = before.iter().min_by_key(|n| n.id).unwrap().shown();
     a.library
-        .leave(&fongo_sync_app::IdentityFile::new(&a.dir))
+        .leave_and_discard(&fongo_sync_app::IdentityFile::new(&a.dir))
         .await
         .unwrap();
     assert!(a.notices().await.is_empty());
@@ -790,7 +790,7 @@ async fn a_leave_while_another_connection_tells_keeps_the_numbering() {
         tokio::task::yield_now().await;
     }
     a.library
-        .leave(&fongo_sync_app::IdentityFile::new(&a.dir))
+        .leave_and_discard(&fongo_sync_app::IdentityFile::new(&a.dir))
         .await
         .unwrap();
     telling.await.unwrap();
@@ -851,7 +851,7 @@ async fn notice_revisions_survive_leaving_reopening_and_joining_again() {
     let before = a.library.unseen().await.unwrap();
     assert!(before.version > old.rev);
     let changes = a.library.notices_changed();
-    a.library.leave(&store).await.unwrap();
+    a.library.leave_and_discard(&store).await.unwrap();
     assert_eq!(*changes.borrow(), before);
     let reopened = open(a.dir.clone(), a.credentials.clone()).await;
     assert_eq!(reopened.library.unseen().await.unwrap(), before);
@@ -1152,7 +1152,7 @@ async fn a_new_notice_watcher_starts_with_the_reopened_count() {
     assert!(!watcher.has_changed().unwrap());
 
     b.library
-        .leave(&fongo_sync_app::IdentityFile::new(&b.dir))
+        .leave_and_discard(&fongo_sync_app::IdentityFile::new(&b.dir))
         .await
         .unwrap();
     let c = open(a.dir.clone(), a.credentials.clone()).await;

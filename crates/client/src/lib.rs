@@ -158,17 +158,20 @@
 //!
 //! A device moves to another library, as when the server deleted this one, with
 //! [`move_to_library`]: it keeps its replica and entity ids and sends everything it holds there, so
-//! that rows the devices shared arrive once, and it syncs the old library no more.
+//! that rows the devices shared arrive once, and it syncs the old library no more. What it does not
+//! hold cannot move, so [`check_move`] looks for that first. A device that leaves for good, its
+//! replica uninstalled and its credentials dropped, asks [`check_leave`] before.
 //!
 //! # Devices and removal
 //!
-//! [`list_devices`] lists the library's devices, and [`remove_device`] removes one, this device
-//! included, such as a lost phone. The server then refuses every request the removed device makes,
-//! closes its notification channel ([`channel_closed`]), and no longer waits for it before
-//! deleting retired files; a lost device that is not removed holds that back for good. A device that
-//! leaves calls [`remove_this_device`]. What it uploaded and nothing it sent names it remembers but
-//! does not retire, so those files stay on the server until the server has a grace period for them.
-//! The removed device keeps its database and what it had not sent, which reaches the others if it rejoins with
+//! [`list_devices`] lists the library's devices, and [`remove_device`] removes another one, such as
+//! a lost phone. The server then refuses every request the removed device makes, closes its
+//! notification channel ([`channel_closed`]), and no longer waits for it before deleting retired
+//! files; a lost device that is not removed holds that back for good. A device that leaves calls
+//! [`remove_this_device`], which refuses while that would lose what it has not sent, read or
+//! fetched. What it uploaded and nothing it sent names it remembers but does not retire, so those
+//! files stay on the server until the server has a grace period for them. The removed device keeps
+//! its database and what it had not sent, which reaches the others if it rejoins with
 //! [`join_library_with`] and its stored credentials, restoring its key into a free slot.
 //!
 //! That is all removal does, and it rests on the server. The removed device still holds the
@@ -203,6 +206,7 @@ mod error;
 mod fault;
 mod files;
 mod library;
+mod losses;
 mod moving;
 mod notify;
 mod queue;
@@ -222,6 +226,7 @@ pub use credentials::{
 };
 pub use devices::{
     DeviceInfo, DeviceList, Removal, list_devices, remove_device, remove_this_device,
+    remove_this_device_and_discard,
 };
 pub use download::{
     download, fetch, finish_download, may_drop, queue_missing_downloads, queued_partials,
@@ -235,7 +240,8 @@ pub use library::{
     DeviceOffer, Registered, WrapListing, add_device, create_library, create_library_with,
     create_library_with_entitlement, join_library, join_library_with,
 };
-pub use moving::move_to_library;
+pub use losses::{Checked, check_leave, check_move};
+pub use moving::{move_to_library, move_to_library_and_discard};
 pub use notify::{ChannelClosed, channel_closed, message_worth_syncing, worth_syncing};
 pub use queue::{
     FileRefusal, FileStatus, file_status, queued_downloads_page, queued_uploads,

@@ -14,6 +14,7 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::{
     Credentials, DeviceList, Error, Feature, Method, Removal, Request, Response, Standing,
     Transport, create_library_with, join_library_with, list_devices, remove_device,
+    remove_this_device_and_discard,
 };
 use support::{NOW, Peer, Server, now};
 
@@ -332,6 +333,11 @@ async fn removing_another_device_is_idempotent_and_checked() {
     let third = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
     join_library_with(&server, &third, now).await.unwrap();
 
+    // A device names itself only by a call of its own, which can look for what it would lose.
+    let named = remove_device(&server, &third, third.device_id(), now).await;
+    assert!(matches!(named, Err(Error::ThisDevice)), "{named:?}");
+    assert!(!record(&server, &third).removed);
+
     server.lose_at(2);
     assert!(matches!(
         remove_device(&server, &made, joined.device_id(), now).await,
@@ -424,7 +430,7 @@ async fn an_answer_to_removing_this_device_is_checked() {
     ];
     for change in answers {
         answer_removal_with(&server, devices_of(&server, &made), |list| change(list, me));
-        let got = remove_device(&server, &joined, me, now).await;
+        let got = remove_this_device_and_discard(&server, &joined, now).await;
         assert!(matches!(got, Err(Error::MalformedResponse(_))), "{got:?}");
     }
     assert!(!record(&server, &joined).removed);
@@ -486,14 +492,19 @@ async fn removing_this_device_counts_as_done_once_the_server_refuses_it() {
     let third = Credentials::for_recovery_code(&made.recovery_code()).unwrap();
     join_library_with(&server, &third, now).await.unwrap();
 
+    // A device names itself only by a call of its own, which can look for what it would lose.
+    let named = remove_device(&server, &third, third.device_id(), now).await;
+    assert!(matches!(named, Err(Error::ThisDevice)), "{named:?}");
+    assert!(!record(&server, &third).removed);
+
     server.lose_at(2);
     assert!(matches!(
-        remove_device(&server, &third, third.device_id(), now).await,
+        remove_this_device_and_discard(&server, &third, now).await,
         Err(Error::Transport(_))
     ));
     server.behave();
     assert_eq!(
-        remove_device(&server, &third, third.device_id(), now)
+        remove_this_device_and_discard(&server, &third, now)
             .await
             .unwrap(),
         Removal::ThisDevice
@@ -508,7 +519,7 @@ async fn removing_this_device_counts_as_done_once_the_server_refuses_it() {
     assert!(!record(&server, &joined).removed);
 
     assert_eq!(
-        remove_device(&server, &joined, joined.device_id(), now)
+        remove_this_device_and_discard(&server, &joined, now)
             .await
             .unwrap(),
         Removal::ThisDevice

@@ -1,6 +1,7 @@
 //! Where the application keeps files' bytes: the store [`crate::upload`] reads from and
 //! [`crate::download`] writes to.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 
@@ -124,6 +125,58 @@ pub trait PartialFile {
     /// Makes what was written durable before it returns. The client records progress only after
     /// it.
     fn sync(&mut self) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+/// The store of an application that keeps no files: it holds none, and takes none.
+impl FileStore for () {
+    type Reader = Infallible;
+    type Partial = Infallible;
+
+    async fn open(&self, _: &FileRef) -> Result<Option<Infallible>, StoreError> {
+        Ok(None)
+    }
+
+    async fn partial(&self, _: &FileRef, _: &PartialToken) -> Result<Infallible, StoreError> {
+        Err(StoreError::new(NO_FILES))
+    }
+
+    async fn accept(&self, _: &FileRef, _: &PartialToken) -> Result<(), StoreError> {
+        Err(StoreError::new(NO_FILES))
+    }
+
+    async fn discard(&self, _: &FileRef, _: &PartialToken) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+const NO_FILES: &str = "this application keeps no files";
+
+impl FileReader for Infallible {
+    async fn read(&mut self, _: &mut [u8]) -> Result<usize, StoreError> {
+        match *self {}
+    }
+}
+
+impl PartialFile for Infallible {
+    async fn length(&mut self) -> Result<u64, StoreError> {
+        match *self {}
+    }
+
+    async fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<usize, StoreError> {
+        match *self {}
+    }
+
+    async fn write_at(&mut self, _: u64, _: &[u8]) -> Result<(), StoreError> {
+        match *self {}
+    }
+
+    async fn truncate(&mut self, _: u64) -> Result<(), StoreError> {
+        match *self {}
+    }
+
+    async fn sync(&mut self) -> Result<(), StoreError> {
+        match *self {}
+    }
 }
 
 /// The name of one partial file of a content, random, made by the client. Its hex form suits a

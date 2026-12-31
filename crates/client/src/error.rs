@@ -129,6 +129,28 @@ pub enum Error {
     /// it moved to from there, or on to since; sync that one instead.
     #[error("the database moved from this library to another")]
     MovedAway { to: fongo_sync_protocol::LibraryId },
+    /// Going ahead would lose something for good, or put it out of this device's reach: this device
+    /// leaving the library, removing itself from it or moving to another. Nothing was changed, here
+    /// or on the server. [`crate::check_leave`] says what each count holds, and
+    /// [`crate::check_move`] how a move's differ: rows with `changes` not sent or not written here,
+    /// `files`, and envelopes `unread`, of which there may be more; `None` where the server could
+    /// not say, or, from [`crate::move_to_library`], where the log was read on since the check.
+    /// Sync, upload and fetch, then call again; a call whose name ends in `_and_discard` goes
+    /// ahead all the same.
+    #[error(
+        "this would lose what only this device or the server holds: {changes} changed rows, \
+         {files} files and {} envelopes not read",
+        unread.map_or("an unknown number of".into(), |n| n.to_string())
+    )]
+    WouldLose {
+        changes: u64,
+        files: u64,
+        unread: Option<u64>,
+    },
+    /// [`crate::remove_device`] was asked to remove the device asking, which may hold what no other
+    /// device has: [`crate::remove_this_device`] looks first. Nothing was sent.
+    #[error("a device removes itself with a call of its own, which checks what it would lose")]
+    ThisDevice,
     /// [`crate::resend_all`] was called with no fault stored. Nothing changed.
     #[error("no fault in the server's log is stored to resolve")]
     NoLogFault,
@@ -241,6 +263,17 @@ impl fmt::Debug for Error {
             Error::ResolvedMeanwhile => f.write_str("ResolvedMeanwhile"),
             Error::MovedMeanwhile => f.write_str("MovedMeanwhile"),
             Error::MovedAway { to } => f.debug_struct("MovedAway").field("to", to).finish(),
+            Error::WouldLose {
+                changes,
+                files,
+                unread,
+            } => f
+                .debug_struct("WouldLose")
+                .field("changes", changes)
+                .field("files", files)
+                .field("unread", unread)
+                .finish(),
+            Error::ThisDevice => f.write_str("ThisDevice"),
             Error::NoLogFault => f.write_str("NoLogFault"),
             Error::NotStoppedAt { seq } => {
                 f.debug_struct("NotStoppedAt").field("seq", seq).finish()

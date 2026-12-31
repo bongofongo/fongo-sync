@@ -1982,7 +1982,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if done {
             probe = false;
         } else {
-            return check_cursor(rpc, keys.credentials, pull).await;
+            return check_cursor(rpc, keys.credentials, pull.read, pull.anchor).await;
         }
     }
     let mut first = true;
@@ -2023,7 +2023,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             let Some((at_cursor, rest)) = batches.split_first() else {
                 return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
             };
-            check_anchor(rpc, keys.credentials, pull, at_cursor).await?;
+            check_anchor(rpc, keys.credentials, pull.read, pull.anchor, at_cursor).await?;
             batches = rest;
         }
         for batch in batches {
@@ -2256,41 +2256,84 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     Ok(done)
 }
 
-/// Reads the envelope at `pull.read` alone, and fails where the log ends before it or holds another
-/// there.
+/// How many envelopes the log holds past `at` that this device neither read nor appended: at least
+/// this many, as it reads no further than the first page that holds one. Writes nothing, and fails
+/// where the log is not the one this device read and wrote, as a sync's pull does, without storing
+/// the fault.
+pub(crate) async fn unread<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    caps: &Capabilities,
+    state: Option<&state::State>,
+) -> Result<u64, Error> {
+    let mut at = state.map_or(0, |s| s.cursor);
+    if at > 0 {
+        check_cursor(rpc, credentials, at, state.and_then(|s| s.anchor)).await?;
+    }
+    let mut limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
+    let ours = |batch: &StoredBatch| {
+        state.is_some_and(|s| {
+            let digest = state::digest(&batch.envelope);
+            s.appended
+                .iter()
+                .any(|&(seq, own)| seq == batch.seq && own.is_none_or(|own| own == digest))
+                || (s.sending.as_ref()).is_some_and(|sending| sending.envelope == batch.envelope)
+        })
+    };
+    loop {
+        let page = read_fitting(rpc, credentials, at, None, &mut limit).await?;
+        let others = page.batches.iter().filter(|b| !ours(b)).count();
+        at = page.batches.last().map_or(at, |last| last.seq);
+        if others > 0 {
+            return Ok(others as u64);
+        }
+        if !page.more {
+            // The log ends here: an append of this device recorded further on is not in it.
+            return match state.and_then(|s| s.appended.iter().find(|(seq, _)| *seq > at)) {
+                Some(&(seq, _)) => Err(Error::LogFault(LogFault::AppendMissing { seq })),
+                None => Ok(0),
+            };
+        }
+    }
+}
+
+/// Reads the envelope at `read` alone, and fails where the log ends before it or holds another than
+/// `anchor` there.
 async fn check_cursor<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
-    pull: &Pull,
+    read: u64,
+    anchor: Option<Digest32>,
 ) -> Result<(), Error> {
-    let page = read_page(rpc, credentials, pull.read - 1, None, 1).await?;
+    let page = read_page(rpc, credentials, read - 1, None, 1).await?;
     let Some(at_cursor) = page.batches.first() else {
-        return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
+        return Err(Error::LogFault(LogFault::Behind { cursor: read }));
     };
-    check_anchor(rpc, credentials, pull, at_cursor).await
+    check_anchor(rpc, credentials, read, anchor, at_cursor).await
 }
 
-/// Fails where `at_cursor`, read at `pull.read`, is not the envelope recorded there. A fault stops
+/// Fails where `at_cursor`, read at `read`, is not the envelope `anchor` records there. A fault stops
 /// every sync until the application resolves it, so one is found only once another read gave the
 /// same other bytes, or [`READS_TO_REFUSE`] reads all gave others: one answer may have been damaged
 /// on its way.
 async fn check_anchor<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
-    pull: &Pull,
+    read: u64,
+    anchor: Option<Digest32>,
     at_cursor: &StoredBatch,
 ) -> Result<(), Error> {
-    let Some(anchor) = pull.anchor else {
+    let Some(anchor) = anchor else {
         return Ok(());
     };
     let mut others = Vec::new();
     let mut digest = state::digest(&at_cursor.envelope);
     while digest != anchor {
         if others.contains(&digest) || others.len() + 1 == READS_TO_REFUSE {
-            return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
+            return Err(Error::LogFault(LogFault::Rewritten { seq: read }));
         }
         others.push(digest);
-        digest = state::digest(&read_again(rpc, credentials, pull.read).await?.envelope);
+        digest = state::digest(&read_again(rpc, credentials, read).await?.envelope);
     }
     Ok(())
 }
@@ -2325,7 +2368,7 @@ async fn send_unanswered<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         return Ok(());
     }
     if pull.read > 0 {
-        check_cursor(rpc, credentials, pull).await?;
+        check_cursor(rpc, credentials, pull.read, pull.anchor).await?;
     }
     steps.check(conn).await?;
     let seq = deliver(rpc, conn, steps, credentials, caps, &sending, false, report).await?;

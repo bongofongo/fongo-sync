@@ -6,15 +6,17 @@ use std::sync::atomic::Ordering;
 
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{Error as KernelError, Replica};
-use fongo_sync_client::{Apply, Credentials, Error as ClientError, Standing, Transport};
+use fongo_sync_client::{
+    Apply, Checked, Credentials, Error as ClientError, FileStore, Standing, Transport,
+};
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
 use crate::hosted::Link;
 use crate::library::{Hooks, Library};
 use crate::membership::{
-    Ask, CredentialStore, Identity, MembershipError, Purpose, Registration, ask_server, drop_next,
-    keep_next, refused_for_good, registration_of,
+    Ask, CredentialStore, Identity, Losses, MembershipError, Purpose, Registration, ask_server,
+    drop_next, keep_next, losing, refused_for_good, registration_of,
 };
 use crate::notices::Told;
 use crate::round::{SyncError, Synced};
@@ -30,7 +32,8 @@ pub struct Remake<'a> {
     /// it.
     pub entitlement: Option<&'a str>,
     /// Makes the library anew even where the server of the library this one syncs with still
-    /// serves it to this device. What only that server holds is given up ([`Library::remake`]).
+    /// serves it to this device. It does not give up what only that server holds:
+    /// [`Library::remake`] refuses that all the same, and [`Library::remake_and_discard`] does not.
     pub force: bool,
 }
 
@@ -50,6 +53,16 @@ pub(crate) enum Going<'a> {
     Following(Box<Credentials>),
 }
 
+/// Why a move may commit.
+enum Grounds {
+    /// Nothing would be given up.
+    Checked(Checked),
+    /// It committed already, in an earlier call that stopped before its switch.
+    Committed,
+    /// What would be given up is not looked for.
+    Discard,
+}
+
 impl<H: Hooks> Library<H> {
     /// Makes a new library on the server `transport` reaches, called `server` in the store, from
     /// this one, which syncs with a library its server deleted or that its devices leave for
@@ -60,14 +73,37 @@ impl<H: Hooks> Library<H> {
     /// keep one copy of each. Every change here is sent to the new library by its first syncs, what
     /// the old library took and what it never did.
     ///
-    /// What only the old library's server holds does not move, and its credentials are replaced: a
-    /// file a row here names that this device let go of ([`Library::may_drop`]) or never fetched,
-    /// and changes of other devices this one has not read. Where the server still serves the
-    /// library, as `asked.force` allows, sync and fetch those files first, with the checks
-    /// [`Library::leave`] lists: nothing here checks for them, or says that they are given up. While
-    /// the old server keeps the library, its recovery code, or a device still on it, can still
-    /// reach what was left there. The code goes with the credentials, so have the user save the old
-    /// one before the move ([`Credentials::recovery_code`]).
+    /// What only the old library's server holds does not move, and its credentials are replaced. So
+    /// that is looked for first, through `from`, which reaches that server, and in `files`, the
+    /// store [`Library::upload`] takes, or `&()` for an application that keeps no files. Where there
+    /// is any, returns [`MembershipError::WouldLose`] with the counts, and nothing is changed, here
+    /// or on a server: the device syncs the old library as before. Sync and [`Library::fetch`], then
+    /// call again; or tell the user what the counts say and, if they choose to give it up,
+    /// [`remake_and_discard`](Library::remake_and_discard). `asked.force` does not say so.
+    ///
+    /// - `files`: files a row here names that `files` does not hold, which this device let go of
+    ///   ([`Library::may_drop`]) or never fetched, whatever other devices there are. A deleted row
+    ///   names its files until [`Library::purge`] clears them.
+    /// - `unread`: envelopes of the old library's log this device has not read, as
+    ///   [`Library::leave`] counts them.
+    /// - `changes` is always 0: what was not sent moves with the rest.
+    ///
+    /// Where the server says that it deleted the library, or has none of it, there is nothing to
+    /// give up. Where that cannot be told, [`MembershipError::NotChecked`], and nothing is changed
+    /// either: the server could not be asked, removed this device or does not know it, though the
+    /// library is still there, or serves another log than this device read; or the store cannot
+    /// serve a file now. A removed device registers its stored credentials again first
+    /// ([`fongo_sync_client::join_library_with`]), as [`Library::join`] says.
+    /// [`fongo_sync_client::check_move`] says what is asked.
+    ///
+    /// The look is of the moment before the new library is registered. What is written here after
+    /// it moves with the rest, and other processes' transfers and syncs are kept out by their locks.
+    /// What can still be missed is an envelope another device appends to the old library until the
+    /// move commits, and after, which that device takes with it when it follows, and a file the
+    /// application drops from its store in that time other than by [`Library::evict`]. While the
+    /// old server keeps the library, its recovery code, or a device still on it, can still reach
+    /// what was left there. The code goes with the credentials, so have the user save the old one
+    /// before the move ([`Credentials::recovery_code`]).
     ///
     /// The new library's server may accept less in one change than the old one did. The move goes
     /// ahead all the same, and where the device holds a longer value, each sync after it receives
@@ -121,7 +157,28 @@ impl<H: Hooks> Library<H> {
     /// it while every change the replica keeps is put in its outbox. Takes the turn and the sync
     /// lock as [`Library::sync`] does, and calls `store` under them. Start the schedule anew
     /// ([`crate::Scheduler::anew`]) once it returns.
-    pub async fn remake<T: Transport, U: Transport, S: CredentialStore>(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remake<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        transport: &T,
+        from: &U,
+        server: &str,
+        store: &S,
+        files: &F,
+        asked: Remake<'_>,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Identity, MembershipError> {
+        let losses = Losses::Refuse { from, files };
+        self.remake_with(transport, from, server, store, losses, asked, &now)
+            .await
+    }
+
+    /// [`Library::remake`] without looking at what is lost: files only the old library's server
+    /// holds, and what this device has not read there, are out of its reach from then on. Only for
+    /// a user who was told so and chose it, as after [`MembershipError::WouldLose`] or
+    /// [`MembershipError::NotChecked`]. What this device holds, sent or not, moves all the same.
+    /// `from` is asked as there whether it still serves the library, unless `asked.force`.
+    pub async fn remake_and_discard<T: Transport, U: Transport, S: CredentialStore>(
         &self,
         transport: &T,
         from: &U,
@@ -129,6 +186,22 @@ impl<H: Hooks> Library<H> {
         store: &S,
         asked: Remake<'_>,
         now: impl Fn() -> u64 + Sync,
+    ) -> Result<Identity, MembershipError> {
+        let losses = Losses::<U, ()>::Discard;
+        self.remake_with(transport, from, server, store, losses, asked, &now)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn remake_with<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        transport: &T,
+        from: &U,
+        server: &str,
+        store: &S,
+        losses: Losses<'_, U, F>,
+        asked: Remake<'_>,
+        now: &(impl Fn() -> u64 + Sync),
     ) -> Result<Identity, MembershipError> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
@@ -138,13 +211,15 @@ impl<H: Hooks> Library<H> {
             return Err(MembershipError::EntitlementNeeded);
         }
         if !asked.force {
-            still_served(from, &current, &now).await?;
+            still_served(from, &current, now).await?;
         }
         let going = Going::Made {
             entitlement: asked.entitlement,
         };
-        self.move_to(&mut conn, transport, server, store, current, going, &now)
-            .await
+        self.move_to(
+            &mut conn, transport, server, store, current, going, losses, now,
+        )
+        .await
     }
 
     /// Moves this library to the one `recovery_code` names, on the server `transport` reaches,
@@ -152,9 +227,12 @@ impl<H: Hooks> Library<H> {
     /// ([`Library::remake`]): every row keeps its identity, so the devices keep one copy of each.
     /// Every change here is sent to the new library by its first syncs, what the old library took
     /// and what it never did, but for a value its server finds too long, as after
-    /// [`Library::remake`]. What only the old library's server holds is given up as there, without
-    /// a check: where it still serves the library, sync and fetch the files wanted first, with the
-    /// checks [`Library::leave`] lists. The old library's recovery code, or a device still on it,
+    /// [`Library::remake`]. What only the old library's server holds is looked for first as there,
+    /// through `from`, which reaches that server, and in `files`: where there is any, or it cannot
+    /// be told, nothing is changed, and this returns [`MembershipError::WouldLose`] or
+    /// [`MembershipError::NotChecked`]. Sync the old library and fetch the files, then call again,
+    /// or give them up with [`follow_and_discard`](Library::follow_and_discard).
+    /// The old library's recovery code, or a device still on it,
     /// can still reach what was left there while the server keeps it, so have the user save the old
     /// code before this ([`Credentials::recovery_code`]): `recovery_code` is the new library's.
     /// `seen` is the library the caller saw this one sync with, as [`Remake::seen`];
@@ -164,7 +242,26 @@ impl<H: Hooks> Library<H> {
     /// server is asked, the database moves only once the server registered them, a call that
     /// stops part-way is finished by calling again, and a stop after the move committed by
     /// [`Library::finish_move`]. Start the schedule anew once it returns.
-    pub async fn follow<T: Transport, S: CredentialStore>(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn follow<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        transport: &T,
+        from: &U,
+        server: &str,
+        store: &S,
+        files: &F,
+        seen: LibraryId,
+        recovery_code: &str,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Identity, MembershipError> {
+        let losses = Losses::Refuse { from, files };
+        self.follow_with(transport, server, store, losses, seen, recovery_code, &now)
+            .await
+    }
+
+    /// [`Library::follow`] without looking at what is lost, as [`Library::remake_and_discard`] is
+    /// of [`Library::remake`]. Asks the old library's server nothing.
+    pub async fn follow_and_discard<T: Transport, S: CredentialStore>(
         &self,
         transport: &T,
         server: &str,
@@ -173,6 +270,22 @@ impl<H: Hooks> Library<H> {
         recovery_code: &str,
         now: impl Fn() -> u64 + Sync,
     ) -> Result<Identity, MembershipError> {
+        let losses = Losses::<T, ()>::Discard;
+        self.follow_with(transport, server, store, losses, seen, recovery_code, &now)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn follow_with<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        transport: &T,
+        server: &str,
+        store: &S,
+        losses: Losses<'_, U, F>,
+        seen: LibraryId,
+        recovery_code: &str,
+        now: &(impl Fn() -> u64 + Sync),
+    ) -> Result<Identity, MembershipError> {
         let fresh =
             Credentials::for_recovery_code(recovery_code).map_err(MembershipError::RecoveryCode)?;
         let _turn = self.turn.lock().await;
@@ -180,8 +293,10 @@ impl<H: Hooks> Library<H> {
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
         let current = self.moving_from(&mut conn, store, seen).await?;
         let going = Going::Following(Box::new(fresh));
-        self.move_to(&mut conn, transport, server, store, current, going, &now)
-            .await
+        self.move_to(
+            &mut conn, transport, server, store, current, going, losses, now,
+        )
+        .await
     }
 
     /// Finishes a move that committed and stopped before its switch, which a sync with the
@@ -189,7 +304,9 @@ impl<H: Hooks> Library<H> {
     /// `to`: the credentials the move stored for `to` become the device's own, and are returned.
     /// Where the database moved to another library, or the credentials stored name another, were
     /// never registered or cannot be read, nothing changes ([`MembershipError::MoveUnfinished`]):
-    /// follow `to` with its recovery code, or make it anew again. Takes the turn and the sync lock
+    /// follow `to` with its recovery code, or make it anew again with
+    /// [`Library::remake_and_discard`], as what `to` holds cannot be looked for without its
+    /// credentials. Takes the turn and the sync lock
     /// as [`Library::sync`] does. Start the schedule anew once it returns.
     pub async fn finish_move<S: CredentialStore>(
         &self,
@@ -230,7 +347,7 @@ impl<H: Hooks> Library<H> {
             return Err(MembershipError::MoveUnfinished);
         };
         if self
-            .move_once(&mut conn, self.replica(), from, to)
+            .move_once(&mut conn, self.replica(), None, from, to)
             .await?
             .is_some()
         {
@@ -521,7 +638,7 @@ impl<H: Hooks> Library<H> {
 
     /// The move from `current`'s library, under the turn and the sync lock.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn move_to<T: Transport, S: CredentialStore>(
+    pub(crate) async fn move_to<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
         &self,
         conn: &mut SqliteConnection,
         transport: &T,
@@ -529,6 +646,7 @@ impl<H: Hooks> Library<H> {
         store: &S,
         current: Identity,
         going: Going<'_>,
+        losses: Losses<'_, U, F>,
         now: &(impl Fn() -> u64 + Sync),
     ) -> Result<Identity, MembershipError> {
         let _transfers = self.exclude_transfers()?;
@@ -570,13 +688,17 @@ impl<H: Hooks> Library<H> {
         if to == from {
             return Err(MembershipError::AlreadyOn);
         }
-        if !reusing {
-            if stored.is_some_and(|stored| {
+        if !reusing
+            && stored.is_some_and(|stored| {
                 stored.purpose == Purpose::Create
                     && (stored.create_sent || stored.registration != Registration::Pending)
-            }) {
-                return Err(MembershipError::RemakeUnfinished);
-            }
+            })
+        {
+            return Err(MembershipError::RemakeUnfinished);
+        }
+        // Before anything is stored or registered, so that a refusal leaves nothing behind.
+        let grounds = self.grounds(conn, losses, &current, Some(to), now).await?;
+        if !reusing {
             drop_next(store).await?;
         }
         let max = fongo_sync_client::max_envelope(transport)
@@ -599,25 +721,68 @@ impl<H: Hooks> Library<H> {
             registered(store, transport, &identity, ask, marking, answer, now).await?;
         keep_next(store, &identity).await?;
         let replica = Replica::clone(self.replica()).with_max_envelope(max);
+        let (checked, discard) = match grounds {
+            Grounds::Checked(checked) => (Some(checked), false),
+            Grounds::Committed => (None, false),
+            Grounds::Discard => (None, true),
+        };
         // A move that committed and stopped before its switch left `from` for a library whose
-        // credentials were lost; one more from there finishes it.
-        if let Some(left_for) = self.move_once(conn, &replica, from, to).await?
-            && self
-                .move_once(conn, &replica, left_for, to)
-                .await?
-                .is_some()
+        // credentials were lost; one more from there finishes it, giving up what only that one holds.
+        if let Some(left_for) = self.move_once(conn, &replica, checked, from, to).await?
+            && (!discard
+                || self
+                    .move_once(conn, &replica, None, left_for, to)
+                    .await?
+                    .is_some())
         {
             return Err(MembershipError::MoveUnfinished);
         }
         self.switch(conn, store, &current, identity).await
     }
 
-    /// The kernel's move of the database from `from` to `to`, in a transaction of its own; the
-    /// library the database left `from` for, with nothing changed, where that is another.
+    /// Why a move from `current`'s library, to `to` where that is known, may go ahead, or the
+    /// refusal. Changes nothing.
+    async fn grounds<U: Transport, F: FileStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        losses: Losses<'_, U, F>,
+        current: &Identity,
+        to: Option<LibraryId>,
+        now: &(impl Fn() -> u64 + Sync),
+    ) -> Result<Grounds, MembershipError> {
+        let Losses::Refuse { from, files } = losses else {
+            return Ok(Grounds::Discard);
+        };
+        let (replica, credentials) = (self.replica(), &current.credentials);
+        match fongo_sync_client::check_move(conn, replica, from, credentials, files, now).await {
+            Ok(checked) => Ok(Grounds::Checked(checked)),
+            Err(ClientError::MovedAway { to: there }) if Some(there) == to => {
+                Ok(Grounds::Committed)
+            }
+            Err(error) => Err(losing(error)),
+        }
+    }
+
+    /// Refuses a move to `to` as [`Library::move_to`] does, without making it.
+    pub(crate) async fn may_move<U: Transport, F: FileStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        losses: Losses<'_, U, F>,
+        current: &Identity,
+        to: Option<LibraryId>,
+        now: &(impl Fn() -> u64 + Sync),
+    ) -> Result<(), MembershipError> {
+        self.grounds(conn, losses, current, to, now).await.map(drop)
+    }
+
+    /// The kernel's move of the database from `from` to `to`, in a transaction of its own, on what
+    /// was `checked` of `from`, or whatever it gives up; the library the database left `from` for,
+    /// with nothing changed, where that is another.
     async fn move_once(
         &self,
         conn: &mut SqliteConnection,
         replica: &Replica,
+        checked: Option<Checked>,
         from: LibraryId,
         to: LibraryId,
     ) -> Result<Option<LibraryId>, MembershipError> {
@@ -628,13 +793,22 @@ impl<H: Hooks> Library<H> {
             .map_err(MembershipError::Database)?;
         let hold = self.pacer().begin();
         self.check_move_in(&mut tx).await?;
-        let moved = match fongo_sync_client::move_to_library(&mut tx, replica, from, to).await {
+        let moved = match checked {
+            Some(checked) => {
+                fongo_sync_client::move_to_library(&mut tx, replica, checked, to).await
+            }
+            None => {
+                fongo_sync_client::move_to_library_and_discard(&mut tx, replica, from, to).await
+            }
+        };
+        let moved = match moved {
             Ok(_) => tx
                 .commit()
                 .await
                 .map(|()| None)
                 .map_err(MembershipError::Database),
             Err(ClientError::MovedAway { to: left_for }) => Ok(Some(left_for)),
+            Err(e @ ClientError::WouldLose { .. }) => Err(losing(e)),
             Err(e) => Err(MembershipError::Move(e)),
         };
         hold.end();

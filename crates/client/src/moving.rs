@@ -5,10 +5,11 @@ use fongo_sync_sqlite::Replica;
 use sqlx::{Connection, SqliteConnection};
 
 use crate::error::Error;
+use crate::losses::Checked;
 use crate::state;
 use crate::sync::in_transaction;
 
-/// Moves this database from library `from` to library `to`, keeping the replica, its entity ids,
+/// Moves this database from the library `checked` is of to library `to`, keeping the replica, its entity ids,
 /// its node and its clock, and sends everything it holds to `to`. Returns how many changes it put
 /// in the outbox, which the next syncs of `to` send besides what the outbox held already.
 ///
@@ -18,7 +19,9 @@ use crate::sync::in_transaction;
 /// arrive once from each; moved so, every device keeps its ids, and the merge keeps one copy of
 /// each row. The order:
 ///
-/// 1. stop every sync, transfer and fetch of `from` on this database;
+/// 1. stop every sync, transfer and fetch of `from`, the library left, on this database, and call
+///    [`crate::check_move`], which refuses where only `from`'s server, or another device, has
+///    something this one would give up;
 /// 2. create the new library ([`crate::create_library_with`]), or join it once another device has
 ///    ([`crate::join_library_with`]), and keep its credentials where the application keeps
 ///    secrets, syncing nothing with them yet;
@@ -59,13 +62,19 @@ use crate::sync::in_transaction;
 /// collected, which the next sync collects and sends as always. Rows held back for a clash, and
 /// values kept as this replica's own on resuming, stay its own, as [`Replica::resend`] says.
 ///
+/// `checked` is taken as true but for how far `from`'s log was read: where a sync read on since,
+/// which may have named files the check did not look for, this fails with [`Error::WouldLose`],
+/// whose `unread` is `None`, and changes nothing; check again. What it does not see: an envelope
+/// another device appended to `from` after the check, which stays there, and a file the
+/// application dropped from its store after it.
+///
 /// Files: `to`'s server holds none of them at first. The next upload or download of `to` walks the
 /// state's references into the queues and the contents it refers to, as after an upgrade of the
 /// client's tables: a file the
 /// store holds is queued for upload, and one it lacks for download where it is fetched
 /// automatically. Each envelope sealed from the outbox also queues the files it names, as always.
 /// So every file some device that moves holds reaches `to`'s server; one that only devices that do
-/// not move held, or only `from`'s server, cannot. Since the state holds changes that came from
+/// not move held, or only `from`'s server, cannot: [`crate::check_move`] counts those. Since the state holds changes that came from
 /// `from`'s log and not `to`'s, the device never retires a file in `to`
 /// ([`crate::FilesReport::skipped`]), as after [`crate::resend_all`]; a device that joins `to`
 /// afresh retires as any does.
@@ -100,13 +109,35 @@ use crate::sync::in_transaction;
 pub async fn move_to_library(
     conn: &mut SqliteConnection,
     replica: &Replica,
+    checked: Checked,
+    to: LibraryId,
+) -> Result<usize, Error> {
+    let Checked { from, read } = checked;
+    sound(conn).await?;
+    state::move_library(conn, replica, from, to, Some(read)).await
+}
+
+/// [`move_to_library`] without a check: whatever only the server of `from` holds, or another
+/// device, is given up as [`crate::check_move`] would have counted it: envelopes this device has
+/// not read and files it does not hold. Once the credentials of `from` are dropped too, only its
+/// recovery code, or a device still on it, reaches them. Every change here and every file the store
+/// holds move all the same. Only for a user who was told so and chose it, or where the check cannot
+/// be made and never will be.
+pub async fn move_to_library_and_discard(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
     from: LibraryId,
     to: LibraryId,
 ) -> Result<usize, Error> {
+    sound(conn).await?;
+    state::move_library(conn, replica, from, to, None).await
+}
+
+async fn sound(conn: &mut SqliteConnection) -> Result<(), Error> {
     // A transaction sqlx counts and SQLite ended would make the move's commit its own, out of the
     // caller's reach; the probe runs only then, as it fails inside a transaction SQLite has open.
     if conn.is_in_transaction() && !in_transaction(conn).await {
         return Err(Error::ConnectionUnsound { source: None });
     }
-    state::move_library(conn, replica, from, to).await
+    Ok(())
 }
