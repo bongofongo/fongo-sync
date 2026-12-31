@@ -2319,6 +2319,51 @@ async fn a_row_with_a_value_nothing_else_holds_waits_as_two_become_one() {
     }
 }
 
+/// Where the row kept refuses the value by a trigger that had deleted another row first, both are
+/// undone, and the row that was not deleted after all is written as it is to be, and reported so.
+#[tokio::test]
+async fn a_row_a_trigger_deleted_in_a_write_undone_as_two_become_one_is_still_written() {
+    let refuses = "CREATE TRIGGER refuses BEFORE UPDATE OF best ON scores
+                    WHEN NEW.best = 9 AND NEW.id <> 9 BEGIN
+                    DELETE FROM scores WHERE code = 'w'; SELECT RAISE(IGNORE); END";
+    let schema = [VISITS[0], VISITS[1], refuses];
+    let mut hub = Vec::new();
+    let (world, mut one, mut from, mut sent, kept) = met(MET[0].0, &schema, "NULL", &mut hub).await;
+    assert!(kept);
+    one.run("INSERT INTO scores (code) VALUES ('w')").await;
+    let made = one.push(&mut hub).await;
+    from.replica.apply(&mut from.conn, &made).await.unwrap();
+    world.later(5_000);
+    one.run("UPDATE scores SET note = 'n' WHERE code = 'w'")
+        .await;
+    sent.extend(one.push(&mut hub).await);
+    let w = from.int("SELECT id FROM scores WHERE code = 'w'").await;
+    let w = from.gid("scores", w).await;
+    for n in 1.. {
+        let mut other = from.copy(&world, 2 + n).await;
+        let statements = Statements::watch(&mut other.conn).await;
+        statements.stop_at(n);
+        let stopped = other.replica.apply(&mut other.conn, &sent).await.is_err();
+        statements.stop_at(0);
+        for again in [false, true] {
+            let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+            assert!(!applied.held.is_empty(), "{n}");
+            assert!(applied.held.iter().all(|h| h.gid != w), "{n}: {applied:?}");
+            let of_w = applied.touched.iter().filter(|t| t.gid == w);
+            let deleted: Vec<_> = of_w.map(|t| t.deleted).collect();
+            let wrote = !again && stopped;
+            assert_eq!(deleted, vec![false; usize::from(wrote)], "{n}: {applied:?}");
+            let rows = ["z 9 -", "y - -", "w - n"];
+            assert_eq!(other.lines(BESTS).await, rows, "{n}");
+            assert_eq!(other.lines(KEPT).await, ["[9] best 9"], "{n}");
+        }
+        if !stopped {
+            assert!(n > 20, "{n}");
+            break;
+        }
+    }
+}
+
 /// Of two greatest values a trigger put in one row, a text and a real, one write's trigger may raise
 /// both, or one, and where it would take either the write waits and both are as they were. A value
 /// raised is still in the row, and kept, once the user edits the row besides, with capture on or

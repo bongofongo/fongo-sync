@@ -138,7 +138,7 @@ struct Rows {
     pinning: bool,
     /// Whether a row was given a kept value of one that a merge gave up ([`Replica::hand_over`]).
     handed: bool,
-    /// The rows [`Rows::lose`] took from their keys while an [`Around`] stands, in order.
+    /// The rows [`Rows::lose`] took from their keys, in order, since the last [`Around`] began.
     lost: Vec<(usize, String)>,
 }
 
@@ -179,25 +179,10 @@ impl Around {
 
     /// Ends it, keeping the writes, or undoing them and returning the rows they were made to.
     fn end(self, cx: &mut Ctx, rows: &mut Rows, keep: bool) -> Result<BTreeSet<usize>> {
-        let untouch = cx.untouch.take().unwrap_or_default();
         let mut undone = BTreeSet::new();
         if !keep {
             cx.db.exec("ROLLBACK TO fongo_around", &[])?;
-            // What was forgotten of a row since is kept again.
-            cx.kept = None;
-            cx.followers.put_back(self.standing);
-            for (row, was) in untouch.into_iter().rev() {
-                match was {
-                    Some(was) => cx.touched.insert(row, was),
-                    None => cx.touched.remove(&row),
-                };
-            }
-            for (i, key) in std::mem::take(&mut rows.lost).into_iter().rev() {
-                let s = &mut rows.slots[i];
-                rows.existing.insert((s.idx, key.clone()), i);
-                s.key = Some(key);
-                s.image = None;
-            }
+            undone_beside(cx, rows, self.standing, 0);
             for (i, key, image) in self.before.into_iter().rev() {
                 let s = &mut rows.slots[i];
                 if s.key != key
@@ -210,8 +195,30 @@ impl Around {
                 undone.insert(i);
             }
         }
+        cx.untouch = None;
         cx.db.exec("RELEASE fongo_around", &[])?;
         Ok(undone)
+    }
+}
+
+/// Returns what is known of rows beside the database to what it was, once writes are undone: `lost`
+/// as many rows had lost their keys, the followers were `standing`, and what [`Ctx::touch`]
+/// replaced since is in `cx`.
+fn undone_beside(cx: &mut Ctx, rows: &mut Rows, standing: Standing, lost: usize) {
+    // What was forgotten of a row since is kept again.
+    cx.kept = None;
+    cx.followers.put_back(standing);
+    for (row, was) in cx.untouch.take().unwrap_or_default().into_iter().rev() {
+        match was {
+            Some(was) => cx.touched.insert(row, was),
+            None => cx.touched.remove(&row),
+        };
+    }
+    for (i, key) in rows.lost.split_off(lost).into_iter().rev() {
+        let s = &mut rows.slots[i];
+        rows.existing.insert((s.idx, key.clone()), i);
+        s.key = Some(key);
+        s.image = None;
     }
 }
 
@@ -2441,6 +2448,8 @@ impl Replica {
         // Undone, the pause would be too, while the kernel takes it to stand.
         db.pause_capture()?;
         db.exec("SAVEPOINT fongo_handed", &[])?;
+        let (standing, lost) = (cx.followers.standing(), rows.lost.len());
+        let mut around = cx.untouch.replace(Vec::new());
         // Kept before they are written, one a trigger would take at once has the write wait.
         for (f, (value, due)) in takes {
             self.saw_unpinned(cx, &c.name, to, Some(f))?;
@@ -2476,7 +2485,11 @@ impl Replica {
         }
         if !took {
             db.exec("ROLLBACK TO fongo_handed", &[])?;
+            undone_beside(cx, rows, standing, lost);
+        } else if let Some(around) = &mut around {
+            around.extend(cx.untouch.take().unwrap_or_default());
         }
+        cx.untouch = around;
         db.exec("RELEASE fongo_handed", &[])?;
         // Read again where it is next asked for: what is done here may yet be undone.
         rows.slots[k].image = None;
