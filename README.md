@@ -1736,7 +1736,9 @@ An upload or a download leaves the lock free in the same way, at the default pac
 Syncs may also run at once on several connections to one database: each seals and records what
 it sends in one transaction, so no two seal the same changes, and none erases what another
 recorded as being sent or where another's pull stopped. One that comes to send while another's
-envelope is in flight sends nothing and says so in its report, and should be run again soon. One
+envelope is in flight sends nothing and says so in its report, and should be run again soon. Where
+one gives up an envelope that never came twice alike and another reads it whole, the one that stores
+its cursor first stands, and the other fails with `Error::ResolvedMeanwhile`: run it again. One
 that starts while another's envelope is in flight cannot tell it from one a crash left, and
 appends the same bytes again.
 

@@ -74,8 +74,9 @@ pub(crate) const META: &str =
     "CREATE TABLE IF NOT EXISTS main.fongo_client_meta (layout INTEGER NOT NULL)";
 
 /// One row per library. `resets` tells a sync that the record it loaded is still the one it writes
-/// to: it starts where [`first_resets`] says and counts up as a fault is resolved or the database
-/// moves into the library. In a row an earlier build made it started at 0.
+/// to: it starts where [`first_resets`] says and counts up as a fault is resolved, the database
+/// moves into the library or a sync gives up an envelope ([`give_up`]). In a row an earlier build
+/// made it started at 0.
 ///
 /// Its columns about whether the device reports where it settled:
 ///
@@ -1121,7 +1122,8 @@ pub(crate) async fn record_chain(
 }
 
 /// The stored cursor. Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault
-/// was resolved, the database moved into the library or was rebuilt since the sync loaded `resets`,
+/// was resolved, the database moved into the library or was rebuilt, or another sync gave up an
+/// envelope, since the sync loaded `resets`,
 /// or when the cursor is short of `least`, where the sync last knew it to be, or with
 /// [`Error::MovedMeanwhile`] when the database moved out of the library.
 ///
@@ -1150,6 +1152,28 @@ pub(crate) async fn check_turn(
         return Err(Error::ResolvedMeanwhile);
     }
     Ok(cursor)
+}
+
+/// Makes the record another, in the transaction that moves the cursor past the envelope at `seq`,
+/// which the sync gives up because no two of its reads agreed: the fingerprint has a marker in the
+/// place of its digest from there on, so a sync that began before and had its bytes would take the
+/// log this one read for another. Returns `false`, changing nothing, where the stored position is
+/// past the envelope already: another sync read it.
+pub(crate) async fn give_up(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    seq: u64,
+) -> Result<bool, Error> {
+    let made = sqlx::query(
+        "UPDATE main.fongo_client_state SET resets = resets + 1
+          WHERE library = ? AND min(cursor, coalesce(anchor_seq, cursor)) < ?",
+    )
+    .bind(&library.0[..])
+    .bind(as_i64(seq)?)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(made == 1)
 }
 
 /// Stores `fault`, found by a sync that loaded `resets` and last knew the cursor at `least`, in a

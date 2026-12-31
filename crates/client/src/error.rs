@@ -115,8 +115,11 @@ pub enum Error {
     /// [`crate::move_to_library`], it was rebuilt, as [`crate::resend_all`] describes, or an older
     /// copy was restored into its file, on another connection, while this sync ran: it wrote nothing
     /// after that. So too where another sync found refused the envelope whose answer came to this
-    /// one, whose changes are then sent again. Sync again.
-    #[error("a fault was resolved or the database replaced while this sync ran; sync again")]
+    /// one, whose changes are then sent again, and where one of two syncs gave up an envelope no two
+    /// of its reads of which agreed while the other read past it. Sync again.
+    #[error(
+        "a fault was resolved, the database replaced or an envelope given up while this sync ran; sync again"
+    )]
     ResolvedMeanwhile,
     /// The database moved out of this library with [`crate::move_to_library`], on another
     /// connection, while this sync ran: it wrote nothing after that. Sync the library it moved to

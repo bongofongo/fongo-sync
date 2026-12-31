@@ -1057,7 +1057,7 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
     // Some refused before anything was sent may be replaced only by what was.
     forget_replaced(conn, steps, credentials).await?;
-    let resets = steps.resets;
+    let resets = *steps.resets;
     steps.turned = false;
     let snap = snapshot(conn, steps.replica, resets, library, max * DUE_LISTS, now).await?;
     report.skipped = snap.skipped;
@@ -1488,12 +1488,12 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     }
     // The report asserts that nothing is unsent now: a write, apply or fault on another
     // connection since the snapshot leaves it to the next sync.
-    if !unchanged(conn, library, steps.resets, snap, true).await? {
+    if !unchanged(conn, library, *steps.resets, snap, true).await? {
         return Ok(());
     }
     // So does what the application did on this one, in a turn given since.
     if steps.turned {
-        let again = snapshot(conn, steps.replica, steps.resets, library, 0, now).await?;
+        let again = snapshot(conn, steps.replica, *steps.resets, library, 0, now).await?;
         if !again.still_settles(snap) {
             return Ok(());
         }
@@ -1579,7 +1579,7 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if to_retire.is_empty() {
             continue;
         }
-        if !unchanged(conn, library, steps.resets, snap, false).await? {
+        if !unchanged(conn, library, *steps.resets, snap, false).await? {
             break;
         }
         let retire = RetireBlobs {

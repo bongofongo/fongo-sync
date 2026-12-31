@@ -459,7 +459,9 @@ pub struct SyncReport {
 /// never be acknowledged, to the next sync. Each sync clears the record only of the bytes it found
 /// or sent, and the record of where a pull stopped only once the stored cursor is past it, so
 /// neither erases what another wrote. A pull that meets an envelope another sync appended meanwhile
-/// knows it as this device's own. What remains: a sync that finds at its start an envelope recorded
+/// knows it as this device's own. Where one gives up an envelope no two of its reads of which agreed
+/// and another reads it whole, the one that stores its cursor first stands, and the other fails with
+/// [`Error::ResolvedMeanwhile`], writing nothing more. What remains: a sync that finds at its start an envelope recorded
 /// by another sync still sending it cannot tell it from one left by a crash, and appends the same
 /// bytes again, which a server that stores an identical envelope only once answers with the first
 /// copy's place, and which otherwise leaves a copy in the log as above.
@@ -920,8 +922,8 @@ async fn finish(
 }
 
 /// One sync; `settles` says whether to call [`Apply::caught_up`], which `()` leaves empty. Sets
-/// `resets` to the one it loaded, and `least` to where the stored cursor was when it last read or
-/// moved it.
+/// `resets` to the one it loaded, or stored since, and `least` to where the stored cursor was when
+/// it last read or moved it.
 #[allow(clippy::too_many_arguments)]
 async fn run<T: Transport, A: Apply>(
     conn: &mut SqliteConnection,
@@ -998,12 +1000,13 @@ async fn run<T: Transport, A: Apply>(
         passing: saved.passing,
         refused: Vec::new(),
         refused_total: 0,
+        given_up: None,
     };
     let keeps_conflicts = !settles || apply.keeps_conflicts();
     let mut steps = Steps {
         replica,
         library,
-        resets: saved.resets,
+        resets,
         least,
         pace,
         apply,
@@ -1511,8 +1514,8 @@ pub(crate) struct Steps<'a, A> {
     pub(crate) replica: &'a Replica,
     pub(crate) library: fongo_sync_protocol::LibraryId,
     /// Which record of the library this sync loaded, as [`State::resets`](state::State::resets)
-    /// tells it.
-    pub(crate) resets: i64,
+    /// tells it, or made of it by giving up an envelope ([`Pull::given_up`]).
+    pub(crate) resets: &'a mut i64,
     /// Where the stored cursor was when this sync last read or moved it. It never goes back in one
     /// record of the library.
     least: &'a mut u64,
@@ -1604,7 +1607,7 @@ impl<A: Apply> Steps<'_, A> {
     /// Fails once a fault is stored, or one was resolved, or the database rebuilt or an older copy
     /// put in its place, since this sync began.
     async fn check(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
-        *self.least = state::check_turn(conn, self.library, self.resets, *self.least).await?;
+        *self.least = state::check_turn(conn, self.library, *self.resets, *self.least).await?;
         Ok(())
     }
 
@@ -1801,6 +1804,9 @@ struct Pull {
     refused: Vec<Refused>,
     /// How many `refused` stands for.
     refused_total: usize,
+    /// The first envelope this sync gives up because no two reads of it agreed, until the cursor is
+    /// stored past it.
+    given_up: Option<u64>,
 }
 
 impl Pull {
@@ -1826,13 +1832,25 @@ impl Pull {
             steps.collect(conn, report).await?;
         }
         let (mut tx, began) = steps.begin(conn).await?;
+        // The marker an envelope given up leaves in the fingerprint is no other log. Where another
+        // sync read past that envelope meanwhile, it had the bytes, and what it found stands. One
+        // that has yet to store what it read finds the record another, and begins again after it.
+        let gives_up = match self.given_up {
+            Some(seq) => state::give_up(&mut tx, library, seq).await,
+            None => Ok(true),
+        };
+        match gives_up {
+            Ok(true) => {}
+            Ok(false) => return Err(abandon(tx, Error::ResolvedMeanwhile).await),
+            Err(error) => return Err(abandon(tx, error).await),
+        }
         // Stored with its evidence, before anything is applied, so a crash cannot lose it.
         let diverged = state::diverges(&mut tx, library, self.read, self.anchor, self.chain).await;
         match diverged {
             Ok(None) => {}
             Ok(Some(fault)) => {
                 let stored = {
-                    let (resets, least) = (steps.resets, *steps.least);
+                    let (resets, least) = (*steps.resets, *steps.least);
                     state::record_fault_in(&mut tx, library, resets, least, fault).await
                 };
                 return match stored {
@@ -1913,6 +1931,9 @@ impl Pull {
         };
         tx.commit().await?;
         steps.committed(began);
+        if self.given_up.take().is_some() {
+            *steps.resets += 1;
+        }
         *steps.least = self.read.max(*steps.least);
         steps.unclaimed |= !self.unrecorded.is_empty();
         steps.listed = None;
@@ -2065,6 +2086,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                         pull.stopped = Some((batch.seq, unlike));
                         return Ok(());
                     }
+                    pull.given_up.get_or_insert(batch.seq);
                     break (unlike, opened);
                 }
                 batch = Cow::Owned(read_again(rpc, keys.credentials, batch.seq).await?);
