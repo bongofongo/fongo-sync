@@ -1011,7 +1011,6 @@ async fn forget_told(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     sqlx::query(AssertSqlSafe(format!(
         "DELETE FROM main.{NOTICES} WHERE NOT ({UNTOLD})"
     )))
-    .bind(APPLICATION)
     .execute(&mut *conn)
     .await?;
     sqlx::query("DELETE FROM main.fongo_app_meta WHERE key = ?")
@@ -1064,9 +1063,10 @@ async fn forget_all(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Which notices [`untold`] counts, of the application's own whose kinds begin with `?1`.
-const UNTOLD: &str =
-    "seen < rev AND (kind IN ('conflict', 'refused') OR substr(kind, 1, length(?1)) = ?1)";
+/// Which notices [`untold`] counts. The kinds it leaves out are named, so that one only a newer
+/// build knows counts.
+const UNTOLD: &str = "seen < rev AND kind NOT IN
+    ('held', 'too_large', 'unsendable', 'copied', 'files_failed', 'secrets_in_file')";
 
 /// How many notices not marked seen tell what nothing else does: a conflict, an envelope refused, or
 /// what the application told. The others say how things stand, which the rows held back, the files
@@ -1077,9 +1077,8 @@ pub(crate) async fn untold(conn: &mut SqliteConnection) -> Result<u64, NoticesEr
         return Ok(0);
     };
     let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT count(*) FROM main.{NOTICES} WHERE {UNTOLD} AND rev <= ?2"
+        "SELECT count(*) FROM main.{NOTICES} WHERE {UNTOLD} AND rev <= ?1"
     )))
-    .bind(APPLICATION)
     .bind(version)
     .fetch_one(conn)
     .await

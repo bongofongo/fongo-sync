@@ -770,6 +770,48 @@ async fn a_mark_made_before_a_leave_marks_nothing_told_after_it() {
     assert_eq!(a.unseen().await, 3);
 }
 
+/// A notice of a kind this build does not know, as a newer one tells in the same layout, may tell
+/// what is told nowhere else: unseen, it holds a leave back. The kinds that say how things stand
+/// do not.
+#[tokio::test]
+async fn an_unseen_notice_of_a_kind_not_known_holds_a_leave_back() {
+    let server = TestServer::new();
+    let a = shelf("leave-unknown", new_library(&server).await.unwrap()).await;
+    let store = fongo_sync_app::IdentityFile::new(&a.dir);
+    let leave = || a.library.leave(&server, &store, &(), || server.time());
+    leave().await.unwrap();
+    for (kind, holds) in [
+        ("x", true),
+        ("held", false),
+        ("too_large", false),
+        ("unsendable", false),
+        ("copied", false),
+        ("files_failed", false),
+        ("secrets_in_file", false),
+    ] {
+        let shown = a.library.tell("import", "1", "half").await.unwrap();
+        a.exec(&format!(
+            "UPDATE fongo_app_notices SET kind = '{kind}', data = '{{\"{kind}\":null}}'"
+        ))
+        .await;
+        if holds {
+            let left = leave().await;
+            assert!(
+                matches!(
+                    left,
+                    Err(fongo_sync_app::MembershipError::WouldLose { notices: 1, .. })
+                ),
+                "{kind}: {left:?}"
+            );
+            assert_eq!(a.count("SELECT count(*) FROM fongo_app_notices").await, 1);
+            a.library.mark_seen(&[shown]).await.unwrap();
+        }
+        leave().await.unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+        let tables = "SELECT count(*) FROM sqlite_master WHERE name = 'fongo_app_notices'";
+        assert_eq!(a.count(tables).await, 0, "{kind}");
+    }
+}
+
 /// A leave while another connection tells drops the notices in one transaction with what it
 /// keeps of their numbering: each telling lands wholly before it or wholly after, and the
 /// numbering goes on across it.
