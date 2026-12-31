@@ -71,6 +71,7 @@ struct Store {
     keeps_on_remove: AtomicBool,
     fail_empty_load: AtomicBool,
     fail_remove: AtomicBool,
+    fail_store: AtomicBool,
     writes: AtomicUsize,
     removed: tokio::sync::Notify,
     /// A database and statement that the next remove uses to simulate an upgrade.
@@ -101,6 +102,9 @@ impl CredentialStore for Store {
 
     async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.fail_store.load(Ordering::SeqCst) {
+            return Err("the store takes nothing now".into());
+        }
         *self.kept.lock().unwrap() = Some(identity.clone());
         Ok(())
     }
@@ -2820,6 +2824,93 @@ async fn a_failed_removal_check_restores_the_device_before_returning() {
     shelf.library.leave_and_discard(&shelf.store).await.unwrap();
     assert_eq!(shelf.installed().await, Installed::Absent);
     assert!(shelf.store.kept().is_none());
+}
+
+/// A leave refused for a row written while it asked the server never let go of the credentials, so
+/// the device syncs on even where the store would not have taken them back.
+#[tokio::test]
+async fn a_leave_refused_for_a_row_written_meanwhile_keeps_the_credentials_throughout() {
+    let server = TestServer::new();
+    let shelf = shelf("raced-leave", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    shelf.store.fail_store.store(true, Ordering::SeqCst);
+    let leave = || {
+        let clock = || server.time();
+        shelf.library.leave(&server, &shelf.store, &(), clock)
+    };
+    server.hold_on(Endpoint::Read);
+    let write = async {
+        server.held().await;
+        sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+            .execute(&mut shelf.conn().await)
+            .await
+            .unwrap();
+        server.release();
+    };
+    let (left, ()) = tokio::join!(leave(), write);
+    assert!(
+        matches!(left, Err(MembershipError::WouldLose { changes: 1, .. })),
+        "{left:?}"
+    );
+    let kept = shelf.store.kept().expect("the credentials went");
+    assert_eq!(library_of(&kept), library_of(&created));
+    shelf.sync(&server).await.unwrap();
+
+    // Once sync is off, a store that keeps the identity is asked again by the next leave.
+    shelf.store.keeps_on_remove.store(true, Ordering::SeqCst);
+    let left = leave().await;
+    assert!(matches!(left, Err(MembershipError::NotRemoved)), "{left:?}");
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    let made = shelf.create(&server).await;
+    assert!(matches!(made, Err(MembershipError::LeftOver)), "{made:?}");
+    shelf.store.keeps_on_remove.store(false, Ordering::SeqCst);
+    leave().await.unwrap();
+    assert!(shelf.store.kept().is_none());
+    assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
+}
+
+/// Where the credentials are gone though sync is installed, as when a leave that gives up what it
+/// loses stopped between the two, a leave still finds the edits not sent, for which it needs no
+/// server, and refuses; with none it finishes.
+#[tokio::test]
+async fn a_leave_without_credentials_finishes_only_where_no_edit_waits() {
+    let server = TestServer::new();
+    let shelf = shelf("credentials-gone", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    let leave = || {
+        let clock = || server.time();
+        shelf.library.leave(&server, &shelf.store, &(), clock)
+    };
+    sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+        .execute(&mut shelf.conn().await)
+        .await
+        .unwrap();
+    shelf.store.remove().await.unwrap();
+    let requests = server.requests();
+    let left = leave().await;
+    assert!(
+        matches!(
+            left,
+            Err(MembershipError::WouldLose {
+                changes: 1,
+                files: 0,
+                unread: None
+            })
+        ),
+        "{left:?}"
+    );
+    assert_ne!(shelf.installed().await, Installed::Absent);
+
+    shelf.store.store(&created).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    shelf.store.remove().await.unwrap();
+    let asked = server.requests() - requests;
+    leave().await.unwrap();
+    assert_eq!(server.requests() - requests, asked);
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
 }
 
 /// A leave whose store keeps the identity it was told to remove stops before the kernel's

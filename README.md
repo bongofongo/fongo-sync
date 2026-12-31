@@ -1795,8 +1795,8 @@ With sync installed, `Library::leave` checks both the kernel and client
 table layouts before touching the credential store. A newer client layout
 returns `MembershipError::Client` with `NewerClientTables`. The app checks
 again in the transaction that removes the tables. If another process
-upgraded either layout during credential removal, the tables stay intact
-and the app tries to restore the identity.
+upgraded either layout during credential removal by `Library::leave_and_discard`,
+the tables stay intact and the app tries to restore the identity.
 
 If a locked keychain prevents `Library::leave_and_discard` from loading the identity,
 the app checks that SQLite can take the lock needed to remove the sync tables
@@ -1808,9 +1808,12 @@ or SQLite cannot remove the sync tables,
 It defers keychain cleanup until the database commit succeeds. Custom
 stores can implement `CredentialStore::remove_unloaded` for similar recovery.
 By default they remove the identity without restoring it. This is for
-`Library::leave_and_discard`: without an identity `Library::leave` cannot ask
-what would be lost, and changes nothing. If the process stops partway through
-removal, `leave_and_discard` finishes it.
+`Library::leave_and_discard`: where the identity cannot be loaded `Library::leave`
+cannot ask what would be lost, and changes nothing. `Library::leave` removes the
+sync tables first, in the transaction that finds nothing left to send, and the
+identity after them. If the process stops partway through either, call it again;
+where the identity is gone and the tables are not, `Library::leave` finishes
+only if no edit waits to be sent.
 
 The app checks the registry, client table layout and `Hooks::check_schema`
 in one read transaction before registering a destination for a remake or

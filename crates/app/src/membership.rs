@@ -253,9 +253,10 @@ pub enum MembershipError {
     /// rows in that library again.
     #[error("this device still holds the credentials of a library it synced with")]
     LeftOver,
-    /// The store still holds an identity after it was removed: the device's own after a leave,
-    /// which did nothing more, so that the library syncs as before; or the one a move stored, which
-    /// the next leave, create, join or move removes again.
+    /// The store still holds an identity after it was removed: the device's own after a leave, or
+    /// the one a move stored, which the next leave, create, join or move removes again. After
+    /// [`Library::leave_and_discard`] of a library that syncs nothing more was done, so that it syncs
+    /// as before; after [`Library::leave`] sync is off, and leaving again removes the identity.
     #[error("the device's credentials could not be removed")]
     NotRemoved,
     /// A move, the devices or a device's removal was asked of a library that does not sync.
@@ -551,24 +552,31 @@ impl<H: Hooks> Library<H> {
     /// the server could not be asked, no longer answers this device, as once it was removed, or
     /// serves another log than this device read, where the store cannot serve a file now, or while
     /// capture is suspended; `unread` is `None` in place of that error where changes or files were
-    /// found all the same. [`MembershipError::NoIdentity`] and [`MembershipError::Store`] where
-    /// there are no credentials to ask with. Where the server says that it deleted the library,
+    /// found all the same. [`MembershipError::Store`] where the credentials to ask with cannot be
+    /// read. Where the server says that it deleted the library,
     /// there is nothing of it to give up; one that has no such library may only be another server.
     /// [`fongo_sync_client::check_leave`] says what is asked.
     ///
     /// The look is of that moment. What is written here after it is found in the transaction that
-    /// uninstalls, which holds SQLite's write lock: the credentials are then put back, and the
-    /// leave refused with those rows in `changes`. Another process's transfers and syncs are kept
+    /// uninstalls, which holds SQLite's write lock, and the leave refused with those rows in
+    /// `changes`. Another process's transfers and syncs are kept
     /// out by their locks. What can still be missed is an envelope another device appends after the
     /// look, which stays on the server for the devices that remain and the recovery code, and a file
     /// the application drops from its store in that time other than by [`Library::evict`].
     ///
-    /// Then removes the identity from `store`, checks that it is gone, and removes change capture
-    /// and the kernel and client tables, as [`leave_and_discard`](Library::leave_and_discard) says.
-    /// If interrupted between the two, the credentials are gone with sync still installed: this
-    /// returns [`MembershipError::NoIdentity`], and `leave_and_discard` finishes it. A library that
+    /// Then removes change capture and the kernel and client tables, and only then the identity from
+    /// `store`, checking that it is gone. If interrupted between the two, or where the store fails or
+    /// keeps the identity ([`MembershipError::NotRemoved`]), sync is off with the identity left over
+    /// ([`MembershipError::LeftOver`]): call it again. A library that
     /// does not sync has nothing to lose: nothing is asked, and stored identities and notices are
     /// removed.
+    ///
+    /// Where sync is installed and `store` holds no identity, as when
+    /// [`leave_and_discard`](Library::leave_and_discard) was interrupted, no server can be asked and
+    /// only `changes` are looked for: where there are any, [`MembershipError::WouldLose`] with
+    /// `unread` `None`, and otherwise this finishes the leave. What only the server holds is out of
+    /// this device's reach by then but for the recovery code, with which it can join again only
+    /// once it left.
     ///
     /// The files a row names stay with the application's store. Have the user save the recovery
     /// code before the last device leaves ([`Credentials::recovery_code`]): only it reads the
@@ -638,22 +646,31 @@ impl<H: Hooks> Library<H> {
         let _transfers = self.exclude_transfers()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
         let absent = self.check_leave_layouts(&mut conn).await? == Installed::Absent;
-        let mut loaded = store.load().await;
-        // Before the store is touched, so that a refusal finds everything as it was.
-        let refusing = match losses {
-            Losses::Refuse { from, files } if !absent => {
-                let identity = loaded
-                    .map_err(MembershipError::Store)?
-                    .ok_or(MembershipError::NoIdentity)?;
+        let loaded = store.load().await;
+        if let Losses::Refuse { from, files } = losses
+            && !absent
+        {
+            // Without credentials nothing of the library can be asked for, now or later, so what
+            // this device has not sent is all there is to give up.
+            let mut unread = None;
+            if let Some(identity) = loaded.map_err(MembershipError::Store)? {
                 let (replica, credentials) = (self.replica(), &identity.credentials);
                 fongo_sync_client::check_leave(&mut conn, replica, from, credentials, files, now)
                     .await
                     .map_err(losing)?;
-                loaded = Ok(Some(identity));
-                true
+                unread = Some(0);
             }
-            _ => false,
-        };
+            // The credentials go only once this found, in the transaction that uninstalls, that
+            // nothing was written since: a refusal then never depends on putting them back. Where
+            // this stops between the two, they are left over, which the next leave removes.
+            self.uninstall_for_leave(&mut conn, Some(unread)).await?;
+            self.forget_synced_as();
+            store.remove().await.map_err(MembershipError::Store)?;
+            if (store.load().await.map_err(MembershipError::Store)?).is_some() {
+                return Err(MembershipError::NotRemoved);
+            }
+            return self.forget_left(&mut conn, store).await;
+        }
         let (identity, restore) = if loaded.is_err() && !absent {
             // A locked keychain leaves no identity to restore. Check for
             // writers and, in rollback journal mode, readers that would
@@ -695,7 +712,7 @@ impl<H: Hooks> Library<H> {
             Err(e) => Err(MembershipError::Store(e)),
             Ok(None) if absent => Ok(()),
             // Include both transaction boundaries in the restoration path.
-            Ok(None) => self.uninstall_for_leave(&mut conn, refusing).await,
+            Ok(None) => self.uninstall_for_leave(&mut conn, None).await,
         };
         if !absent && result.is_err() {
             if let Some(restore) = restore {
@@ -705,13 +722,23 @@ impl<H: Hooks> Library<H> {
             }
         }
         result?;
+        self.forget_left(&mut conn, store).await
+    }
+
+    /// Forgets what is kept beside the identity and the kernel's tables, both gone, of a library
+    /// left.
+    async fn forget_left<S: CredentialStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        store: &S,
+    ) -> Result<(), MembershipError> {
         self.forget_synced_as();
         drop_next(store).await?;
         let _notices = self.notice_turn.lock().await;
-        notices::forget(&mut conn)
+        notices::forget(conn)
             .await
             .map_err(MembershipError::Database)?;
-        let _ = self.refresh_unseen(&mut conn).await;
+        let _ = self.refresh_unseen(conn).await;
         Ok(())
     }
 
@@ -881,12 +908,12 @@ impl<H: Hooks> Library<H> {
         Ok(installed)
     }
 
-    /// Uninstalls; `refusing` where rows written since the look, before this took the write lock, are
-    /// not to be lost.
+    /// Uninstalls; `refusing`, with the envelopes known not to be read, where rows not sent, such as
+    /// those written since the look and before this took the write lock, are not to be lost.
     async fn uninstall_for_leave(
         &self,
         conn: &mut SqliteConnection,
-        refusing: bool,
+        refusing: Option<Option<u64>>,
     ) -> Result<(), MembershipError> {
         let _notices = self.notice_turn.lock().await;
         // Wait for writers and readers on SQLx's worker. Taking the lock
@@ -899,14 +926,14 @@ impl<H: Hooks> Library<H> {
         // The store ran outside the database lock. Recheck both layouts
         // before uninstall drops all fongo_client_ tables.
         if self.check_leave_layouts(&mut tx).await? != Installed::Absent {
-            if refusing {
+            if let Some(unread) = refusing {
                 let changes = (self.replica().pending_rows(&mut tx).await)
                     .map_err(|error| MembershipError::NotChecked(error.into()))?;
                 if changes > 0 {
                     return Err(MembershipError::WouldLose {
                         changes,
                         files: 0,
-                        unread: Some(0),
+                        unread,
                     });
                 }
             }
