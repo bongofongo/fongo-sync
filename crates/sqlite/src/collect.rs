@@ -10,7 +10,8 @@
 //! joined: its edits are that entity's, and a row that names it names that entity. A row that names
 //! a row the kernel has not yet given an entity is not collected: it stays marked until it has one.
 //! One that nothing would give an entity, as a trigger of the application's made it while the kernel
-//! applied, gets one with the first row collected that names it, as the oldest write.
+//! applied, gets one with the first row collected that names it, or that is made anew at the id of
+//! one it names, as the oldest write.
 //!
 //! Marked rows are collected in the order the application last wrote them, by the number the
 //! capture triggers gave that write, then by collection and key (rows the kernel marks together
@@ -238,9 +239,9 @@ const MADE: i64 = -1;
 /// The batch, which no found row has, of a record in `fongo_found` that holds what a trigger put
 /// in a row [`Found::made`] that waits, or that no record is made of until the user edits it. Only
 /// the row's own collect forgets it, or the kernel's write whose triggers change the row while
-/// nothing marks it, after which it is kept anew. The kernel makes no such write while it is
-/// marked, and changes it itself only to follow a row it names (`Replica::repoint`), of which this
-/// is told: so what else differs is the user's.
+/// nothing marks it, after which it is kept anew, or that removes the row. The kernel makes no such
+/// write while it is marked, and changes it itself only to follow a row it names
+/// (`Replica::repoint`), of which this is told: so what else differs is the user's.
 const WAITING: i64 = -2;
 
 /// Keeps `row`, as a trigger made it at `key` of `collection` or as the kernel changed it since,
@@ -558,7 +559,14 @@ impl Replica {
                             names.past((seq, c.name.clone(), key));
                             continue;
                         }
-                        let found = self.item(db, referrer, key, written, 0, true)?;
+                        let mut found = self.item(db, referrer, key.clone(), written, 0, true)?;
+                        // One that stands for nothing and is not marked is no one's yet.
+                        if found.mapped.is_none()
+                            && let Some(made) =
+                                self.made_at(db, &mut names, through, referrer, key)?
+                        {
+                            found = made;
+                        }
                         index.insert((referrer, found.key.clone()), items.len());
                         items.push(found);
                     }
@@ -2482,32 +2490,51 @@ impl Replica {
             {
                 continue;
             }
-            let kept = db.query(
-                "SELECT batch, image FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
-                &[Value::Text(tc.name.clone()), Value::Text(key.clone())],
-            )?;
-            let was = match kept.first() {
-                Some(r) if as_int(&r[0])? != WAITING => continue,
-                Some(r) => Some(image::decode(as_blob(&r[1])?)?),
-                None => None,
+            let Some(made) = self.made_at(db, names, through, t, key)? else {
+                continue;
             };
-            let mut made = self.item(db, t, key, (MADE, 0), 0, true)?;
-            made.made = true;
-            if let Some(was) = was {
-                self.chosen_of(db, &mut made, was)?;
-            }
-            // `closed` does not know of this row, so what it names may be marked past the prefix.
-            if let (Some(edge), Some(row)) = (through, &made.row) {
-                let mut to = edge.clone();
-                self.named_past(db, t, row, &mut to)?;
-                if to > *edge {
-                    names.past(to);
-                }
-            }
             index.insert((t, made.key.clone()), items.len());
             items.push(made);
         }
         Ok(())
+    }
+
+    /// The row at `key` of collection `idx`, which stands for no entity and which nothing marks, as
+    /// a trigger made it, with what is kept of it. `None` for a found row that waits to be adopted.
+    fn made_at(
+        &self,
+        db: &Db,
+        names: &mut Names,
+        through: Option<&Place>,
+        idx: usize,
+        key: String,
+    ) -> Result<Option<Item>> {
+        let kept = db.query(
+            "SELECT batch, image FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
+            &[
+                Value::Text(self.collection(idx).name.clone()),
+                Value::Text(key.clone()),
+            ],
+        )?;
+        let was = match kept.first() {
+            Some(r) if as_int(&r[0])? != WAITING => return Ok(None),
+            Some(r) => Some(image::decode(as_blob(&r[1])?)?),
+            None => None,
+        };
+        let mut made = self.item(db, idx, key, (MADE, 0), 0, true)?;
+        made.made = true;
+        if let Some(was) = was {
+            self.chosen_of(db, &mut made, was)?;
+        }
+        // `closed` does not know of this row, so what it names may be marked past the prefix.
+        if let (Some(edge), Some(row)) = (through, &made.row) {
+            let mut to = edge.clone();
+            self.named_past(db, idx, row, &mut to)?;
+            if to > *edge {
+                names.past(to);
+            }
+        }
+        Ok(Some(made))
     }
 
     /// What every row decides alone: a row a merge gave up is forgotten once the application

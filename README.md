@@ -1421,7 +1421,8 @@ which the stamp is then given. While such a row waits, being too long to send or
 waits, the kernel keeps what the trigger put in it: what the user changes in it meanwhile, also
 while capture is suspended or lost, is sent as the user's edit, and only the rest as the oldest
 write. Any other row a trigger makes, as one without its identity, stays unsent until the user
-edits it, a resume compares it, or a row that is sent names it, which would otherwise wait for it.
+edits it, a resume compares it, a row that is sent names it, which would otherwise wait for it, or
+the user replaces at its id a row it names.
 Then too only what the user changed is sent as an edit, and the rest as the oldest write: where the
 edit gives the row an identity another replica's record has, it replaces nothing else there. Until
 it has one, what it holds of a field merged by greatest value is sent as well. Where such a row is

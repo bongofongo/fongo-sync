@@ -2011,6 +2011,202 @@ async fn rows_a_trigger_made_without_an_identity_go_with_the_first_row_sent_that
     }
 }
 
+/// A shelf at an id the user gave to another, which a book a trigger made there without an
+/// identity names, on the second of two peers, with foreign keys not enforced; and what the first
+/// sent since of a book `Real` whose identity the user is yet to give the one made.
+async fn made_on_a_replaced_shelf(
+    world: &World,
+    hub: &mut Vec<Change>,
+) -> (Vec<Peer>, Vec<Change>) {
+    let mut peers = shelved(world, hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER copies AFTER UPDATE OF archived ON books WHEN NEW.archived = 1 BEGIN
+             INSERT INTO books (shelf_id, title) VALUES (NEW.shelf_id, 'made'); END",
+        )
+        .await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER clears AFTER UPDATE OF archived ON books WHEN NEW.archived = 2 BEGIN
+             DELETE FROM books WHERE title = 'made'; END",
+        )
+        .await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    one.run("UPDATE books SET archived = 1").await;
+    let archived = one.push(hub).await;
+    one.run("INSERT INTO shelves VALUES (2, 'T')").await;
+    one.run("INSERT INTO books VALUES (5, 2, 'Real', NULL, 0, 'z')")
+        .await;
+    let real = one.push(hub).await;
+    let applied = other.replica.apply(&mut other.conn, &archived).await;
+    applied.unwrap();
+    assert!(sent_by(other).await.is_empty());
+    world.later(5);
+    other.run("PRAGMA foreign_keys = OFF").await;
+    other.run("DELETE FROM shelves WHERE id = 1").await;
+    other.run("INSERT INTO shelves VALUES (1, 'S2')").await;
+    (peers, real)
+}
+
+/// Copies of the two peers of [`made_on_a_replaced_shelf`], to go on from.
+async fn copies(world: &World, from: &mut [Peer]) -> [Peer; 2] {
+    let mut other = from[1].copy(world, 3).await;
+    other.run("PRAGMA foreign_keys = OFF").await;
+    [from[0].copy(world, 2).await, other]
+}
+
+/// A book a trigger made without an identity that names a shelf the user replaced at its id goes
+/// with the new shelf, still as the oldest write: given an identity later, what the trigger put in
+/// it replaces nothing of the record it joins. So too where nothing was kept of it, and where
+/// either collect is stopped at any statement and made again.
+#[tokio::test]
+async fn a_row_a_trigger_made_that_names_a_row_replaced_at_its_id_overwrites_nothing_it_joins() {
+    let world = World::new(6);
+    let (mut from, real) = made_on_a_replaced_shelf(&world, &mut Vec::new()).await;
+    for (kept, stopping) in [(true, Some(0)), (true, Some(1)), (false, None)] {
+        let mut n = 0;
+        loop {
+            n += 1;
+            let context = format!("kept: {kept}, collect {stopping:?} stopped at {n}");
+            let [one, other] = &mut copies(&world, &mut from).await;
+            if !kept {
+                other.run("DELETE FROM fongo_found").await;
+            }
+            let statements = Statements::watch(&mut other.conn).await;
+            let mut stopped = false;
+            let mut sent = Vec::new();
+            for collect in [0, 1] {
+                if collect == 1 {
+                    world.later(5);
+                    other
+                        .run("UPDATE books SET isbn = 'z' WHERE title = 'made'")
+                        .await;
+                }
+                if Some(collect) == stopping {
+                    statements.stop_at(n);
+                    stopped = other.replica.collect(&mut other.conn).await.is_err();
+                    statements.stop_at(0);
+                }
+                sent.extend(sent_by(other).await);
+            }
+            for _ in 0..2 {
+                for (peer, changes) in [(&mut *one, &sent), (&mut *other, &real)] {
+                    let applied = peer.replica.apply(&mut peer.conn, changes).await.unwrap();
+                    assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+                }
+            }
+            for peer in [one, other] {
+                let titles = peer.lines("SELECT title FROM books WHERE isbn = 'z'").await;
+                assert_eq!(titles, ["Real"], "{context}: {sent:?}");
+                assert_eq!(peer.int("SELECT count(*) FROM fongo_found").await, 0);
+                assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
+            }
+            if !stopped {
+                assert!(stopping.is_none() || n > 20, "{n}");
+                break;
+            }
+        }
+    }
+}
+
+/// How the row a trigger made goes from its id, whose next row is the user's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Goes {
+    /// Another replica deleted it.
+    Deleted,
+    /// A trigger deletes it as the kernel applies.
+    ByATrigger,
+}
+
+/// What was kept of a row a trigger made goes once the row has a record, and with the row at the
+/// latest, where an earlier build left it: a row the user makes at its id is the user's whole,
+/// though it holds what the trigger put in the one before. So too where the collect that records
+/// the first, the apply that removes it or the collect of the second is stopped at any statement
+/// and made again.
+#[tokio::test]
+async fn a_row_made_at_the_id_of_one_a_trigger_made_and_that_was_sent_is_the_users_whole() {
+    let world = World::new(6);
+    let (mut from, real) = made_on_a_replaced_shelf(&world, &mut Vec::new()).await;
+    for goes in [Goes::Deleted, Goes::ByATrigger] {
+        for (left, stopping) in [(false, 0), (false, 1), (false, 2), (true, 1)] {
+            let mut n = 0;
+            loop {
+                n += 1;
+                let context = format!("{goes:?}, left: {left}, {stopping} stopped at {n}");
+                let [one, other] = &mut copies(&world, &mut from).await;
+                other
+                    .run("CREATE TABLE before AS SELECT * FROM fongo_found")
+                    .await;
+                let statements = Statements::watch(&mut other.conn).await;
+                let mut stopped = false;
+                let mut sent = Vec::new();
+                for step in 0..3 {
+                    let mut changes = Vec::new();
+                    if step == 1 {
+                        if left {
+                            other
+                                .run("INSERT OR REPLACE INTO fongo_found SELECT * FROM before")
+                                .await;
+                        }
+                        one.replica.apply(&mut one.conn, &sent).await.unwrap();
+                        world.later(5);
+                        one.run(match goes {
+                            Goes::Deleted => "DELETE FROM books WHERE title = 'made'",
+                            Goes::ByATrigger => "UPDATE books SET archived = 2 WHERE title = 'A'",
+                        })
+                        .await;
+                        changes = sent_by(one).await;
+                    } else if step == 2 {
+                        let left = "SELECT count(*) FROM books WHERE id = 2";
+                        assert_eq!(other.int(left).await, 0, "{context}");
+                        world.later(5);
+                        other
+                            .run("INSERT INTO books VALUES (2, 1, 'made', NULL, NULL, 'z')")
+                            .await;
+                    }
+                    for again in [false, true] {
+                        if !again {
+                            if step != stopping {
+                                continue;
+                            }
+                            statements.stop_at(n);
+                        }
+                        let done = match step {
+                            1 => other
+                                .replica
+                                .apply(&mut other.conn, &changes)
+                                .await
+                                .map(drop),
+                            _ => other.replica.collect(&mut other.conn).await.map(drop),
+                        };
+                        statements.stop_at(0);
+                        match again {
+                            true => done.unwrap(),
+                            false => stopped = done.is_err(),
+                        }
+                    }
+                    sent = sent_by(other).await;
+                }
+                let edited = |f: &str| sent.iter().any(|c| c.field == f && c.clock.wall_ms > 0);
+                assert!(edited("title") && edited("shelf_id"), "{context}: {sent:?}");
+                for (peer, changes) in [(&mut *one, &sent), (&mut *other, &real)] {
+                    let applied = peer.replica.apply(&mut peer.conn, changes).await.unwrap();
+                    assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+                }
+                for peer in [one, other] {
+                    let titles = peer.lines("SELECT title FROM books WHERE isbn = 'z'").await;
+                    assert_eq!(titles, ["made"], "{context}: {sent:?}");
+                }
+                if !stopped {
+                    assert!(n > 20, "{n}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// A row a trigger makes of a record known by its key, which names one it made without an
 /// identity, goes at once with the one it names, both as the oldest writes, and neither waits.
 #[tokio::test]

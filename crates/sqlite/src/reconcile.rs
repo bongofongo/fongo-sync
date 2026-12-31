@@ -1669,6 +1669,9 @@ impl Replica {
                     "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
                     &[Value::Text(c.name.clone()), Value::Text(stray.key.clone())],
                 )?;
+                // An earlier build may have left it, and it would be taken for that of the next row
+                // made at the key.
+                forget_made(db, &c.name, &stray.key)?;
                 cx.touch(stray.idx, &stray.key, m.gid, true);
                 rows.lose(stray.idx, &stray.key);
             }
@@ -2083,6 +2086,8 @@ impl Replica {
             "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
             &at,
         )?;
+        // As in `take_stray`.
+        forget_made(db, &c.name, &key)?;
         if rows.pinning {
             self.unpin(cx, &c.name, &key, None)?;
         }
