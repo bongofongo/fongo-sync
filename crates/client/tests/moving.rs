@@ -1418,6 +1418,15 @@ async fn what_the_server_cannot_say_is_refused_and_a_deleted_library_has_nothing
     let _ = b.check_move(&server).await.unwrap();
     server.behave();
 
+    // A server that has no such library may be another than the one this device synced with.
+    server.respond(refuse(ErrorCode::LibraryNotFound));
+    assert_eq!(lost(a.check_leave(&server).await), (1, 0, None));
+    let standing = a.check_move(&server).await.unwrap_err().standing();
+    assert_eq!(standing, Some(Standing::NoSuchLibrary));
+    assert_eq!(lost(b.check_leave(&server).await), (0, 1, None));
+    assert_eq!(lost(b.check_move(&server).await), (0, 1, None));
+    server.behave();
+
     server.respond(refuse(ErrorCode::DeviceRemoved));
     b.fetch(&server, file).await.unwrap();
     let standing = b.check_leave(&server).await.unwrap_err().standing();

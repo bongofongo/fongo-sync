@@ -56,9 +56,11 @@ pub struct Checked {
 /// Where the server cannot be asked, does not answer this device, as once it was removed, or holds
 /// another log than this device read ([`Error::LogFault`]), nothing is known of what it holds:
 /// `unread` is `None`, or, with nothing else to lose, the call fails with that error. So too where
-/// the store fails or cannot serve a file now, or capture is suspended. A library the server says
-/// it deleted, or has not, holds nothing to give up, so only `changes` and uploads still queued
-/// count.
+/// the store fails or cannot serve a file now, or capture is suspended. Or where it says that it
+/// has no such library ([`Standing::NoSuchLibrary`]), as a server at a wrong address does, since
+/// this device was registered in one. Only a library the server says it deleted
+/// ([`Standing::LibraryDeleted`]) holds nothing to give up, so only `changes` and uploads still
+/// queued count then.
 ///
 /// It holds for the moment it looks. A row written after it is found by [`Replica::pending_rows`]
 /// in the transaction that uninstalls: ask again there. An envelope another device appends after
@@ -91,7 +93,7 @@ pub async fn check_leave<T: Transport, S: FileStore>(
 /// stores ([`Replica::long_rows`]), which a sync on a connection that stores it takes in: the move
 /// would not send that value. And `files` counts the contents the state names that `store` does not
 /// hold: only the library's server, or another device, has those. `unread` is as there. A library
-/// the server says it deleted, or has not, has neither, so a move from it always may go ahead.
+/// the server says it deleted has neither, so only `changes` counts then.
 ///
 /// Ask before the new library is registered, so that a refusal leaves nothing behind.
 pub async fn check_move<T: Transport, S: FileStore>(
@@ -141,7 +143,7 @@ impl Survey {
 
 /// What the server holds of a library this device has not.
 enum Serves {
-    /// It says it has none.
+    /// It says that it deleted it.
     Nothing,
     Log {
         caps: Capabilities,
@@ -274,14 +276,7 @@ async fn serves<T: Transport, N: Fn() -> u64 + Sync>(
 ) -> Result<Serves, Error> {
     let caps = rpc.capabilities().await?;
     let unread = match sync::unread(rpc, credentials, &caps, state).await {
-        Err(e)
-            if matches!(
-                e.standing(),
-                Some(Standing::LibraryDeleted | Standing::NoSuchLibrary)
-            ) =>
-        {
-            return Ok(Serves::Nothing);
-        }
+        Err(e) if e.standing() == Some(Standing::LibraryDeleted) => return Ok(Serves::Nothing),
         unread => unread?,
     };
     match state.and_then(|s| s.fault) {

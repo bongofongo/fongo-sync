@@ -1033,7 +1033,11 @@ async fn a_move_that_stopped_after_it_committed_is_finished() {
 /// so that rejoining reads the rest, and the move asked for again finishes.
 #[tokio::test]
 async fn a_move_that_stopped_before_it_committed_is_not_finished_on_an_old_check() {
-    for code in [ErrorCode::DeviceRemoved, ErrorCode::UnknownDevice] {
+    for code in [
+        ErrorCode::DeviceRemoved,
+        ErrorCode::UnknownDevice,
+        ErrorCode::LibraryNotFound,
+    ] {
         for discards in [false, true] {
             let server = Server::default();
             let (a, b) = pair(&server, "old-check").await;
@@ -2220,9 +2224,10 @@ async fn a_remake_of_a_library_still_served_is_refused_unless_forced() {
 }
 
 /// A remake goes ahead where the server says that the library was deleted or is not there, or
-/// that it removed this device or does not know it. The library may still be there after the last
-/// two, with what this device cannot ask for any more, so then only a call that gives it up goes
-/// ahead, and the refusal before it changes nothing.
+/// that it removed this device or does not know it. The library may still be there after all but
+/// the first, on this server or, where it has no such library, on the one it was made on, with what
+/// this device cannot ask for, so then only a call that gives it up goes ahead, and the refusal
+/// before it changes nothing.
 #[tokio::test]
 async fn a_remake_goes_ahead_where_the_library_is_not_served_to_this_device() {
     for code in [
@@ -2235,7 +2240,7 @@ async fn a_remake_goes_ahead_where_the_library_is_not_served_to_this_device() {
         let (a, _b) = pair(&server, "not-served").await;
         let from = a.on().await;
         server.refuse(from, code);
-        if matches!(code, ErrorCode::DeviceRemoved | ErrorCode::UnknownDevice) {
+        if code != ErrorCode::LibraryDeleted {
             let got = a.remade(&server).await;
             assert!(
                 matches!(got, Err(MembershipError::NotChecked(_))),
@@ -2987,12 +2992,16 @@ async fn a_stored_sync_that_finishes_a_move_to_another_server_forgets_the_librar
 }
 
 /// Moves `d` by force to a library made on `to`, which still leaves the one it synced with served.
+/// The server it leaves is not asked what it holds: `to` could only say that it has no such library.
 async fn forced(d: &Shelf, to: &Server) -> Result<Identity, MembershipError> {
     let asked = Remake {
         force: true,
         ..asked(d.on().await)
     };
-    d.remake_as(to, asked).await
+    let clock = || to.time();
+    d.library
+        .remake_and_discard(to, to, SERVER, &d.store, asked, clock)
+        .await
 }
 
 /// Syncs, which fails for the one title of `d`'s too long for `server`, naming its row.
@@ -3053,7 +3062,11 @@ async fn a_value_too_long_for_the_server_moved_to_stops_sending_only_until_it_is
             forced(&a, &narrow).await.unwrap();
         }
         let code = a.identity().await.credentials.recovery_code();
-        b.follow(&narrow, &code).await;
+        let (seen, clock) = (b.on().await, || narrow.time());
+        b.library
+            .follow(&narrow, &wide, SERVER, &b.store, &(), seen, &code, clock)
+            .await
+            .unwrap();
         a.add("Felix Holt").await;
         b.add("Adam Bede").await;
         for _ in 0..2 {

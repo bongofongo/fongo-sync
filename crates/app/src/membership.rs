@@ -552,9 +552,9 @@ impl<H: Hooks> Library<H> {
     /// serves another log than this device read, where the store cannot serve a file now, or while
     /// capture is suspended; `unread` is `None` in place of that error where changes or files were
     /// found all the same. [`MembershipError::NoIdentity`] and [`MembershipError::Store`] where
-    /// there are no credentials to ask with. Where the server says that it deleted the library, or
-    /// has none of it, there is nothing of it to give up. [`fongo_sync_client::check_leave`] says
-    /// what is asked.
+    /// there are no credentials to ask with. Where the server says that it deleted the library,
+    /// there is nothing of it to give up; one that has no such library may only be another server.
+    /// [`fongo_sync_client::check_leave`] says what is asked.
     ///
     /// The look is of that moment. What is written here after it is found in the transaction that
     /// uninstalls, which holds SQLite's write lock: the credentials are then put back, and the

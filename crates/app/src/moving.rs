@@ -90,11 +90,11 @@ impl<H: Hooks> Library<H> {
     ///   (`SQLITE_LIMIT_LENGTH`), which would not reach the new library. A sync on a connection that
     ///   stores it takes it in. Otherwise 0: what was not sent moves with the rest.
     ///
-    /// Where the server says that it deleted the library, or has none of it, there is nothing to
-    /// give up. Where that cannot be told, [`MembershipError::NotChecked`], and nothing is changed
+    /// Where the server says that it deleted the library, it has nothing to give up. Where that
+    /// cannot be told, [`MembershipError::NotChecked`], and nothing is changed
     /// either: the server could not be asked, removed this device or does not know it, though the
-    /// library is still there, or serves another log than this device read; or the store cannot
-    /// serve a file now. A removed device registers its stored credentials again first
+    /// library is still there, has no such library, as another server than the library's has not,
+    /// or serves another log than this device read; or the store cannot serve a file now. A removed device registers its stored credentials again first
     /// ([`fongo_sync_client::join_library_with`]), as [`Library::join`] says.
     /// [`fongo_sync_client::check_move`] says what is asked.
     ///
