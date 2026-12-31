@@ -1616,7 +1616,9 @@ impl Replica {
     }
 
     /// Whether a change to a row, which then holds `now`, takes away a local edit that is not
-    /// collected, or where any row is `pinning` one, a value kept as this replica's own.
+    /// collected, or where any row is `pinning` one, a value the user kept as this replica's own.
+    /// One a trigger put there, which is kept only as nothing else holds it, is the trigger's to
+    /// change or remove.
     fn overwrites(
         &self,
         db: &Db,
@@ -1634,12 +1636,24 @@ impl Replica {
             return Ok(false);
         }
         if pinning {
-            for r in db.query(
+            let pins = db.query(
                 "SELECT field FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                 &[Value::Text(name.clone()), Value::Text(stray.key.clone())],
-            )? {
+            )?;
+            let mut image = None;
+            for r in &pins {
                 let field = as_text(&r[0])?;
-                if changed.iter().any(|f| f == field) {
+                if !changed.iter().any(|f| f == field) {
+                    continue;
+                }
+                let image = match &image {
+                    Some(image) => image,
+                    None => {
+                        let mapped = mapping(db, name, &stray.key)?;
+                        &*image.insert(mapped.map(|m| m.image).unwrap_or_default())
+                    }
+                };
+                if !image::strays(image, &stray.was).any(|f| f == field) {
                     return Ok(true);
                 }
             }
@@ -1683,6 +1697,9 @@ impl Replica {
                 // An earlier build may have left it, and it would be taken for that of the next row
                 // made at the key.
                 forget_made(db, &c.name, &stray.key)?;
+                if rows.pinning {
+                    self.unpin(cx, &c.name, &stray.key, None)?;
+                }
                 cx.touch(stray.idx, &stray.key, m.gid, true);
                 rows.lose(stray.idx, &stray.key);
             }
@@ -1698,6 +1715,20 @@ impl Replica {
             }
             image::baseline(&mut image, &f, now[&f].clone())?;
             image::mark_stray(&mut image, &f);
+            // What a trigger put there before, kept as this replica's own, is now this.
+            if rows.pinning {
+                self.saw_unpinned(cx, &c.name, &stray.key, Some(&f))?;
+                db.exec(
+                    "UPDATE main.fongo_pins SET shown = ?4
+                      WHERE collection = ?1 AND key = ?2 AND field = ?3",
+                    &[
+                        Value::Text(c.name.clone()),
+                        Value::Text(stray.key.clone()),
+                        Value::Text(f.clone()),
+                        now[&f].clone(),
+                    ],
+                )?;
+            }
             took = true;
         }
         if took {
