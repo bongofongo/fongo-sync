@@ -1427,10 +1427,8 @@ Then too only what the user changed is sent as an edit, and the rest as the olde
 edit gives the row an identity another replica's record has, it replaces nothing else there. Until
 it has one, what it holds of a field merged by greatest value is sent as well. Given one, that is
 not sent, as it would win over a record of that identity not received yet, and stays in the row
-as this replica's own, among the `pinned` of `Replica::inspect`, until the user writes another
-value or the record brings one. Unlike a value `Resume::Baseline` kept, it is the trigger's to
-change, and goes with a row the trigger deletes: only where its column has an `ON UPDATE` action
-does a write that would change it wait, as `HeldReason::StillReferenced`. Where such a row is
+as this replica's own, among the `pinned` of `Replica::inspect`, until the user writes the field or
+the record brings a value of it. Where such a row is
 too long for the kernel to keep what the trigger put in it, the write that set the trigger off
 waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
 three runs, each write of the last made twice, but only where a write set off a trigger or action

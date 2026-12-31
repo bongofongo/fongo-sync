@@ -381,8 +381,7 @@ fn unclaimed(
 
 /// Keeps `value`, which the row at `key` shows in `field` and which is not sent, as this replica's
 /// own, as [`Resume::Baseline`](crate::Resume::Baseline) does what it finds: the row goes on
-/// showing it while its record has none. The row's image is to note that a trigger put it there
-/// ([`image::mark_stray`]), which tells it from what the user kept. One statement.
+/// showing it while its record has none. One statement.
 fn keep_own(db: &Db, collection: &str, key: &str, field: &str, value: &Value) -> Result<()> {
     db.exec(
         "INSERT OR REPLACE INTO main.fongo_pins (collection, key, field, against, is_ref, shown)
@@ -822,7 +821,7 @@ impl Replica {
         // The values found in rows, each to give way to one from elsewhere, sent in its place.
         let mut sent: BTreeSet<(usize, String)> = BTreeSet::new();
         // The greatest values a trigger put in rows that the user then gave an identity.
-        let mut own: BTreeMap<usize, Vec<(String, Value)>> = BTreeMap::new();
+        let mut own: Vec<(usize, String, Value)> = Vec::new();
         // The writes each went to the member of a group of several chosen before this step.
         let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
         let bases = cx.bases.len();
@@ -1174,10 +1173,8 @@ impl Replica {
                         let left = |ch: &Change| rest.iter().all(|r| r.field != ch.field);
                         let left = held
                             .into_iter()
-                            .filter(|ch| ch.value != Value::Null && left(ch))
-                            .map(|ch| (ch.field, ch.value))
-                            .collect();
-                        own.insert(i, left);
+                            .filter(|ch| ch.value != Value::Null && left(ch));
+                        own.extend(left.map(|ch| (i, ch.field, ch.value)));
                     }
                     let whole = shown.is_none();
                     let mut edits: Vec<_> =
@@ -1373,9 +1370,6 @@ impl Replica {
                             }
                         }
                     }
-                    for (f, _) in own.get(&i).into_iter().flatten() {
-                        image::mark_stray(&mut image, f);
-                    }
                     // A row a merge gave up stays given up.
                     let doomed =
                         item.keeps.is_some() && item.mapped.as_ref().is_some_and(|m| m.doomed);
@@ -1417,9 +1411,10 @@ impl Replica {
             if item.was.is_some() {
                 forget_made(db, &c.name, &item.key)?;
             }
-            for (field, value) in own.get(&i).into_iter().flatten() {
-                keep_own(db, &c.name, &item.key, field, value)?;
-            }
+        }
+        for (i, field, value) in &own {
+            let item = &items[*i];
+            keep_own(db, &self.collection(item.idx).name, &item.key, field, value)?;
         }
         // A found row that cannot be adopted yet is left marked, as a whole install leaves it.
         for item in items.iter().filter(|i| i.waits && i.recorded.is_some()) {
