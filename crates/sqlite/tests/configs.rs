@@ -664,7 +664,9 @@ fn fields_of(changes: &[Change]) -> Vec<&str> {
 async fn sent_by(peer: &mut Peer) -> Vec<Change> {
     peer.replica.collect(&mut peer.conn).await.unwrap();
     let outbox = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
-    let sent = peer.replica.acknowledge(&mut peer.conn, outbox.through);
+    let sent = peer
+        .replica
+        .acknowledge(&mut peer.conn, outbox.through, &outbox.changes);
     sent.await.unwrap();
     outbox.changes
 }
@@ -4329,7 +4331,7 @@ async fn a_field_unknown_when_its_changes_arrived_is_merged_by_its_later_strateg
     b.replica.resend(&mut b.conn).await.unwrap();
     let outbox = b.replica.outbox(&mut b.conn, u32::MAX).await.unwrap();
     b.replica
-        .acknowledge(&mut b.conn, outbox.through)
+        .acknowledge(&mut b.conn, outbox.through, &outbox.changes)
         .await
         .unwrap();
     let resent = outbox.changes;
@@ -5703,7 +5705,7 @@ async fn a_row_taking_more_variables_than_the_connection_binds_is_refused_at_ins
                 replica.collect(&mut from).await.unwrap();
                 let outbox = replica.outbox(&mut from, u32::MAX).await.unwrap();
                 replica
-                    .acknowledge(&mut from, outbox.through)
+                    .acknowledge(&mut from, outbox.through, &outbox.changes)
                     .await
                     .unwrap();
                 let applied = replica.apply(&mut to, &outbox.changes).await;
@@ -9526,7 +9528,7 @@ async fn nothing_is_written_in_a_database_without_a_journal_until_it_has_one() {
         refused.push(replica.resume(conn, Resume::Send).await);
         refused.push(replica.resend(conn).await.map(drop));
         refused.push(replica.give_way(conn).await.map(drop));
-        refused.push(replica.acknowledge(conn, 1).await);
+        refused.push(replica.acknowledge(conn, 1, &[]).await);
         refused.push(replica.release_bases(conn, 1).await.map(drop));
         refused.push(replica.uninstall(conn).await);
         for (n, refused) in refused.into_iter().enumerate() {

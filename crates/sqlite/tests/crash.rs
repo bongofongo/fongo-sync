@@ -684,8 +684,11 @@ async fn an_apply_that_carries_followers_killed_at_any_statement_is_made_whole_w
                     assert_eq!(now, shown, "{when}");
                 }
                 replica.collect(&mut conn).await.unwrap();
-                let through = replica.outbox(&mut conn, u32::MAX).await.unwrap().through;
-                replica.acknowledge(&mut conn, through).await.unwrap();
+                let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
+                replica
+                    .acknowledge(&mut conn, outbox.through, &outbox.changes)
+                    .await
+                    .unwrap();
                 run(&mut conn, "UPDATE labels SET body = body || '!'").await;
                 replica.collect(&mut conn).await.unwrap();
                 let sent = replica.outbox(&mut conn, u32::MAX).await.unwrap().changes;
@@ -1269,7 +1272,9 @@ async fn oversized_upgrade(releasing: bool) -> (SqliteConnection, Replica) {
     run(&mut conn, "INSERT INTO t VALUES (1, 'book', NULL, NULL)").await;
     old.collect(&mut conn).await.unwrap();
     let outbox = old.outbox(&mut conn, u32::MAX).await.unwrap();
-    old.acknowledge(&mut conn, outbox.through).await.unwrap();
+    old.acknowledge(&mut conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     run(
         &mut conn,
         &format!(

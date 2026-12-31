@@ -131,7 +131,7 @@ impl Devices {
         }
         let outbox = self.replica.outbox(conn, u32::MAX).await.unwrap();
         self.replica
-            .acknowledge(conn, outbox.through)
+            .acknowledge(conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
         let mut texts = Vec::new();

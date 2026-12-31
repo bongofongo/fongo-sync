@@ -15,6 +15,7 @@ use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::Counted;
+use support::statements::Statements;
 use support::visits::Visits;
 use support::world::World;
 
@@ -60,7 +61,10 @@ async fn titles(conn: &mut SqliteConnection) -> Vec<String> {
 
 async fn sent(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     outbox.changes
 }
 
@@ -121,6 +125,95 @@ async fn writes_made_while_suspended_are_not_lost_to_an_install() {
         sends(&sent(&replica, &mut c).await, "Middlemarch, a study"),
         "the write made while suspended is sent"
     );
+}
+
+/// A transport's answer that comes once the database was rebuilt, or an older copy of it was put
+/// back, names positions other changes wait at since: those stay to be sent, with an edit made
+/// beside them, whichever statement of the acknowledgment is the last to run.
+#[tokio::test]
+async fn an_acknowledgment_of_what_a_database_held_before_drops_nothing_made_since() {
+    for restored in [false, true] {
+        for in_transaction in [false, true] {
+            for stop in 1.. {
+                let case = format!("restored: {restored}, {in_transaction}, stopped at {stop}");
+                let world = World::new(41);
+                let mut c = database(&world, 0).await;
+                let replica = Replica::new(registry());
+                replica.install(&mut c).await.unwrap();
+                // What waits in the copy too was sent, and is dropped.
+                run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+                replica.collect(&mut c).await.unwrap();
+                let mut copy = world.copy(&mut c, 0).await;
+                run(
+                    &mut c,
+                    "INSERT INTO books (title) VALUES ('Romola'), ('Felix Holt')",
+                )
+                .await;
+                replica.collect(&mut c).await.unwrap();
+                let old = replica.outbox(&mut c, u32::MAX).await.unwrap();
+                if restored {
+                    world.restore(&mut copy, &mut c).await;
+                } else {
+                    replica.uninstall(&mut c).await.unwrap();
+                    run(&mut c, "DELETE FROM books").await;
+                    replica.install(&mut c).await.unwrap();
+                }
+                run(
+                    &mut c,
+                    "INSERT INTO books (title) VALUES ('Emma'), ('Persuasion')",
+                )
+                .await;
+                replica.collect(&mut c).await.unwrap();
+                run(&mut c, "INSERT INTO books (title) VALUES ('Shirley')").await;
+                let new = replica.outbox(&mut c, u32::MAX).await.unwrap();
+                assert!(
+                    !new.changes.is_empty() && new.through <= old.through,
+                    "{case}"
+                );
+
+                if in_transaction {
+                    run(&mut c, "BEGIN IMMEDIATE").await;
+                }
+                let statements = Statements::watch(&mut c).await;
+                statements.stop_at(stop);
+                let acknowledged = replica.acknowledge(&mut c, old.through, &old.changes).await;
+                let ended = statements.count() < stop;
+                statements.stop_at(0);
+                // Some statements, such as a commit, run to their end though interrupted.
+                assert!(acknowledged.is_ok() || !ended, "{case}: {acknowledged:?}");
+                if in_transaction && acknowledged.is_ok() {
+                    run(&mut c, "COMMIT").await;
+                } else if in_transaction {
+                    // SQLite may have ended it already, as it does for a write interrupted.
+                    let _ = sqlx::query("ROLLBACK").execute(&mut c).await;
+                }
+                let waiting = replica.outbox(&mut c, u32::MAX).await.unwrap();
+                let mut left = new.changes.clone();
+                if acknowledged.is_ok() {
+                    left.retain(|change| !old.changes.contains(change));
+                    assert_eq!(left.len() < new.changes.len(), restored, "{case}");
+                }
+                assert_eq!(waiting.changes, left, "{case}");
+                assert_eq!(waiting.through, new.through, "{case}");
+                // Again, as after a lost answer, and then with what was sent since.
+                replica
+                    .acknowledge(&mut c, old.through, &old.changes)
+                    .await
+                    .unwrap();
+                replica.collect(&mut c).await.unwrap();
+                let taken = sent(&replica, &mut c).await;
+                for title in ["Emma", "Persuasion", "Shirley"] {
+                    assert!(sends(&taken, title), "{case}: {title}");
+                }
+                let left = replica.outbox(&mut c, u32::MAX).await.unwrap();
+                assert!(left.changes.is_empty(), "{case}");
+                if ended {
+                    assert!(stop > 2, "{case}");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// An apply made while suspended would write a field the application wrote meanwhile without
@@ -411,7 +504,7 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .await
             .map(|v| v.to_string()),
         Call::Outbox => replica.outbox(conn, 10).await.map(|_| String::new()),
-        Call::Acknowledge => replica.acknowledge(conn, 1).await.map(none),
+        Call::Acknowledge => replica.acknowledge(conn, 1, &[]).await.map(none),
         Call::Apply => replica.apply(conn, &[]).await.map(|_| String::new()),
         Call::ReleaseBases => replica.release_bases(conn, 1).await.map(none),
         Call::Merged => replica
@@ -929,7 +1022,7 @@ async fn write(w: Writer, replica: &Replica, conn: &mut SqliteConnection) -> Res
         Writer::Resume => replica.resume(conn, Resume::Send).await,
         Writer::Suspend => replica.suspend(conn).await,
         Writer::Uninstall => replica.uninstall(conn).await,
-        Writer::Acknowledge => replica.acknowledge(conn, i64::MAX).await,
+        Writer::Acknowledge => replica.acknowledge(conn, i64::MAX, &[]).await,
         Writer::ReleaseBases => replica.release_bases(conn, i64::MAX).await,
         Writer::PurgeStep => replica.purge_step(conn, u64::MAX, None, 10).await.map(drop),
     }

@@ -809,7 +809,9 @@ async fn two(world: &World) -> [Peer; 2] {
 async fn sent_by(peer: &mut Peer) -> Vec<Change> {
     peer.replica.collect(&mut peer.conn).await.unwrap();
     let outbox = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
-    let sent = peer.replica.acknowledge(&mut peer.conn, outbox.through);
+    let sent = peer
+        .replica
+        .acknowledge(&mut peer.conn, outbox.through, &outbox.changes);
     sent.await.unwrap();
     outbox.changes
 }

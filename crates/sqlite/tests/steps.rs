@@ -397,7 +397,10 @@ async fn run(conn: &mut SqliteConnection, statements: &[String]) {
 async fn send(replica: &Replica, from: &mut SqliteConnection, to: &mut SqliteConnection) {
     replica.collect(from).await.unwrap();
     let outbox = replica.outbox(from, u32::MAX).await.unwrap();
-    replica.acknowledge(from, outbox.through).await.unwrap();
+    replica
+        .acknowledge(from, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     replica.apply(to, &outbox.changes).await.unwrap();
 }
 
@@ -1204,7 +1207,10 @@ async fn a_found_row_ticks_after_the_rows_of_its_millisecond() {
         .await;
         replica.collect(&mut a).await.unwrap();
         let o = replica.outbox(&mut a, u32::MAX).await.unwrap();
-        replica.acknowledge(&mut a, o.through).await.unwrap();
+        replica
+            .acknowledge(&mut a, o.through, &o.changes)
+            .await
+            .unwrap();
         world.later(1000);
         run(
             &mut a,
@@ -1439,7 +1445,10 @@ async fn books_a_deleted_author_let_go_of_are_one_step_with_the_deletion() {
     .await;
     replica.collect(&mut a).await.unwrap();
     let sent = replica.outbox(&mut a, u32::MAX).await.unwrap();
-    replica.acknowledge(&mut a, sent.through).await.unwrap();
+    replica
+        .acknowledge(&mut a, sent.through, &sent.changes)
+        .await
+        .unwrap();
     run(
         &mut a,
         &[
@@ -1586,7 +1595,10 @@ async fn a_row_written_back_between_steps_sends_what_two_collects_would() {
         .await;
         replica.collect(&mut a).await.unwrap();
         let outbox = replica.outbox(&mut a, u32::MAX).await.unwrap();
-        replica.acknowledge(&mut a, outbox.through).await.unwrap();
+        replica
+            .acknowledge(&mut a, outbox.through, &outbox.changes)
+            .await
+            .unwrap();
         world.later(100);
         run(
             &mut a,

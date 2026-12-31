@@ -281,7 +281,7 @@ impl Peer {
         log.extend(outbox.changes.iter().cloned());
         self.taken.extend(outbox.changes.iter().cloned());
         self.replica
-            .acknowledge(&mut self.conn, outbox.through)
+            .acknowledge(&mut self.conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
         self.midway().await;

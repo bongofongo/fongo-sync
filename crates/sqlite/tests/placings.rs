@@ -532,7 +532,10 @@ async fn run(conn: &mut SqliteConnection, statements: &[String]) {
 async fn send(replica: &Replica, from: &mut SqliteConnection, to: &mut SqliteConnection) {
     replica.collect(from).await.unwrap();
     let outbox = replica.outbox(from, u32::MAX).await.unwrap();
-    replica.acknowledge(from, outbox.through).await.unwrap();
+    replica
+        .acknowledge(from, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     replica.apply(to, &outbox.changes).await.unwrap();
 }
 

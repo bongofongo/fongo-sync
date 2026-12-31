@@ -114,8 +114,11 @@ async fn a_row_with_a_value_too_long_here_is_pending_until_it_is_taken_in() {
     let other = &mut peers[1];
     other.replica.collect(&mut other.conn).await.unwrap();
     let outbox = other.replica.outbox(&mut other.conn, u32::MAX).await;
-    let through = outbox.unwrap().through;
-    (other.replica.acknowledge(&mut other.conn, through).await).unwrap();
+    let outbox = outbox.unwrap();
+    (other.replica)
+        .acknowledge(&mut other.conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     assert_eq!(
         other.replica.pending_rows(&mut other.conn).await.unwrap(),
         0

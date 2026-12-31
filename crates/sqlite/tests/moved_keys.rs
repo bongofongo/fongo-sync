@@ -97,7 +97,7 @@ async fn push(p: &mut Peer, hub: &mut Vec<Change>) {
     hub.extend(outbox.changes.iter().cloned());
     p.taken.extend(outbox.changes.iter().cloned());
     p.replica
-        .acknowledge(&mut p.conn, outbox.through)
+        .acknowledge(&mut p.conn, outbox.through, &outbox.changes)
         .await
         .unwrap();
     p.midway().await;

@@ -349,7 +349,7 @@ impl Peer {
             return Err(unwritten.join("\n"));
         }
         self.replica
-            .acknowledge(&mut self.conn, outbox.through)
+            .acknowledge(&mut self.conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
         self.taken.extend(outbox.changes.iter().cloned());

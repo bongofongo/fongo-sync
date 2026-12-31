@@ -2502,8 +2502,11 @@ async fn with_shelves(name: &str) -> (PathBuf, SqliteConnection) {
         exec(&mut conn, sql).await;
     }
     earlier.collect(&mut conn).await.unwrap();
-    let through = earlier.outbox(&mut conn, u32::MAX).await.unwrap().through;
-    earlier.acknowledge(&mut conn, through).await.unwrap();
+    let outbox = earlier.outbox(&mut conn, u32::MAX).await.unwrap();
+    earlier
+        .acknowledge(&mut conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     exec(&mut conn, "UPDATE books SET publisher = 'Smith, Elder'").await;
     exec(&mut conn, "UPDATE shelves SET name = 'collected'").await;
     earlier.collect(&mut conn).await.unwrap();

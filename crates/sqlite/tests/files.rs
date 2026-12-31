@@ -77,7 +77,10 @@ async fn database(world: &World, n: u64, replica: &Replica) -> SqliteConnection 
 
 async fn sent(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     outbox.changes
 }
 
@@ -87,7 +90,10 @@ async fn sent_claiming(
     conn: &mut SqliteConnection,
 ) -> (Vec<Change>, Vec<FileRef>) {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     (outbox.changes, outbox.files)
 }
 

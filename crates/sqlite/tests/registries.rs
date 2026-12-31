@@ -371,8 +371,11 @@ async fn an_older_program_goes_idle_over_the_edits_it_leaves() {
         let step = running.collect_step(c, 1).await.unwrap();
         assert_eq!((step.rows, step.produced, step.more), (0, 0, false));
     }
-    let through = running.outbox(c, 10).await.unwrap().through;
-    running.acknowledge(c, through).await.unwrap();
+    let outbox = running.outbox(c, 10).await.unwrap();
+    running
+        .acknowledge(c, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     assert_eq!(running.uncollected_rows(c, usize::MAX).await.unwrap(), 0);
     assert_eq!(running.unsent_since(c, &start).await.unwrap(), None);
     assert_eq!(running.undelivered(c).await.unwrap(), None);

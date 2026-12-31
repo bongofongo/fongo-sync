@@ -1144,11 +1144,11 @@ impl Peer {
         }
         if !outbox.changes.is_empty() {
             self.taken.extend(outbox.changes.iter().cloned());
-            hub.extend(outbox.changes);
+            hub.extend(outbox.changes.iter().cloned());
             self.sent = Some((hub.len(), outbox.through));
         }
         self.replica
-            .acknowledge(&mut self.conn, outbox.through)
+            .acknowledge(&mut self.conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
         self.midway().await

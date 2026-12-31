@@ -113,7 +113,10 @@ async fn write_books(conn: &mut SqliteConnection, from: u32, books: u32) {
 
 async fn drain(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     outbox.changes
 }
 
@@ -208,7 +211,7 @@ async fn sent(books: u32) -> (Tally, u64) {
         }
         changes += outbox.changes.len() as u64;
         replica
-            .acknowledge(&mut conn, outbox.through)
+            .acknowledge(&mut conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
     }
@@ -407,7 +410,7 @@ async fn released(books: u32, kept: u32) -> Tally {
             break;
         }
         replica
-            .acknowledge(&mut conn, outbox.through)
+            .acknowledge(&mut conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
         let visits = Visits::watch(&mut conn).await;

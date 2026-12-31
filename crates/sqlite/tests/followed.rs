@@ -1613,8 +1613,11 @@ async fn an_edit_beside_a_waiting_rename_stopped_at_any_statement_does_not_undo_
     replica.apply(&mut conn, &hub[..from]).await.unwrap();
     run(&mut conn, "INSERT INTO labels VALUES (9, 'mine', 'x')").await;
     replica.collect(&mut conn).await.unwrap();
-    let through = replica.outbox(&mut conn, u32::MAX).await.unwrap().through;
-    replica.acknowledge(&mut conn, through).await.unwrap();
+    let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
+    replica
+        .acknowledge(&mut conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     conn.close().await.unwrap();
     later();
     for collecting in [false, true] {

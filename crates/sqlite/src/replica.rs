@@ -8,7 +8,7 @@
 //! triggers); and the entities whose rows wait (`fongo_held`).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fongo_sync_core::eval::{Evaluator, Origin};
 use fongo_sync_core::model::{Row, Schema};
@@ -179,7 +179,7 @@ pub enum Unsent {
 #[non_exhaustive]
 pub struct Outbox {
     pub changes: Vec<Change>,
-    /// Pass to [`Replica::acknowledge`] once `changes` are safely delivered.
+    /// Pass to [`Replica::acknowledge`], with `changes`, once they are safely delivered.
     pub through: i64,
     /// The files `changes` set references to, the ids to claim with them: each value that is a
     /// [`FileRef`](fongo_sync_protocol::FileRef), once, in the order of the changes, of any
@@ -632,6 +632,38 @@ fn outboxed(r: &[Value]) -> Result<Change> {
         value: loaded(&r[3], &r[4])?,
         clock: as_clock(&r[5])?,
     })
+}
+
+/// Those of `rows`, each an outbox position and its change, whose change is not among `sent`.
+fn unsent<'a>(rows: &'a [Vec<Value>], sent: &[Change]) -> Result<Vec<&'a [Value]>> {
+    // What is one change is told by its clock too, but for a value two databases wrote as one node.
+    let mut values: HashMap<_, Vec<&Value>> = HashMap::with_capacity(sent.len());
+    for change in sent {
+        let of = (
+            &*change.collection,
+            change.gid,
+            &*change.field,
+            change.clock,
+        );
+        values.entry(of).or_default().push(&change.value);
+    }
+    let mut unsent = Vec::new();
+    for row in rows {
+        let change = outboxed(&row[1..])?;
+        let of = (
+            &*change.collection,
+            change.gid,
+            &*change.field,
+            change.clock,
+        );
+        let was_sent = values
+            .get(&of)
+            .is_some_and(|sent| sent.iter().any(|value| same(value, &change.value)));
+        if !was_sent {
+            unsent.push(&row[..]);
+        }
+    }
+    Ok(unsent)
 }
 
 /// Whether two changes are of one entity at one clock: of one write, where they write a set.
@@ -3962,8 +3994,8 @@ impl Replica {
     /// `fongo_`. Installing again afterwards is a fresh join: every row becomes a new entity, so syncing
     /// with replicas that knew the old ones gives two copies of each row that has no identity.
     /// The outbox then counts from 1 again: a transport of the application's own must not
-    /// [`Replica::acknowledge`] afterwards what it read before, which would drop changes made since
-    /// and never sent. `fongo-sync-client` does not. Ends a suspension with the rest. Removes tables of an earlier layout too, whatever it
+    /// [`Replica::release_bases`] afterwards through a position it read before, which would forget
+    /// the bases of changes made since. `fongo-sync-client` does not. Ends a suspension with the rest. Removes tables of an earlier layout too, whatever it
     /// was, but refuses those of a later one ([`Error::NewerLayout`]), which may hold what this
     /// build does not know to remove.
     pub async fn uninstall(&self, conn: &mut SqliteConnection) -> Result<()> {
@@ -4326,14 +4358,36 @@ impl Replica {
         .await
     }
 
-    pub async fn acknowledge(&self, conn: &mut SqliteConnection, through: i64) -> Result<()> {
+    /// Drops from the outbox the changes `sent`, once they are safely delivered: those among its
+    /// entries through [`Outbox::through`], which both came from one [`Replica::outbox`].
+    ///
+    /// Any other change waiting at one of those positions stays, to be sent. An outbox counts from
+    /// 1 again once the kernel was uninstalled and installed anew, and from where it was in an
+    /// older copy of the database put in its place, so an answer that comes only then names
+    /// positions other changes may wait at. Calling it again for the same changes does nothing.
+    pub async fn acknowledge(
+        &self,
+        conn: &mut SqliteConnection,
+        through: i64,
+        sent: &[Change],
+    ) -> Result<()> {
         with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
-                db.exec(
-                    "DELETE FROM main.fongo_outbox WHERE seq <= ?1",
+                let rows = db.query(
+                    "DELETE FROM main.fongo_outbox WHERE seq <= ?1
+                     RETURNING seq, collection, gid, field, value, is_ref, clock",
                     &[Value::Int(through)],
                 )?;
+                // Taken out and put back rather than read first: nearly always all were sent.
+                for row in unsent(&rows, sent)? {
+                    db.exec(
+                        "INSERT INTO main.fongo_outbox
+                             (seq, collection, gid, field, value, is_ref, clock)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        row,
+                    )?;
+                }
                 Ok(())
             })
         })

@@ -322,11 +322,11 @@ impl Node {
         }
         self.left.clear();
         hub.extend(outbox.changes.iter().cloned());
-        self.taken.extend(outbox.changes);
+        self.taken.extend(outbox.changes.iter().cloned());
         kernel(
             "acknowledge",
             self.replica
-                .acknowledge(&mut self.conn, outbox.through)
+                .acknowledge(&mut self.conn, outbox.through, &outbox.changes)
                 .await,
         )?;
         self.book.acknowledged();
