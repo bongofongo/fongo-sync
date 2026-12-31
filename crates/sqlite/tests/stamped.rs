@@ -2599,6 +2599,80 @@ async fn a_value_the_user_kept_in_the_other_of_two_rows_stays_as_the_user_delete
     }
 }
 
+/// Two rows that are one record, the one with a value the user kept waiting to be removed, on the
+/// second replica, and what the first last sent.
+async fn waiting_beside(hub: &mut Vec<Change>) -> (World, Peer, Peer, Vec<Change>) {
+    let (world, mut one, mut other, sent, kept) = met(MET[0].0, &VISITS, "NULL", hub).await;
+    assert!(kept);
+    other.replica.suspend(&mut other.conn).await.unwrap();
+    other.run("UPDATE scores SET best = 10 WHERE id = 9").await;
+    let resumed = other.replica.resume(&mut other.conn, Resume::Baseline);
+    resumed.await.unwrap();
+    let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+    assert!(!applied.held.is_empty());
+    one.apply(&sent_by(&mut other).await).await;
+    world.later(5_000);
+    (world, one, other, sent)
+}
+
+/// Where the user deletes both rows, but the second only once the first deletion was sent, the
+/// record goes everywhere with the second.
+#[tokio::test]
+async fn the_user_deleting_two_rows_that_are_one_record_one_after_the_other_deletes_it() {
+    for first in ["code = 'y'", "id = 9"] {
+        let mut hub = Vec::new();
+        let (world, mut one, mut other, sent) = waiting_beside(&mut hub).await;
+        other
+            .run(&format!("DELETE FROM scores WHERE {first}"))
+            .await;
+        let own = sent_by(&mut other).await;
+        one.apply(&own).await;
+        let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+        assert!(applied.held.is_empty(), "{first}: {:?}", applied.held);
+        assert_eq!(other.int("SELECT count(*) FROM scores").await, 1, "{first}");
+        assert_eq!(one.lines(BESTS).await, ["z - -"], "{first}");
+        world.later(5_000);
+        other.run("DELETE FROM scores").await;
+        let own = sent_by(&mut other).await;
+        one.apply(&own).await;
+        other.replica.apply(&mut other.conn, &sent).await.unwrap();
+        for peer in [&mut one, &mut other] {
+            assert!(peer.lines(BESTS).await.is_empty(), "{first}");
+        }
+        assert!(other.lines(KEPT).await.is_empty(), "{first}");
+    }
+}
+
+/// The user replacing the row kept, at its id, is an edit of it: what the user put there is sent,
+/// and the other goes on waiting with what it keeps, unless the user's row took its place too, by
+/// its code.
+#[tokio::test]
+async fn the_user_replacing_one_of_two_rows_that_are_one_record_edits_it() {
+    for (code, both) in [("code", false), ("'z'", true)] {
+        let mut hub = Vec::new();
+        let (_, mut one, mut other, sent) = waiting_beside(&mut hub).await;
+        other
+            .run(&format!(
+                "INSERT OR REPLACE INTO scores (id, code, best, note)
+                 SELECT id, {code}, 3, 'mine' FROM scores WHERE code = 'y'"
+            ))
+            .await;
+        let own = sent_by(&mut other).await;
+        one.apply(&own).await;
+        assert_eq!(one.lines(BESTS).await, ["z 3 mine"], "{code}");
+        for _ in 0..2 {
+            let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+            assert_eq!(applied.held.is_empty(), both, "{code}");
+            let (rows, pins) = match both {
+                true => (&["z 3 mine"][..], &[][..]),
+                false => (&["z 10 -", "y 3 mine"][..], &["[9] best 10"][..]),
+            };
+            assert_eq!(other.lines(BESTS).await, rows, "{code}");
+            assert_eq!(other.lines(KEPT).await, pins, "{code}");
+        }
+    }
+}
+
 /// Where the row kept refuses the value by a trigger that had deleted another row first, both are
 /// undone, and the row that was not deleted after all is written as it is to be, and reported so.
 #[tokio::test]
