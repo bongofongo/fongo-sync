@@ -30,8 +30,17 @@ const PAGE: usize = 1_000;
 #[must_use = "the check moves nothing"]
 pub struct Checked {
     pub(crate) from: LibraryId,
-    /// How far the log was read then: what a sync reads later may name files not looked for.
-    pub(crate) read: u64,
+    pub(crate) read: Read,
+}
+
+/// The record of a library a look read. What a sync reads later may name files not looked for, and
+/// another database holds what nothing looked for.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Read {
+    /// How far the log was read.
+    pub(crate) cursor: u64,
+    /// Which record it is ([`state::State::resets`]): drawn at random in each database.
+    pub(crate) record: i64,
 }
 
 /// Whether this device can give up the library of `credentials` for good, uninstalling its replica
@@ -119,13 +128,12 @@ pub(crate) struct Survey {
     files: u64,
     /// The envelopes not read, or why the server's part is not known.
     pub(crate) unread: Result<u64, Error>,
-    /// How far the log was read.
-    read: u64,
+    read: Read,
 }
 
 impl Survey {
-    /// How far the log was read, where nothing would be lost.
-    pub(crate) fn verdict(self) -> Result<u64, Error> {
+    /// What was read, where nothing would be lost.
+    pub(crate) fn verdict(self) -> Result<Read, Error> {
         let nothing = self.changes == 0 && self.files == 0;
         let unread = match self.unread {
             Ok(0) if nothing => return Ok(self.read),
@@ -264,7 +272,10 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
         changes,
         files: lost.len() as u64,
         unread,
-        read: state.map_or(0, |s| s.cursor),
+        read: state.map_or_else(Read::default, |s| Read {
+            cursor: s.cursor,
+            record: s.resets,
+        }),
     })
 }
 

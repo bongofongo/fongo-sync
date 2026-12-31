@@ -1382,6 +1382,25 @@ async fn a_move_checked_before_more_was_read_is_refused() {
     assert!(moved.unwrap() > 0);
 }
 
+/// A check of one database says nothing of another of the same library, read as far as it is.
+#[tokio::test]
+async fn a_move_checked_on_another_database_is_refused() {
+    let server = Server::new();
+    let (mut a, mut b) = two_level(&server).await;
+    b.sync(&server).await.unwrap();
+    let to = create_library(&server, now).await.unwrap();
+    let library = a.library();
+    let read = cursor(&mut a.conn, library).await.unwrap();
+    assert_eq!(cursor(&mut b.conn, library).await.unwrap(), read);
+    let file = b.files().await[0];
+    b.store.evict(&file);
+    let checked = a.check_move(&server).await.unwrap();
+    let before = b.tables().await;
+    let moved = move_to_library(&mut b.conn, &b.replica, checked, to.library_id()).await;
+    assert_eq!(lost(moved), (0, 0, None));
+    assert_eq!(b.tables().await, before);
+}
+
 /// Where the server cannot say what it holds, a check refuses: with what it found here, or with why
 /// the server did not say. A library the server deleted holds nothing, so only what was not sent
 /// counts then.
