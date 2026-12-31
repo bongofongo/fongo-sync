@@ -681,6 +681,48 @@ async fn a_row_made_again_at_its_id_takes_a_value_too_long_here_along() {
     }
 }
 
+/// A row that shares no value with the one removed at its id is another: what waited for the one
+/// removed goes with it, and is not given to the row that has its id.
+#[tokio::test]
+async fn another_row_at_the_id_of_one_removed_does_not_take_its_value_too_long_here() {
+    let world = World::new(5);
+    let mut peers = Vec::new();
+    for i in 0..3 {
+        peers.push(Peer::in_world(&world, i, NOTES, notes()).await);
+    }
+    peers[0]
+        .run("INSERT INTO notes VALUES (1, 'a', NULL, NULL, NULL)")
+        .await;
+    let mut hub = Vec::new();
+    let first = peers[0].push(&mut hub).await;
+    apply(&mut peers[1], &first).await;
+    apply(&mut peers[2], &first).await;
+    world.later(5);
+    peers[0]
+        .run(&format!(
+            "UPDATE notes SET body = printf('%.*c', {LONG}, 'x')"
+        ))
+        .await;
+    let sent = peers[0].push(&mut hub).await;
+    apply(&mut peers[2], &sent).await;
+    let other = &mut peers[1];
+    limit_length(&mut other.conn, LOW).await;
+    assert_eq!(reasons(&apply(other, &sent).await), TOOBIG);
+    world.later(5);
+    other.run("DELETE FROM notes").await;
+    other
+        .run("INSERT INTO notes VALUES (1, 'z', 'fresh', NULL, NULL)")
+        .await;
+    limit_length(&mut other.conn, HIGH).await;
+    apply(other, &[]).await;
+    let mine = to_send(other).await;
+    for peer in &mut peers {
+        apply(peer, &mine).await;
+        assert_eq!(peer.lines(ROWS).await, ["z fresh - -"]);
+        assert_eq!(peer.int("SELECT count(*) FROM fongo_found").await, 0);
+    }
+}
+
 /// Nor is the removal sent, or the value taken in where the row no longer is, while the row at its
 /// new key waits for a reason of its own.
 #[tokio::test]

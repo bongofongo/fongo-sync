@@ -2160,11 +2160,12 @@ impl Replica {
 
     /// Finds each row of `items` given another key, or made again at its id, since it was
     /// collected, for which `cx` keeps a value the row does not show: a record removed and another
-    /// made, which without the value would leave it nowhere. Returns where in `items` the removal
-    /// is by where the row is, one place for a row made again. Both wait, reported, while this
-    /// connection cannot store the value, or the new one waits for another reason or could not be
-    /// sent with it. A statement for each such removal whose row `items` lack, and none where
-    /// nothing is kept.
+    /// made, which without the value would leave it nowhere. SQLite gives a removed row's id to the
+    /// next row made, so one there that shares nothing with it is another, and what is kept goes
+    /// with the row removed. Returns where in `items` the removal is by where the row is, one place
+    /// for a row made again. Both wait, reported, while this connection cannot store the value, or
+    /// the new one waits for another reason or could not be sent with it. A statement for each such
+    /// removal whose row `items` lack, and none where nothing is kept.
     fn moved_beside_long<S: Source>(
         &self,
         cx: &mut Ctx,
@@ -2210,6 +2211,9 @@ impl Replica {
                 },
             };
             let Some(row) = &items[to].row else { continue };
+            if to == from && !shares(c, &m.image, row) {
+                continue;
+            }
             let Ok(t) = session.target(&c.name, m.gid) else {
                 items[from].waits = true;
                 items[to].waits = true;
@@ -2773,6 +2777,23 @@ impl Replica {
         let _ = key_fields(c);
         Ok((out, dangling))
     }
+}
+
+/// Whether `row`, made at the id of the row `before` was read from, may be that row made again: a
+/// field of both holds the same value, or no field of either holds any.
+fn shares(c: &Collection, before: &Row, row: &Row) -> bool {
+    fn held<'a>(r: &'a Row, f: &Field) -> Option<&'a Value> {
+        r.get(&f.name).filter(|v| **v != Value::Null)
+    }
+    let mut empty = true;
+    for f in &c.fields {
+        match (held(before, f), held(row, f)) {
+            (Some(a), Some(b)) if same(a, b) => return true,
+            (None, None) => {}
+            _ => empty = false,
+        }
+    }
+    empty
 }
 
 /// The gid the base of an edit of `field` of the group `t` is kept under: the member one is kept
