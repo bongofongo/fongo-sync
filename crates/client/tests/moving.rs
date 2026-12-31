@@ -1179,7 +1179,7 @@ async fn a_move_on_a_connection_whose_transaction_sqlite_ended_is_refused() {
 }
 
 impl Dev {
-    async fn check_leave(&mut self, server: &Server) -> Result<(), Error> {
+    async fn check_leave(&mut self, server: &Server) -> Result<bool, Error> {
         let (conn, store) = (&mut self.conn, &self.store);
         let clock = || server.time();
         check_leave(conn, &self.replica, server, &self.credentials, store, clock).await
@@ -1259,7 +1259,7 @@ async fn two_level(server: &Server) -> (Dev, Dev) {
 async fn what_would_be_lost_is_counted_and_a_refusal_changes_nothing() {
     let server = Server::new();
     let (mut a, mut b) = two_level(&server).await;
-    a.check_leave(&server).await.unwrap();
+    assert!(a.check_leave(&server).await.unwrap());
     let _ = a.check_move(&server).await.unwrap();
 
     // An edit and a deletion not sent.
@@ -1316,6 +1316,40 @@ async fn what_would_be_lost_is_counted_and_a_refusal_changes_nothing() {
     assert_eq!(a.rows().await, b.rows().await);
 }
 
+/// A value longer than the connection stores waits outside the merge, which a move resends: it
+/// counts for a move as for a leave, until a connection that stores it takes it in.
+#[tokio::test]
+async fn a_value_too_long_for_the_connection_is_not_left_behind_by_a_move() {
+    let server = Server::new();
+    let (mut a, mut b) = two_level(&server).await;
+    a.run("UPDATE notes SET body = printf('%.*c', 200000, 'x')")
+        .await;
+    a.sync(&server).await.unwrap();
+    limit_length(&mut b.conn, 50_000).await;
+    b.sync(&server).await.unwrap();
+    b.would_lose(&server, (1, 0, Some(0)), (1, 0, Some(0)))
+        .await;
+    limit_length(&mut b.conn, 1_000_000_000).await;
+    b.sync(&server).await.unwrap();
+    b.check_leave(&server).await.unwrap();
+    let _ = b.check_move(&server).await.unwrap();
+    assert_eq!(b.rows().await, a.rows().await);
+}
+
+/// Lowers, or raises, the longest text or blob `conn` stores to `bytes`.
+async fn limit_length(conn: &mut SqliteConnection, bytes: std::ffi::c_int) {
+    use libsqlite3_sys as ffi;
+    let mut handle = conn.lock_handle().await.unwrap();
+    // SAFETY: the handle is open and locked.
+    unsafe {
+        ffi::sqlite3_limit(
+            handle.as_raw_handle().as_ptr(),
+            ffi::SQLITE_LIMIT_LENGTH,
+            bytes,
+        )
+    };
+}
+
 /// A move takes the check it was given for as far as the log was read then: with more read since,
 /// which may name files nothing looked for, it is refused and changes nothing.
 #[tokio::test]
@@ -1346,6 +1380,25 @@ async fn a_move_checked_before_more_was_read_is_refused() {
     let checked = a.check_move(&server).await.unwrap();
     let moved = move_to_library(&mut a.conn, &a.replica, checked, to.library_id()).await;
     assert!(moved.unwrap() > 0);
+}
+
+/// A check of one database says nothing of another of the same library, read as far as it is.
+#[tokio::test]
+async fn a_move_checked_on_another_database_is_refused() {
+    let server = Server::new();
+    let (mut a, mut b) = two_level(&server).await;
+    b.sync(&server).await.unwrap();
+    let to = create_library(&server, now).await.unwrap();
+    let library = a.library();
+    let read = cursor(&mut a.conn, library).await.unwrap();
+    assert_eq!(cursor(&mut b.conn, library).await.unwrap(), read);
+    let file = b.files().await[0];
+    b.store.evict(&file);
+    let checked = a.check_move(&server).await.unwrap();
+    let before = b.tables().await;
+    let moved = move_to_library(&mut b.conn, &b.replica, checked, to.library_id()).await;
+    assert_eq!(lost(moved), (0, 0, None));
+    assert_eq!(b.tables().await, before);
 }
 
 /// Where the server cannot say what it holds, a check refuses: with what it found here, or with why
@@ -1380,8 +1433,17 @@ async fn what_the_server_cannot_say_is_refused_and_a_deleted_library_has_nothing
     let _ = a.check_move(&server).await.unwrap();
     let file = b.files().await[0];
     b.store.evict(&file);
-    b.check_leave(&server).await.unwrap();
+    assert!(!b.check_leave(&server).await.unwrap());
     let _ = b.check_move(&server).await.unwrap();
+    server.behave();
+
+    // A server that has no such library may be another than the one this device synced with.
+    server.respond(refuse(ErrorCode::LibraryNotFound));
+    assert_eq!(lost(a.check_leave(&server).await), (1, 0, None));
+    let standing = a.check_move(&server).await.unwrap_err().standing();
+    assert_eq!(standing, Some(Standing::NoSuchLibrary));
+    assert_eq!(lost(b.check_leave(&server).await), (0, 1, None));
+    assert_eq!(lost(b.check_move(&server).await), (0, 1, None));
     server.behave();
 
     server.respond(refuse(ErrorCode::DeviceRemoved));

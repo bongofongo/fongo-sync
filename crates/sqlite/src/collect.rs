@@ -10,7 +10,8 @@
 //! joined: its edits are that entity's, and a row that names it names that entity. A row that names
 //! a row the kernel has not yet given an entity is not collected: it stays marked until it has one.
 //! One that nothing would give an entity, as a trigger of the application's made it while the kernel
-//! applied, gets one with the first row collected that names it, as the oldest write.
+//! applied, gets one with the first row collected that names it, or that is made anew at the id of
+//! one it names, as the oldest write.
 //!
 //! Marked rows are collected in the order the application last wrote them, by the number the
 //! capture triggers gave that write, then by collection and key (rows the kernel marks together
@@ -238,14 +239,19 @@ const MADE: i64 = -1;
 /// The batch, which no found row has, of a record in `fongo_found` that holds what a trigger put
 /// in a row [`Found::made`] that waits, or that no record is made of until the user edits it. Only
 /// the row's own collect forgets it, or the kernel's write whose triggers change the row while
-/// nothing marks it, after which it is kept anew. The kernel makes no such write while it is
-/// marked, and changes it itself only to follow a row it names (`Replica::repoint`), of which this
-/// is told: so what else differs is the user's.
+/// nothing marks it, after which it is kept anew, or that removes the row. The kernel makes no such
+/// write while it is marked, and changes it itself only to follow a row it names
+/// (`Replica::repoint`), of which this is told: so what else differs is the user's.
 const WAITING: i64 = -2;
 
 /// Keeps `row`, as a trigger made it at `key` of `collection` or as the kernel changed it since,
-/// so that a later collect tells what the user changed in it. One statement.
+/// so that a later collect tells what the user changed in it. One too long to keep is left as it
+/// was kept before, if it was: the row is reported for as long as it cannot be sent, and failing
+/// here would stop every other with it, each time. One statement.
 pub(crate) fn keep_made(db: &Db, collection: &str, key: &str, row: &Row) -> Result<()> {
+    if image::too_long(collection, key, row, db.length_limit()).is_some() {
+        return Ok(());
+    }
     db.exec(
         "INSERT OR REPLACE INTO main.fongo_found (collection, key, batch, gid, seq, image)
          VALUES (?1, ?2, ?3, NULL, 0, ?4)",
@@ -276,6 +282,15 @@ pub(crate) fn kept_made(db: &Db, only: Option<&str>) -> Result<BTreeMap<(String,
         kept.insert(at, image::decode(as_blob(&r[2])?)?);
     }
     Ok(kept)
+}
+
+/// Whether [`keep_made`] kept anything of any row. One statement.
+pub(crate) fn any_made(db: &Db) -> Result<bool> {
+    let kept = db.query(
+        "SELECT 1 FROM main.fongo_found WHERE batch = ?1 LIMIT 1",
+        &[Value::Int(WAITING)],
+    )?;
+    Ok(!kept.is_empty())
 }
 
 /// Forgets what [`keep_made`] kept of a row, and says whether it kept any. One statement.
@@ -335,7 +350,8 @@ pub(crate) fn mark_made(db: &Db, collection: &str, key: &str) -> Result<()> {
 /// what the row cannot be without: its key, and a value in a column that takes no NULL, for which
 /// every replica would otherwise hold the row back. A row not `shared`, of a record that no other
 /// replica can have written, keeps its greatest values: none is there to win over, and left out
-/// they would be nowhere.
+/// they would be nowhere. Where the user's edit made it `shared`, they stay in the row; see
+/// [`keep_own`].
 fn unclaimed(
     db: &Db,
     c: &Collection,
@@ -360,6 +376,23 @@ fn unclaimed(
         changes.retain(|ch| !merged(ch) || stamps(ch) || needed.contains(&ch.field));
     }
     changes.retain(|ch| !(merged(ch) && stamps(ch) && ch.value == Value::Null));
+    Ok(())
+}
+
+/// Keeps `value`, which the row at `key` shows in `field` and which is not sent, as this replica's
+/// own, as [`Resume::Baseline`](crate::Resume::Baseline) does what it finds: the row goes on
+/// showing it while its record has none. One statement.
+fn keep_own(db: &Db, collection: &str, key: &str, field: &str, value: &Value) -> Result<()> {
+    db.exec(
+        "INSERT OR REPLACE INTO main.fongo_pins (collection, key, field, against, is_ref, shown)
+         VALUES (?1, ?2, ?3, NULL, 0, ?4)",
+        &[
+            Value::Text(collection.into()),
+            Value::Text(key.into()),
+            Value::Text(field.into()),
+            value.clone(),
+        ],
+    )?;
     Ok(())
 }
 
@@ -558,7 +591,14 @@ impl Replica {
                             names.past((seq, c.name.clone(), key));
                             continue;
                         }
-                        let found = self.item(db, referrer, key, written, 0, true)?;
+                        let mut found = self.item(db, referrer, key.clone(), written, 0, true)?;
+                        // One that stands for nothing and is not marked is no one's yet.
+                        if found.mapped.is_none()
+                            && let Some(made) =
+                                self.made_at(db, &mut names, through, referrer, key)?
+                        {
+                            found = made;
+                        }
                         index.insert((referrer, found.key.clone()), items.len());
                         items.push(found);
                     }
@@ -780,6 +820,8 @@ impl Replica {
         let mut done = Vec::new();
         // The values found in rows, each to give way to one from elsewhere, sent in its place.
         let mut sent: BTreeSet<(usize, String)> = BTreeSet::new();
+        // The greatest values a trigger put in rows that the user then gave an identity.
+        let mut own: Vec<(usize, String, Value)> = Vec::new();
         // The writes each went to the member of a group of several chosen before this step.
         let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
         let bases = cx.bases.len();
@@ -1121,7 +1163,19 @@ impl Replica {
                     let rest: Vec<_> = found.iter().filter(|e| !theirs(e)).cloned().collect();
                     let least = Hlc::zero(cx.node);
                     let mut rest = plan::record(&self.schema, &name, &rest, None, Some(new), least);
+                    let held = rest.clone();
                     unclaimed(db, c, (new.known, shared), &mut rest)?;
+                    // Whether another replica has a record of the identity the user gave the row is
+                    // not known here. If one has, a greatest value sent could win over its own; if
+                    // none has, only the row holds it.
+                    let given = |was: &Row| !self.shared_record(item.idx, was);
+                    if shared && !new.known && item.was.as_ref().is_some_and(given) {
+                        let left = |ch: &Change| rest.iter().all(|r| r.field != ch.field);
+                        let left = held
+                            .into_iter()
+                            .filter(|ch| ch.value != Value::Null && left(ch));
+                        own.extend(left.map(|ch| (i, ch.field, ch.value)));
+                    }
                     let whole = shown.is_none();
                     let mut edits: Vec<_> =
                         whole.then_some(FieldEdit::Created).into_iter().collect();
@@ -1357,6 +1411,10 @@ impl Replica {
             if item.was.is_some() {
                 forget_made(db, &c.name, &item.key)?;
             }
+        }
+        for (i, field, value) in &own {
+            let item = &items[*i];
+            keep_own(db, &self.collection(item.idx).name, &item.key, field, value)?;
         }
         // A found row that cannot be adopted yet is left marked, as a whole install leaves it.
         for item in items.iter().filter(|i| i.waits && i.recorded.is_some()) {
@@ -2482,32 +2540,51 @@ impl Replica {
             {
                 continue;
             }
-            let kept = db.query(
-                "SELECT batch, image FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
-                &[Value::Text(tc.name.clone()), Value::Text(key.clone())],
-            )?;
-            let was = match kept.first() {
-                Some(r) if as_int(&r[0])? != WAITING => continue,
-                Some(r) => Some(image::decode(as_blob(&r[1])?)?),
-                None => None,
+            let Some(made) = self.made_at(db, names, through, t, key)? else {
+                continue;
             };
-            let mut made = self.item(db, t, key, (MADE, 0), 0, true)?;
-            made.made = true;
-            if let Some(was) = was {
-                self.chosen_of(db, &mut made, was)?;
-            }
-            // `closed` does not know of this row, so what it names may be marked past the prefix.
-            if let (Some(edge), Some(row)) = (through, &made.row) {
-                let mut to = edge.clone();
-                self.named_past(db, t, row, &mut to)?;
-                if to > *edge {
-                    names.past(to);
-                }
-            }
             index.insert((t, made.key.clone()), items.len());
             items.push(made);
         }
         Ok(())
+    }
+
+    /// The row at `key` of collection `idx`, which stands for no entity and which nothing marks, as
+    /// a trigger made it, with what is kept of it. `None` for a found row that waits to be adopted.
+    fn made_at(
+        &self,
+        db: &Db,
+        names: &mut Names,
+        through: Option<&Place>,
+        idx: usize,
+        key: String,
+    ) -> Result<Option<Item>> {
+        let kept = db.query(
+            "SELECT batch, image FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
+            &[
+                Value::Text(self.collection(idx).name.clone()),
+                Value::Text(key.clone()),
+            ],
+        )?;
+        let was = match kept.first() {
+            Some(r) if as_int(&r[0])? != WAITING => return Ok(None),
+            Some(r) => Some(image::decode(as_blob(&r[1])?)?),
+            None => None,
+        };
+        let mut made = self.item(db, idx, key, (MADE, 0), 0, true)?;
+        made.made = true;
+        if let Some(was) = was {
+            self.chosen_of(db, &mut made, was)?;
+        }
+        // `closed` does not know of this row, so what it names may be marked past the prefix.
+        if let (Some(edge), Some(row)) = (through, &made.row) {
+            let mut to = edge.clone();
+            self.named_past(db, idx, row, &mut to)?;
+            if to > *edge {
+                names.past(to);
+            }
+        }
+        Ok(Some(made))
     }
 
     /// What every row decides alone: a row a merge gave up is forgotten once the application

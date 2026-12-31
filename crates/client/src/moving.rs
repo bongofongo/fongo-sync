@@ -62,9 +62,10 @@ use crate::sync::in_transaction;
 /// collected, which the next sync collects and sends as always. Rows held back for a clash, and
 /// values kept as this replica's own on resuming, stay its own, as [`Replica::resend`] says.
 ///
-/// `checked` is taken as true but for how far `from`'s log was read: where a sync read on since,
-/// which may have named files the check did not look for, this fails with [`Error::WouldLose`],
-/// whose `unread` is `None`, and changes nothing; check again. What it does not see: an envelope
+/// `checked` is taken as true but for how far `from`'s log was read and which database it is of:
+/// where a sync read on since, which may have named files the check did not look for, or the check
+/// was of another database, this fails with [`Error::WouldLose`], whose `unread` is `None`, and
+/// changes nothing; check again. What it does not see: an envelope
 /// another device appended to `from` after the check, which stays there, and a file the
 /// application dropped from its store after it.
 ///

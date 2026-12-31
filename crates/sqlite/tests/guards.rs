@@ -324,6 +324,8 @@ enum Call {
     HeldFiles,
     NothingPending,
     PendingRows,
+    KeptRows,
+    LongRows,
     PurgeStep,
     InstalledState,
     /// [`fongo_sync_sqlite::installed_state`], which takes no registry.
@@ -365,6 +367,8 @@ const CALLS: &[Call] = &[
     Call::HeldFiles,
     Call::NothingPending,
     Call::PendingRows,
+    Call::KeptRows,
+    Call::LongRows,
     Call::PurgeStep,
     Call::InstalledState,
     Call::InstalledStateUnregistered,
@@ -447,6 +451,8 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
         Call::HeldFiles => replica.files_to_claim(conn).await.map(|_| String::new()),
         Call::NothingPending => replica.nothing_pending(conn).await.map(|v| v.to_string()),
         Call::PendingRows => replica.pending_rows(conn).await.map(|v| v.to_string()),
+        Call::KeptRows => replica.kept_rows(conn).await.map(|v| v.to_string()),
+        Call::LongRows => replica.long_rows(conn).await.map(|v| v.to_string()),
         Call::PurgeStep => replica
             .purge_step(conn, u64::MAX, None, 10)
             .await
@@ -678,13 +684,14 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Suspended => ("Ok(false)".into(), true),
             UncollectedRows => ("Ok(1)".into(), true),
             // The one not collected, and the two whose changes wait in the outbox.
-            PendingRows => ("Ok(3)".into(), true),
+            PendingRows | KeptRows => ("Ok(3)".into(), true),
+            LongRows => ("Ok(0)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             _ => ok(read),
         },
         Laid::Suspended | Laid::TriggersLost | Laid::OddFlag => match call {
             Install | InstallStep | Collect | CollectStep | Rescan | Apply | UncollectedRows
-            | PendingRows | PurgeStep => refused("Suspended"),
+            | PendingRows | KeptRows | LongRows | PurgeStep => refused("Suspended"),
             Installed | InstalledWithRegistry | Suspended => ("Ok(true)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             // Without a record, suspending records one.
@@ -736,7 +743,7 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             // It removes the client's tables too.
             Uninstall => ok(matches!(state, Laid::Absent)),
             Installed | InstalledWithRegistry => ("Ok(false)".into(), true),
-            UncollectedRows | PendingRows => ("Ok(0)".into(), true),
+            UncollectedRows | PendingRows | KeptRows | LongRows => ("Ok(0)".into(), true),
             _ => refused("NotInstalled"),
         },
     }

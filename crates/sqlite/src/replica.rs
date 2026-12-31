@@ -537,7 +537,8 @@ pub struct Inspection {
     /// Rows written, or removed, since the last collect, and rows a first install in steps found
     /// and has not adopted yet, as (collection, key).
     pub uncollected: Vec<(String, String)>,
-    /// Fields whose value the application kept as this replica's own on resuming, as
+    /// Fields whose value the application kept as this replica's own on resuming, or that hold a
+    /// greatest value a trigger of the application's put there and that is not sent, as
     /// (collection, key, field).
     pub pinned: Vec<(String, String, String)>,
 }
@@ -1418,6 +1419,9 @@ pub(crate) struct Ctx<'d> {
     pub sequence: Option<bool>,
     /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
     pub cascades: Option<Vec<tables::Cascade>>,
+    /// Whether anything was kept of a row a trigger made ([`crate::collect::any_made`]), read at the
+    /// operation's first delete, and again at the next once anything done since is undone.
+    pub kept: Option<bool>,
     /// What [`tables::cascades_beyond`] finds, read once a delete changed another synced row.
     pub beyond: Option<BTreeSet<(usize, usize)>>,
     /// Whether a delete waits for a row that is to go too, so that another round may make it.
@@ -1525,6 +1529,7 @@ impl<'d> Ctx<'d> {
             recorded: Vec::new(),
             sequence: None,
             cascades: None,
+            kept: None,
             beyond: None,
             follows_on: false,
             others: None,
@@ -1626,6 +1631,8 @@ impl<'d> Ctx<'d> {
         self.unsendable.truncate(saved.unsendable);
         self.behind.truncate(saved.behind);
         self.recorded = saved.recorded;
+        // What was forgotten of a row since is kept again.
+        self.kept = None;
         self.watch = None;
     }
 

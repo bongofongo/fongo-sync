@@ -65,6 +65,7 @@ use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 use crate::begin::{reading, writing};
 use crate::error::Error;
 use crate::fault::LogFault;
+use crate::losses::Read;
 
 /// The layout of the client's tables this build reads and writes.
 pub(crate) const LAYOUT: i64 = 9;
@@ -635,12 +636,20 @@ pub(crate) async fn existing_queue(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<bool, Error> {
+    if !queues(conn).await? {
+        return Ok(false);
+    }
+    check_moved(conn, library).await?;
+    Ok(true)
+}
+
+/// Upgrades the client's tables where there are any, and says whether there are.
+pub(crate) async fn queues(conn: &mut SqliteConnection) -> Result<bool, Error> {
     match layout(conn).await? {
         Layout::None => return Ok(false),
         Layout::Current => {}
         _ => prepare(conn).await?,
     }
-    check_moved(conn, library).await?;
     Ok(true)
 }
 
@@ -1769,13 +1778,14 @@ pub(crate) async fn keep_listed(
 /// moved from `from`, and puts every change the replica keeps in its outbox again; see
 /// [`crate::move_to_library`]. Changes nothing where no record of `from` is kept, where it moved
 /// from `from` to `to` already, or where `from` is `to`; refuses a move from a library it left for
-/// another, and, with `read`, one whose log was read to elsewhere than there.
+/// another, and, with `read`, one of another record than that, or whose log was read to elsewhere
+/// than there.
 pub(crate) async fn move_library(
     conn: &mut SqliteConnection,
     replica: &fongo_sync_sqlite::Replica,
     from: LibraryId,
     to: LibraryId,
-    read: Option<u64>,
+    read: Option<Read>,
 ) -> Result<usize, Error> {
     match layout(conn).await? {
         _ if from == to => return Ok(0),
@@ -1798,18 +1808,22 @@ pub(crate) async fn move_library(
             refused => Err(refused),
         };
     }
-    let kept = sqlx::query("SELECT 1 FROM main.fongo_client_state WHERE library = ?")
-        .bind(from)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some();
-    if !kept {
+    let record: Option<i64> =
+        sqlx::query_scalar("SELECT resets FROM main.fongo_client_state WHERE library = ?")
+            .bind(from)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(record) = record else {
         tx.rollback().await?;
         return Ok(0);
-    }
-    // What was read since the check may name files it did not look for.
+    };
+    // What was read since the check may name files it did not look for, and a check of another
+    // database looked for none of this one's.
     if let Some(read) = read
-        && cursor(&mut tx, left).await? != read
+        && (Read {
+            cursor: cursor(&mut tx, left).await?,
+            record,
+        }) != read
     {
         tx.rollback().await?;
         return Err(Error::WouldLose {

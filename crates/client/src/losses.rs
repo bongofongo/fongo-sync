@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use fongo_sync_protocol::api::Capabilities;
-use fongo_sync_protocol::{BlobId, ContentHash, LibraryId};
+use fongo_sync_protocol::{BlobId, ContentHash, FileRef, LibraryId};
 use fongo_sync_sqlite::Replica;
 use sqlx::SqliteConnection;
 
@@ -30,17 +30,31 @@ const PAGE: usize = 1_000;
 #[must_use = "the check moves nothing"]
 pub struct Checked {
     pub(crate) from: LibraryId,
-    /// How far the log was read then: what a sync reads later may name files not looked for.
-    pub(crate) read: u64,
+    pub(crate) read: Read,
+}
+
+/// The record of a library a look read. What a sync reads later may name files not looked for, and
+/// another database holds what nothing looked for.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Read {
+    /// How far the log was read.
+    pub(crate) cursor: u64,
+    /// Which record it is ([`state::State::resets`]): drawn at random in each database.
+    pub(crate) record: i64,
 }
 
 /// Whether this device can give up the library of `credentials` for good, uninstalling its replica
-/// and dropping its credentials, without losing anything: `Ok` where it can, and otherwise
+/// and dropping its credentials, without losing anything: `Ok` where it can, `true` if the server
+/// holds the library and `false` if it says that it deleted it, and otherwise
 /// [`Error::WouldLose`], which counts what would be lost. It changes nothing, so after a refusal
 /// sync, [`crate::upload`] and [`crate::fetch`], and ask again.
 ///
 /// - `changes`: rows with something here that was never sent, or was received and never written
-///   here ([`Replica::pending_rows`]).
+///   here ([`Replica::pending_rows`]). What was received that this registry cannot write, as an
+///   older application's cannot, is no loss while the server answers and holds the log it came
+///   from. Otherwise, the library deleted or the server's part not known, this may be the last
+///   copy, and its rows count too ([`Replica::kept_rows`]): an application that can write them
+///   takes them in, or a move takes them along.
 /// - `files`: contents this device would lose or keep from the others. Each content the state names
 ///   ([`Replica::files`]) counts unless `store` holds it and the server answers that it has it
 ///   complete, whatever other devices hold: the server does not say which device is still in use,
@@ -56,12 +70,15 @@ pub struct Checked {
 /// Where the server cannot be asked, does not answer this device, as once it was removed, or holds
 /// another log than this device read ([`Error::LogFault`]), nothing is known of what it holds:
 /// `unread` is `None`, or, with nothing else to lose, the call fails with that error. So too where
-/// the store fails or cannot serve a file now, or capture is suspended. A library the server says
-/// it deleted, or has not, holds nothing to give up, so only `changes` and uploads still queued
-/// count.
+/// the store fails or cannot serve a file now, or capture is suspended. Or where it says that it
+/// has no such library ([`Standing::NoSuchLibrary`]), as a server at a wrong address does, since
+/// this device was registered in one. Only a library the server says it deleted
+/// ([`Standing::LibraryDeleted`]) holds nothing to give up, so only `changes` and uploads still
+/// queued count then.
 ///
-/// It holds for the moment it looks. A row written after it is found by [`Replica::pending_rows`]
-/// in the transaction that uninstalls: ask again there. An envelope another device appends after
+/// It holds for the moment it looks. A row written after it is found in the transaction that
+/// uninstalls by [`Replica::pending_rows`], or, where this gave `false`, by
+/// [`Replica::kept_rows`]: ask again there. An envelope another device appends after
 /// it stays on the server, for the devices that remain and the recovery code.
 ///
 /// Asks for the capabilities, the envelope at the cursor and a page of the log, and which files the
@@ -75,11 +92,62 @@ pub async fn check_leave<T: Transport, S: FileStore>(
     credentials: &Credentials,
     store: &S,
     now: impl Fn() -> u64 + Sync,
+) -> Result<bool, Error> {
+    let found = survey(conn, replica, transport, credentials, store, now, true).await?;
+    let holds = found.holds;
+    found.verdict().map(|_| holds)
+}
+
+/// [`check_leave`] for a device whose credentials are gone, as where only its database came back
+/// from a backup, so that no server can be asked: `Ok` where nothing found here would be lost, and
+/// otherwise [`Error::WouldLose`] with `unread` `None`. What the server holds that this device has
+/// not is not known, and `Ok` does not say that there is none.
+///
+/// `changes` is as there where the server's part is not known. `files` counts the contents the state names that `store` lacks, those
+/// queued for upload that the state names or `store` holds, refused ones included, and the files
+/// this device has yet to claim. A file to claim is known only by the library's name for it, so one
+/// that is also queued or lacking counts twice. An upload the server has already, of which this
+/// device did not learn, counts too.
+///
+/// It holds for the moment it looks, changes nothing and requires what [`check_leave`] does. Ask
+/// again with [`Replica::kept_rows`] in the transaction that uninstalls.
+pub async fn check_leave_offline<S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    store: &S,
 ) -> Result<(), Error> {
-    survey(conn, replica, transport, credentials, store, now, true)
-        .await?
-        .verdict()
-        .map(drop)
+    check_ready(conn, replica).await?;
+    let queues = state::queues(conn).await?;
+    let changes = replica.kept_rows(conn).await?;
+    let held = named(conn, replica, store).await?;
+    let mut lost: HashSet<ContentHash> = (held.iter())
+        .filter(|(_, here)| !**here)
+        .map(|(hash, _)| *hash)
+        .collect();
+    let mut unclaimed = 0;
+    if queues {
+        for file in uploads(conn, None).await? {
+            if held.contains_key(&file.hash)
+                || store.open(&file).await.map_err(store_error)?.is_some()
+            {
+                lost.insert(file.hash);
+            }
+        }
+        let ids: i64 =
+            sqlx::query_scalar("SELECT count(DISTINCT id) FROM main.fongo_client_unclaimed")
+                .fetch_one(&mut *conn)
+                .await?;
+        unclaimed = queue::count_of(ids)?;
+    }
+    let files = lost.len() as u64 + unclaimed;
+    if changes == 0 && files == 0 {
+        return Ok(());
+    }
+    Err(Error::WouldLose {
+        changes,
+        files,
+        unread: None,
+    })
 }
 
 /// Whether this device can move from the library of `credentials` to another without losing
@@ -87,9 +155,11 @@ pub async fn check_leave<T: Transport, S: FileStore>(
 /// [`Error::WouldLose`].
 ///
 /// A move carries every change here with it, sent or not, and every file `store` holds. So
-/// `changes` is always 0, and `files` counts the contents the state names that `store` does not
+/// `changes` counts only the rows that wait for a value longer than the connection it came on
+/// stores ([`Replica::long_rows`]), which a sync on a connection that stores it takes in: the move
+/// would not send that value. And `files` counts the contents the state names that `store` does not
 /// hold: only the library's server, or another device, has those. `unread` is as there. A library
-/// the server says it deleted, or has not, has neither, so a move from it always may go ahead.
+/// the server says it deleted has neither, so only `changes` counts then.
 ///
 /// Ask before the new library is registered, so that a refusal leaves nothing behind.
 pub async fn check_move<T: Transport, S: FileStore>(
@@ -115,13 +185,14 @@ pub(crate) struct Survey {
     files: u64,
     /// The envelopes not read, or why the server's part is not known.
     pub(crate) unread: Result<u64, Error>,
-    /// How far the log was read.
-    read: u64,
+    /// Whether the server answered that it holds the log this device read.
+    holds: bool,
+    read: Read,
 }
 
 impl Survey {
-    /// How far the log was read, where nothing would be lost.
-    pub(crate) fn verdict(self) -> Result<u64, Error> {
+    /// What was read, where nothing would be lost.
+    pub(crate) fn verdict(self) -> Result<Read, Error> {
         let nothing = self.changes == 0 && self.files == 0;
         let unread = match self.unread {
             Ok(0) if nothing => return Ok(self.read),
@@ -139,7 +210,7 @@ impl Survey {
 
 /// What the server holds of a library this device has not.
 enum Serves {
-    /// It says it has none.
+    /// It says that it deleted it.
     Nothing,
     Log {
         caps: Capabilities,
@@ -157,41 +228,30 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
     now: impl Fn() -> u64 + Sync,
     leaving: bool,
 ) -> Result<Survey, Error> {
-    crate::check_connection(conn).await?;
-    if !replica.installed(conn).await? {
-        return Err(fongo_sync_sqlite::Error::NotInstalled.into());
-    }
-    if replica.suspended(conn).await? {
-        return Err(fongo_sync_sqlite::Error::Suspended.into());
-    }
+    check_ready(conn, replica).await?;
     let library = credentials.library_id();
     // Before the files are listed, so that a sync which names more meanwhile is seen by the move.
     let state = state::existing(conn, library).await?;
-    let changes = match leaving {
+    let mut changes = match leaving {
         true => replica.pending_rows(conn).await?,
-        false => 0,
+        // What a move does not resend.
+        false => replica.long_rows(conn).await?,
     };
     let rpc = Rpc {
         transport,
         now: &now,
     };
     let served = serves(&rpc, credentials, state.as_ref()).await;
+    // Without a record of having read its log, nothing received is known to be in it.
+    let holds = matches!(served, Ok(Serves::Log { .. })) && state.is_some();
+    if leaving && !holds {
+        changes = replica.kept_rows(conn).await?;
+    }
     let mut lost: HashSet<BlobId> = HashSet::new();
     let key = credentials.library().file_name_key();
     let mut held: BTreeMap<ContentHash, bool> = BTreeMap::new();
     if !matches!(served, Ok(Serves::Nothing)) {
-        let mut from = None;
-        loop {
-            let page = replica.files(conn, from.as_ref(), PAGE).await?;
-            for named in &page.files {
-                let here = store.open(&named.file).await.map_err(store_error)?;
-                *held.entry(named.file.hash).or_default() |= here.is_some();
-            }
-            from = page.next;
-            if from.is_none() {
-                break;
-            }
-        }
+        held = named(conn, replica, store).await?;
         lost.extend(
             held.iter()
                 .filter(|(_, here)| !**here)
@@ -200,15 +260,7 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
     }
     if leaving && state.is_some() {
         // The server is not asked about these, as what waits in the queue is not for it to know.
-        let queued: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT hash, size FROM main.fongo_client_uploads WHERE library = ? AND refusal IS NOT ?",
-        )
-        .bind(&library.0[..])
-        .bind(FileRefusal::NotOnServer.code())
-        .fetch_all(&mut *conn)
-        .await?;
-        for (hash, size) in queued {
-            let file = queue::file_of(hash, size)?;
+        for file in uploads(conn, Some(library)).await? {
             if !held.contains_key(&file.hash)
                 && store.open(&file).await.map_err(store_error)?.is_some()
             {
@@ -259,8 +311,64 @@ pub(crate) async fn survey<T: Transport, S: FileStore>(
         changes,
         files: lost.len() as u64,
         unread,
-        read: state.map_or(0, |s| s.cursor),
+        holds,
+        read: state.map_or_else(Read::default, |s| Read {
+            cursor: s.cursor,
+            record: s.resets,
+        }),
     })
+}
+
+/// Refuses a database what would be lost cannot be told of now.
+async fn check_ready(conn: &mut SqliteConnection, replica: &Replica) -> Result<(), Error> {
+    crate::check_connection(conn).await?;
+    if !replica.installed(conn).await? {
+        return Err(fongo_sync_sqlite::Error::NotInstalled.into());
+    }
+    if replica.suspended(conn).await? {
+        return Err(fongo_sync_sqlite::Error::Suspended.into());
+    }
+    Ok(())
+}
+
+/// Each content the state names, and whether `store` holds it.
+async fn named<S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    store: &S,
+) -> Result<BTreeMap<ContentHash, bool>, Error> {
+    let mut held: BTreeMap<ContentHash, bool> = BTreeMap::new();
+    let mut from = None;
+    loop {
+        let page = replica.files(conn, from.as_ref(), PAGE).await?;
+        for named in &page.files {
+            let here = store.open(&named.file).await.map_err(store_error)?;
+            *held.entry(named.file.hash).or_default() |= here.is_some();
+        }
+        from = page.next;
+        if from.is_none() {
+            return Ok(held);
+        }
+    }
+}
+
+/// The files queued for upload to `library`, or to any, without the records of those found nowhere.
+async fn uploads(
+    conn: &mut SqliteConnection,
+    library: Option<LibraryId>,
+) -> Result<Vec<FileRef>, Error> {
+    let queued: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT hash, size FROM main.fongo_client_uploads
+          WHERE (?1 IS NULL OR library = ?1) AND refusal IS NOT ?2",
+    )
+    .bind(library.as_ref().map(|library| &library.0[..]))
+    .bind(FileRefusal::NotOnServer.code())
+    .fetch_all(&mut *conn)
+    .await?;
+    queued
+        .into_iter()
+        .map(|(hash, size)| queue::file_of(hash, size))
+        .collect()
 }
 
 /// Asks the server what it holds of the library past what this device read.
@@ -271,14 +379,7 @@ async fn serves<T: Transport, N: Fn() -> u64 + Sync>(
 ) -> Result<Serves, Error> {
     let caps = rpc.capabilities().await?;
     let unread = match sync::unread(rpc, credentials, &caps, state).await {
-        Err(e)
-            if matches!(
-                e.standing(),
-                Some(Standing::LibraryDeleted | Standing::NoSuchLibrary)
-            ) =>
-        {
-            return Ok(Serves::Nothing);
-        }
+        Err(e) if e.standing() == Some(Standing::LibraryDeleted) => return Ok(Serves::Nothing),
         unread => unread?,
     };
     match state.and_then(|s| s.fault) {

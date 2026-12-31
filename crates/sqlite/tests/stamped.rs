@@ -1215,29 +1215,32 @@ async fn a_row_a_trigger_makes_is_sent_with_the_greatest_values_it_cannot_be_wit
     }
 }
 
+/// Items, and scores known by a code, whose best is merged by greatest value.
+const SCORES: [&str; 2] = [
+    "CREATE TABLE items (name TEXT NOT NULL PRIMARY KEY)",
+    "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT UNIQUE, value TEXT,
+         updated_at INTEGER, best INTEGER, note TEXT)",
+];
+
+fn scores() -> Registry {
+    Registry::new(vec![
+        Collection::natural("items", "items", &["name"]).field("name"),
+        Collection::minted("scores", "scores", "id")
+            .field("code")
+            .field_stamped("value", "updated_at")
+            .field_with("updated_at", Merge::Max)
+            .field_with("best", Merge::Max)
+            .field("note")
+            .identity(&["code"]),
+    ])
+    .unwrap()
+}
+
 /// A greatest value a trigger put in a row without an identity is sent with the user's edit of the
 /// row, as no other replica has the record, and left out where the edit gives the row an identity
 /// another's record has. A stamp dates nothing in either.
 #[tokio::test]
 async fn a_greatest_value_a_trigger_made_is_sent_only_where_it_can_win_over_no_ones() {
-    let schema = [
-        "CREATE TABLE items (name TEXT NOT NULL PRIMARY KEY)",
-        "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT UNIQUE, value TEXT,
-             updated_at INTEGER, best INTEGER, note TEXT)",
-    ];
-    let registry = || {
-        Registry::new(vec![
-            Collection::natural("items", "items", &["name"]).field("name"),
-            Collection::minted("scores", "scores", "id")
-                .field("code")
-                .field_stamped("value", "updated_at")
-                .field_with("updated_at", Merge::Max)
-                .field_with("best", Merge::Max)
-                .field("note")
-                .identity(&["code"]),
-        ])
-        .unwrap()
-    };
     let rows =
         "SELECT COALESCE(code, '-') || ' ' || value || ' ' || best || ' ' || COALESCE(note, '-')
                   FROM scores ORDER BY 1";
@@ -1249,8 +1252,8 @@ async fn a_greatest_value_a_trigger_made_is_sent_only_where_it_can_win_over_no_o
     ] {
         let world = World::new(6);
         let mut hub = Vec::new();
-        let mut one = Peer::in_world(&world, 1, &schema, registry()).await;
-        let mut other = Peer::in_world(&world, 2, &schema, registry()).await;
+        let mut one = Peer::in_world(&world, 1, &SCORES, scores()).await;
+        let mut other = Peer::in_world(&world, 2, &SCORES, scores()).await;
         one.run("INSERT INTO items VALUES ('a')").await;
         let item = one.push(&mut hub).await;
         one.run(&format!(
@@ -1273,6 +1276,82 @@ async fn a_greatest_value_a_trigger_made_is_sent_only_where_it_can_win_over_no_o
         other.replica.apply(&mut other.conn, &red).await.unwrap();
         for peer in [&mut one, &mut other] {
             assert_eq!(peer.lines(rows).await, settled, "{edit}: {sent:?}");
+        }
+    }
+}
+
+/// Where the user's edit gives the row an identity no other replica is known to have, the greatest
+/// value the trigger put there is not sent, as it would win over that of a record yet to come, but
+/// it is not taken from the row either: it stays as this replica's own, and is said to be, until
+/// the user writes another or a record brings one. So too where the collect of the edit is stopped
+/// at any statement and made again.
+#[tokio::test]
+async fn a_greatest_value_a_trigger_made_stays_in_the_row_the_user_gives_an_identity() {
+    let rows =
+        "SELECT code || ' ' || value || ' ' || COALESCE(best, '-') || ' ' || COALESCE(note, '-')
+                  FROM scores ORDER BY 1";
+    let mut n = 0;
+    loop {
+        n += 1;
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &SCORES, scores()).await;
+        let mut other = Peer::in_world(&world, 2, &SCORES, scores()).await;
+        one.run("INSERT INTO items VALUES ('a')").await;
+        let item = one.push(&mut hub).await;
+        other
+            .run(&format!(
+                "CREATE TRIGGER makes AFTER INSERT ON items BEGIN
+                 INSERT INTO scores (value, updated_at, best) VALUES ('grey', {NOW}, 9); END"
+            ))
+            .await;
+        other.replica.apply(&mut other.conn, &item).await.unwrap();
+        world.later(5_000);
+        other.run("UPDATE scores SET code = 'z'").await;
+        let statements = Statements::watch(&mut other.conn).await;
+        statements.stop_at(n);
+        let stopped = other.replica.collect(&mut other.conn).await.is_err();
+        statements.stop_at(0);
+        let sent = sent_by(&mut other).await;
+        assert!(sent.iter().all(|c| c.field != "best"), "{n}: {sent:?}");
+        assert_eq!(other.lines(rows).await, ["z grey 9 -"], "stopped at {n}");
+        let own = |key: &str| [("scores".to_string(), key.to_string(), "best".to_string())];
+        let kept = other.replica.inspect(&mut other.conn).await.unwrap();
+        assert_eq!(kept.pinned, own("[1]"), "stopped at {n}");
+        one.apply(&sent).await;
+        assert_eq!(one.lines(rows).await, ["z grey - -"], "stopped at {n}");
+        // What changes besides takes it from neither the row nor what is sent.
+        world.later(5_000);
+        one.run("UPDATE scores SET note = 'n'").await;
+        let noted = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &noted).await.unwrap();
+        other.run("UPDATE scores SET value = 'blue'").await;
+        let sent = sent_by(&mut other).await;
+        assert!(sent.iter().all(|c| c.field != "best"), "{n}: {sent:?}");
+        one.apply(&sent).await;
+        assert_eq!(other.lines(rows).await, ["z blue 9 n"], "stopped at {n}");
+        // The next that is written takes its place: the user's, or another replica's, though less.
+        world.later(5_000);
+        let best = match n % 2 {
+            0 => {
+                other.run("UPDATE scores SET best = 10").await;
+                10
+            }
+            _ => {
+                one.run("UPDATE scores SET best = 3").await;
+                3
+            }
+        };
+        let theirs = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &theirs).await.unwrap();
+        one.apply(&sent_by(&mut other).await).await;
+        for peer in [&mut one, &mut other] {
+            assert_eq!(peer.lines(rows).await, [format!("z blue {best} n")], "{n}");
+            assert_eq!(peer.int("SELECT count(*) FROM fongo_pins").await, 0, "{n}");
+        }
+        if !stopped {
+            assert!(n > 20, "{n}");
+            return;
         }
     }
 }

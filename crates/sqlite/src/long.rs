@@ -22,7 +22,7 @@ const LONG: &str = "long_values";
 /// The batch in `fongo_found`, which no found row has, of a piece of such a value. Its key is no
 /// row's either, being a JSON object: it holds the clock and the field of the change and the number
 /// of the piece, and `image` a byte for the kind of value, then the piece.
-const PIECES: i64 = -3;
+pub(crate) const PIECES: i64 = -3;
 
 /// What the record of a value, or of a piece of one, takes besides it and the names in it, at
 /// most: an id, a clock, and what SQLite puts before the columns of a row.

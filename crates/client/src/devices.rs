@@ -222,7 +222,7 @@ pub async fn remove_device<T: Transport>(
 /// [`crate::check_leave`] counts it, and with that call's error where that cannot be told: once
 /// removed, the device can neither send nor fetch. What is written here after that look, or while
 /// the server is asked, stays in the database and is sent only if the device rejoins; it is found
-/// by another [`crate::check_leave`] or [`Replica::pending_rows`] before the replica is uninstalled.
+/// by another [`crate::check_leave`] or [`Replica::kept_rows`] before the replica is uninstalled.
 ///
 /// Repeat the call after a lost response: the removal, repeated, is refused
 /// [`crate::Standing::DeviceRemoved`], which counts as [`Removal::ThisDevice`]. An answer that does

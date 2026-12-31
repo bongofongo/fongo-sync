@@ -86,13 +86,15 @@ impl<H: Hooks> Library<H> {
     ///   names its files until [`Library::purge`] clears them.
     /// - `unread`: envelopes of the old library's log this device has not read, as
     ///   [`Library::leave`] counts them.
-    /// - `changes` is always 0: what was not sent moves with the rest.
+    /// - `changes`: rows that wait for a received value longer than this library's connections store
+    ///   (`SQLITE_LIMIT_LENGTH`), which would not reach the new library. A sync on a connection that
+    ///   stores it takes it in. Otherwise 0: what was not sent moves with the rest.
     ///
-    /// Where the server says that it deleted the library, or has none of it, there is nothing to
-    /// give up. Where that cannot be told, [`MembershipError::NotChecked`], and nothing is changed
+    /// Where the server says that it deleted the library, it has nothing to give up. Where that
+    /// cannot be told, [`MembershipError::NotChecked`], and nothing is changed
     /// either: the server could not be asked, removed this device or does not know it, though the
-    /// library is still there, or serves another log than this device read; or the store cannot
-    /// serve a file now. A removed device registers its stored credentials again first
+    /// library is still there, has no such library, as another server than the library's has not,
+    /// or serves another log than this device read; or the store cannot serve a file now. A removed device registers its stored credentials again first
     /// ([`fongo_sync_client::join_library_with`]), as [`Library::join`] says.
     /// [`fongo_sync_client::check_move`] says what is asked.
     ///
@@ -306,7 +308,12 @@ impl<H: Hooks> Library<H> {
     /// never registered or cannot be read, nothing changes ([`MembershipError::MoveUnfinished`]):
     /// follow `to` with its recovery code, or make it anew again with
     /// [`Library::remake_and_discard`], as what `to` holds cannot be looked for without its
-    /// credentials. Takes the turn and the sync lock
+    /// credentials. So too where the database has not moved, though the credentials are registered:
+    /// it may have synced since the move looked for what it would lose, so call
+    /// [`Library::remake`] or [`Library::follow`] again, which looks again and takes up the same
+    /// credentials. A database that never synced the library left keeps no record of it, so a move
+    /// from there leaves nothing to tell that it committed, and is refused and asked for again in
+    /// the same way. Takes the turn and the sync lock
     /// as [`Library::sync`] does. Start the schedule anew once it returns.
     pub async fn finish_move<S: CredentialStore>(
         &self,
@@ -315,14 +322,16 @@ impl<H: Hooks> Library<H> {
     ) -> Result<Identity, MembershipError> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
-        self.finish_move_held(store, to).await
+        self.finish_move_held(store, to, None).await
     }
 
-    /// Finish the switch under the caller's turn and sync lock.
+    /// Finish the switch under the caller's turn and sync lock; and the move before it, on what was
+    /// `checked` since the last sync. Without that, only a move that committed.
     async fn finish_move_held<S: CredentialStore>(
         &self,
         store: &S,
         to: LibraryId,
+        checked: Option<Checked>,
     ) -> Result<Identity, MembershipError> {
         let _transfers = self.exclude_transfers()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
@@ -346,8 +355,13 @@ impl<H: Hooks> Library<H> {
         else {
             return Err(MembershipError::MoveUnfinished);
         };
+        // The look the move was made on is as old as the call that stopped: the device may have
+        // synced the old library since.
+        if checked.is_none() && moved_to(&mut conn, from).await? != Some(to) {
+            return Err(MembershipError::MoveUnfinished);
+        }
         if self
-            .move_once(&mut conn, self.replica(), None, from, to)
+            .move_once(&mut conn, self.replica(), checked, from, to)
             .await?
             .is_some()
         {
@@ -363,6 +377,12 @@ impl<H: Hooks> Library<H> {
     /// device (deleted or not there, the device removed or unknown to it), while `store` holds
     /// credentials registered for another library, the move to it is finished
     /// ([`Library::finish_move`]) and the library moved to synced: [`Synced::moved_to`] names it.
+    /// A move that stopped before the database moved is finished so only where it gives nothing up,
+    /// looked for again as [`Library::remake`] does, since the device may have synced after the look
+    /// that move was made on: in effect where the server says that it deleted the library. Otherwise
+    /// the refusal is the sync's and nothing changes: calling [`Library::remake`] or
+    /// [`Library::follow`] again says what would be lost, and its twin that ends in `_and_discard`
+    /// gives that up.
     /// Where those credentials are for another server, the move is finished and nothing more is
     /// synced; where the sync of the library moved to fails, its error is returned, the move
     /// finished all the same. Use [`Self::sync_stored_with_switch`] to learn of the switch
@@ -553,13 +573,41 @@ impl<H: Hooks> Library<H> {
         let Some(next) = next else {
             return Err(SyncError::Client(refused));
         };
-        let moved =
-            self.finish_move_held(store, next.library)
-                .await
-                .map_err(|error| match error {
-                    MembershipError::Busy => SyncError::Busy,
-                    error => identity(error),
-                })?;
+        let checked = match moved_to {
+            // The database moved: what the move gave up was looked for before it did.
+            Some(_) => None,
+            None => {
+                // The files held are not known here, so none is taken to be: where the old library
+                // may still hold one a row names, the application's own call looks.
+                let looked = fongo_sync_client::check_move(
+                    &mut self.connect().await.map_err(SyncError::Database)?,
+                    self.replica(),
+                    transport,
+                    &credentials,
+                    &(),
+                    &now,
+                )
+                .await;
+                match looked {
+                    Ok(checked) => Some(checked),
+                    // The server says no more than it said to the sync.
+                    Err(e)
+                        if matches!(e, ClientError::WouldLose { .. }) || e.standing().is_some() =>
+                    {
+                        return Err(SyncError::Client(refused));
+                    }
+                    // Not looked for: the next sync asks again.
+                    Err(e) => return Err(identity(MembershipError::NotChecked(e))),
+                }
+            }
+        };
+        let moved = self
+            .finish_move_held(store, next.library, checked)
+            .await
+            .map_err(|error| match error {
+                MembershipError::Busy => SyncError::Busy,
+                error => identity(error),
+            })?;
         // The library left is synced no more, wherever the one moved to is.
         self.forget_synced_as();
         switched(next.library);
@@ -845,6 +893,19 @@ impl<H: Hooks> Library<H> {
             self.tell_quietly(conn, &Told::SecretsInFile).await;
         }
         Ok(next)
+    }
+}
+
+/// The library this database moved to from `from`, if it did.
+async fn moved_to(
+    conn: &mut SqliteConnection,
+    from: LibraryId,
+) -> Result<Option<LibraryId>, MembershipError> {
+    // Asking for no files only checks, as every transfer does, that the database did not move.
+    match fongo_sync_client::recoverable_downloads(conn, from, 0, None, 0).await {
+        Ok(_) => Ok(None),
+        Err(ClientError::MovedAway { to }) => Ok(Some(to)),
+        Err(error) => Err(MembershipError::Client(error)),
     }
 }
 

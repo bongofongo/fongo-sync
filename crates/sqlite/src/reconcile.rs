@@ -11,7 +11,7 @@ use fongo_sync_core::model::Row;
 use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
 use fongo_sync_core::{ALIAS, Change, Gid, Value};
 
-use crate::collect::{Edits, Found, forget_made, keep_made, kept_made, marked_at};
+use crate::collect::{Edits, Found, any_made, forget_made, keep_made, kept_made, marked_at};
 use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::follow::{Moved, Standing, Writer};
@@ -180,6 +180,8 @@ impl Around {
         let mut undone = BTreeSet::new();
         if !keep {
             cx.db.exec("ROLLBACK TO fongo_around", &[])?;
+            // What was forgotten of a row since is kept again.
+            cx.kept = None;
             cx.followers.put_back(self.standing);
             for (row, was) in untouch.into_iter().rev() {
                 match was {
@@ -1438,18 +1440,29 @@ impl Replica {
             !strays.iter().any(itself)
         });
         // One that cannot be recorded, or what the trigger put in it kept, could never be told from
-        // the user's.
-        let lost = |at: &(usize, String)| {
-            rehearsed[at].as_ref().is_some_and(|row| {
-                let name = &self.collection(at.0).name;
-                match self.shared_record(at.0, row) {
-                    true => unsendable.contains(at),
-                    false => image::too_long(name, &at.1, row, db.length_limit()).is_some(),
-                }
-            })
+        // the user's. Nor could one there before that this write changes, whose image is to take it
+        // or which is then kept, or recorded, anew.
+        let row_now = |at: &(usize, String)| rehearsed.get(at).and_then(Option::as_ref);
+        let too_long = |at: &(usize, String), row: &Row| {
+            image::too_long(&self.collection(at.0).name, &at.1, row, db.length_limit()).is_some()
         };
-        if made.iter().any(lost) {
-            return Ok(None);
+        let unsent = |at: &(usize, String), row: &Row| {
+            unsendable.contains(at) && self.shared_record(at.0, row)
+        };
+        for at in &made {
+            if row_now(at).is_some_and(|row| too_long(at, row) || unsent(at, row)) {
+                return Ok(None);
+            }
+        }
+        for stray in &strays {
+            let at = (stray.idx, stray.to.clone());
+            if let Some(now) = row_now(&at).filter(|now| !stray.changed(now).is_empty())
+                && (too_long(&at, now)
+                    || unsent(&at, now)
+                        && mapping(db, &self.collection(stray.idx).name, &stray.key)?.is_none())
+            {
+                return Ok(None);
+            }
         }
         for stray in &strays {
             cx.looked_at(&self.collection(stray.idx).name, &stray.key);
@@ -1669,6 +1682,9 @@ impl Replica {
                     "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
                     &[Value::Text(c.name.clone()), Value::Text(stray.key.clone())],
                 )?;
+                // An earlier build may have left it, and it would be taken for that of the next row
+                // made at the key.
+                forget_made(db, &c.name, &stray.key)?;
                 cx.touch(stray.idx, &stray.key, m.gid, true);
                 rows.lose(stray.idx, &stray.key);
             }
@@ -2083,6 +2099,15 @@ impl Replica {
             "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
             &at,
         )?;
+        // As in `take_stray`. This operation keeps nothing of a row that is mapped, so what there
+        // was at its first delete is all there can be.
+        let any = match cx.kept {
+            Some(any) => any,
+            None => *cx.kept.insert(any_made(db)?),
+        };
+        if any {
+            forget_made(db, &c.name, &key)?;
+        }
         if rows.pinning {
             self.unpin(cx, &c.name, &key, None)?;
         }

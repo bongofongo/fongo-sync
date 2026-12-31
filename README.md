@@ -1421,10 +1421,14 @@ which the stamp is then given. While such a row waits, being too long to send or
 waits, the kernel keeps what the trigger put in it: what the user changes in it meanwhile, also
 while capture is suspended or lost, is sent as the user's edit, and only the rest as the oldest
 write. Any other row a trigger makes, as one without its identity, stays unsent until the user
-edits it, a resume compares it, or a row that is sent names it, which would otherwise wait for it.
+edits it, a resume compares it, a row that is sent names it, which would otherwise wait for it, or
+the user replaces at its id a row it names.
 Then too only what the user changed is sent as an edit, and the rest as the oldest write: where the
 edit gives the row an identity another replica's record has, it replaces nothing else there. Until
-it has one, what it holds of a field merged by greatest value is sent as well. Where such a row is
+it has one, what it holds of a field merged by greatest value is sent as well. Given one, that is
+not sent, as it would win over a record of that identity not received yet, and stays in the row
+as this replica's own, among the `pinned` of `Replica::inspect`, until the user writes the field or
+the record brings a value of it. Where such a row is
 too long for the kernel to keep what the trigger put in it, the write that set the trigger off
 waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
 three runs, each write of the last made twice, but only where a write set off a trigger or action
@@ -1639,16 +1643,20 @@ Leaving a library, moving from it and removing this device from it are refused, 
 changed here or on the server, while something would be lost: `Error::WouldLose`, or
 `MembershipError::WouldLose` from `Library::leave`, `remake`, `follow`, `remove_this_device`,
 `start_remake_link` and `poll_link`. It counts the rows with `changes` not sent or not yet written
-here (a move takes those along, and counts none), the `files` this device does not hold, or, as it
+here (a move takes those along, and counts only a row waiting for a value longer than the connection
+stores), the `files` this device does not hold, or, as it
 leaves, that the server does not have complete, and the envelopes `unread` in the log. Where the
 server cannot say, as offline or once it removed the device, `unread` is `None`, or the call fails
-with why (`MembershipError::NotChecked`); a library the server deleted has nothing left to lose.
+with why (`MembershipError::NotChecked`); of a library the server deleted, only what is here can be
+lost. What a newer version of the application sent and this one cannot write counts among `changes`
+as a device leaves only then, or where the server cannot say: until then the server has it too.
 Files count whatever the other devices hold, since nothing says that those are still in use. Sync,
 upload and fetch, then call again. For a user who was told what would be lost and chose it, each has
 a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the
 call, a row written here is still found; an envelope another device appends to the old library, or a
 file the application drops from its store by itself, is not. The client crate has the look alone as
-`check_leave`.
+`check_leave`, and as `check_leave_offline` for a device whose credentials are gone, which counts
+the changes and what can be told of the files without the server.
 
 `list_devices` lists the library's devices, and `remove_device` removes another, such as a lost
 phone: the server refuses every request of the removed device, closes its
@@ -1794,8 +1802,8 @@ With sync installed, `Library::leave` checks both the kernel and client
 table layouts before touching the credential store. A newer client layout
 returns `MembershipError::Client` with `NewerClientTables`. The app checks
 again in the transaction that removes the tables. If another process
-upgraded either layout during credential removal, the tables stay intact
-and the app tries to restore the identity.
+upgraded either layout during credential removal by `Library::leave_and_discard`,
+the tables stay intact and the app tries to restore the identity.
 
 If a locked keychain prevents `Library::leave_and_discard` from loading the identity,
 the app checks that SQLite can take the lock needed to remove the sync tables
@@ -1807,9 +1815,12 @@ or SQLite cannot remove the sync tables,
 It defers keychain cleanup until the database commit succeeds. Custom
 stores can implement `CredentialStore::remove_unloaded` for similar recovery.
 By default they remove the identity without restoring it. This is for
-`Library::leave_and_discard`: without an identity `Library::leave` cannot ask
-what would be lost, and changes nothing. If the process stops partway through
-removal, `leave_and_discard` finishes it.
+`Library::leave_and_discard`: where the identity cannot be loaded `Library::leave`
+cannot ask what would be lost, and changes nothing. `Library::leave` removes the
+sync tables first, in the transaction that finds nothing left to send, and the
+identity after them. If the process stops partway through either, call it again;
+where the identity is gone and the tables are not, `Library::leave` finishes
+only if no edit waits to be sent.
 
 The app checks the registry, client table layout and `Hooks::check_schema`
 in one read transaction before registering a destination for a remake or
@@ -1834,7 +1845,10 @@ stored its approval can continue with `Library::poll_link` in the same process.
 If the old library refuses sync and the credential store cannot check for a
 pending move, `Library::sync_stored` reports `SyncError::Identity`. Automatic
 sync retries after backoff. If the store confirms there is no matching registered
-destination, the original refusal applies. `Library::link_status` reports a store
+destination, the original refusal applies. It applies too where the move stopped
+before the database moved and the server does not say that it deleted the old
+library: the device may have synced since the move looked for what it would lose,
+so `Library::remake` or `Library::follow`, called again, looks again. `Library::link_status` reports a store
 error when it cannot check the destination, since a hosted approval may be waiting
 there. A custom `CredentialStore` should return `Ok(None)` for an absent destination
 and an error for a temporary read failure.
