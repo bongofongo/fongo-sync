@@ -2345,9 +2345,9 @@ impl Replica {
     /// the row kept, as this replica's own there, unless what that one is to show is as great. It
     /// goes from one row to the other, so that what later takes its place there is not replaced
     /// again. What the user kept ([`Resume::Baseline`](crate::Resume::Baseline)) was kept of this
-    /// row, and is no other's to show: where the row kept is to show something else, the row given
-    /// up waits, until the user has written the value or the other. So it does where the row kept
-    /// cannot take a value. Returns whether nothing would be lost.
+    /// row, and is no other's to show: where the row kept is to show anything else, a greater value
+    /// too, the row given up waits, until the user has written another value or the other. So it does
+    /// where the row kept cannot take a value. Returns whether nothing would be lost.
     fn hand_over(
         &self,
         cx: &mut Ctx,
@@ -2391,12 +2391,11 @@ impl Replica {
                 None => None,
             };
             let shows = theirs.as_ref().unwrap_or(&due);
-            let greatest = self.greatest(idx, f);
-            if same(shows, value) || greatest && shows.total_cmp(value) != Ordering::Less {
+            let named = self.target_of(c, f).is_some();
+            let triggers = self.greatest(idx, f) && !named && image::is_stray(&image, f);
+            if same(shows, value) || triggers && shows.total_cmp(value) != Ordering::Less {
                 continue;
             }
-            let named = self.target_of(c, f).is_some();
-            let triggers = greatest && !named && image::is_stray(&image, f);
             if !triggers {
                 rows.slots[i].written(cx, ANSWERED);
                 return Ok(false);

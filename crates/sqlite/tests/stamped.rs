@@ -2319,6 +2319,65 @@ async fn a_row_with_a_value_nothing_else_holds_waits_as_two_become_one() {
     }
 }
 
+/// A value the user kept there that is lower than the one of the row kept waits so too, as the user
+/// may mean it: the greater does not stand for it. The very same value does. So too where the apply
+/// is stopped at any statement and made again.
+#[tokio::test]
+async fn a_lower_value_the_user_kept_waits_as_two_rows_become_one() {
+    let (seed, _) = MET[0];
+    for (best, waits) in [(10, true), (12, false)] {
+        let mut hub = Vec::new();
+        let (world, mut one, mut from, sent, kept) = met(seed, &VISITS, "12", &mut hub).await;
+        assert!(kept);
+        from.replica.suspend(&mut from.conn).await.unwrap();
+        from.run(&format!("UPDATE scores SET best = {best} WHERE id = 9"))
+            .await;
+        let resumed = from.replica.resume(&mut from.conn, Resume::Baseline);
+        resumed.await.unwrap();
+        for n in 1.. {
+            let at = format!("{best}, stopped at {n}");
+            let mut other = from.copy(&world, 2 + n).await;
+            let statements = Statements::watch(&mut other.conn).await;
+            statements.stop_at(n);
+            let stopped = other.replica.apply(&mut other.conn, &sent).await.is_err();
+            statements.stop_at(0);
+            for _ in 0..2 {
+                let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+                assert_eq!(!applied.held.is_empty(), waits, "{at}: {applied:?}");
+                assert!(applied.held.iter().all(|h| h.reason.is_some()), "{at}");
+                let mut rows = other.lines(BESTS).await;
+                rows.sort();
+                let (shown, pins) = match waits {
+                    true => (&["y 12 -", "z 10 -"][..], &["[9] best 10"][..]),
+                    false => (&["z 12 -"][..], &[][..]),
+                };
+                assert_eq!(rows, shown, "{at}");
+                assert_eq!(other.lines(KEPT).await, pins, "{at}");
+            }
+            // Writing the value it shows changes nothing; writing another ends the wait.
+            other
+                .run("UPDATE scores SET best = best WHERE id = 9")
+                .await;
+            let mut own = sent_by(&mut other).await;
+            assert!(own.iter().all(|c| c.field != "best"), "{at}: {own:?}");
+            let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+            assert_eq!(!applied.held.is_empty(), waits, "{at}: {applied:?}");
+            other.run("UPDATE scores SET best = 11 WHERE id = 9").await;
+            own.extend(sent_by(&mut other).await);
+            let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+            assert!(applied.held.is_empty(), "{at}: {:?}", applied.held);
+            assert_eq!(other.lines(BESTS).await, ["z 12 -"], "{at}");
+            assert!(other.lines(KEPT).await.is_empty(), "{at}");
+            if !stopped {
+                assert!(n > 20, "{at}");
+                one.apply(&own).await;
+                assert_eq!(one.lines(BESTS).await, ["z 12 -"], "{at}");
+                break;
+            }
+        }
+    }
+}
+
 /// Where the row kept refuses the value by a trigger that had deleted another row first, both are
 /// undone, and the row that was not deleted after all is written as it is to be, and reported so.
 #[tokio::test]

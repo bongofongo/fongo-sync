@@ -1404,9 +1404,9 @@ another record, sent as the row then stands. A synced column with an `ON UPDATE`
 what was received for it in the same apply, whether the action or a trigger wrote it, or the
 write that set that off waits as `HeldReason::StillReferenced`. A row a trigger deletes so comes
 back when its record, or that of a row naming it, next changes. Where a trigger would overwrite,
-delete or replace a local edit that is held back, not yet collected, or a value `Resume::Baseline`
-kept as this replica's own, the kernel's write waits for that edit, or until the value is given
-up, reported in `Applied::held` as `SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
+delete or replace a local edit that is held back, not yet collected, or a value kept as this
+replica's own, by `Resume::Baseline` or, as below, as a trigger put it there, the kernel's write
+waits for that edit, or until the value is given up, reported in `Applied::held` as `SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
 blob or not UTF-8, or makes one of a record other replicas may write with text that is not,
 until the trigger no longer does. A write whose own row a trigger would take away at once, or
 put back once deleted, is not made either, and is reported as `NoRowsChanged`. A row a trigger
@@ -1429,14 +1429,16 @@ it has one, what it holds of a field merged by greatest value is sent as well. G
 not sent, as it would win over a record of that identity not received yet, and stays in the row
 as this replica's own, among the `pinned` of `Replica::inspect`, until the user writes another
 value or the record brings one. Unlike a value `Resume::Baseline` kept, it is the trigger's to
-raise, in the row where it is. A write whose trigger would lower or clear it, delete the row, give
+raise, in the row where it is, while one `Resume::Baseline` kept is no trigger's to change at all.
+A write whose trigger would lower or clear it, delete the row, give
 it another id, or change its identity and the value at once, waits, reported as
 `SQLITE_CONSTRAINT_TRIGGER`, as nothing else holds the value; so does one that would raise it where
 its column has an `ON UPDATE` action, as `HeldReason::StillReferenced`. Where the row is found to
 be one record with another and is the one removed, the value goes to the row that stays, unless
 that one is to show as great a one. Where it cannot, or the row removed holds a value
-`Resume::Baseline` kept and the row that stays is to show another, the removal waits, reported so
-too, until the user writes the value in the row to be removed. Where such a row is
+`Resume::Baseline` kept and the row that stays is to show another, a greater one too, the removal
+waits, reported so too, until the user writes another value in the row to be removed: writing the
+one it shows changes nothing. Where such a row is
 too long for the kernel to keep what the trigger put in it, the write that set the trigger off
 waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
 three runs, each write of the last made twice, but only where a write set off a trigger or action
