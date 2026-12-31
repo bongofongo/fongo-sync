@@ -310,7 +310,8 @@ pub enum MembershipError {
     RemakeUnfinished,
     /// The database moved to a library whose credentials are not stored registered, as when they
     /// were lost: nothing was changed. Follow the library it moved to with its recovery code, or
-    /// make it anew again with [`Library::remake_and_discard`].
+    /// make it anew again with [`Library::remake_and_discard`]. From [`Library::finish_move`], also
+    /// that the database has not moved: call [`Library::remake`] or [`Library::follow`] again.
     #[error("the move cannot be finished with the credentials stored")]
     MoveUnfinished,
     /// The client could not prepare or commit the move. A newer client layout

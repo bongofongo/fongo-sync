@@ -1834,7 +1834,10 @@ stored its approval can continue with `Library::poll_link` in the same process.
 If the old library refuses sync and the credential store cannot check for a
 pending move, `Library::sync_stored` reports `SyncError::Identity`. Automatic
 sync retries after backoff. If the store confirms there is no matching registered
-destination, the original refusal applies. `Library::link_status` reports a store
+destination, the original refusal applies. It applies too where the move stopped
+before the database moved and the server does not say that it deleted the old
+library: the device may have synced since the move looked for what it would lose,
+so `Library::remake` or `Library::follow`, called again, looks again. `Library::link_status` reports a store
 error when it cannot check the destination, since a hosted approval may be waiting
 there. A custom `CredentialStore` should return `Ok(None)` for an absent destination
 and an error for a temporary read failure.

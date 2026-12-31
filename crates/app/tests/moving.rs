@@ -1027,6 +1027,70 @@ async fn a_move_that_stopped_after_it_committed_is_finished() {
     }
 }
 
+/// A move that stored a registered destination and stopped before the database moved is not what
+/// the check allowed once the device synced on: where the server then refuses the device, a sync
+/// finishes nothing, as the old library may hold what the device never read. Its credentials stay,
+/// so that rejoining reads the rest, and the move asked for again finishes.
+#[tokio::test]
+async fn a_move_that_stopped_before_it_committed_is_not_finished_on_an_old_check() {
+    for code in [ErrorCode::DeviceRemoved, ErrorCode::UnknownDevice] {
+        for discards in [false, true] {
+            let server = Server::default();
+            let (a, b) = pair(&server, "old-check").await;
+            let from = a.on().await;
+            let forced = Remake {
+                force: true,
+                ..asked(from)
+            };
+            *a.store.stop.lock().unwrap() = Some(Stop::Registered);
+            let stopped = a.remake_as(&server, forced).await;
+            assert!(
+                matches!(stopped, Err(MembershipError::Store(_))),
+                "{stopped:?}"
+            );
+            let to = a.next().await.credentials.library_id();
+            let a = a.reopen().await;
+            a.sync(&server).await.unwrap();
+            b.add("Romola").await;
+            b.sync(&server).await.unwrap();
+            server.refuse(from, code);
+
+            let synced = a
+                .library
+                .sync_stored(&server, &a.store, || server.time(), &mut ())
+                .await;
+            assert!(
+                matches!(&synced, Err(SyncError::Client(ClientError::Server { code: got, .. })) if *got == code),
+                "{synced:?}"
+            );
+            let finished = a.finish(to).await;
+            assert!(
+                matches!(finished, Err(MembershipError::MoveUnfinished)),
+                "{finished:?}"
+            );
+            let asked_again = a.remake_as(&server, forced).await;
+            assert!(
+                matches!(asked_again, Err(MembershipError::NotChecked(_))),
+                "{asked_again:?}"
+            );
+            assert_eq!(a.on().await, from);
+            assert_eq!(a.next().await.credentials.library_id(), to);
+
+            if discards {
+                a.remade_and_discarded(&server).await.unwrap();
+                assert_eq!(a.titles().await, ["Middlemarch"]);
+            } else {
+                server.serve(from);
+                a.sync(&server).await.unwrap();
+                a.remake_as(&server, forced).await.unwrap();
+                assert_eq!(a.titles().await, ["Middlemarch", "Romola"]);
+            }
+            assert_eq!(a.on().await, to);
+            assert_eq!(server.libraries().len(), 2);
+        }
+    }
+}
+
 /// The identity stored is still the old library's, which the server may go on serving: the devices
 /// asked about there are not those of the library the database is on, so neither call asks the
 /// server, and both name the library to finish the move to, as a sync does.
@@ -1814,7 +1878,8 @@ async fn suspended_capture_during_registration_keeps_the_new_library_for_retry()
     assert_eq!(a.on().await, from);
     let to = a.next().await.credentials.library_id();
     a.library.settle().await.unwrap();
-    a.finish(to).await.unwrap();
+    // The database did not move, so the move is asked for again, which looks again.
+    a.remake_as(&server, forced).await.unwrap();
     assert_eq!(a.on().await, to);
     assert_eq!(server.libraries().len(), 2);
 }
@@ -1992,9 +2057,19 @@ async fn an_app_schema_change_blocks_a_move_before_or_during_registration() {
         refused(old.finish_move(&a.store, to).await);
         assert_eq!(a.on().await, from);
         assert_eq!(a.next().await.credentials.library_id(), to);
-        a.finish(to).await.unwrap();
-        assert_eq!(a.on().await, to);
         assert_eq!(server.requests(), requests);
+        // The database did not move, so the move is asked for again, which looks again.
+        let unmoved = a.finish(to).await;
+        assert!(
+            matches!(unmoved, Err(MembershipError::MoveUnfinished)),
+            "{unmoved:?}"
+        );
+        let again = Remake {
+            force: true,
+            ..asked(from)
+        };
+        a.remake_as(&server, again).await.unwrap();
+        assert_eq!(a.on().await, to);
         assert_eq!(server.libraries().len(), 2);
         a.sync(&server).await.unwrap();
         let b = shelf("schema-change-follower", &[]).await;
@@ -2035,7 +2110,12 @@ async fn a_newer_registry_during_registration_preserves_the_destination_for_retr
     let mut config = Config::new(options(&a.dir.join("library.db")), registry);
     config.state_dir = Some(a.dir.clone());
     let updated = Library::open(config, (), &()).await.unwrap().library;
-    updated.finish_move(&a.store, to).await.unwrap();
+    // The database did not move, so the move is asked for again, which looks again.
+    let clock = || server.time();
+    updated
+        .remake(&server, &server, SERVER, &a.store, &(), forced, clock)
+        .await
+        .unwrap();
     assert_eq!(a.on().await, to);
     assert_eq!(server.libraries().len(), 2);
 }
