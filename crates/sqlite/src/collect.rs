@@ -341,7 +341,8 @@ pub(crate) fn mark_made(db: &Db, collection: &str, key: &str) -> Result<()> {
 /// what the row cannot be without: its key, and a value in a column that takes no NULL, for which
 /// every replica would otherwise hold the row back. A row not `shared`, of a record that no other
 /// replica can have written, keeps its greatest values: none is there to win over, and left out
-/// they would be nowhere.
+/// they would be nowhere. Where the user's edit made it `shared`, they stay in the row; see
+/// [`keep_own`].
 fn unclaimed(
     db: &Db,
     c: &Collection,
@@ -366,6 +367,23 @@ fn unclaimed(
         changes.retain(|ch| !merged(ch) || stamps(ch) || needed.contains(&ch.field));
     }
     changes.retain(|ch| !(merged(ch) && stamps(ch) && ch.value == Value::Null));
+    Ok(())
+}
+
+/// Keeps `value`, which the row at `key` shows in `field` and which is not sent, as this replica's
+/// own, as [`Resume::Baseline`](crate::Resume::Baseline) does what it finds: the row goes on
+/// showing it while its record has none. One statement.
+fn keep_own(db: &Db, collection: &str, key: &str, field: &str, value: &Value) -> Result<()> {
+    db.exec(
+        "INSERT OR REPLACE INTO main.fongo_pins (collection, key, field, against, is_ref, shown)
+         VALUES (?1, ?2, ?3, NULL, 0, ?4)",
+        &[
+            Value::Text(collection.into()),
+            Value::Text(key.into()),
+            Value::Text(field.into()),
+            value.clone(),
+        ],
+    )?;
     Ok(())
 }
 
@@ -793,6 +811,8 @@ impl Replica {
         let mut done = Vec::new();
         // The values found in rows, each to give way to one from elsewhere, sent in its place.
         let mut sent: BTreeSet<(usize, String)> = BTreeSet::new();
+        // The greatest values a trigger put in rows that the user then gave an identity.
+        let mut own: Vec<(usize, String, Value)> = Vec::new();
         // The writes each went to the member of a group of several chosen before this step.
         let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
         let bases = cx.bases.len();
@@ -1134,7 +1154,19 @@ impl Replica {
                     let rest: Vec<_> = found.iter().filter(|e| !theirs(e)).cloned().collect();
                     let least = Hlc::zero(cx.node);
                     let mut rest = plan::record(&self.schema, &name, &rest, None, Some(new), least);
+                    let held = rest.clone();
                     unclaimed(db, c, (new.known, shared), &mut rest)?;
+                    // Whether another replica has a record of the identity the user gave the row is
+                    // not known here. If one has, a greatest value sent could win over its own; if
+                    // none has, only the row holds it.
+                    let given = |was: &Row| !self.shared_record(item.idx, was);
+                    if shared && !new.known && item.was.as_ref().is_some_and(given) {
+                        let left = |ch: &Change| rest.iter().all(|r| r.field != ch.field);
+                        let left = held
+                            .into_iter()
+                            .filter(|ch| ch.value != Value::Null && left(ch));
+                        own.extend(left.map(|ch| (i, ch.field, ch.value)));
+                    }
                     let whole = shown.is_none();
                     let mut edits: Vec<_> =
                         whole.then_some(FieldEdit::Created).into_iter().collect();
@@ -1370,6 +1402,10 @@ impl Replica {
             if item.was.is_some() {
                 forget_made(db, &c.name, &item.key)?;
             }
+        }
+        for (i, field, value) in &own {
+            let item = &items[*i];
+            keep_own(db, &self.collection(item.idx).name, &item.key, field, value)?;
         }
         // A found row that cannot be adopted yet is left marked, as a whole install leaves it.
         for item in items.iter().filter(|i| i.waits && i.recorded.is_some()) {

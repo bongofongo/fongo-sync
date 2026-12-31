@@ -186,7 +186,8 @@ pub(crate) const TABLES: &[&str] = &[
         collection TEXT NOT NULL,
         gid BLOB NOT NULL,
         PRIMARY KEY (collection, gid)) WITHOUT ROWID",
-    // A field the application kept as this replica's own on resuming, and the merged value it
+    // A field the application kept as this replica's own on resuming, or that holds a greatest
+    // value a trigger of the application's put there and that is not sent, and the merged value it
     // stands against.
     "CREATE TABLE IF NOT EXISTS main.fongo_pins (
         collection TEXT NOT NULL,

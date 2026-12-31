@@ -537,7 +537,8 @@ pub struct Inspection {
     /// Rows written, or removed, since the last collect, and rows a first install in steps found
     /// and has not adopted yet, as (collection, key).
     pub uncollected: Vec<(String, String)>,
-    /// Fields whose value the application kept as this replica's own on resuming, as
+    /// Fields whose value the application kept as this replica's own on resuming, or that hold a
+    /// greatest value a trigger of the application's put there and that is not sent, as
     /// (collection, key, field).
     pub pinned: Vec<(String, String, String)>,
 }
