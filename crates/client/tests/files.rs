@@ -4973,6 +4973,43 @@ async fn many_files_still_uploading_are_claimed_by_themselves_a_part_at_a_time()
     assert_eq!(alone(), 1);
 }
 
+/// A temporary limit on claiming keeps no file from being retired, which is what makes the room the
+/// claims wait for, whether it is met claiming a list or a file by itself. It is still reported, and
+/// the files stay to be claimed.
+#[tokio::test]
+async fn a_rate_limited_claim_keeps_no_file_from_being_retired() {
+    for alone in [true, false] {
+        let mut w = library(None, 1103).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let old = w.keys.file_name_key().blob_id(&content(1).hash);
+        let a = &mut w.devices[0];
+        let sql = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        a.run(sql, Some(content(1))).await;
+        a.sync(&server).await.unwrap();
+        server.complete_directly(id, old);
+        a.run("UPDATE books SET cover = NULL", None).await;
+        a.run(sql, Some(content(2))).await;
+        a.run(sql, Some(content(3))).await;
+        server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+        server.rate_limit_if(move |r| {
+            r.target.ends_with("/blobs/claim") && {
+                let list: fongo_sync_client::protocol::api::BlobIds =
+                    serde_json::from_slice(&r.body).unwrap();
+                (list.ids.len() == 1) == alone
+            }
+        });
+        for retired in [1, 0] {
+            let report = a.sync(&server).await.unwrap();
+            assert!(report.files.failed.is_some(), "{alone}: {report:?}");
+            assert_eq!(report.files.retired, retired, "{alone}: {report:?}");
+            assert_eq!(report.files.settled, None, "{alone}");
+            assert!(server.files(id).retirements.contains_key(&old), "{alone}");
+            assert_eq!(unclaimed(&mut a.conn).await.len(), 2, "{alone}");
+        }
+    }
+}
+
 /// Files the server has no room to record keep the device from settling, but not the others it has
 /// to claim from being claimed, in the same list or in one after theirs.
 #[tokio::test]

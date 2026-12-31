@@ -1055,9 +1055,14 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     .execute(&mut *conn)
     .await?;
     let max = id_limit(caps);
-    claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
-    // Some refused before anything was sent may be replaced only by what was.
-    claim_alone(rpc, conn, steps, credentials, report).await?;
+    let mut claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await;
+    if claimed.is_ok() {
+        // Some refused before anything was sent may be replaced only by what was.
+        claimed = claim_alone(rpc, conn, steps, credentials, report).await;
+    }
+    // A claim that failed, as under a rate limit, keeps no file from being retired: that is what
+    // makes room for the ones a full library refuses.
+    let failed = claimed.err().map(of_a_request).transpose()?;
     let resets = *steps.resets;
     steps.turned = false;
     let snap = snapshot(conn, steps.replica, resets, library, max * DUE_LISTS, now).await?;
@@ -1065,6 +1070,9 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     let quiet = !snap.sending && !snap.pending && !snap.fault;
     if quiet && !snap.skipped && !snap.past && snap.cursor > 0 && !snap.due.is_empty() {
         retire(rpc, conn, steps, credentials, max, &snap, now, report).await?;
+    }
+    if let Some(error) = failed {
+        return Err(error);
     }
     if quiet && !snap.unclaimed && owes_a_report(conn, steps, &snap, read_from, now).await? {
         settle(rpc, conn, steps, credentials, max, &snap, now, report).await?;
@@ -1116,14 +1124,18 @@ pub(crate) async fn claim_early<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 
 /// Passes over the failure of a request about files that a later one makes again.
 fn unless_failed(result: Result<(), Error>) -> Result<(), Error> {
-    match result {
-        Err(
-            Error::Transport(_)
-            | Error::Server { .. }
-            | Error::ClockSkew
-            | Error::MalformedResponse(_),
-        ) => Ok(()),
-        result => result,
+    result.or_else(|error| of_a_request(error).map(|_| ()))
+}
+
+/// The failure of a request about files, which leaves the device as it was; any other error is
+/// returned as one.
+fn of_a_request(error: Error) -> Result<Error, Error> {
+    match error {
+        Error::Transport(_)
+        | Error::Server { .. }
+        | Error::ClockSkew
+        | Error::MalformedResponse(_) => Ok(error),
+        error => Err(error),
     }
 }
 
