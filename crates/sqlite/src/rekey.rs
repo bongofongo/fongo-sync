@@ -17,7 +17,7 @@ use crate::db::{Db, as_gid, as_int, as_text, main_table, quoted};
 use crate::error::Result;
 use crate::image;
 use crate::key_text;
-use crate::registry::{Collection, Key};
+use crate::registry::{Collection, Key, Registry};
 use crate::replica::Replica;
 use crate::replica::{meta_get, meta_set, meta_under};
 use crate::store::WRITTEN;
@@ -74,7 +74,7 @@ pub(crate) fn upgraded(db: &Db) -> Result<()> {
 /// reading may stand for. Another program, linking a SQLite that writes reals otherwise, may have
 /// written the tables meanwhile, and its triggers marked rows under that SQLite's text. A
 /// collection the registry leaves out keeps its keys to be moved by the first call whose registry
-/// holds it.
+/// holds it, and its marks to be read by one too.
 ///
 /// Returns the files that fields kept as this replica's own under a record this dropped showed,
 /// for [`Replica::saw_dropped_pins`].
@@ -110,8 +110,35 @@ pub(crate) fn remark(db: &Db, replica: &Replica) -> Result<Vec<FileRef>> {
             marks(db, c, since)?;
         }
     }
-    read_through(db)?;
+    // Read again: what is marked here may have been counted.
+    let through = match unread(db, registry, since)? {
+        Some(seq) => seq - 1,
+        None => self::written(db)?,
+    };
+    meta_set(db, MARKS_READ, Value::Int(through))?;
     Ok(unpinned)
+}
+
+/// The least number past `since` of a mark of a collection `registry` leaves out. Asked of the
+/// marks only where a registry this database was installed under had such a collection.
+fn unread(db: &Db, registry: &Registry, since: i64) -> Result<Option<i64>> {
+    if meta_under(db, "adopted:")?
+        .iter()
+        .all(|(c, _)| registry.index(c).is_some())
+    {
+        return Ok(None);
+    }
+    let rows = db.query(
+        &format!(
+            "SELECT min(seq) FROM main.fongo_dirty WHERE seq > ?1 AND NOT {}",
+            registry.among()
+        ),
+        &[Value::Int(since)],
+    )?;
+    Ok(rows.first().and_then(|r| match r[0] {
+        Value::Int(seq) => Some(seq),
+        _ => None,
+    }))
 }
 
 /// For a natural collection whose key may hold a real ([`may_hold_real`]): moves each record and
@@ -152,11 +179,6 @@ fn written(db: &Db) -> Result<i64> {
         Some(Value::Int(n)) => n,
         _ => 0,
     })
-}
-
-/// Records that every mark made so far has been read.
-fn read_through(db: &Db) -> Result<()> {
-    meta_set(db, MARKS_READ, Value::Int(written(db)?))
 }
 
 /// Each record held under other text than the kernel's for the row it stands for moves to that

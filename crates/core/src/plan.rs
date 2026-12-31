@@ -481,8 +481,9 @@ pub struct Step {
     pub gid: Gid,
     pub action: RowAction,
     pub parked: bool,
-    /// Whether a parked write sets a field to NULL for a unique set, so that the row goes without
-    /// values it holds, or is to take, only while others are written. Should its later step fail,
+    /// Whether a parked write sets a field to NULL for a unique set and leaves more of the row to a
+    /// later step: the row goes without values it holds, or is to take, while others are written,
+    /// or has a NULL it is to end with before the rest of its values. Should the later step fail,
     /// an adapter undoes the parking. One parked only for a row it refers to, not there yet or
     /// about to go, may stand without that reference.
     pub lets_go: bool,
@@ -969,12 +970,7 @@ impl<'a> Rows<'a> {
     ) -> Option<(Step, Row, Vec<(usize, Need)>)> {
         let p = &self.planned[r];
         let mut nulls: BTreeSet<String> = BTreeSet::new();
-        // A NULL the row is to hold is not the plan's.
-        let own = |f: &String| {
-            let last = self.finals[r].as_ref().and_then(|row| row.get(f));
-            last == Some(&Value::Null)
-        };
-        let mut lets_go = false;
+        let mut releases = false;
         let mut satisfied: Vec<(usize, Need)> = Vec::new();
         if self.inserts(r) {
             // Inserted early, the row must wait for nothing: every field that makes it wait goes
@@ -991,7 +987,7 @@ impl<'a> Rows<'a> {
                     }
                     Need::Release(set) => {
                         let f = self.release_field(r, *set)?;
-                        lets_go |= !own(&f);
+                        releases = true;
                         nulls.insert(f);
                     }
                     Need::Unrefer(_) => {}
@@ -1013,7 +1009,7 @@ impl<'a> Rows<'a> {
                     Need::Exists => None,
                 };
                 if let Some(f) = field {
-                    lets_go |= matches!(need, Need::Release(_)) && !own(&f);
+                    releases |= matches!(need, Need::Release(_));
                     nulls.insert(f);
                     satisfied.push((*to, need.clone()));
                 }
@@ -1042,6 +1038,8 @@ impl<'a> Rows<'a> {
             }
             (_, None) => return None,
         };
+        // A row the parking leaves as it is to end has no later step.
+        let lets_go = releases && self.finish(r, Some(&image)).is_some();
         let step = Step {
             collection: p.collection.clone(),
             gid: p.gid,

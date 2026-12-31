@@ -1,7 +1,8 @@
-//! A database that revision `bd41f69`'s own crates wrote, taken over by this build: opened, its
-//! client tables upgraded, synced with the log its server held, and synced on. Every other upgrade
-//! test makes its older database with this source, so it cannot notice what this source has
-//! forgotten about the older one. `fixtures/bd41f69/README.md` says what the database holds.
+//! Databases that the crates of revisions `bd41f69` and `3719db5` themselves wrote, taken over by
+//! this build: opened, their client tables upgraded, synced with the log their server held, and
+//! synced on. Every other upgrade test makes its older database with this source, so it cannot
+//! notice what this source has forgotten about the older one. The README of each in `fixtures` says
+//! what the databases hold.
 
 #[allow(dead_code)]
 mod support;
@@ -137,10 +138,40 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/bd41f69")
-        .join(name)
+/// A revision that wrote databases, with the layout of its client's tables and the cursor of its
+/// device.
+#[derive(Clone, Copy)]
+struct Revision {
+    name: &'static str,
+    layout: &'static str,
+    cursor: u64,
+}
+
+const BD41F69: Revision = Revision {
+    name: "bd41f69",
+    layout: "7",
+    cursor: 6,
+};
+
+/// The last to write tables of layout 8.
+const LAYOUT_EIGHT: Revision = Revision {
+    name: "3719db5",
+    layout: "8",
+    cursor: 7,
+};
+
+const REVISIONS: [Revision; 2] = [BD41F69, LAYOUT_EIGHT];
+
+/// The layout this build writes.
+const LAYOUT: &str = "9";
+
+impl Revision {
+    fn fixture(&self, name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(self.name)
+            .join(name)
+    }
 }
 
 fn unhex(text: &Value) -> Vec<u8> {
@@ -157,14 +188,30 @@ fn strings(list: &Value) -> Vec<String> {
 
 /// What the old server held, on a server of this build, and the old device's credentials.
 struct Recorded {
+    revision: Revision,
     json: Value,
     server: Server,
     credentials: Credentials,
 }
 
-fn recorded() -> Recorded {
-    let json: Value =
-        serde_json::from_slice(&std::fs::read(fixture("server.json")).unwrap()).unwrap();
+fn recorded(revision: Revision) -> Recorded {
+    let path = revision.fixture("server.json");
+    let json: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let old = served(revision, json);
+    for content in strings(&old.json["server_files"]) {
+        let (id, keys) = (old.credentials.library_id(), old.credentials.library());
+        old.server.complete_with(id, keys, content.as_bytes());
+    }
+    old
+}
+
+/// The library that revision left a settled report out of, in which no file was ever named.
+fn recorded_quiet() -> Recorded {
+    let old = recorded(LAYOUT_EIGHT);
+    served(LAYOUT_EIGHT, old.json["quiet"].clone())
+}
+
+fn served(revision: Revision, json: Value) -> Recorded {
     let credentials = Credentials::from_bytes(&unhex(&json["credentials"])).unwrap();
     let library = LibraryId(unhex(&json["library"]).try_into().unwrap());
     assert_eq!(credentials.library_id(), library);
@@ -183,10 +230,8 @@ fn recorded() -> Recorded {
             },
         );
     });
-    for content in strings(&json["server_files"]) {
-        server.complete_with(library, credentials.library(), content.as_bytes());
-    }
     Recorded {
+        revision,
         json,
         server,
         credentials,
@@ -215,10 +260,15 @@ impl Device {
     }
 
     /// A copy of the old database, not opened by the kernel yet.
-    async fn old(name: &str, credentials: &Credentials) -> Device {
+    async fn old(name: &str, old: &Recorded) -> Device {
+        Device::old_of(name, old, "device.db").await
+    }
+
+    /// A copy of the old revision's database `file`.
+    async fn old_of(name: &str, old: &Recorded, file: &str) -> Device {
         let path = scratch(name).join("device.db");
-        std::fs::copy(fixture("device.db"), &path).unwrap();
-        Device::over(&path, credentials).await
+        std::fs::copy(old.revision.fixture(file), &path).unwrap();
+        Device::over(&path, &old.credentials).await
     }
 
     /// A device this build makes, joining the library.
@@ -384,8 +434,8 @@ async fn converge(a: &mut Device, b: &mut Device, server: &Server) -> Vec<String
 
 #[tokio::test]
 async fn an_earlier_builds_database_is_upgraded_in_place_with_every_row_kept() {
-    let old = recorded();
-    let mut a = Device::old("old-build-opens", &old.credentials).await;
+    let old = recorded(BD41F69);
+    let mut a = Device::old("old-build-opens", &old).await;
     let written = strings(&old.json["rows"]);
     assert_eq!(a.app_rows().await, written);
     assert_eq!(
@@ -419,57 +469,135 @@ async fn an_earlier_builds_database_is_upgraded_in_place_with_every_row_kept() {
     assert_eq!((again.rows, again.produced), (0, 0), "{again:?}");
 }
 
+/// The columns of the client's tables, as `table column`, but for the record of their layout.
+const COLUMNS: &str = "SELECT m.name || ' ' || c.name
+    FROM sqlite_master m JOIN pragma_table_info(m.name) c
+   WHERE m.type = 'table' AND m.name LIKE 'fongo_client_%' AND m.name <> 'fongo_client_meta'
+   ORDER BY m.name, c.cid";
+
+/// Every row of the tables in `columns`, each with the columns listed there.
+async fn rows_in(a: &mut Device, columns: &[String]) -> Vec<String> {
+    let mut tables: Vec<(&str, Vec<String>)> = Vec::new();
+    for line in columns {
+        let (table, column) = line.split_once(' ').unwrap();
+        if tables.last().is_none_or(|(t, _)| *t != table) {
+            tables.push((table, Vec::new()));
+        }
+        let of = &mut tables.last_mut().unwrap().1;
+        of.push(format!("'{column} ' || quote({column})"));
+    }
+    let mut out = Vec::new();
+    for (table, columns) in tables {
+        let columns = columns.join(" || ' ' || ");
+        let sql = format!("SELECT '{table} ' || {columns} FROM {table} ORDER BY 1");
+        out.extend(a.lines(&sql).await);
+    }
+    out
+}
+
+/// Asks for a file nothing names, which upgrades the client's tables and does nothing else.
+async fn upgrade(a: &mut Device, server: &Server) {
+    let (nothing, store) = (FileRef::of(b"named by nothing"), MemStore::new());
+    let (conn, credentials) = (&mut a.conn, &a.credentials);
+    let asked = fetch(conn, &a.replica, server, credentials, &store, now, nothing)
+        .await
+        .unwrap();
+    assert_eq!(asked, FileStatus::Idle);
+}
+
 #[tokio::test]
 async fn an_earlier_builds_client_tables_are_upgraded_with_everything_they_held() {
-    let old = recorded();
-    let mut a = Device::old("old-build-upgrades", &old.credentials).await;
-    let id = old.credentials.library_id();
-    let held = "name LIKE 'fongo_client_%' AND name <> 'fongo_client_meta'";
-    let before = a.rows(held).await;
-    assert_eq!(a.client_layout().await, ["7"]);
-    let sending = "SELECT CAST(cursor AS TEXT) || ' ' || (sending_envelope IS NOT NULL)
-                     FROM fongo_client_state";
-    assert_eq!(a.lines(sending).await, ["6 1"]);
+    for revision in REVISIONS {
+        let old = recorded(revision);
+        let mut a = Device::old("old-build-upgrades", &old).await;
+        let id = old.credentials.library_id();
+        let columns = a.lines(COLUMNS).await;
+        let before = rows_in(&mut a, &columns).await;
+        assert_eq!(a.client_layout().await, [revision.layout]);
+        let mut new = Device::fresh(&old, false).await;
+        upgrade(&mut new, &old.server).await;
+        let sending = "SELECT CAST(cursor AS TEXT) || ' ' || (sending_envelope IS NOT NULL)
+                         FROM fongo_client_state";
+        assert_eq!(a.lines(sending).await, [format!("{} 1", revision.cursor)]);
 
-    // The kernel's own upgrade leaves the client's tables alone.
+        // The kernel's own upgrade leaves the client's tables alone.
+        a.replica.install(&mut a.conn).await.unwrap();
+        assert_eq!(a.client_layout().await, [revision.layout]);
+        upgrade(&mut a, &old.server).await;
+        assert_eq!(a.client_layout().await, [LAYOUT]);
+        assert_eq!(rows_in(&mut a, &columns).await, before);
+        assert_eq!(a.lines(COLUMNS).await, new.lines(COLUMNS).await);
+        // Neither says that no file was named: the one kept no such record, and the other had
+        // read of one.
+        assert_eq!(a.lines(REPORTING).await, ["1 0 NULL"]);
+        assert_eq!(
+            a.lines("SELECT CAST(count(*) AS TEXT) FROM fongo_client_refused")
+                .await,
+            ["0"]
+        );
+        let cursor = fongo_sync_client::cursor(&mut a.conn, id).await.unwrap();
+        assert_eq!(cursor, revision.cursor);
+        assert_eq!(a.app_rows().await, strings(&old.json["rows"]));
+    }
+}
+
+/// What the client's row says about reporting where the device settled.
+const REPORTING: &str = "SELECT quote(blobs_seen) || ' ' || none_named || ' '
+    || quote(unreported_since) FROM fongo_client_state";
+
+/// A database whose build had packed what it knew of the library's files into one number: this
+/// build reads the same three facts from their columns, leaves a report out until the week that
+/// build began counting has passed, and then sends it.
+#[tokio::test]
+async fn the_week_an_earlier_build_began_counting_ends_when_it_would_have() {
+    let old = recorded_quiet();
+    let mut a = Device::old_of("old-build-quiet", &old, "quiet.db").await;
+    let day = old.json["day"].as_u64().unwrap();
+    let packed = "SELECT CAST(blobs_seen AS TEXT) FROM fongo_client_state";
+    assert_eq!(a.lines(packed).await, [(day * 4 + 3).to_string()]);
     a.replica.install(&mut a.conn).await.unwrap();
-    assert_eq!(a.client_layout().await, ["7"]);
-    // Asking for a file nothing names upgrades the tables and does nothing else.
-    let asked = fetch(
-        &mut a.conn,
-        &a.replica,
-        &old.server,
-        &a.credentials,
-        &MemStore::new(),
-        now,
-        FileRef::of(b"named by nothing"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(asked, FileStatus::Idle);
-    assert_eq!(a.client_layout().await, ["8"]);
-    assert_eq!(a.rows(held).await, before);
-    assert_eq!(
-        a.lines("SELECT CAST(count(*) AS TEXT) FROM fongo_client_refused")
-            .await,
-        ["0"]
-    );
-    assert_eq!(fongo_sync_client::cursor(&mut a.conn, id).await.unwrap(), 6);
-    assert_eq!(a.app_rows().await, strings(&old.json["rows"]));
+    let columns = a.lines(COLUMNS).await;
+    let kept: Vec<String> = columns
+        .into_iter()
+        .filter(|c| c != "fongo_client_state blobs_seen")
+        .collect();
+    let before = rows_in(&mut a, &kept).await;
+    upgrade(&mut a, &old.server).await;
+    assert_eq!(a.client_layout().await, [LAYOUT]);
+    assert_eq!(rows_in(&mut a, &kept).await, before);
+    assert_eq!(a.lines(REPORTING).await, [format!("1 1 {day}")]);
+
+    old.server.with(|s| s.caps.skew_secs = u64::MAX);
+    for (days, settled) in [(0, None), (6, None), (7, Some(2))] {
+        let at = || (day + days) * 86_400 + 60;
+        let (conn, credentials) = (&mut a.conn, &a.credentials);
+        let report = sync(conn, &a.replica, &old.server, credentials, at)
+            .await
+            .unwrap();
+        assert_sound(&report);
+        assert_eq!(report.files.settled, settled, "after {days} days");
+    }
+    assert_eq!(a.lines(REPORTING).await, ["1 1 NULL"]);
 }
 
 #[tokio::test]
 async fn an_earlier_builds_device_syncs_on_where_it_stopped_and_converges_with_a_new_one() {
-    let old = recorded();
+    for revision in REVISIONS {
+        syncs_on(revision).await;
+    }
+}
+
+async fn syncs_on(revision: Revision) {
+    let old = recorded(revision);
     let (server, id) = (&old.server, old.credentials.library_id());
-    let mut a = Device::old("old-build-syncs", &old.credentials).await;
+    let mut a = Device::old("old-build-syncs", &old).await;
     a.replica.install(&mut a.conn).await.unwrap();
     let logged = server.log(id).len();
     assert_eq!(old.json["log_when_closed"], logged - 1);
 
     let report = a.sync(server).await.unwrap();
     assert_sound(&report);
-    assert_eq!(a.client_layout().await, ["8"]);
+    assert_eq!(a.client_layout().await, [LAYOUT]);
     // The envelope whose answer the old build never had is found in the log, not sent again; what
     // was collected or only written then goes in one more.
     assert_eq!(server.log(id).len(), logged + 1);
@@ -542,10 +670,16 @@ async fn an_earlier_builds_device_syncs_on_where_it_stopped_and_converges_with_a
 
 #[tokio::test]
 async fn the_file_queues_an_earlier_build_left_are_worked_off() {
-    let old = recorded();
+    for revision in REVISIONS {
+        works_off_the_queues(revision).await;
+    }
+}
+
+async fn works_off_the_queues(revision: Revision) {
+    let old = recorded(revision);
     let id = old.credentials.library_id();
     let held = old.server.files(id).uploads.len();
-    let mut a = Device::old("old-build-files", &old.credentials).await;
+    let mut a = Device::old("old-build-files", &old).await;
     a.replica.install(&mut a.conn).await.unwrap();
     assert_sound(&a.sync(&old.server).await.unwrap());
     let store = MemStore::new();
@@ -594,8 +728,8 @@ async fn the_file_queues_an_earlier_build_left_are_worked_off() {
 /// aside, appears, and the migration sends nothing.
 #[tokio::test]
 async fn what_an_earlier_build_kept_aside_shows_once_the_application_declares_it() {
-    let old = recorded();
-    let mut a = Device::old("old-build-migrates", &old.credentials).await;
+    let old = recorded(BD41F69);
+    let mut a = Device::old("old-build-migrates", &old).await;
     a.replica.suspend(&mut a.conn).await.unwrap();
     a.run(LATER).await;
     a.replica = replica(true);
@@ -624,6 +758,53 @@ async fn what_an_earlier_build_kept_aside_shows_once_the_application_declares_it
     assert_no_change_sent_twice(&old.server, old.credentials.library());
 }
 
+/// The first open stopped at any statement leaves what that build packed as it was, or taken
+/// apart whole, and the next open ends with it taken apart once.
+#[tokio::test]
+async fn what_an_earlier_build_packed_is_taken_apart_whole_or_not_at_all() {
+    let old = recorded_quiet();
+    let day = old.json["day"].as_u64().unwrap();
+    let apart = format!("1 1 {day}");
+    let path = scratch("old-build-quiet-stopped").join("device.db");
+    let copy = || {
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(path.with_file_name(format!("device.db{suffix}")));
+        }
+        std::fs::copy(old.revision.fixture("quiet.db"), &path).unwrap();
+    };
+    copy();
+    let mut a = Device::over(&path, &old.credentials).await;
+    let statements = Statements::watch(&mut a.conn).await;
+    first_open(&mut a, &old.server).await.unwrap();
+    let count = statements.count();
+    a.conn.close().await.unwrap();
+    let mut left = 0;
+    for n in 1..=count {
+        copy();
+        let mut a = Device::over(&path, &old.credentials).await;
+        a.run(&["PRAGMA synchronous = OFF"]).await;
+        let statements = Statements::watch(&mut a.conn).await;
+        statements.stop_at(n);
+        let _ = first_open(&mut a, &old.server).await;
+        drop(a);
+
+        let mut a = Device::over(&path, &old.credentials).await;
+        if a.client_layout().await == ["8"] {
+            left += 1;
+            let packed = "SELECT CAST(blobs_seen AS TEXT) FROM fongo_client_state";
+            let packed = a.lines(packed).await;
+            assert_eq!(packed, [(day * 4 + 3).to_string()], "after statement {n}");
+            let columns = a.lines(COLUMNS).await.join(", ");
+            assert!(!columns.contains("none_named"), "after statement {n}");
+        }
+        first_open(&mut a, &old.server).await.unwrap();
+        assert_eq!(a.client_layout().await, [LAYOUT], "after statement {n}");
+        assert_eq!(a.lines(REPORTING).await, [&*apart], "after statement {n}");
+        a.conn.close().await.unwrap();
+    }
+    assert!(left > 10, "{left} of {count} left layout 8");
+}
+
 /// The connection's SQLite handle, as `sqlite/tests/support` takes it, for [`Statements`].
 async fn lock(conn: &mut SqliteConnection) -> LockedSqliteHandle<'_> {
     conn.ping().await.unwrap();
@@ -641,23 +822,36 @@ async fn first_open(a: &mut Device, server: &Server) -> Result<(), Error> {
 
 #[tokio::test]
 async fn a_first_open_stopped_at_any_statement_is_finished_by_the_next() {
-    let path = scratch("old-build-stopped").join("device.db");
+    stopped_at_any_statement(BD41F69).await;
+}
+
+#[tokio::test]
+async fn a_first_open_of_layout_eight_stopped_at_any_statement_is_finished_by_the_next() {
+    stopped_at_any_statement(LAYOUT_EIGHT).await;
+}
+
+async fn stopped_at_any_statement(revision: Revision) {
+    let path = scratch(&format!("old-build-stopped-{}", revision.name)).join("device.db");
     let copy = || {
         for suffix in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(path.with_file_name(format!("device.db{suffix}")));
         }
-        std::fs::copy(fixture("device.db"), &path).unwrap();
+        std::fs::copy(revision.fixture("device.db"), &path).unwrap();
     };
     copy();
-    let old = recorded();
+    let old = recorded(revision);
     let logged = old.server.log(old.credentials.library_id()).len();
     let mut a = Device::over(&path, &old.credentials).await;
+    let columns_before = a.lines(COLUMNS).await;
+    let before = rows_in(&mut a, &columns_before).await;
     let statements = Statements::watch(&mut a.conn).await;
     first_open(&mut a, &old.server).await.unwrap();
     let count = statements.count();
     let unsent = "SELECT collection || ' ' || field || ' ' || quote(value) FROM fongo_outbox
                    WHERE field NOT IN ('book_id', 'note_id') ORDER BY seq";
     let waiting = a.lines(unsent).await;
+    let columns = a.lines(COLUMNS).await;
+    let upgraded = rows_in(&mut a, &columns).await;
     assert_sound(&a.sync(&old.server).await.unwrap());
     let expected = a.library().await;
     a.conn.close().await.unwrap();
@@ -675,18 +869,26 @@ async fn a_first_open_stopped_at_any_statement_is_finished_by_the_next() {
 
         let mut a = Device::over(&path, &old.credentials).await;
         a.run(&["PRAGMA synchronous = OFF"]).await;
+        if a.client_layout().await == [revision.layout] {
+            let there = a.lines(COLUMNS).await;
+            assert_eq!(there, columns_before, "after statement {n}");
+            let rows = rows_in(&mut a, &there).await;
+            assert_eq!(rows, before, "after statement {n}");
+        }
         let again = first_open(&mut a, &old.server).await;
         again.unwrap_or_else(|e| panic!("after statement {n}: {e}"));
-        assert_eq!(a.client_layout().await, ["8"], "after statement {n}");
+        assert_eq!(a.client_layout().await, [LAYOUT], "after statement {n}");
         assert_eq!(
             a.app_rows().await,
             strings(&old.json["rows"]),
             "after statement {n}"
         );
         assert_eq!(a.lines(unsent).await, waiting, "after statement {n}");
+        let rows = rows_in(&mut a, &columns).await;
+        assert_eq!(rows, upgraded, "after statement {n}");
         // Syncing after every one would take most of the test's time.
         if n % 10 == 0 {
-            let old = recorded();
+            let old = recorded(revision);
             assert_sound(&a.sync(&old.server).await.unwrap());
             assert_eq!(a.library().await, expected, "after statement {n}");
             let log = old.server.log(old.credentials.library_id()).len();

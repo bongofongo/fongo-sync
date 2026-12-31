@@ -210,11 +210,11 @@ pub(crate) fn key_params(db: &Db, c: &Collection, key: &str) -> Result<Vec<Value
     match &c.key {
         Key::Minted { .. } => local_of(key)
             .map(|local| vec![Value::Int(local)])
-            .ok_or_else(|| Error::Corrupt(format!("`{key}` is not a minted key"))),
+            .ok_or_else(|| Error::Corrupt(format!("a key of `{}` is not a minted key", c.name))),
         Key::Natural { fields } => {
             let values = key_text::read(key)
                 .filter(|v| v.len() == fields.len())
-                .ok_or_else(|| Error::Corrupt(format!("`{key}` is not a key of `{}`", c.name)))?;
+                .ok_or_else(|| Error::Corrupt(format!("a key is not one of `{}`", c.name)))?;
             if values.iter().any(|v| matches!(v, Value::Real(_))) && !key_text::alike(db)? {
                 return Err(key_text::refused(&c.name));
             }
@@ -400,6 +400,51 @@ pub(crate) fn rows_naming(
         .iter()
         .map(|r| as_text(&r[0]).map(str::to_string))
         .collect()
+}
+
+/// Whether the row at `key` holds in `field` what its column has by default. Says no of a default
+/// that cannot be read here. At most three statements.
+pub(crate) fn holds_default(db: &Db, c: &Collection, key: &str, field: &str) -> Result<bool> {
+    let found = db.query(
+        "SELECT dflt_value FROM main.pragma_table_info(?1, 'main') WHERE name = ?2",
+        &[Value::Text(c.table.clone()), Value::Text(field.into())],
+    )?;
+    let Some([Value::Text(default)]) = found.first().map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    // SQLite takes a name alone for the text it spells, where a query would look for a column.
+    let mut rest = default.as_str();
+    let name = sql_token(&mut rest).filter(|_| rest.trim().is_empty());
+    let default = match name {
+        Some(name) if spells_text(name) => format!("'{}'", unquoted(name).replace('\'', "''")),
+        _ => default.clone(),
+    };
+    let sql = format!(
+        "SELECT {} IS ({default}\n) COLLATE BINARY FROM {} WHERE {}",
+        quoted(field),
+        main_table(&c.table),
+        where_key(c)
+    );
+    if db.prepares(&sql).is_err() {
+        return Ok(false);
+    }
+    let held = db.query(&sql, &key_params(db, c, key)?)?;
+    Ok(held.first().is_some_and(|r| r[0] == Value::Int(1)))
+}
+
+/// Whether `token`, alone as a column's default, is a name, which SQLite takes for a text.
+fn spells_text(token: &str) -> bool {
+    let word = token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii());
+    let known = [
+        "null",
+        "true",
+        "false",
+        "current_time",
+        "current_date",
+        "current_timestamp",
+    ];
+    token.starts_with(['"', '`', '['])
+        || word && !known.iter().any(|k| token.eq_ignore_ascii_case(k))
 }
 
 /// The key the kernel records for a row of `c` holding these key values, [`key_text::write`], or
@@ -1417,6 +1462,195 @@ pub(crate) fn cascades(db: &Db, registry: &Registry) -> Result<Vec<Cascade>> {
     Ok(found)
 }
 
+/// The collections, each with another, a delete of whose row may have SQLite remove or change one
+/// of the other's through tables outside the registry alone, by the foreign keys that lead there.
+/// It may name a pair where no row is reached, never leave one out. None where SQLite enforces no
+/// foreign keys. Two statements.
+pub(crate) fn cascades_beyond(db: &Db, registry: &Registry) -> Result<BTreeSet<(usize, usize)>> {
+    let mut found = BTreeSet::new();
+    if db.query("PRAGMA foreign_keys", &[])? != [[Value::Int(1)]] {
+        return Ok(found);
+    }
+    let mut keys = Vec::new();
+    for r in db.query(
+        r#"SELECT DISTINCT lower(m.name), lower(k."table"),
+                  k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+             FROM main.sqlite_master AS m
+             CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+            WHERE m.type = 'table' AND instr(lower(m.sql), 'references')
+              AND (k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                   OR k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT'))"#,
+        &[],
+    )? {
+        let table = |i: usize| Ok::<_, Error>(as_text(&r[i])?.to_string());
+        keys.push((table(0)?, table(1)?, as_int(&r[2])? == 1));
+    }
+    let on = |table: &str| {
+        let mut all = registry.collections().iter();
+        all.position(|c| c.table.eq_ignore_ascii_case(table))
+    };
+    for (idx, c) in registry.collections().iter().enumerate() {
+        let mut reached = BTreeSet::new();
+        let mut next: Vec<&str> = keys
+            .iter()
+            .filter(|(from, to, deletes)| {
+                *deletes && to.eq_ignore_ascii_case(&c.table) && on(from).is_none()
+            })
+            .map(|(from, ..)| from.as_str())
+            .collect();
+        // Each table is looked at once.
+        while let Some(table) = next.pop() {
+            if !reached.insert(table) {
+                continue;
+            }
+            for (from, ..) in keys.iter().filter(|(_, to, _)| to == table) {
+                match on(from) {
+                    Some(other) => {
+                        found.insert((idx, other));
+                    }
+                    None => next.push(from),
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A foreign key through whose action a write to a table of `registry` reaches one of `beyond`,
+/// tables in lower case that it does not name, directly or through other tables: which of those
+/// it reaches, and the column that names what is written. None where SQLite enforces no foreign
+/// keys. Two statements.
+pub(crate) fn reaches_beyond(
+    db: &Db,
+    registry: &Registry,
+    beyond: &BTreeSet<String>,
+) -> Result<Option<(String, String)>> {
+    let mut keys = Vec::new();
+    for r in db.query(
+        r#"SELECT m.name, k."from", k."table"
+             FROM main.sqlite_master AS m
+             CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+            WHERE m.type = 'table' AND instr(lower(m.sql), 'references')
+              AND (k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                   OR k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT'))"#,
+        &[],
+    )? {
+        let text = |i: usize| as_text(&r[i]).map(str::to_ascii_lowercase);
+        keys.push((text(0)?, as_text(&r[1])?.to_string(), text(2)?));
+    }
+    if keys.is_empty() || db.query("PRAGMA foreign_keys", &[])? != [[Value::Int(1)]] {
+        return Ok(None);
+    }
+    let mut written: BTreeSet<String> = registry
+        .collections()
+        .iter()
+        .map(|c| c.table.to_ascii_lowercase())
+        .collect();
+    loop {
+        let known = written.len();
+        for (from, column, to) in &keys {
+            if written.contains(to) {
+                if beyond.contains(from) {
+                    return Ok(Some((from.clone(), column.clone())));
+                }
+                written.insert(from.clone());
+            }
+        }
+        if written.len() == known {
+            return Ok(None);
+        }
+    }
+}
+
+/// A foreign key with an `ON UPDATE` action that has a synced column of a registered table among
+/// its own, so that SQLite writes that column as the value it names is written.
+pub(crate) struct Follow {
+    pub from: usize,
+    /// The table named, and its collection where it is registered.
+    pub parent: String,
+    pub to: Option<usize>,
+    pub columns: Vec<Column>,
+    /// Whether a column of the collection's key is among them.
+    pub keyed: bool,
+}
+
+/// A column of a [`Follow`].
+pub(crate) struct Column {
+    /// The synced field it is.
+    pub field: Option<String>,
+    /// The column it names, and the synced field that is.
+    pub to: String,
+    pub names: Option<String>,
+}
+
+/// The foreign keys synced columns follow by. None where SQLite enforces no foreign keys, as it
+/// then runs no action. One statement.
+pub(crate) fn follows(db: &Db, registry: &Registry) -> Result<Vec<Follow>> {
+    let named: BTreeSet<String> = registry
+        .collections()
+        .iter()
+        .map(|c| format!("({})", sql_text(&c.table)))
+        .collect();
+    let rows = db.query(
+        &format!(
+            r#"WITH m(name) AS (VALUES {})
+               SELECT m.name, k.id, k."table", k."from",
+                      COALESCE(k."to", (SELECT p.name
+                                          FROM main.pragma_table_info(k."table", 'main') AS p
+                                         WHERE p.pk = k.seq + 1))
+                 FROM m CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+                WHERE k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
+                  AND (SELECT foreign_keys FROM main.pragma_foreign_keys)
+                ORDER BY m.name, k.id, k.seq"#,
+            Vec::from_iter(named).join(", ")
+        ),
+        &[],
+    )?;
+    let field = |c: &Collection, column: &str| {
+        let mut fields = c.fields.iter();
+        let f = fields.find(|f| f.name.eq_ignore_ascii_case(column));
+        f.map(|f| f.name.clone())
+    };
+    let mut found = Vec::new();
+    for key in rows.chunk_by(|a, b| a[..2] == b[..2]) {
+        // A key naming no column of a table without a primary key is one SQLite cannot use.
+        if key.iter().any(|r| r[4] == Value::Null) {
+            continue;
+        }
+        let (child, parent) = (as_text(&key[0][0])?, as_text(&key[0][2])?);
+        let of = |table: &str| {
+            let all = registry.collections().iter().enumerate();
+            let is = |c: &Collection| c.table.eq_ignore_ascii_case(table);
+            all.filter(move |(_, c)| is(c)).collect::<Vec<_>>()
+        };
+        let to = of(parent).first().copied();
+        for (from, c) in of(child) {
+            let mut keyed = false;
+            let mut columns = Vec::new();
+            for r in key {
+                let (column, names) = (as_text(&r[3])?, as_text(&r[4])?);
+                let mut at = c.key_columns().into_iter();
+                keyed |= at.any(|k| k.eq_ignore_ascii_case(column));
+                columns.push(Column {
+                    field: field(c, column),
+                    to: names.to_string(),
+                    names: to.and_then(|(_, c)| field(c, names)),
+                });
+            }
+            if keyed || columns.iter().any(|c| c.field.is_some()) {
+                found.push(Follow {
+                    from,
+                    parent: parent.to_string(),
+                    to: to.map(|(idx, _)| idx),
+                    columns,
+                    keyed,
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Which synced columns never hold NULL, read from the tables' definitions: those declared
 /// `NOT NULL` and a rowid alias. Refuses a registry whose tables lack a column it names, or whose
 /// natural keys accept NULL: two rows with NULL in the key would be one entity, which no unique
@@ -1482,29 +1716,84 @@ pub(crate) fn columns(db: &Db, registry: &Registry) -> Result<Columns> {
     Ok(columns)
 }
 
+/// The columns of collection `c`'s table declared `NOT NULL`. One statement.
+pub(crate) fn never_null(db: &Db, c: &Collection) -> Result<BTreeSet<String>> {
+    let rows = db.query(
+        "SELECT name FROM main.pragma_table_info(?1, 'main') WHERE \"notnull\"",
+        &[Value::Text(c.table.clone())],
+    )?;
+    let mut names = BTreeSet::new();
+    for r in &rows {
+        names.insert(as_text(&r[0])?.to_string());
+    }
+    Ok(names)
+}
+
+/// Whether collection `c`'s table has a column the application writes that is not synced. One
+/// statement.
+pub(crate) fn keeps_unsynced(db: &Db, c: &Collection) -> Result<bool> {
+    let columns = db.query(
+        "SELECT name FROM main.pragma_table_info(?1, 'main')",
+        &[Value::Text(c.table.clone())],
+    )?;
+    for row in &columns {
+        let name = as_text(&row[0])?;
+        let mut synced = c.fields.iter().map(|f| f.name.as_str());
+        if !synced.any(|f| f.eq_ignore_ascii_case(name))
+            && !c.key_columns().iter().any(|k| k.eq_ignore_ascii_case(name))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The columns of table ?1 that a foreign key of any table names with an ON UPDATE action, by
-/// which SQLite changes the rows that name a value along with it. None while foreign keys are off.
-const FOLLOWED: &str = r#"WITH followed (name) AS (
+/// which SQLite changes the rows that name a value along with it, each with the table and column
+/// that name it. None while foreign keys are off.
+const FOLLOWED: &str = r#"WITH followed (name, by_table, by_column) AS (
      SELECT COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(?1, 'main') AS p
-                               WHERE p.pk = k.seq + 1))
+                               WHERE p.pk = k.seq + 1)), m.name, k."from"
        FROM main.sqlite_master AS m
        CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
       WHERE m.type = 'table' AND k."table" = ?1 COLLATE NOCASE
         AND k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT')
-        AND (SELECT foreign_keys FROM main.pragma_foreign_keys))"#;
+        AND (SELECT foreign_keys FROM main.pragma_foreign_keys)),
+ computed (name) AS (SELECT name FROM main.pragma_table_xinfo(?1, 'main') WHERE hidden > 1)"#;
 
-/// The fields of collection `c` whose values rows of some table follow by an ON UPDATE action.
-/// One statement.
-pub(crate) fn followed(db: &Db, c: &Collection) -> Result<Vec<String>> {
+/// The fields of collection `c` whose values rows of some table follow by an ON UPDATE action, all
+/// of them where a computed column is followed, as SQLite does not say which it is computed from,
+/// each with whether what follows it is a synced column of `registry`'s, whose rows the kernel
+/// brings to values of their own. One statement.
+pub(crate) fn followed(
+    db: &Db,
+    registry: &Registry,
+    c: &Collection,
+) -> Result<BTreeMap<String, bool>> {
     let names = db.query(
-        &format!("{FOLLOWED} SELECT DISTINCT name FROM followed WHERE name IS NOT NULL"),
+        &format!(
+            "{FOLLOWED} SELECT DISTINCT name, by_table, by_column,
+                                EXISTS (SELECT 1 FROM computed AS c
+                                         WHERE c.name = followed.name COLLATE NOCASE)
+                           FROM followed WHERE name IS NOT NULL"
+        ),
         &[Value::Text(c.table.clone())],
     )?;
-    let mut fields = Vec::new();
-    for name in &names {
-        let name = as_text(&name[0])?;
-        let field = c.fields.iter().find(|f| f.name.eq_ignore_ascii_case(name));
-        fields.extend(field.map(|f| f.name.clone()));
+    let mut fields = BTreeMap::new();
+    for row in &names {
+        let (name, table, column) = (as_text(&row[0])?, as_text(&row[1])?, as_text(&row[2])?);
+        let synced = registry.collections().iter().any(|c| {
+            c.table.eq_ignore_ascii_case(table)
+                && (c.fields.iter().any(|f| f.name.eq_ignore_ascii_case(column))
+                    || c.key_columns()
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(column)))
+        });
+        for f in &c.fields {
+            if f.name.eq_ignore_ascii_case(name) || row[3] == Value::Int(1) {
+                *fields.entry(f.name.clone()).or_insert(false) |= synced;
+            }
+        }
     }
     Ok(fields)
 }
@@ -1518,14 +1807,16 @@ pub(crate) fn followed(db: &Db, c: &Collection) -> Result<Vec<String>> {
 /// A column that a foreign key of any table names with an ON UPDATE action counts as refusing
 /// NULL, and takes no stand-in: SQLite would carry what the column holds for a while into the
 /// rows that name it, and a NULL there names nothing that would bring them back. Rows that move
-/// such values are still written in turn, and wait where only that would let them be written. One
-/// statement.
+/// such values are still written in turn, and wait where only that would let them be written. So
+/// does every column of a table that has a computed one so named. One statement.
 pub(crate) fn uniques(db: &Db, c: &Collection, mut columns: Columns) -> Result<Columns> {
     let parts = db.query(
         &format!(
             r#"{FOLLOWED}
            SELECT i.name, l.name,
-                  EXISTS (SELECT 1 FROM followed AS f WHERE f.name = i.name COLLATE NOCASE)
+                  EXISTS (SELECT 1 FROM followed AS f
+                           WHERE f.name = i.name COLLATE NOCASE
+                              OR f.name COLLATE NOCASE IN (SELECT name FROM computed))
              FROM main.pragma_index_list(?1, 'main') AS l
              CROSS JOIN main.pragma_index_info(l.name, 'main') AS i
             WHERE l."unique" ORDER BY l.seq, i.seqno"#
@@ -1579,6 +1870,184 @@ fn has_primary_key_index(db: &Db, table: &str) -> Result<bool> {
 /// A string literal for SQL; names are plain identifiers, as the registry requires.
 fn sql_text(name: &str) -> String {
     format!("'{name}'")
+}
+
+/// Whether a write the kernel makes to a synced table may have the database write a synced row
+/// besides: a trigger of the application's may, or a foreign key's action that the kernel does not
+/// see to itself. It may say so of a schema where none does, never the reverse. Triggers that write
+/// only other tables, as those that keep an FTS5 index do, or only columns that are not synced, do
+/// not count. Two statements.
+pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
+    let synced = |table: &str| {
+        let mut all = registry.collections().iter();
+        all.find(|c| c.table.eq_ignore_ascii_case(table))
+    };
+    let mut keys = Vec::new();
+    for r in db.query(
+        r#"SELECT m.name, k."table",
+                  COALESCE(k."to", (SELECT p.name FROM main.pragma_table_info(k."table", 'main') AS p
+                                     WHERE p.pk = k.seq + 1), ''),
+                  k.on_update IN ('CASCADE', 'SET NULL', 'SET DEFAULT'),
+                  k.on_delete IN ('CASCADE', 'SET NULL', 'SET DEFAULT'),
+                  EXISTS (SELECT 1 FROM main.pragma_table_xinfo(k."table", 'main') AS x
+                           WHERE x.name = k."to" COLLATE NOCASE AND x.hidden > 1)
+             FROM main.sqlite_master AS m
+             CROSS JOIN main.pragma_foreign_key_list(m.name, 'main') AS k
+            WHERE m.type = 'table' AND instr(lower(m.sql), 'references')"#,
+        &[],
+    )? {
+        let text = |i: usize| as_text(&r[i]).map(str::to_ascii_lowercase);
+        let (updates, deletes) = (as_int(&r[3])? == 1, as_int(&r[4])? == 1);
+        if updates || deletes {
+            // What is computed from synced columns moves with them.
+            let computed = as_int(&r[5])? == 1;
+            keys.push((text(0)?, text(1)?, text(2)?, updates, deletes, computed));
+        }
+    }
+    // The synced tables, and those a write to which may reach one through foreign keys.
+    let mut reach: BTreeSet<String> = registry
+        .collections()
+        .iter()
+        .map(|c| c.table.to_ascii_lowercase())
+        .collect();
+    loop {
+        let known = reach.len();
+        for (from, to, ..) in &keys {
+            if reach.contains(from) {
+                reach.insert(to.clone());
+            }
+        }
+        if reach.len() == known {
+            break;
+        }
+    }
+    // A synced row that names the one a delete removes keeps it from being made.
+    if keys
+        .iter()
+        .any(|(from, to, column, updates, deletes, computed)| {
+            reach.contains(from)
+                && synced(to).is_some_and(|c| {
+                    *updates && (*computed || is_synced(c, column))
+                        || *deletes && synced(from).is_none()
+                })
+        })
+    {
+        return Ok(true);
+    }
+    let written = |table: &str, set: Option<&[String]>| {
+        reach.contains(table)
+            && match (synced(table), set) {
+                (Some(c), Some(set)) => set.iter().any(|column| {
+                    is_synced(c, column)
+                        || keys.iter().any(|(from, to, named, updates, _, computed)| {
+                            *updates
+                                && to == table
+                                && (*computed || named == column)
+                                && reach.contains(from)
+                        })
+                }),
+                _ => true,
+            }
+    };
+    let triggers = db.query(
+        "SELECT sql FROM main.sqlite_master
+          WHERE type = 'trigger' AND instr(sql, 'fongo_dirty') = 0
+         UNION ALL SELECT sql FROM temp.sqlite_master WHERE type = 'trigger'",
+        &[],
+    )?;
+    for r in &triggers {
+        if trigger_writes(as_text(&r[0])?, written) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a write to `column`, in lower case, may change what the kernel reads of a row.
+fn is_synced(c: &Collection, column: &str) -> bool {
+    ["rowid", "oid", "_rowid_"].contains(&column)
+        || c.key_columns()
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(column))
+        || c.fields.iter().any(|f| f.name.eq_ignore_ascii_case(column))
+}
+
+/// Whether `written` holds for the target of any statement in the text of a trigger: a table's
+/// name in lower case and, for an update, the columns it sets.
+fn trigger_writes(mut sql: &str, written: impl Fn(&str, Option<&[String]>) -> bool) -> bool {
+    let mut tokens = Vec::new();
+    while let Some(token) = sql_token(&mut sql) {
+        tokens.push(token);
+    }
+    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.eq_ignore_ascii_case(word));
+    for i in 0..tokens.len() {
+        let updates = is(i, "UPDATE");
+        let mut at = i + 1;
+        if updates && is(at, "OR") {
+            at += 2;
+        } else if is(i, "DELETE") && is(at, "FROM") {
+            at += 1;
+        } else if !updates && !is(i, "INTO") {
+            continue;
+        }
+        if is(at + 1, ".") {
+            at += 2;
+        }
+        let Some(table) = tokens.get(at).map(|t| plain_name(t)) else {
+            continue;
+        };
+        let set = updates.then(|| {
+            let mut set = Vec::new();
+            // Each name that begins the statement's assignments, or is in the list that does.
+            let (mut depth, mut naming, mut listing) = (0, false, false);
+            for (j, token) in tokens.iter().enumerate().skip(at + 1) {
+                match *token {
+                    ";" => break,
+                    "(" => {
+                        depth += 1;
+                        listing = naming && depth == 1;
+                    }
+                    ")" => {
+                        depth -= 1;
+                        listing = false;
+                        naming = false;
+                    }
+                    "," if depth == 0 => naming = true,
+                    _ if depth == 0 && is(j, "WHERE") => break,
+                    _ if depth == 0 && !naming && set.is_empty() && is(j, "SET") => naming = true,
+                    "," => {}
+                    name if listing || naming && depth == 0 => {
+                        set.push(plain_name(name));
+                        naming = listing;
+                    }
+                    _ => {}
+                }
+            }
+            set
+        });
+        if written(&table, set.as_deref()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The name a token spells, without its quotes, in lower case.
+fn plain_name(token: &str) -> String {
+    unquoted(token).to_ascii_lowercase()
+}
+
+/// The name a token spells, without its quotes.
+fn unquoted(token: &str) -> String {
+    let inner = |close: char| {
+        let inner = token[1..].strip_suffix(close).unwrap_or(&token[1..]);
+        inner.replace(&format!("{close}{close}"), &close.to_string())
+    };
+    match token.as_bytes().first() {
+        Some(b'[') => inner(']'),
+        Some(&quote @ (b'"' | b'`' | b'\'')) => inner(char::from(quote)),
+        _ => token.to_string(),
+    }
 }
 
 /// Read one SQL token, skipping comments and whitespace and leaving quoted
@@ -1678,5 +2147,40 @@ fn only_unquoted_conflict_clauses_select_replace() {
         "-- ON CONFLICT REPLACE\n UNIQUE ON CONFLICT ROLLBACK",
     ] {
         assert!(!replaces_on_conflict(sql), "{sql}");
+    }
+}
+
+#[test]
+fn a_trigger_is_known_by_the_tables_and_columns_it_writes() {
+    let writes = |body: &str| {
+        let sql = format!("CREATE TRIGGER t AFTER UPDATE OF status ON books BEGIN {body}; END");
+        trigger_writes(&sql, |table, set| {
+            table == "books" && set.is_none_or(|set| set.iter().any(|c| c == "status"))
+        })
+    };
+    for body in [
+        "UPDATE books SET status = 1",
+        "SELECT 1; update or ignore [Books] SET a = 1, \"STATUS\" = 2 WHERE id = 1",
+        "UPDATE books SET a = CASE WHEN x IS DISTINCT FROM y THEN 1 END, status = 2",
+        "UPDATE books SET a = max(1, 2), status = 2",
+        "UPDATE books SET (a, status) = (SELECT 1, 2)",
+        "UPDATE books SET (status, a) = (1, 2)",
+        "INSERT INTO books VALUES (1)",
+        "INSERT OR REPLACE INTO main.books VALUES (1)",
+        "REPLACE INTO 'books' VALUES (1)",
+        "DELETE /* all */ FROM `books`",
+    ] {
+        assert!(writes(body), "{body}");
+    }
+    for body in [
+        "UPDATE books SET stamped = 1 WHERE status = 2",
+        "UPDATE books SET stamped = (SELECT max(status, 1) FROM books), b = f(1, status)",
+        "UPDATE books SET (a, b) = (SELECT status, 1 FROM books)",
+        "UPDATE notes SET status = 1",
+        "INSERT INTO titles (rowid, title) SELECT id, title FROM books",
+        "INSERT INTO log VALUES ('DELETE FROM books')",
+        "DELETE FROM log WHERE id IN (SELECT id FROM books) -- UPDATE books SET status = 1",
+    ] {
+        assert!(!writes(body), "{body}");
     }
 }

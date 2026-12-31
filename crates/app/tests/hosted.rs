@@ -633,7 +633,7 @@ impl Device {
 
     async fn poll(&self, h: &Hosting) -> Result<LinkPolled, MembershipError> {
         self.library
-            .poll_link(&h.hosted, &*h.server, &self.store, || h.time())
+            .poll_link(&h.hosted, &*h.server, &self.store, &(), || h.time())
             .await
     }
 
@@ -722,6 +722,15 @@ impl Device {
             .unwrap();
     }
 
+    async fn add(&self, title: &str) {
+        let mut conn = self.library.connect().await.unwrap();
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(title)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
     async fn titles(&self) -> Vec<String> {
         let mut conn = options(&self.dir.join("library.db"))
             .connect()
@@ -743,6 +752,7 @@ impl Device {
                 &h.hosted,
                 &*h.server,
                 &self.store,
+                &(),
                 seen,
                 false,
                 "Study",
@@ -753,7 +763,16 @@ impl Device {
 
     async fn follow(&self, h: &Hosting, seen: LibraryId, code: &str) -> Identity {
         self.library
-            .follow(&*h.server, SERVER, &self.store, seen, code, || h.time())
+            .follow(
+                &*h.server,
+                &*h.server,
+                SERVER,
+                &self.store,
+                &(),
+                seen,
+                code,
+                || h.time(),
+            )
             .await
             .unwrap()
     }
@@ -849,7 +868,7 @@ async fn a_newer_schema_blocks_hosted_creation_and_keeps_an_approved_grant_for_r
         .unwrap();
     h.site.approve();
     let result = old
-        .poll_link(&h.hosted, &*h.server, &d.store, || h.time())
+        .poll_link(&h.hosted, &*h.server, &d.store, &(), || h.time())
         .await;
     assert!(
         matches!(result, Err(MembershipError::Schema(_))),
@@ -1365,7 +1384,7 @@ async fn a_library_on_another_server_or_a_poll_at_another_site_is_refused() {
     );
     let got = e
         .library
-        .poll_link(&other, &*h.server, &e.store, || h.time())
+        .poll_link(&other, &*h.server, &e.store, &(), || h.time())
         .await;
     assert!(matches!(got, Err(MembershipError::OtherSite)), "{got:?}");
     let got = e
@@ -1711,15 +1730,30 @@ async fn a_move_finished_by_a_sync_keeps_the_site_it_was_linked_to() {
             };
             device
                 .library
-                .remake(&*h.server, &*h.server, SERVER, &device.store, asked, || {
-                    h.time()
-                })
+                .remake(
+                    &*h.server,
+                    &*h.server,
+                    SERVER,
+                    &device.store,
+                    &(),
+                    asked,
+                    || h.time(),
+                )
                 .await
         };
         let stopped = if following {
             let code = remake(&e).await.unwrap().credentials.recovery_code();
             d.library
-                .follow(&*h.server, SERVER, &d.store, old, &code, || h.time())
+                .follow(
+                    &*h.server,
+                    &*h.server,
+                    SERVER,
+                    &d.store,
+                    &(),
+                    old,
+                    &code,
+                    || h.time(),
+                )
                 .await
         } else {
             remake(&d).await
@@ -1804,7 +1838,10 @@ async fn an_abandoned_remake_through_the_site_comes_to_nothing() {
     h.server.down(true);
     let got = d.settle(&h).await;
     h.server.down(false);
-    assert!(matches!(got, Err(MembershipError::Client(_))), "{got:?}");
+    assert!(
+        matches!(got, Err(MembershipError::NotChecked(_))),
+        "{got:?}"
+    );
     let abandoned = d.library.abandon_link(&d.store).await.unwrap();
     assert!(abandoned.was_confirmed);
     assert_eq!(abandoned.site.as_deref(), Some(SITE));
@@ -1842,7 +1879,9 @@ async fn an_abandoned_remake_through_the_site_keeps_credentials_a_create_went_ou
     };
     let got = d
         .library
-        .remake(&*h.server, &*h.server, SERVER, &d.store, asked, || h.time())
+        .remake(&*h.server, &*h.server, SERVER, &d.store, &(), asked, || {
+            h.time()
+        })
         .await;
     assert!(matches!(got, Err(MembershipError::Client(_))), "{got:?}");
     let next = d.store.load_next().await.unwrap().unwrap();
@@ -1865,6 +1904,83 @@ async fn an_abandoned_remake_through_the_site_keeps_credentials_a_create_went_ou
     assert_eq!(d.on().await, made);
     assert_eq!(h.server.libraries().len(), 2);
     assert_eq!(d.names().len(), 1);
+}
+
+/// A remake through the site is refused, before the site is asked and again as it finishes, while
+/// the library left holds what this device has not read. The refusal at the end keeps the link and
+/// its grant, so that a sync and one more poll finish it.
+#[tokio::test]
+async fn a_remake_through_the_site_does_not_give_up_what_was_not_read() {
+    let h = Hosting::new();
+    let (d, e) = (device("lose-first").await, device("lose-second").await);
+    let code = d.linked(&h).await.credentials.recovery_code();
+    e.library
+        .join(&*h.server, SERVER, &e.store, &code, || h.time())
+        .await
+        .unwrap();
+    let old = d.on().await;
+    d.sync(&h).await;
+    let unread = |got: &Result<(), MembershipError>| {
+        matches!(
+            got,
+            Err(MembershipError::WouldLose {
+                changes: 0,
+                files: 0,
+                unread: Some(1)
+            })
+        )
+    };
+    let start = |discard: bool| {
+        let (library, h, store) = (&d.library, &h, &d.store);
+        async move {
+            let (site, server) = (&h.hosted, &*h.server);
+            let clock = || h.time();
+            let started = match discard {
+                true => {
+                    library
+                        .start_remake_link_and_discard(
+                            site, server, store, old, true, "Study", clock,
+                        )
+                        .await
+                }
+                false => {
+                    library
+                        .start_remake_link(site, server, store, &(), old, true, "Study", clock)
+                        .await
+                }
+            };
+            started.map(drop)
+        }
+    };
+    e.sync(&h).await;
+    d.sync(&h).await;
+    e.add("Romola").await;
+    e.sync(&h).await;
+    let asked = h.site.started().len();
+    let got = start(false).await;
+    assert!(unread(&got), "{got:?}");
+    assert_eq!(h.site.started().len(), asked);
+
+    d.sync(&h).await;
+    start(false).await.unwrap();
+    e.add("Felix Holt").await;
+    e.sync(&h).await;
+    h.site.approve();
+    let got = d.settle(&h).await.map(drop);
+    assert!(unread(&got), "{got:?}");
+    assert_eq!(d.on().await, old);
+    assert_eq!(h.server.libraries().len(), 1);
+    d.sync(&h).await;
+    linked(d.settle(&h).await);
+    assert_ne!(d.on().await, old);
+    assert_eq!(h.server.libraries().len(), 2);
+    let titles = d.titles().await;
+    assert!(
+        ["Felix Holt", "Romola"]
+            .iter()
+            .all(|t| titles.iter().any(|of| of == t)),
+        "{titles:?}"
+    );
 }
 
 /// A remake through the site whose finish failed once the user confirmed is finished only by its
@@ -2148,7 +2264,9 @@ async fn a_grant_given_after_a_remake_with_a_token_goes_with_the_library_moved_t
         force: false,
     };
     d.library
-        .remake(&*h.server, &*h.server, SERVER, &d.store, asked, || h.time())
+        .remake(&*h.server, &*h.server, SERVER, &d.store, &(), asked, || {
+            h.time()
+        })
         .await
         .unwrap();
     assert_eq!(d.on().await, new);
@@ -2220,7 +2338,9 @@ async fn a_linked_library_is_not_made_anew_without_a_token() {
     };
     let got = d
         .library
-        .remake(&*h.server, &*h.server, SERVER, &d.store, asked, || h.time())
+        .remake(&*h.server, &*h.server, SERVER, &d.store, &(), asked, || {
+            h.time()
+        })
         .await;
     assert!(
         matches!(got, Err(MembershipError::EntitlementNeeded)),
@@ -2266,7 +2386,9 @@ async fn a_remake_refused_for_its_entitlement_gives_way_to_a_follow() {
         };
         let got = d
             .library
-            .remake(&*h.server, &*h.server, SERVER, &d.store, asked, || h.time())
+            .remake(&*h.server, &*h.server, SERVER, &d.store, &(), asked, || {
+                h.time()
+            })
             .await;
         assert!(
             matches!(
@@ -2371,7 +2493,9 @@ async fn abandoning_after_a_remake_committed_leaves_the_link_to_the_library_move
     };
     let got = d
         .library
-        .remake(&*h.server, &*h.server, SERVER, &d.store, asked, || h.time())
+        .remake(&*h.server, &*h.server, SERVER, &d.store, &(), asked, || {
+            h.time()
+        })
         .await;
     assert!(matches!(got, Err(MembershipError::Store(_))), "{got:?}");
     d.store.stop_switch(false);

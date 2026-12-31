@@ -323,6 +323,7 @@ enum Call {
     Refers,
     HeldFiles,
     NothingPending,
+    PendingRows,
     PurgeStep,
     InstalledState,
     /// [`fongo_sync_sqlite::installed_state`], which takes no registry.
@@ -363,6 +364,7 @@ const CALLS: &[Call] = &[
     Call::Refers,
     Call::HeldFiles,
     Call::NothingPending,
+    Call::PendingRows,
     Call::PurgeStep,
     Call::InstalledState,
     Call::InstalledStateUnregistered,
@@ -444,6 +446,7 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .map(|_| String::new()),
         Call::HeldFiles => replica.files_to_claim(conn).await.map(|_| String::new()),
         Call::NothingPending => replica.nothing_pending(conn).await.map(|v| v.to_string()),
+        Call::PendingRows => replica.pending_rows(conn).await.map(|v| v.to_string()),
         Call::PurgeStep => replica
             .purge_step(conn, u64::MAX, None, 10)
             .await
@@ -492,6 +495,8 @@ enum Laid {
     OlderSix,
     /// Kernel tables of layout 7, laid down as the upgrade tests lay them.
     OlderSeven,
+    /// Kernel tables of layout 8, laid down as the upgrade tests lay them.
+    OlderEight,
     /// Kernel tables of layout 2, which this build does not upgrade.
     Unknown,
     /// Kernel tables that record no layout.
@@ -581,6 +586,9 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
     if let Laid::OlderSix | Laid::OlderSeven = state {
         support::uncleared_marks(&mut c).await;
     }
+    if let Laid::OlderEight = state {
+        support::unindexed_outbox(&mut c).await;
+    }
     let sql: &[&str] = match state {
         Laid::Installed | Laid::Absent | Laid::ClientOnly => &[],
         Laid::NoMeta => &["DROP TABLE fongo_meta"],
@@ -595,8 +603,8 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
             replica.suspend(&mut c).await.unwrap();
             &["UPDATE books SET title = 'Romola!' WHERE id = 2"]
         }
-        Laid::Newer => &["UPDATE fongo_meta SET value = 9 WHERE key = 'layout'"],
-        Laid::OlderFive | Laid::OlderSeven => &[],
+        Laid::Newer => &["UPDATE fongo_meta SET value = 10 WHERE key = 'layout'"],
+        Laid::OlderFive | Laid::OlderSeven | Laid::OlderEight => &[],
         Laid::OlderSix => &["UPDATE fongo_meta SET value = 6 WHERE key = 'layout'"],
         Laid::Older => &[
             "DROP TABLE fongo_found",
@@ -650,12 +658,13 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Laid::Installed => "Current",
             Laid::Suspended | Laid::OddFlag => "Suspended(Recorded)",
             Laid::TriggersLost => "Suspended(CaptureLost([\"books\", \"notes\"]))",
-            Laid::Newer => "Newer(9)",
+            Laid::Newer => "Newer(10)",
             Laid::Older => "Older(3)",
             Laid::OlderFour => "Older(4)",
             Laid::OlderFive => "Older(5)",
             Laid::OlderSix => "Older(6)",
             Laid::OlderSeven => "Older(7)",
+            Laid::OlderEight => "Older(8)",
             Laid::Unknown => "Unknown(Some(2))",
             Laid::Unrecorded => "Unknown(None)",
             Laid::Absent | Laid::ClientOnly => "Absent",
@@ -668,12 +677,14 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Installed | InstalledWithRegistry => ("Ok(true)".into(), true),
             Suspended => ("Ok(false)".into(), true),
             UncollectedRows => ("Ok(1)".into(), true),
+            // The one not collected, and the two whose changes wait in the outbox.
+            PendingRows => ("Ok(3)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             _ => ok(read),
         },
         Laid::Suspended | Laid::TriggersLost | Laid::OddFlag => match call {
             Install | InstallStep | Collect | CollectStep | Rescan | Apply | UncollectedRows
-            | PurgeStep => refused("Suspended"),
+            | PendingRows | PurgeStep => refused("Suspended"),
             Installed | InstalledWithRegistry | Suspended => ("Ok(true)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             // Without a record, suspending records one.
@@ -684,32 +695,40 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Uninstall => ok(false),
             _ => ("Err(Corrupt(".into(), true),
         },
-        Laid::Newer => refused("NewerLayout { found: 9, known: 8 }"),
-        Laid::Older | Laid::OlderFour | Laid::OlderFive | Laid::OlderSix | Laid::OlderSeven => {
+        Laid::Newer => refused("NewerLayout { found: 10, known: 9 }"),
+        Laid::Older
+        | Laid::OlderFour
+        | Laid::OlderFive
+        | Laid::OlderSix
+        | Laid::OlderSeven
+        | Laid::OlderEight => {
             match call {
                 // A suspend upgrades the layout, as an install does.
                 Install | InstallStep | Resume | Uninstall | Suspend => ok(false),
                 Suspended => ("Ok(false)".into(), true),
-                _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 8 }"),
+                _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 9 }"),
                 _ if matches!(state, Laid::OlderFour) => {
-                    refused("OlderLayout { found: 4, known: 8 }")
+                    refused("OlderLayout { found: 4, known: 9 }")
                 }
                 _ if matches!(state, Laid::OlderFive) => {
-                    refused("OlderLayout { found: 5, known: 8 }")
+                    refused("OlderLayout { found: 5, known: 9 }")
                 }
                 _ if matches!(state, Laid::OlderSix) => {
-                    refused("OlderLayout { found: 6, known: 8 }")
+                    refused("OlderLayout { found: 6, known: 9 }")
                 }
-                _ => refused("OlderLayout { found: 7, known: 8 }"),
+                _ if matches!(state, Laid::OlderSeven) => {
+                    refused("OlderLayout { found: 7, known: 9 }")
+                }
+                _ => refused("OlderLayout { found: 8, known: 9 }"),
             }
         }
         Laid::Unknown => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: Some(2), known: 8 }"),
+            _ => refused("UnknownLayout { found: Some(2), known: 9 }"),
         },
         Laid::Unrecorded => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: None, known: 8 }"),
+            _ => refused("UnknownLayout { found: None, known: 9 }"),
         },
         Laid::Absent | Laid::ClientOnly => match call {
             Install | InstallStep | Resume => ok(false),
@@ -717,7 +736,7 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             // It removes the client's tables too.
             Uninstall => ok(matches!(state, Laid::Absent)),
             Installed | InstalledWithRegistry => ("Ok(false)".into(), true),
-            UncollectedRows => ("Ok(0)".into(), true),
+            UncollectedRows | PendingRows => ("Ok(0)".into(), true),
             _ => refused("NotInstalled"),
         },
     }
@@ -736,6 +755,7 @@ async fn every_call_in_every_state() {
         Laid::OlderFive,
         Laid::OlderSix,
         Laid::OlderSeven,
+        Laid::OlderEight,
         Laid::Unknown,
         Laid::Unrecorded,
         Laid::Absent,
@@ -766,7 +786,7 @@ async fn every_call_in_every_state() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Layouts 3 to 7 are upgraded by an install, and only then do the other calls work on them.
+/// Layouts 3 to 8 are upgraded by an install, and only then do the other calls work on them.
 #[tokio::test]
 async fn an_older_layout_works_once_installed() {
     for state in [
@@ -775,6 +795,7 @@ async fn an_older_layout_works_once_installed() {
         Laid::OlderFive,
         Laid::OlderSix,
         Laid::OlderSeven,
+        Laid::OlderEight,
     ] {
         for &c in CALLS {
             let (mut conn, replica) = laid(state).await;
@@ -1035,11 +1056,11 @@ fn pinned(inspection: &fongo_sync_sqlite::Inspection, field: &str) -> bool {
 }
 
 /// Capture dropped without a suspend being recorded, as a build that recorded none left it, at
-/// this layout or at layouts 7, 6, 5, 4 and 3: an install is refused, and a resume compares the
+/// this layout or at layouts 8, 7, 6, 5, 4 and 3: an install is refused, and a resume compares the
 /// tables as after a suspend, sending or keeping what was written meanwhile as asked.
 #[tokio::test]
 async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
-    for layout in [8, 7, 6, 5, 4, 3] {
+    for layout in [9, 8, 7, 6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let world = World::new(10);
             let mut c = database(&world, 0).await;
@@ -1060,6 +1081,9 @@ async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
             }
             if layout == 7 {
                 support::uncleared_marks(&mut c).await;
+            }
+            if layout == 8 {
+                support::unindexed_outbox(&mut c).await;
             }
             if layout < 6 {
                 support::unnumbered_marks(&mut c).await;
@@ -1455,7 +1479,8 @@ async fn marks_of_one_build_of_the_layout_lose_nothing_under_the_triggers_of_ano
 }
 
 /// Capture is intact where it was never laid: a first install in steps part of the way through,
-/// and a collection the registry gains or loses.
+/// and a collection the registry gains or loses. The one lost names no other: a registry lacking
+/// one whose rows name its own is refused.
 #[tokio::test]
 async fn capture_never_laid_is_not_taken_for_lost() {
     let world = World::new(13);
@@ -1487,6 +1512,27 @@ async fn capture_never_laid_is_not_taken_for_lost() {
     assert!(!both.suspended(&mut c).await.unwrap());
     both.install(&mut c).await.unwrap();
     both.collect(&mut c).await.unwrap();
+    let refused = books.install(&mut c).await;
+    assert!(
+        matches!(&refused, Err(Error::NewerRegistry { collection, .. }) if collection == "notes"),
+        "{refused:?}"
+    );
+    assert!(!books.suspended(&mut c).await.unwrap());
+
+    let mut c = database(&world, 1).await;
+    run(
+        &mut c,
+        "CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .await;
+    run(&mut c, "INSERT INTO books (title) VALUES ('Romola')").await;
+    run(&mut c, "INSERT INTO tags (name) VALUES ('novel')").await;
+    let mut tagged = books.registry().collections().to_vec();
+    tagged.push(Collection::minted("tags", "tags", "id").field("name"));
+    let tagged = Replica::new(Registry::new(tagged).unwrap());
+    books.install(&mut c).await.unwrap();
+    assert!(!tagged.suspended(&mut c).await.unwrap());
+    tagged.install(&mut c).await.unwrap();
     books.install(&mut c).await.unwrap();
     assert!(!books.suspended(&mut c).await.unwrap());
     books.collect(&mut c).await.unwrap();
@@ -2000,8 +2046,35 @@ async fn a_row_made_again_before_marks_are_set_aside_is_the_old_entity_changed()
     assert_eq!(replica.gid_of(&mut c, "books", 1).await.unwrap(), gid);
 }
 
+/// A row found when its collection is first installed that names one the kernel has no entity for,
+/// and that nothing marks, is adopted with it, both as the oldest writes.
+#[tokio::test]
+async fn a_found_row_naming_one_never_recorded_is_adopted_with_it() {
+    let world = World::new(24);
+    let mut c = database(&world, 0).await;
+    let books = Replica::new(Registry::new(vec![registry().collections()[0].clone()]).unwrap());
+    books.install(&mut c).await.unwrap();
+    // As the kernel's own writes are, so the book is neither marked nor mapped.
+    for sql in [
+        "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 1)",
+        "INSERT INTO books (id, title) VALUES (9, 'Middlemarch')",
+        "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 0)",
+        "INSERT INTO notes (book_id, body) VALUES (9, 'found')",
+    ] {
+        run(&mut c, sql).await;
+    }
+    let replica = Replica::new(registry());
+    replica.install(&mut c).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 0);
+    let out = sent(&replica, &mut c).await;
+    assert_eq!(sent_times(&out, "title", "Middlemarch"), 1, "{out:?}");
+    assert_eq!(sent_times(&out, "body", "found"), 1, "{out:?}");
+    assert!(out.iter().all(|ch| ch.clock.wall_ms == 0), "{out:?}");
+}
+
 /// A row found when its collection is first installed that cannot be adopted yet, a note naming
-/// a book the kernel has no entity for, waits marked as the oldest write. A resume, whether it
+/// a book too large to send, waits marked as the oldest write. A resume, whether it
 /// trusts the marks or sets them aside, leaves it so: once it can be collected it is adopted at
 /// clock zero, as it would have been without the resume.
 #[tokio::test]
@@ -2019,10 +2092,12 @@ async fn a_found_row_that_waits_keeps_the_oldest_clock_through_a_resume() {
             .unwrap(),
         );
         books.install(&mut c).await.unwrap();
+        let limited = books.record_max_envelope(&mut c, Some(2_000)).await;
+        limited.unwrap();
         // As the kernel's own writes are, so the book is neither marked nor mapped.
         for sql in [
             "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 1)",
-            "INSERT INTO books (id, title) VALUES (9, 'Middlemarch')",
+            "INSERT INTO books (id, title) VALUES (9, printf('%.*c', 5000, 'x'))",
             "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 0)",
             "INSERT INTO notes (book_id, body) VALUES (9, 'waiting')",
         ] {
@@ -2030,7 +2105,7 @@ async fn a_found_row_that_waits_keeps_the_oldest_clock_through_a_resume() {
         }
         let replica = Replica::new(registry());
         replica.install(&mut c).await.unwrap();
-        assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 1);
+        assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 2);
         match lose {
             Some(true) => drop_triggers(&mut c, "fongo%").await,
             Some(false) => replica.suspend(&mut c).await.unwrap(),
@@ -2214,13 +2289,13 @@ const ADD_YEAR: &[&str] = &[
 ];
 
 /// An application update brings both a kernel of a later layout and a migration of its own, so
-/// the first call on its database, at layout 7, 6, 5, 4 or 3, is a suspend. It suspends, the migration
-/// runs, and the resume keeps everything: a write captured before and not collected is sent,
+/// the first call on its database, at layout 8, 7, 6, 5, 4 or 3, is a suspend. It suspends, the
+/// migration runs, and the resume keeps everything: a write captured before and not collected is sent,
 /// what came from elsewhere stays, a write made while suspended is sent or kept as asked, and
 /// capture works after.
 #[tokio::test]
 async fn an_older_layout_suspends_for_a_migration_and_resumes() {
-    for layout in [7, 6, 5, 4, 3] {
+    for layout in [8, 7, 6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let at = format!("layout {layout}, {how:?}");
             let world = World::new(12);
@@ -2252,6 +2327,8 @@ async fn an_older_layout_suspends_for_a_migration_and_resumes() {
                 .await;
             } else if layout == 7 {
                 support::uncleared_marks(&mut c).await;
+            } else if layout == 8 {
+                support::unindexed_outbox(&mut c).await;
             } else {
                 support::unnumbered_marks(&mut c).await;
             }

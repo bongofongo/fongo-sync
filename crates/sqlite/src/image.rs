@@ -13,6 +13,18 @@ const CLOCK: &str = "$clock:";
 const LOCAL: &str = "$local:";
 const SHARED: &str = "$shared:";
 const PINNED: &str = "$pinned:";
+// The field holds what a trigger of the application's, or a foreign key's action, put there while
+// the kernel applied: neither received nor the user's.
+const STRAY: &str = "$stray:";
+// What a field that reports conflicts showed where the image has gone on to a value the row does
+// not show, for a write of the application's that waits.
+const SHOWN: &str = "$shown:";
+// What the row holds of the field was found there when the registry gained the field, where a value
+// from elsewhere, written at the clock kept here, already stood for it: whichever is written next
+// takes the other's place.
+const GAVE: &str = "$gave:";
+// What a held upgrade is to record of the field came of a register, and was not found in the row.
+const HELD: &str = "$held:";
 // A trigger replaces the sequence number when the application edits the row.
 // Until then this mark only asks the kernel to retry an upgrade.
 pub(crate) const RETRY: &str = "$retry";
@@ -58,6 +70,109 @@ pub(crate) fn baseline(row: &mut Row, field: &str, shown: Value) -> Result<Optio
     }
     row.insert(field.into(), shown);
     Ok(pending)
+}
+
+/// Has the image hold `value` for `field`, which the row does not show, noting what it last did.
+pub(crate) fn pass_over(row: &mut Row, field: &str, value: Value) {
+    let shown = row.insert(field.into(), value).unwrap_or(Value::Null);
+    row.entry(format!("{SHOWN}{field}")).or_insert(shown);
+}
+
+/// Forgets what [`pass_over`] noted, as the kernel writes the field.
+pub(crate) fn clear_shown(row: &mut Row, field: &str) {
+    row.remove(&format!("{SHOWN}{field}"));
+}
+
+/// What the row showed of `field` before the application's write.
+pub(crate) fn shown<'a>(row: &'a Row, field: &str) -> Option<&'a Value> {
+    row.get(&format!("{SHOWN}{field}"))
+        .or_else(|| row.get(field))
+}
+
+/// Notes that what the image holds of `field` came of neither the user nor a merge.
+pub(crate) fn mark_stray(row: &mut Row, field: &str) {
+    row.insert(format!("{STRAY}{field}"), Value::Null);
+}
+
+/// Forgets what [`mark_stray`] noted, as the kernel writes the field.
+pub(crate) fn clear_stray(row: &mut Row, field: &str) {
+    row.remove(&format!("{STRAY}{field}"));
+}
+
+/// The fields [`mark_stray`] noted that `now`, the row, still holds as the image does.
+pub(crate) fn strays<'a>(image: &'a Row, now: &'a Row) -> impl Iterator<Item = &'a str> {
+    image
+        .keys()
+        .filter_map(|k| k.strip_prefix(STRAY))
+        .filter(|f| {
+            image
+                .get(*f)
+                .zip(now.get(*f))
+                .is_some_and(|(a, b)| same(a, b))
+        })
+}
+
+/// Notes that the value found in `field` is to give way to one from elsewhere, written at `clock`.
+pub(crate) fn mark_gave(row: &mut Row, field: &str, clock: &Hlc) {
+    row.insert(format!("{GAVE}{field}"), Value::Text(clock.encode()));
+}
+
+/// The clock [`mark_gave`] noted of `field`.
+pub(crate) fn gave_way_to(row: &Row, field: &str) -> Result<Option<Hlc>> {
+    let clock = row.get(&format!("{GAVE}{field}"));
+    clock.map(crate::store::as_clock).transpose()
+}
+
+/// Forgets it, as the kernel writes the field.
+pub(crate) fn clear_gave(row: &mut Row, field: &str) {
+    row.remove(&format!("{GAVE}{field}"));
+}
+
+/// Has `row` note of `field` what [`mark_gave`] noted in `before`.
+pub(crate) fn keep_gave(row: &mut Row, before: &Row, field: &str) {
+    let name = format!("{GAVE}{field}");
+    if let Some(clock) = before.get(&name) {
+        row.insert(name, clock.clone());
+    }
+}
+
+/// The fields [`mark_gave`] noted.
+pub(crate) fn gave(row: &Row) -> impl Iterator<Item = &str> {
+    row.keys().filter_map(|k| k.strip_prefix(GAVE))
+}
+
+/// Notes whether what [`defer`] keeps of `field` came of a register.
+pub(crate) fn mark_held(row: &mut Row, field: &str, held: bool) {
+    if held {
+        row.insert(format!("{HELD}{field}"), Value::Null);
+    } else {
+        row.remove(&format!("{HELD}{field}"));
+    }
+}
+
+pub(crate) fn held(row: &Row, field: &str) -> bool {
+    row.contains_key(&format!("{HELD}{field}"))
+}
+
+/// The longest value of `row`, the row at `key` of `collection` or its image, and about how many
+/// bytes the kernel's longest record of the row takes, where SQLite stores no more than `limit`: it
+/// holds the names, the key and what the kernel notes beside each field too, so the row itself may
+/// fit in its table.
+pub(crate) fn too_long(
+    collection: &str,
+    key: &str,
+    row: &Row,
+    limit: usize,
+) -> Option<(String, usize)> {
+    let long = |v: &Value| match v {
+        Value::Text(t) => t.len(),
+        Value::Blob(b) => b.len(),
+        _ => 0,
+    };
+    let each = row.iter().map(|(f, v)| long(v) + 2 * f.len() + 40);
+    let bytes = each.sum::<usize>() + collection.len() + key.len() + 500;
+    let longest = row.iter().rev().max_by_key(|(_, v)| long(v))?;
+    (bytes >= limit).then(|| (longest.0.clone(), bytes))
 }
 
 pub(crate) fn encode(row: &Row) -> Vec<u8> {

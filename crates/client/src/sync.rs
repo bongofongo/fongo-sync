@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
@@ -8,8 +9,8 @@ use fongo_sync_protocol::api::{
     devices_path,
 };
 use fongo_sync_protocol::{
-    BATCH_FORMAT, DecodeError, DeviceId, ENVELOPE_FORMAT, Envelope, EnvelopeError, VerifyingKey,
-    encode_batch, open, random_nonce, seal,
+    BATCH_FORMAT, BlobId, DecodeError, DeviceId, ENVELOPE_FORMAT, Envelope, EnvelopeError,
+    VerifyingKey, encode_batch, open, random_nonce, seal,
 };
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED};
 use fongo_sync_sqlite::{
@@ -23,7 +24,7 @@ use crate::conflicts;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::fault::LogFault;
-use crate::files::{self, FilesReport};
+use crate::files::{self, FilesReport, Unrecorded};
 use crate::queue::{self, Queue};
 use crate::refused;
 use crate::rpc::{Body, Rpc, json};
@@ -34,6 +35,14 @@ use crate::transport::{Method, Transport};
 const DEFAULT_PAGE: u32 = 256;
 /// Pages read in one call; [`SyncReport::more`] says when the log held more.
 const MAX_PAGES: usize = 1_000;
+/// Reads of an envelope that does not open, no two alike, after which a pull ends before it.
+const READS_TO_REFUSE: usize = 3;
+/// Syncs in which an envelope came to [`READS_TO_REFUSE`] such reads, after which it is refused.
+/// Two could both fall within one bad spell, the second following the first within seconds; an
+/// application that backs off waits longer before each one after it. A sync that fails later on, as
+/// where the database is busy, has counted already, and one run again counts anew: under lock
+/// contention all three can fall within one call of the app crate's `Library::sync`.
+const SYNCS_TO_REFUSE: u8 = 3;
 /// Envelopes read to look for a recorded envelope whose append was not answered.
 const LOOK_FOR: u32 = 16;
 /// Refusals listed in [`SyncReport::refused`]; [`SyncReport::refused_total`] counts them all.
@@ -250,12 +259,13 @@ impl Newer {
     }
 }
 
-/// One envelope skipped and never applied. It does not stop the sync, and the cursor moves past
-/// it, so it is not read again: its changes are missing on this device until some device that
-/// holds them sends them again. Nothing this device can call asks for that. They come back when
-/// the same fields are edited again on another device; when a device that holds them resolves a
-/// [`LogFault`](crate::LogFault) of its own with [`crate::resend_all`], which refuses to run
-/// without one; or when the devices move to a new library ([`crate::move_to_library`]), as each
+/// One envelope skipped and never applied, once two reads of it gave the same bytes, or three
+/// syncs each read it three times and never the same. It does not stop the sync that skips it, and
+/// the cursor moves past it, so it is not read again: its changes are missing on this device until
+/// some device that holds them sends them again. Nothing this device can call asks for that. They
+/// come back when the same fields are edited again on another device; when a device that holds them
+/// resolves a [`LogFault`](crate::LogFault) of its own with [`crate::resend_all`], which refuses to
+/// run without one; or when the devices move to a new library ([`crate::move_to_library`]), as each
 /// then sends everything it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused {
@@ -397,11 +407,15 @@ pub struct SyncReport {
 /// progress made.
 ///
 /// An envelope this build cannot read is either skipped or stopped at. One that is damaged or
-/// forged is skipped and listed in [`SyncReport::refused`], by the next sync that returns `Ok`
-/// should this one fail: it does not decode in the formats this
-/// build writes, names another library, is signed by the recovery key, fails its signature, does
-/// not decrypt at an epoch no later than this device's, or decrypts to a batch that does not
-/// decode for any reason but those below. One that a later version of the protocol may have
+/// forged is read once more, in a request of its own, as only the answer may have been damaged; it
+/// is then applied if it opens. Where both reads gave the same bytes it is skipped and listed in
+/// [`SyncReport::refused`], by the next sync that returns `Ok` should this one fail. Where three
+/// reads all differ, what the log holds there cannot be told: the pull stops before it, and the
+/// sync sends the outbox and then fails with [`Error::MalformedResponse`]. The third sync in which
+/// that happens skips and lists the envelope instead, and reads on. A damaged or forged envelope is
+/// one that does not decode in the formats this build writes, names another library, is signed by
+/// the recovery key, fails its signature, does not decrypt at an epoch no later than this device's,
+/// or decrypts to a batch that does not decode for any reason but those below. One that a later version of the protocol may have
 /// written stops the pull, reported in [`SyncReport::newer`]: its envelope format is later than
 /// this build's; it does not decrypt at a later epoch than this device's; or the batch inside is
 /// of a later format, sets unknown flags or holds a value of an unknown type. The cursor stays
@@ -575,7 +589,7 @@ pub async fn sync<T: Transport>(
     credentials: &Credentials,
     now: impl Fn() -> u64 + Sync,
 ) -> Result<SyncReport, Error> {
-    let mut resets = 0;
+    let (mut resets, mut least) = (0, 0);
     let result = run(
         conn,
         replica,
@@ -585,9 +599,10 @@ pub async fn sync<T: Transport>(
         &mut (),
         false,
         &mut resets,
+        &mut least,
     )
     .await;
-    let result = store_fault(conn, credentials.library_id(), resets, result).await;
+    let result = store_fault(conn, credentials.library_id(), resets, least, result).await;
     finish(conn, result).await
 }
 
@@ -843,7 +858,7 @@ pub async fn sync_with<T: Transport, A: Apply>(
     now: impl Fn() -> u64 + Sync,
     apply: &mut A,
 ) -> Result<SyncReport, Error> {
-    let mut resets = 0;
+    let (mut resets, mut least) = (0, 0);
     let result = run(
         conn,
         replica,
@@ -853,9 +868,10 @@ pub async fn sync_with<T: Transport, A: Apply>(
         apply,
         true,
         &mut resets,
+        &mut least,
     )
     .await;
-    let result = store_fault(conn, credentials.library_id(), resets, result).await;
+    let result = store_fault(conn, credentials.library_id(), resets, least, result).await;
     finish(conn, result).await
 }
 
@@ -866,6 +882,7 @@ async fn store_fault(
     conn: &mut SqliteConnection,
     library: fongo_sync_protocol::LibraryId,
     resets: i64,
+    least: u64,
     result: Result<SyncReport, Error>,
 ) -> Result<SyncReport, Error> {
     let Err(Error::LogFault(found)) = result else {
@@ -878,7 +895,7 @@ async fn store_fault(
         return Err(Error::LogFault(stored));
     }
     Err(Error::LogFault(
-        state::record_fault(conn, library, resets, found).await?,
+        state::record_fault(conn, library, resets, least, found).await?,
     ))
 }
 
@@ -903,7 +920,8 @@ async fn finish(
 }
 
 /// One sync; `settles` says whether to call [`Apply::caught_up`], which `()` leaves empty. Sets
-/// `resets` to the count of resolved faults it loaded.
+/// `resets` to the one it loaded, and `least` to where the stored cursor was when it last read or
+/// moved it.
 #[allow(clippy::too_many_arguments)]
 async fn run<T: Transport, A: Apply>(
     conn: &mut SqliteConnection,
@@ -914,6 +932,7 @@ async fn run<T: Transport, A: Apply>(
     apply: &mut A,
     settles: bool,
     resets: &mut i64,
+    least: &mut u64,
 ) -> Result<SyncReport, Error> {
     check_connection(conn).await?;
     if !fongo_sync_sqlite::installed(conn).await? {
@@ -943,6 +962,7 @@ async fn run<T: Transport, A: Apply>(
     let (caps, clock_offset) = rpc.capabilities_and_offset().await?;
     let started = now();
     let cursor = saved.cursor;
+    *least = saved.reach.unwrap_or(cursor);
     let mut limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
     let mut keys = Keys::new(credentials);
     let mut report = SyncReport::default();
@@ -969,9 +989,10 @@ async fn run<T: Transport, A: Apply>(
         appended: saved.appended.iter().map(|&(seq, _)| seq).collect(),
         own,
         moved: Vec::new(),
+        unrecorded: Vec::new(),
         sending: saved.sending,
         landed: None,
-        stopped_at: saved.stopped.map(|(seq, _)| seq),
+        stopped_at: saved.stopped,
         reach: saved.reach,
         stopped: None,
         passing: saved.passing,
@@ -983,11 +1004,16 @@ async fn run<T: Transport, A: Apply>(
         replica,
         library,
         resets: saved.resets,
+        least,
         pace,
         apply,
         committed: false,
         turned: false,
         named_files: false,
+        unclaimed: saved.unclaimed,
+        refused_claims: HashSet::new(),
+        absent_claims: HashSet::new(),
+        listed: None,
         failed: false,
         held,
         conflicts: Vec::new(),
@@ -1028,6 +1054,7 @@ async fn run<T: Transport, A: Apply>(
         }
         tx.commit().await?;
         steps.committed(began);
+        steps.unclaimed |= !claims.is_empty();
         sending.claims = Some(claims);
     }
     let pulled = read_pages(
@@ -1042,17 +1069,36 @@ async fn run<T: Transport, A: Apply>(
     .await;
     steps.failed |= pulled.is_err();
     let collect = !pull.applied;
-    let committed = if matches!(
-        pulled,
-        Err(Error::ConnectionUnsound { .. }
-            | Error::LogFault(_)
-            | Error::ResolvedMeanwhile
-            | Error::MovedMeanwhile)
-    ) {
+    let ended = |result: &Result<(), Error>| {
+        matches!(
+            result,
+            Err(Error::ConnectionUnsound { .. }
+                | Error::LogFault(_)
+                | Error::ResolvedMeanwhile
+                | Error::MovedMeanwhile)
+        )
+    };
+    let committed = if ended(&pulled) {
         Ok(())
     } else {
         pull.commit(conn, &mut steps, library, &mut report, collect)
             .await
+    };
+    steps.failed |= committed.is_err();
+    // Before anything else can fail, since the server may delete these files however long this
+    // device then fails to send, or to read on.
+    let claimed = if caps.blobs && steps.unclaimed && !ended(&pulled) && !ended(&committed) {
+        files::claim_early(
+            &rpc,
+            conn,
+            &mut steps,
+            credentials,
+            &caps,
+            &mut report.files,
+        )
+        .await
+    } else {
+        Ok(())
     };
     let unreadable = matches!(
         pulled,
@@ -1061,7 +1107,7 @@ async fn run<T: Transport, A: Apply>(
             ..
         })
     );
-    if unreadable && committed.is_ok() {
+    if unreadable && committed.is_ok() && claimed.is_ok() {
         let files = &mut report.files;
         let sent =
             send_unanswered(&rpc, conn, &mut steps, credentials, &caps, &mut pull, files).await;
@@ -1070,7 +1116,7 @@ async fn run<T: Transport, A: Apply>(
             return Err(error);
         }
     }
-    pulled.and(committed)?;
+    pulled.and(committed).and(claimed)?;
     // Until the log is hashed to the cursor, what the device read is not known whole, so it
     // neither settles nor sends.
     let hashing = pull.chain.is_none();
@@ -1078,9 +1124,10 @@ async fn run<T: Transport, A: Apply>(
     report.head = pull
         .read
         .max(report.blocked.map_or(0, |b| b.seq))
-        .max(report.newer.map_or(0, |n| n.seq));
+        .max(pull.stopped.map_or(0, |(seq, _)| seq));
+    let read_all = report.blocked.is_none() && pull.stopped.is_none() && !report.more;
 
-    if settles && report.blocked.is_none() && report.newer.is_none() && !report.more {
+    if settles && read_all {
         let (mut tx, began) = steps.begin(conn).await?;
         let mut batch = None;
         let settled = async {
@@ -1119,7 +1166,6 @@ async fn run<T: Transport, A: Apply>(
                 Some(credentials.device().verifying_key())
             })
             .map_or(0, |opened| opened.changes.len());
-            let read_all = report.blocked.is_none() && report.newer.is_none() && !report.more;
             let found = if read_all {
                 None
             } else {
@@ -1129,7 +1175,7 @@ async fn run<T: Transport, A: Apply>(
             let appended = match found {
                 Some(seq) => Ok(seq),
                 None => {
-                    state::check_turn(conn, library, steps.resets).await?;
+                    steps.check(conn).await?;
                     deliver(
                         &rpc,
                         conn,
@@ -1192,7 +1238,11 @@ async fn run<T: Transport, A: Apply>(
         tx.commit().await?;
         steps.committed(began);
         let (sending, count) = match claimed {
-            Claim::Sealed(sending, count) => (sending, count),
+            Claim::Sealed(sending, count) => {
+                // Without files on the server its ids were kept to claim as it was sealed.
+                steps.unclaimed |= !caps.blobs;
+                (sending, count)
+            }
             Claim::Empty => break,
             Claim::GaveWay => continue,
             Claim::Elsewhere => {
@@ -1200,7 +1250,7 @@ async fn run<T: Transport, A: Apply>(
                 break;
             }
         };
-        state::check_turn(conn, library, steps.resets).await?;
+        steps.check(conn).await?;
         let seq = deliver(
             &rpc,
             conn,
@@ -1238,6 +1288,13 @@ async fn run<T: Transport, A: Apply>(
             }
             report.files.failed = Some(error.to_string());
         }
+    }
+    // Only now, so that a server that keeps this device from reading on does not keep what was
+    // written here from the others. What the applies found stays kept for the next sync to report.
+    if pull.unlike() {
+        return Err(Error::MalformedResponse(
+            "an envelope came with other bytes each time it was read",
+        ));
     }
     // An identity merge can change the gid between applies. Resolve the
     // final groups first, then merge in apply order so a whole set replaces
@@ -1325,7 +1382,7 @@ async fn clear_sending<A: Apply>(
     envelope: &[u8],
 ) -> Result<(), Error> {
     let (mut tx, began) = steps.begin(conn).await?;
-    if let Err(error) = state::clear_sending(&mut tx, library, envelope).await {
+    if let Err(error) = files::sending_refused(&mut tx, library, envelope).await {
         return Err(abandon(tx, error).await);
     }
     tx.commit().await?;
@@ -1434,6 +1491,7 @@ impl Sealing<'_> {
             claims: Some(claims),
         };
         state::record_sending(conn, self.library, &sending).await?;
+        files::seal_unsent(conn, self.library, &outbox.changes, self.now).await?;
         // Every file the envelope may name, held here or not: the upload sorts them out.
         queue::add(
             conn,
@@ -1452,8 +1510,12 @@ impl Sealing<'_> {
 pub(crate) struct Steps<'a, A> {
     pub(crate) replica: &'a Replica,
     pub(crate) library: fongo_sync_protocol::LibraryId,
-    /// How many faults were resolved when this sync loaded its state.
+    /// Which record of the library this sync loaded, as [`State::resets`](state::State::resets)
+    /// tells it.
     pub(crate) resets: i64,
+    /// Where the stored cursor was when this sync last read or moved it. It never goes back in one
+    /// record of the library.
+    least: &'a mut u64,
     apply: &'a mut A,
     pace: Pace,
     /// A transaction of this sync committed since the last turn was given.
@@ -1463,6 +1525,15 @@ pub(crate) struct Steps<'a, A> {
     /// An envelope this sync read names a file, which the state may have given up since:
     /// recorded in the transaction that moves the cursor past it.
     named_files: bool,
+    /// Files were kept to claim ([`files::claim_early`]) when the sync began, or since.
+    pub(crate) unclaimed: bool,
+    /// Those of them the server has refused to claim in this sync.
+    pub(crate) refused_claims: HashSet<BlobId>,
+    /// Those of them refused for want of room that the server does not hold complete either.
+    pub(crate) absent_claims: HashSet<BlobId>,
+    /// The devices of the library, as the server listed them to this one during this sync, until
+    /// the next commit of the pull keeps them.
+    listed: Option<(DeviceId, Vec<VerifyingKey>)>,
     /// Something in this sync failed: no turn is given after that.
     failed: bool,
     /// How long this sync held the write lock since it last paused.
@@ -1516,7 +1587,7 @@ impl<A: Apply> Steps<'_, A> {
 
     /// Takes a turn and begins a transaction that takes the write lock first ([`writing`]).
     ///
-    /// Fails, writing nothing, once a fault is stored or one was resolved since this sync began.
+    /// Fails, writing nothing, as [`Steps::check`] does.
     pub(crate) async fn begin<'c>(
         &mut self,
         conn: &'c mut SqliteConnection,
@@ -1524,10 +1595,17 @@ impl<A: Apply> Steps<'_, A> {
         self.turn(conn).await?;
         let began = Instant::now();
         let mut tx = writing(conn).await?;
-        if let Err(error) = state::check_turn(&mut tx, self.library, self.resets).await {
+        if let Err(error) = self.check(&mut tx).await {
             return Err(abandon(tx, error).await);
         }
         Ok((tx, began))
+    }
+
+    /// Fails once a fault is stored, or one was resolved, or the database rebuilt or an older copy
+    /// put in its place, since this sync began.
+    async fn check(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
+        *self.least = state::check_turn(conn, self.library, self.resets, *self.least).await?;
+        Ok(())
     }
 
     /// A write that began at `began` has committed.
@@ -1700,6 +1778,9 @@ struct Pull {
     own: HashMap<Digest32, Vec<u64>>,
     /// Appends found at an earlier copy than the one recorded, and where, to record so.
     moved: Vec<(Digest32, u64)>,
+    /// The files envelopes of this device's name that the database does not know of, as after it
+    /// was rebuilt: kept to claim by the commit that moves the cursor past the envelope.
+    unrecorded: Vec<Unrecorded>,
     /// The envelope recorded before an append whose answer never came, until the pull finds it.
     sending: Option<Sending>,
     /// The outbox position and bytes of a recorded envelope, once found at `read`.
@@ -1707,9 +1788,10 @@ struct Pull {
     /// Where a build that keeps no digest moved the cursor past where the pull begins: the log
     /// must reach it.
     reach: Option<u64>,
-    /// Where the last sync's pull stopped at a later version's envelope.
-    stopped_at: Option<u64>,
-    /// Where this one did, and the digest of what it stopped at.
+    /// Where the last sync's pull stopped at an envelope it neither applied nor refused, and the
+    /// digest of that one or, where no two reads of it agreed, what [`state::unlike`] gives.
+    stopped_at: Option<(u64, Digest32)>,
+    /// Where this one did, likewise.
     stopped: Option<(u64, Digest32)>,
     /// An envelope the application chose to step past.
     passing: Option<(u64, Digest32)>,
@@ -1722,6 +1804,12 @@ struct Pull {
 }
 
 impl Pull {
+    /// Whether the pull ended before an envelope no two reads of which agreed.
+    fn unlike(&self) -> bool {
+        self.stopped
+            .is_some_and(|(_, digest)| state::unlike_syncs(&digest).is_some())
+    }
+
     /// Applies what is held and stores the cursor at `read`, in one transaction. With `collect`
     /// it applies even when nothing is held, so local writes are collected. The bases of local
     /// edits sent in envelopes at or before `read` are then released.
@@ -1743,7 +1831,10 @@ impl Pull {
         match diverged {
             Ok(None) => {}
             Ok(Some(fault)) => {
-                let stored = state::record_fault_in(&mut tx, library, steps.resets, fault).await;
+                let stored = {
+                    let (resets, least) = (steps.resets, *steps.least);
+                    state::record_fault_in(&mut tx, library, resets, least, fault).await
+                };
                 return match stored {
                     Ok(stored) => {
                         tx.commit().await?;
@@ -1782,13 +1873,26 @@ impl Pull {
             }
             if steps.named_files {
                 files::record_file(&mut tx, library).await?;
+                let reported = applied.as_ref().map(|a| &a.files);
+                files::keep_read(&mut tx, library, &self.held, reported, steps.now).await?;
+            }
+            files::keep_unrecorded(&mut tx, library, &self.unrecorded).await?;
+            if let Some((device, keys)) = &steps.listed {
+                state::keep_listed(&mut tx, library, *device, keys).await?;
             }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
             if let Some((through, envelope)) = &self.landed {
-                replica.acknowledge(&mut tx, *through).await?;
-                state::clear_sending(&mut tx, library, envelope).await?;
                 let digest = state::digest(envelope);
-                state::record_appended(&mut tx, library, self.read, *through, digest).await?;
+                let recorded = files::sending_landed(&mut tx, library, envelope, true).await?;
+                if recorded {
+                    files::unclaimed_landed(&mut tx, library).await?;
+                    replica.acknowledge(&mut tx, *through).await?;
+                }
+                // Neither recorded as being sent nor as landed, its outbox position is not of this
+                // outbox: another sync found it refused, or an older copy took the database's place.
+                if recorded || state::landed(&mut tx, library, digest).await? {
+                    state::record_appended(&mut tx, library, self.read, *through, digest).await?;
+                }
             }
             for &(digest, seq) in &self.moved {
                 state::land_at(&mut tx, library, digest, seq).await?;
@@ -1809,8 +1913,12 @@ impl Pull {
         };
         tx.commit().await?;
         steps.committed(began);
+        *steps.least = self.read.max(*steps.least);
+        steps.unclaimed |= !self.unrecorded.is_empty();
+        steps.listed = None;
         self.landed = None;
         self.moved.clear();
+        self.unrecorded.clear();
         if !self.refused.is_empty() {
             report.files.skipped = true;
             report.refused_total += std::mem::take(&mut self.refused_total);
@@ -1832,7 +1940,11 @@ impl Pull {
 }
 
 /// Reads pages after `pull.read` until the log ends, an unlisted signer blocks, an envelope a later
-/// version may have written stops it, or the page limit.
+/// version may have written stops it, or the page limit. An envelope it is to refuse is read again
+/// first, and refused only once two reads gave the same bytes: another answer is read in its place.
+/// Where [`READS_TO_REFUSE`] reads all differ the pull ends before it, as [`Pull::unlike`] then
+/// says, or refuses it where it is the [`SYNCS_TO_REFUSE`]th sync to find so. That is at most two
+/// reads of one envelope beside the pages, each only for one that did not open.
 /// Stores the cursor after each page unless changes are held to be applied together. Lowers
 /// `limit` as [`read_fitting`] does.
 async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
@@ -1870,16 +1982,16 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if done {
             probe = false;
         } else {
-            return check_cursor(rpc, keys.credentials, pull).await;
+            return check_cursor(rpc, keys.credentials, pull.read, pull.anchor).await;
         }
     }
     let mut first = true;
     let mut have = pull.anchor.filter(|_| probe && pull.read_have);
     while pages < MAX_PAGES {
         pages += 1;
-        // Where the last sync stopped at a later version's envelope, one is enough to see whether
-        // it still does.
-        let stopped_next = std::mem::take(&mut first) && pull.stopped_at == Some(pull.read + 1);
+        // Where the last sync stopped at an envelope, one is enough to see whether this one does.
+        let stopped_next = std::mem::take(&mut first)
+            && pull.stopped_at.is_some_and(|(seq, _)| seq == pull.read + 1);
         // The first page begins with the envelope at the cursor, to see that it is still there. A
         // server that compares it with its digest sends it only where it is another.
         let probing = std::mem::take(&mut probe);
@@ -1911,26 +2023,56 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             let Some((at_cursor, rest)) = batches.split_first() else {
                 return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
             };
-            if pull
-                .anchor
-                .is_some_and(|anchor| state::digest(&at_cursor.envelope) != anchor)
-            {
-                return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
-            }
+            check_anchor(rpc, keys.credentials, pull.read, pull.anchor, at_cursor).await?;
             batches = rest;
         }
         for batch in batches {
-            let digest = state::digest(&batch.envelope);
-            if let Some(Some(recorded)) = pull.recorded.get(&batch.seq)
-                && *recorded != digest
-                && pull.own.contains_key(recorded)
-            {
-                return Err(Error::LogFault(LogFault::AppendReplaced { seq: batch.seq }));
-            }
+            let mut batch = Cow::Borrowed(batch);
+            // The digests of the reads of this envelope refused so far. One is given up for good
+            // once the cursor is past it, so what the server holds is told from an answer damaged
+            // on its way by a second read alike.
+            let mut refused: Vec<Digest32> = Vec::new();
+            let (digest, opened) = loop {
+                let digest = state::digest(&batch.envelope);
+                if let Some(Some(recorded)) = pull.recorded.get(&batch.seq)
+                    && *recorded != digest
+                    && pull.own.contains_key(recorded)
+                {
+                    // As at the cursor, one answer alone finds no fault.
+                    if refused.contains(&digest) || refused.len() + 1 == READS_TO_REFUSE {
+                        return Err(Error::LogFault(LogFault::AppendReplaced { seq: batch.seq }));
+                    }
+                    refused.push(digest);
+                    batch = Cow::Owned(read_again(rpc, keys.credentials, batch.seq).await?);
+                    continue;
+                }
+                let opened = keys.open(rpc, conn, &batch).await?;
+                if let Some(listed) = keys.fetched.take() {
+                    steps.listed = Some((me, listed));
+                }
+                if !matches!(opened, Opened::Refused(_)) || refused.contains(&digest) {
+                    break (digest, opened);
+                }
+                refused.push(digest);
+                if refused.len() == READS_TO_REFUSE {
+                    let before = pull
+                        .stopped_at
+                        .filter(|&(seq, _)| seq == batch.seq)
+                        .and_then(|(_, digest)| state::unlike_syncs(&digest))
+                        .unwrap_or(0);
+                    let unlike = state::unlike(before.saturating_add(1));
+                    if before.saturating_add(1) < SYNCS_TO_REFUSE {
+                        pull.stopped = Some((batch.seq, unlike));
+                        return Ok(());
+                    }
+                    break (unlike, opened);
+                }
+                batch = Cow::Owned(read_again(rpc, keys.credentials, batch.seq).await?);
+            };
             let landed = pull
                 .sending
                 .take_if(|sending| sending.envelope == batch.envelope);
-            let opened = match keys.open(rpc, batch).await? {
+            let opened = match opened {
                 Opened::Newer(newer) if pull.passing == Some((newer.seq, newer.digest)) => {
                     Opened::Refused(Refused {
                         seq: batch.seq,
@@ -1977,7 +2119,8 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                 }
             }
             pull.read = batch.seq;
-            pull.anchor = Some(digest);
+            // Bytes the server never gave twice say nothing of whether it still holds the same log.
+            pull.anchor = Some(digest).filter(|digest| state::unlike_syncs(digest).is_none());
             pull.chain = pull.chain.map(|c| state::chain_step(c, batch.seq, digest));
             // The server stored the recorded envelope although its answer was lost: it is
             // appended here, and must not be appended again.
@@ -1992,7 +2135,18 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                 && Envelope::decode(&batch.envelope).is_ok_and(|e| e.device == me)
                 && !pull.own.contains_key(&digest)
             {
-                match state::known(conn, library, digest, &batch.envelope).await? {
+                // Noted before the look, which may fail once the cursor is to move past them. An
+                // envelope the database does not know of may have been sent without its claims
+                // before the database was rebuilt, and landed since the rebuilt one claimed the
+                // ids it kept: a claim made then lies below it, and is made again.
+                let noted = pull.unrecorded.len();
+                let named = files::unrecorded(keys.credentials, &pull.held[before..], batch.seq);
+                pull.unrecorded.extend(named);
+                let known = state::known(conn, library, digest, &batch.envelope).await?;
+                if known.is_some() {
+                    pull.unrecorded.truncate(noted);
+                }
+                match known {
                     Some(state::Known::Appended(recorded)) => {
                         pull.appended.insert(batch.seq);
                         if recorded != [batch.seq] {
@@ -2102,22 +2256,84 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     Ok(done)
 }
 
-/// Reads the envelope at `pull.read` alone, and fails where the log ends before it or holds another
-/// there.
+/// How many envelopes the log holds past `at` that this device neither read nor appended: at least
+/// this many, as it reads no further than the first page that holds one. Writes nothing, and fails
+/// where the log is not the one this device read and wrote, as a sync's pull does, without storing
+/// the fault.
+pub(crate) async fn unread<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    caps: &Capabilities,
+    state: Option<&state::State>,
+) -> Result<u64, Error> {
+    let mut at = state.map_or(0, |s| s.cursor);
+    if at > 0 {
+        check_cursor(rpc, credentials, at, state.and_then(|s| s.anchor)).await?;
+    }
+    let mut limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
+    let ours = |batch: &StoredBatch| {
+        state.is_some_and(|s| {
+            let digest = state::digest(&batch.envelope);
+            s.appended
+                .iter()
+                .any(|&(seq, own)| seq == batch.seq && own.is_none_or(|own| own == digest))
+                || (s.sending.as_ref()).is_some_and(|sending| sending.envelope == batch.envelope)
+        })
+    };
+    loop {
+        let page = read_fitting(rpc, credentials, at, None, &mut limit).await?;
+        let others = page.batches.iter().filter(|b| !ours(b)).count();
+        at = page.batches.last().map_or(at, |last| last.seq);
+        if others > 0 {
+            return Ok(others as u64);
+        }
+        if !page.more {
+            // The log ends here: an append of this device recorded further on is not in it.
+            return match state.and_then(|s| s.appended.iter().find(|(seq, _)| *seq > at)) {
+                Some(&(seq, _)) => Err(Error::LogFault(LogFault::AppendMissing { seq })),
+                None => Ok(0),
+            };
+        }
+    }
+}
+
+/// Reads the envelope at `read` alone, and fails where the log ends before it or holds another than
+/// `anchor` there.
 async fn check_cursor<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
-    pull: &Pull,
+    read: u64,
+    anchor: Option<Digest32>,
 ) -> Result<(), Error> {
-    let page = read_page(rpc, credentials, pull.read - 1, None, 1).await?;
+    let page = read_page(rpc, credentials, read - 1, None, 1).await?;
     let Some(at_cursor) = page.batches.first() else {
-        return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
+        return Err(Error::LogFault(LogFault::Behind { cursor: read }));
     };
-    if pull
-        .anchor
-        .is_some_and(|anchor| state::digest(&at_cursor.envelope) != anchor)
-    {
-        return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
+    check_anchor(rpc, credentials, read, anchor, at_cursor).await
+}
+
+/// Fails where `at_cursor`, read at `read`, is not the envelope `anchor` records there. A fault stops
+/// every sync until the application resolves it, so one is found only once another read gave the
+/// same other bytes, or [`READS_TO_REFUSE`] reads all gave others: one answer may have been damaged
+/// on its way.
+async fn check_anchor<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    read: u64,
+    anchor: Option<Digest32>,
+    at_cursor: &StoredBatch,
+) -> Result<(), Error> {
+    let Some(anchor) = anchor else {
+        return Ok(());
+    };
+    let mut others = Vec::new();
+    let mut digest = state::digest(&at_cursor.envelope);
+    while digest != anchor {
+        if others.contains(&digest) || others.len() + 1 == READS_TO_REFUSE {
+            return Err(Error::LogFault(LogFault::Rewritten { seq: read }));
+        }
+        others.push(digest);
+        digest = state::digest(&read_again(rpc, credentials, read).await?.envelope);
     }
     Ok(())
 }
@@ -2152,11 +2368,26 @@ async fn send_unanswered<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         return Ok(());
     }
     if pull.read > 0 {
-        check_cursor(rpc, credentials, pull).await?;
+        check_cursor(rpc, credentials, pull.read, pull.anchor).await?;
     }
-    state::check_turn(conn, library, steps.resets).await?;
+    steps.check(conn).await?;
     let seq = deliver(rpc, conn, steps, credentials, caps, &sending, false, report).await?;
     confirm(rpc, credentials, conn, steps, &sending, seq).await
+}
+
+/// The envelope at `seq`, which a page held before, asked for alone.
+async fn read_again<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    seq: u64,
+) -> Result<StoredBatch, Error> {
+    let page = read_page(rpc, credentials, seq - 1, None, 1).await?;
+    page.batches
+        .into_iter()
+        .next()
+        .ok_or(Error::MalformedResponse(
+            "an envelope a page held is not there when read again",
+        ))
 }
 
 /// The page of at most `limit` envelopes after `after`, checked to continue the log from there.
@@ -2280,8 +2511,8 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
 }
 
 /// The keys envelopes may be signed with: this device's own, and those of the library's device
-/// list, which the credentials keep from sync to sync and which is fetched again on meeting each
-/// device it lacks. The recovery key is known from the library's secret, never from the list's flag,
+/// list, which the credentials keep from sync to sync, and the database through a restart, and which
+/// is fetched again on meeting each device it lacks. The recovery key is known from the library's secret, never from the list's flag,
 /// which only the server vouches for: a server that marked a device as recovery in some lists and
 /// not in others would otherwise have devices disagree about its envelopes for good.
 ///
@@ -2289,10 +2520,19 @@ fn check_page(page: &BatchPage, after: u64, limit: u32) -> Result<(), Error> {
 /// the key, and a server lists a device for good, marking it when it is removed. The mark decides
 /// nothing here. The server keeps a removed device's appends out of the log, and what it does place
 /// there is applied, by every device alike, whenever each read the list.
+///
+/// So neither does the age of a list kept in the database matter. It holds the keys alone, each
+/// under the id its hash gives, so that no row there, whoever wrote it, passes one device's
+/// envelopes off as another's; a signer it lacks waits, as before, until the server lists it; and an
+/// envelope from any other must still be sealed under the library's secret.
 struct Keys<'a> {
     credentials: &'a Credentials,
     recovery: DeviceId,
     looked_for: HashSet<DeviceId>,
+    /// The list kept in the database was read.
+    read: bool,
+    /// The list fetched last, until the next commit keeps it in the database.
+    fetched: Option<Vec<VerifyingKey>>,
 }
 
 enum Opened {
@@ -2317,6 +2557,8 @@ impl<'a> Keys<'a> {
             credentials,
             recovery: DeviceId::of(&recovery),
             looked_for: HashSet::new(),
+            read: false,
+            fetched: None,
         }
     }
 
@@ -2325,6 +2567,7 @@ impl<'a> Keys<'a> {
     async fn open<T: Transport, N: Fn() -> u64 + Sync>(
         &mut self,
         rpc: &Rpc<'_, T, N>,
+        conn: &mut SqliteConnection,
         batch: &StoredBatch,
     ) -> Result<Opened, Error> {
         let refuse = |device, reason| {
@@ -2353,7 +2596,7 @@ impl<'a> Keys<'a> {
         if envelope.library != self.credentials.library_id() {
             return refuse(Some(device), Refusal::WrongLibrary);
         }
-        let key = match self.signer(rpc, device).await? {
+        let key = match self.signer(rpc, conn, device).await? {
             Signer::Key(key) => key,
             Signer::Refused(reason) => return refuse(Some(device), reason),
             Signer::Unlisted => return Ok(Opened::Unlisted(device)),
@@ -2370,6 +2613,7 @@ impl<'a> Keys<'a> {
     async fn signer<T: Transport, N: Fn() -> u64 + Sync>(
         &mut self,
         rpc: &Rpc<'_, T, N>,
+        conn: &mut SqliteConnection,
         device: DeviceId,
     ) -> Result<Signer, Error> {
         if device == self.recovery {
@@ -2380,6 +2624,14 @@ impl<'a> Keys<'a> {
         }
         if let Some(key) = self.credentials.listed(device) {
             return Ok(Signer::Key(key));
+        }
+        if !std::mem::replace(&mut self.read, true) {
+            let (library, me) = (self.credentials.library_id(), self.credentials.device_id());
+            let kept = state::listed(conn, library, me).await?;
+            self.credentials.keep_listed(&kept);
+            if let Some(key) = self.credentials.listed(device) {
+                return Ok(Signer::Key(key));
+            }
         }
         if self.looked_for.insert(device) {
             // Fetched after this device's envelope was read, so it is as fresh as a second would be.
@@ -2392,7 +2644,7 @@ impl<'a> Keys<'a> {
     }
 
     async fn fetch<T: Transport, N: Fn() -> u64 + Sync>(
-        &self,
+        &mut self,
         rpc: &Rpc<'_, T, N>,
     ) -> Result<(), Error> {
         let body = rpc
@@ -2404,8 +2656,9 @@ impl<'a> Keys<'a> {
             )
             .await?;
         let devices: Devices = json(&body, "the device list is not the documented JSON")?;
-        self.credentials
-            .keep_listed(devices.devices.into_iter().map(|d| d.public_key));
+        let keys: Vec<VerifyingKey> = devices.devices.iter().map(|d| d.public_key).collect();
+        self.credentials.keep_listed(&keys);
+        self.fetched = Some(keys);
         Ok(())
     }
 }
@@ -2527,6 +2780,7 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         }
         tx.commit().await?;
         steps.committed(began);
+        steps.unclaimed = true;
     }
     report.plain += 1;
     append(rpc, credentials, sending.envelope.clone()).await
@@ -2536,8 +2790,13 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
 /// landed right after the stored cursor, nothing came between, so the cursor moves past it too.
 /// The bases of its edits are released at once when the cursor is past it, which is also the case
 /// when the server answers with an earlier copy of the same envelope; otherwise by the pull that
-/// reads past it. The record of the envelope being sent is cleared only if it still holds these
-/// bytes: another sync may have found them first and recorded the next.
+/// reads past it. The record of the envelope being sent is cleared, and the outbox with it, only if
+/// it still holds these bytes: another sync may have found them first and recorded the next.
+///
+/// Fails with [`Error::ResolvedMeanwhile`], writing nothing, where the envelope is recorded neither
+/// as being sent nor as landed. Another sync then found it refused, and its changes are in the
+/// outbox to be sent again; or an older copy of the database took its place, whose outbox gave the
+/// same positions to other changes, and which has not read this envelope.
 ///
 /// An answer at or before what this device read or appended, with no record that this envelope
 /// is there, is not acknowledged unless `verified`: it returns the fault it would be, for the
@@ -2550,9 +2809,10 @@ async fn acknowledge<A: Apply>(
     seq: u64,
     verified: bool,
 ) -> Result<Option<LogFault>, Error> {
-    let replica = steps.replica;
+    let (replica, unclaimed) = (steps.replica, steps.unclaimed);
     let through = sending.through;
     let digest = state::digest(&sending.envelope);
+    let mut moved_to = 0;
     let (mut tx, began) = steps.begin(conn).await?;
     let written = async {
         if !verified && let Some(fault) = state::reused(&mut tx, library, seq, digest).await? {
@@ -2561,13 +2821,21 @@ async fn acknowledge<A: Apply>(
         // An append follows only this build's own position, where that is the cursor too.
         let (position, cursor) = state::stored_position(&mut tx, library).await?;
         let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
-        replica.acknowledge(&mut tx, through).await?;
-        state::clear_sending(&mut tx, library, &sending.envelope).await?;
+        let named = sending.claims.as_ref().is_none_or(|ids| !ids.is_empty());
+        if files::sending_landed(&mut tx, library, &sending.envelope, named).await? {
+            if unclaimed {
+                files::unclaimed_landed(&mut tx, library).await?;
+            }
+            replica.acknowledge(&mut tx, through).await?;
+        } else if !state::landed(&mut tx, library, digest).await? {
+            return Err(Error::ResolvedMeanwhile);
+        }
         state::record_appended(&mut tx, library, seq, through, digest).await?;
         if follows {
             let (chain_seq, chain) = state::stored_chain(&mut tx, library).await?;
             let chain = (chain_seq == cursor).then(|| state::chain_step(chain, seq, digest));
             state::advance(&mut tx, library, seq, Some(digest), chain).await?;
+            moved_to = seq;
         }
         // What this build has read, which is short of the cursor where an older build moved it.
         let read = match follows {
@@ -2589,6 +2857,7 @@ async fn acknowledge<A: Apply>(
         Ok(None) => {
             tx.commit().await?;
             steps.committed(began);
+            *steps.least = moved_to.max(*steps.least);
             Ok(None)
         }
     }

@@ -45,12 +45,19 @@ envelope, and the server's ordered list of a library's envelopes is its log.
 
 **Detected**
 
-- An envelope that is damaged or forged is skipped. The device records it as it moves past it, and
-  the next sync that succeeds lists it in `SyncReport::refused`, however many failed before it, with
-  the device it names, which a failed signature leaves unverified ([sync.rs][sync], `Refused`). An
-  application built on the app crate has it as a notice, kept in the same transaction
+- An envelope that is damaged or forged is skipped, once a second read of it gave the same bytes, or
+  three syncs each read it three times and never the same; the first two of those fail with
+  `Error::MalformedResponse`, once they have sent what the device wrote. The device records it as it
+  moves past it, and the next sync that succeeds lists it in `SyncReport::refused`, however many
+  failed before it, with the device it names, which a failed signature leaves unverified
+  ([sync.rs][sync], `Refused`). An application built on the app crate has it as a notice, kept in
+  the same transaction
   ([notices.rs][notices], `Told::Refused`). One whose signer the server does not list stops the pull
-  and is reported in `SyncReport::blocked` ([sync.rs][sync]).
+  and is reported in `SyncReport::blocked` ([sync.rs][sync]). The devices the server listed are kept
+  in the database as their public keys. An old list there lets in nothing a new one would not: a
+  device's id is the hash of its key, a signer the list lacks still waits until the server lists it,
+  and no device ever went by the list's mark that one is removed, since the server alone keeps a
+  removed device out ([sync.rs][sync], `Keys`).
 - Changes in an envelope that was damaged before a device read it do not reach that device unless
   they are sent again, and the device has no way to ask for that. They are sent again when the same
   fields are edited on a device that has them, when such a device resolves a fault of the log it
@@ -72,8 +79,10 @@ envelope, and the server's ordered list of a library's envelopes is its log.
   [file.rs][file], `FileOpener`).
 
 A split, where the server keeps separate logs for different devices, is found only by comparing the
-devices' fingerprints at one position over some other channel. The library supplies the fingerprint;
-it does not compare them, and no call acts on a difference ([fault.rs][fault], `fingerprint`).
+devices' fingerprints at one position over some other channel. They differ on one log too, from an
+envelope on that one of the devices refused because it never came twice alike: a marker stands for
+its bytes there. The library supplies the fingerprint; it does not compare them, and no call acts on
+a difference ([fault.rs][fault], `fingerprint`).
 
 **Accepted (not protected in protocol version 1)**
 
@@ -210,9 +219,12 @@ used so.
 1. From a device you still have, find the lost one with `Library::list_devices` and remove it with
    `Library::remove_device`.
 2. Sync the remaining devices, and download any files kept only on the server that you want. Only
-   what a device that moves holds reaches the new library ([client moving.rs][client-moving]).
+   what a device that moves holds reaches the new library ([client moving.rs][client-moving]). The
+   calls below refuse with `MembershipError::WouldLose`, changing nothing, while the old library has
+   something the device did not sync or download ([losses.rs][client-losses]).
 3. On one device, call `Library::remake` with `Remake::force` set. Without it the call fails with
-   `MembershipError::StillServed`, because the server still serves the old library. A server that
+   `MembershipError::StillServed`, because the server still serves the old library. `force` does not
+   give up what only the old library has: `Library::remake_and_discard` does. A server that
    creates a library only with a token needs one in `Remake::entitlement`. A library linked to a
    hosted site can use `Library::start_remake_link` with `force`, then `Library::poll_link`
    ([hosted.rs][hosted]).
@@ -244,6 +256,9 @@ The move does not undo any of the following:
   `IdentityFile::encode`). How well the keychain guards the secrets is up to the system.
 - Finding the secrets in the database. The client never writes them there and never logs them
   ([client][client]).
+- Reading the user's values in an application's log of what a sync reported. `Debug` of the reports,
+  their conflicts, held rows and file changes, of the notices and of the client's errors shows a
+  field's value by its type and length and a row's key by its length ([shown.rs][shown]).
 
 **Detected**
 
@@ -258,6 +273,9 @@ The move does not undo any of the following:
 
 - The database is not encrypted by these crates, and neither are the files in `DirectoryStore`
   ([directory.rs][directory]). Whoever reads the disk reads the library as that device holds it.
+- What an application logs besides. `Debug` of a value or a change shows it whole, and so does that
+  of a replica's outbox and `Inspection`; a refused `declare_same` names the key it was given, and
+  the text of an error of the application's own, or of its file store, is shown as it came.
 - Deleted data. Deleting a row leaves the last value of each of its fields in the kernel's tables
   ([store.rs][store], `fongo_shadow`), and the envelopes that carried its values stay, encrypted, in
   the server's log, which is append-only ([fault.rs][fault], `LogFault`). `Library::purge` clears
@@ -276,6 +294,7 @@ The move does not undo any of the following:
 [batch]: ../crates/protocol/src/batch.rs
 [blobs]: ../crates/protocol/src/api/blobs.rs
 [client]: ../crates/client/src/lib.rs
+[client-losses]: ../crates/client/src/losses.rs
 [client-moving]: ../crates/client/src/moving.rs
 [devices]: ../crates/client/src/devices.rs
 [directory]: ../crates/app/src/directory.rs
@@ -295,6 +314,7 @@ The move does not undo any of the following:
 [protocol]: ../crates/protocol/src/lib.rs
 [recovery]: ../crates/protocol/src/recovery.rs
 [replica]: ../crates/sqlite/src/replica.rs
+[shown]: ../crates/sqlite/src/shown.rs
 [request]: ../crates/protocol/src/request.rs
 [route]: ../crates/protocol/src/api/route.rs
 [state]: ../crates/client/src/state.rs

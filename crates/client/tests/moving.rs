@@ -1,23 +1,26 @@
 //! Moving devices from one library to another with `move_to_library`, against the in-memory
 //! server: every row arrives once, edits not yet sent included, every file is reachable from the
 //! new library, a move that fails part way leaves the database as it was, and the old library is
-//! refused from then on.
+//! refused from then on. And what a device would give up as it leaves, moves or removes itself is
+//! found first (`check_leave`, `check_move`, `remove_this_device`), and refused with nothing changed.
 
 #[allow(dead_code)]
 mod support;
 
+use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
 use fongo_sync_client::protocol::{FileRef, LibraryId};
 use fongo_sync_client::sqlite::core::{Gid, Hlc, Value};
 use fongo_sync_client::sqlite::{Collection, Fetch, FileChanges, Registry, Replica};
 use fongo_sync_client::{
-    Apply, Credentials, Error, FileStatus, SyncReport, TransferReport, create_library, cursor,
-    download, fetch, file_status, join_library, may_drop, move_to_library, note_files, sync,
-    sync_with, upload,
+    Apply, Checked, Credentials, Error, FileStatus, Removal, Response, Standing, SyncReport,
+    TransferReport, check_leave, check_move, create_library, cursor, download, fetch, file_status,
+    join_library, may_drop, move_to_library, move_to_library_and_discard, note_files,
+    remove_this_device, sync, sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::store::MemStore;
-use support::{Server, is_append, now, scratch};
+use support::{Server, is_append, is_read, now, scratch};
 use tokio::sync::oneshot;
 
 const SCHEMA: &[&str] = &[
@@ -195,9 +198,10 @@ impl Dev {
     /// changes the move put in the outbox.
     async fn move_to(&mut self, to: Credentials) -> usize {
         let from = self.library();
-        let moved = move_to_library(&mut self.conn, &self.replica, from, to.library_id())
-            .await
-            .unwrap();
+        let moved =
+            move_to_library_and_discard(&mut self.conn, &self.replica, from, to.library_id())
+                .await
+                .unwrap();
         self.credentials = to;
         moved
     }
@@ -593,7 +597,7 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
              BEGIN SELECT RAISE(ABORT, 'fail'); END"
         ))
         .await;
-        let failed = move_to_library(&mut a.conn, &a.replica, old, new).await;
+        let failed = move_to_library_and_discard(&mut a.conn, &a.replica, old, new).await;
         assert!(
             matches!(failed, Err(Error::Database(_))),
             "{write} {table}: {failed:?}"
@@ -603,7 +607,7 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
     }
 
     let outbox = a.column("SELECT 'row' FROM fongo_outbox").await.len();
-    let moved = move_to_library(&mut a.conn, &a.replica, old, new)
+    let moved = move_to_library_and_discard(&mut a.conn, &a.replica, old, new)
         .await
         .unwrap();
     assert!(moved > 0);
@@ -686,13 +690,13 @@ async fn a_move_made_again_or_to_its_own_library_changes_nothing() {
     );
     let new = new.library_id();
     assert_eq!(
-        move_to_library(&mut a.conn, &a.replica, old, old)
+        move_to_library_and_discard(&mut a.conn, &a.replica, old, old)
             .await
             .unwrap(),
         0
     );
     assert!(
-        move_to_library(&mut a.conn, &a.replica, old, new)
+        move_to_library_and_discard(&mut a.conn, &a.replica, old, new)
             .await
             .unwrap()
             > 0
@@ -700,7 +704,7 @@ async fn a_move_made_again_or_to_its_own_library_changes_nothing() {
     let after = a.tables().await;
     for (from, to) in [(old, new), (new, new)] {
         assert_eq!(
-            move_to_library(&mut a.conn, &a.replica, from, to)
+            move_to_library_and_discard(&mut a.conn, &a.replica, from, to)
                 .await
                 .unwrap(),
             0
@@ -711,7 +715,7 @@ async fn a_move_made_again_or_to_its_own_library_changes_nothing() {
     let mut fresh = Dev::new(made).await;
     fresh.book("Romola", 2).await;
     assert_eq!(
-        move_to_library(&mut fresh.conn, &fresh.replica, old, new)
+        move_to_library_and_discard(&mut fresh.conn, &fresh.replica, old, new)
             .await
             .unwrap(),
         0
@@ -812,6 +816,47 @@ async fn a_sync_of_the_old_library_while_the_database_moves_writes_nothing_more(
 #[tokio::test]
 async fn a_sync_of_the_new_library_while_the_database_moves_into_it_writes_nothing_more() {
     synced_while_moving(true).await;
+}
+
+/// A sync of a library the database moved into, whose answer comes once the database has moved on
+/// and back again, writes nothing into the record made anew.
+#[tokio::test]
+async fn a_sync_of_a_library_the_database_left_and_came_back_to_writes_nothing_more() {
+    let path = scratch("moved-away-and-back").join("x.db");
+    let path = path.to_str().unwrap();
+    let server = Server::new();
+    let one = create_library(&server, now).await.unwrap();
+    let two = create_library(&server, now).await.unwrap();
+    let three = create_library(&server, now).await.unwrap();
+    let mut x = Dev::at(path, one.clone()).await;
+    let mut y = Dev::at(path, one).await;
+    x.book("Middlemarch", 1).await;
+    x.sync(&server).await.unwrap();
+    y.move_to(two.clone()).await;
+    x.credentials = two.clone();
+    x.sync(&server).await.unwrap();
+    let joined = join_library(&server, &two.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut b = Dev::new(joined).await;
+    b.book("Emma", 2).await;
+    b.sync(&server).await.unwrap();
+
+    let hold = server.hold_if(is_read, true);
+    let mut old = Box::pin(x.sync(&server));
+    tokio::select! {
+        _ = &mut old => panic!("the read was never held"),
+        () = hold.reached() => {}
+    }
+    y.move_to(three).await;
+    y.move_to(two.clone()).await;
+    hold.release();
+    let ended = old.await;
+    assert!(matches!(ended, Err(Error::ResolvedMeanwhile)), "{ended:?}");
+    assert_eq!(cursor(&mut y.conn, two.library_id()).await.unwrap(), 0);
+    y.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.rows().await, y.rows().await);
 }
 
 /// Keeps the conflicts a sync finds, as `sync` does when told to.
@@ -1043,7 +1088,12 @@ async fn a_move_inside_the_applications_transaction_takes_effect_with_its_commit
     let tables = a.tables().await;
     for commit in [false, true] {
         let mut tx = a.conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        assert!(move_to_library(&mut tx, &a.replica, old, to).await.unwrap() > 0);
+        assert!(
+            move_to_library_and_discard(&mut tx, &a.replica, old, to)
+                .await
+                .unwrap()
+                > 0
+        );
         sqlx::query("UPDATE synced SET library = ?")
             .bind(to.to_hex())
             .execute(&mut *tx)
@@ -1086,19 +1136,19 @@ async fn a_move_from_a_library_left_for_another_is_refused_naming_it() {
         create_library(&server, now).await.unwrap().library_id(),
     ];
     assert!(
-        move_to_library(&mut a.conn, &a.replica, old, left_for)
+        move_to_library_and_discard(&mut a.conn, &a.replica, old, left_for)
             .await
             .unwrap()
             > 0
     );
     let tables = a.tables().await;
     moved_away(
-        move_to_library(&mut a.conn, &a.replica, old, other).await,
+        move_to_library_and_discard(&mut a.conn, &a.replica, old, other).await,
         left_for,
     );
     assert_eq!(a.tables().await, tables);
     assert_eq!(
-        move_to_library(&mut a.conn, &a.replica, old, left_for)
+        move_to_library_and_discard(&mut a.conn, &a.replica, old, left_for)
             .await
             .unwrap(),
         0
@@ -1119,11 +1169,254 @@ async fn a_move_on_a_connection_whose_transaction_sqlite_ended_is_refused() {
     let tables = a.tables().await;
     let mut tx = a.conn.begin().await.unwrap();
     sqlx::query("COMMIT").execute(&mut *tx).await.unwrap();
-    let refused = move_to_library(&mut tx, &a.replica, made.library_id(), new).await;
+    let refused = move_to_library_and_discard(&mut tx, &a.replica, made.library_id(), new).await;
     assert!(
         matches!(refused, Err(Error::ConnectionUnsound { source: None })),
         "{refused:?}"
     );
     drop(tx);
     assert_eq!(a.tables().await, tables);
+}
+
+impl Dev {
+    async fn check_leave(&mut self, server: &Server) -> Result<(), Error> {
+        let (conn, store) = (&mut self.conn, &self.store);
+        let clock = || server.time();
+        check_leave(conn, &self.replica, server, &self.credentials, store, clock).await
+    }
+
+    async fn check_move(&mut self, server: &Server) -> Result<Checked, Error> {
+        let (conn, store) = (&mut self.conn, &self.store);
+        let clock = || server.time();
+        check_move(conn, &self.replica, server, &self.credentials, store, clock).await
+    }
+
+    async fn remove_itself(&mut self, server: &Server) -> Result<Removal, Error> {
+        let (conn, store) = (&mut self.conn, &self.store);
+        let clock = || server.time();
+        remove_this_device(conn, &self.replica, server, &self.credentials, store, clock).await
+    }
+
+    /// Checks that a leave and this device's own removal would lose `leave`, and a move `moving`,
+    /// each as its changes, files and envelopes not read, and that being told so changes nothing.
+    async fn would_lose(&mut self, server: &Server, leave: Counts, moving: Counts) {
+        let before = (self.tables().await, self.rows().await);
+        let library = self.library();
+        let held = server.log(library).len();
+        assert_eq!(lost(self.check_leave(server).await), leave, "leaving");
+        assert_eq!(lost(self.remove_itself(server).await), leave, "removed");
+        assert_eq!(lost(self.check_move(server).await), moving, "moving");
+        assert_eq!((self.tables().await, self.rows().await), before);
+        assert_eq!(server.log(library).len(), held);
+    }
+}
+
+/// Changes, files and envelopes not read.
+type Counts = (u64, u64, Option<u64>);
+
+const NOTHING: Counts = (0, 0, Some(0));
+
+/// What `checked` says would be lost; [`NOTHING`] where it gave leave to go ahead.
+fn lost<T>(checked: Result<T, Error>) -> Counts {
+    match checked {
+        Ok(_) => NOTHING,
+        Err(Error::WouldLose {
+            changes,
+            files,
+            unread,
+        }) => (changes, files, unread),
+        Err(error) => panic!("expected what would be lost, got {error:?}"),
+    }
+}
+
+/// Two devices of one library on a server that offers removal, with one book both hold whole.
+async fn two_level(server: &Server) -> (Dev, Dev) {
+    server.with(|s| s.caps.device_removal = true);
+    server.set_blobs(true);
+    let made = create_library(server, now).await.unwrap();
+    let joined = join_library(server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let (mut a, mut b) = (Dev::new(made).await, Dev::new(joined).await);
+    let (_, text) = a.book("Middlemarch", 1).await;
+    a.sync(server).await.unwrap();
+    a.upload(server).await.unwrap();
+    a.sync(server).await.unwrap();
+    b.sync(server).await.unwrap();
+    b.download(server).await.unwrap();
+    b.fetch(server, text).await.unwrap();
+    for dev in [&mut a, &mut b] {
+        dev.sync(server).await.unwrap();
+    }
+    a.sync(server).await.unwrap();
+    (a, b)
+}
+
+/// Each kind of thing that would be lost is counted, by a leave and by this device's own removal
+/// alike, and by a move only where the move would not carry it. Nothing is changed by the refusal:
+/// what was counted is then sent, and the same calls go ahead.
+#[tokio::test]
+async fn what_would_be_lost_is_counted_and_a_refusal_changes_nothing() {
+    let server = Server::new();
+    let (mut a, mut b) = two_level(&server).await;
+    a.check_leave(&server).await.unwrap();
+    let _ = a.check_move(&server).await.unwrap();
+
+    // An edit and a deletion not sent.
+    a.book("Romola", 2).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    a.run("UPDATE books SET title = 'Middlemarch, revised' WHERE id = 1")
+        .await;
+    a.run("DELETE FROM notes WHERE book_id = 2").await;
+    a.would_lose(&server, (2, 0, Some(0)), NOTHING).await;
+    a.sync(&server).await.unwrap();
+    a.check_leave(&server).await.unwrap();
+
+    // Two files whose upload waits, of a row that was sent.
+    a.book("Felix Holt", 3).await;
+    a.sync(&server).await.unwrap();
+    a.would_lose(&server, (0, 2, Some(0)), NOTHING).await;
+    a.upload(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    a.check_leave(&server).await.unwrap();
+
+    // Envelopes not read, and then the files they name, which only the server is known to have.
+    b.would_lose(&server, (0, 0, Some(3)), (0, 0, Some(3)))
+        .await;
+    b.sync(&server).await.unwrap();
+    b.would_lose(&server, (0, 4, Some(0)), (0, 4, Some(0)))
+        .await;
+    b.download(&server).await.unwrap();
+    for file in b.files().await {
+        b.fetch(&server, file).await.unwrap();
+    }
+    b.check_leave(&server).await.unwrap();
+
+    // A server that stopped offering files keeps none for the others.
+    server.set_blobs(false);
+    b.would_lose(&server, (0, 6, Some(0)), NOTHING).await;
+    server.set_blobs(true);
+
+    // A file this device let go of, though another device holds it.
+    let file = b.files().await[0];
+    b.store.evict(&file);
+    b.would_lose(&server, (0, 1, Some(0)), (0, 1, Some(0)))
+        .await;
+    b.fetch(&server, file).await.unwrap();
+
+    // What this device wrote itself is not unread, though it has not read on past it.
+    b.run("UPDATE notes SET body = 'from b' WHERE book_id = 1")
+        .await;
+    b.sync(&server).await.unwrap();
+    let removed = b.remove_itself(&server).await.unwrap();
+    assert_eq!(removed, Removal::ThisDevice);
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.rows().await, b.rows().await);
+}
+
+/// A move takes the check it was given for as far as the log was read then: with more read since,
+/// which may name files nothing looked for, it is refused and changes nothing.
+#[tokio::test]
+async fn a_move_checked_before_more_was_read_is_refused() {
+    let server = Server::new();
+    let (mut a, mut b) = two_level(&server).await;
+    let to = create_library(&server, now).await.unwrap();
+    let checked = a.check_move(&server).await.unwrap();
+    b.book("Romola", 2).await;
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    let before = a.tables().await;
+    let moved = move_to_library(&mut a.conn, &a.replica, checked, to.library_id()).await;
+    assert_eq!(lost(moved), (0, 0, None));
+    assert_eq!(a.tables().await, before);
+
+    // The files are b's still to upload.
+    assert_eq!(lost(a.check_move(&server).await), (0, 2, Some(0)));
+    b.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    a.download(&server).await.unwrap();
+    for file in a.files().await {
+        a.fetch(&server, file).await.unwrap();
+    }
+    a.sync(&server).await.unwrap();
+    a.run("UPDATE notes SET body = 'not sent'").await;
+    let checked = a.check_move(&server).await.unwrap();
+    let moved = move_to_library(&mut a.conn, &a.replica, checked, to.library_id()).await;
+    assert!(moved.unwrap() > 0);
+}
+
+/// Where the server cannot say what it holds, a check refuses: with what it found here, or with why
+/// the server did not say. A library the server deleted holds nothing, so only what was not sent
+/// counts then.
+#[tokio::test]
+async fn what_the_server_cannot_say_is_refused_and_a_deleted_library_has_nothing() {
+    let server = Server::new();
+    let (mut a, mut b) = two_level(&server).await;
+    let refuse = |code: ErrorCode| {
+        move |request: &fongo_sync_client::Request| {
+            request.target.contains("/batches").then(|| Response {
+                status: code.status(),
+                headers: Vec::new(),
+                body: serde_json::to_vec(&ErrorBody::new(code)).unwrap(),
+            })
+        }
+    };
+    server.fail_if(|_| true);
+    let checked = a.check_leave(&server).await;
+    assert!(matches!(checked, Err(Error::Transport(_))), "{checked:?}");
+    let checked = a.check_move(&server).await;
+    assert!(matches!(checked, Err(Error::Transport(_))), "{checked:?}");
+    a.run("UPDATE notes SET body = 'not sent'").await;
+    assert_eq!(lost(a.check_leave(&server).await), (1, 0, None));
+    let checked = a.check_move(&server).await;
+    assert!(matches!(checked, Err(Error::Transport(_))), "{checked:?}");
+    server.behave();
+
+    server.respond(refuse(ErrorCode::LibraryDeleted));
+    assert_eq!(lost(a.check_leave(&server).await), (1, 0, Some(0)));
+    let _ = a.check_move(&server).await.unwrap();
+    let file = b.files().await[0];
+    b.store.evict(&file);
+    b.check_leave(&server).await.unwrap();
+    let _ = b.check_move(&server).await.unwrap();
+    server.behave();
+
+    server.respond(refuse(ErrorCode::DeviceRemoved));
+    b.fetch(&server, file).await.unwrap();
+    let standing = b.check_leave(&server).await.unwrap_err().standing();
+    assert_eq!(standing, Some(Standing::DeviceRemoved));
+    server.behave();
+
+    // A log cut back is not the one this device read.
+    server.roll_back(b.library(), 0);
+    let checked = b.check_leave(&server).await;
+    assert!(matches!(checked, Err(Error::LogFault(_))), "{checked:?}");
+}
+
+/// This device's own removal, asked again after its answer was lost, is done, though the server no
+/// longer says what it holds; and an application that keeps no files passes the store that is
+/// none.
+#[tokio::test]
+async fn removing_this_device_again_after_a_lost_answer_is_done() {
+    let server = Server::new();
+    let (mut a, _) = two_level(&server).await;
+    server.lose_if(|request| request.target.ends_with("/devices/remove"));
+    let lost = a.remove_itself(&server).await;
+    assert!(matches!(lost, Err(Error::Transport(_))), "{lost:?}");
+    server.behave();
+    let again = a.remove_itself(&server).await.unwrap();
+    assert_eq!(again, Removal::ThisDevice);
+
+    let mut c = Dev::new(create_library(&server, now).await.unwrap()).await;
+    c.run("INSERT INTO settings VALUES ('theme', 'dark')").await;
+    let clock = || server.time();
+    let checked = check_leave(&mut c.conn, &c.replica, &server, &c.credentials, &(), clock).await;
+    assert_eq!(self::lost(checked), (1, 0, Some(0)));
+    c.sync(&server).await.unwrap();
+    check_leave(&mut c.conn, &c.replica, &server, &c.credentials, &(), clock)
+        .await
+        .unwrap();
 }

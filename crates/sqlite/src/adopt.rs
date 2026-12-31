@@ -101,9 +101,15 @@ impl Replica {
         let mut found: Vec<(usize, String, fongo_sync_core::model::Row)> = Vec::new();
         for idx in order {
             let scanned = every_row(db, self.collection(idx))?;
-            // A row that cannot be sent as written is left marked, as a whole install leaves
-            // every row, for a collect to hold.
-            for raw in scanned.unsendable {
+            let limit = db.length_limit();
+            let (long, mut rows): (Vec<_>, Vec<_>) =
+                scanned.rows.into_iter().partition(|(k, r)| {
+                    image::too_long(&self.collection(idx).name, k, r, limit).is_some()
+                });
+            let long = long.into_iter().map(|(key, _)| key.into_bytes());
+            // A row that cannot be sent as written, or recorded, is left marked, as a whole
+            // install leaves every row, for a collect to hold.
+            for raw in scanned.unsendable.into_iter().chain(long) {
                 db.exec(
                     "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
                      VALUES (?1, CAST(?2 AS TEXT), 0, 0)",
@@ -113,7 +119,6 @@ impl Replica {
                     ],
                 )?;
             }
-            let mut rows = scanned.rows;
             rows.sort_by(|a, b| a.0.cmp(&b.0));
             found.extend(rows.into_iter().map(|(key, row)| (idx, key, row)));
         }
@@ -365,7 +370,15 @@ impl Replica {
         let mut records = Vec::new();
         for r in &rows {
             let name = as_text(&r[0])?;
+            // Of a collection only another program's registry has, where the record of the registry
+            // the rows were recorded with is damaged: marked, as a whole install marks what it
+            // finds, for that program to collect.
             let Some(idx) = self.registry.index(name) else {
+                db.exec(
+                    "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq)
+                     VALUES (?1, ?2, 0, 0)",
+                    &[r[0].clone(), r[1].clone()],
+                )?;
                 db.exec(
                     "DELETE FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
                     &[r[0].clone(), r[1].clone()],
@@ -391,6 +404,7 @@ impl Replica {
                 },
                 seq: u32::try_from(as_int(&r[4])?).unwrap_or(u32::MAX),
                 row: image,
+                made: false,
             });
         }
         let adopted = records.len();
@@ -402,7 +416,8 @@ impl Replica {
             cx.adopting = false;
         }
         if !recorded(db)? {
-            db.exec("DELETE FROM main.fongo_found", &[])?;
+            // The rows a trigger made that wait are kept there too, under a batch of their own.
+            db.exec("DELETE FROM main.fongo_found WHERE batch = -1", &[])?;
             db.exec(
                 "DELETE FROM main.fongo_meta WHERE key = 'found_registry'",
                 &[],

@@ -35,7 +35,8 @@ const LEN: usize = LEN_WITHOUT_WRAP + 32;
 ///
 /// Credentials kept from one sync to the next, and their clones, also remember in memory the public
 /// keys of the library's devices, so that a sync asks the server for the device list only for a
-/// device it does not know. [`Credentials::to_bytes`] leaves them out.
+/// device it does not know. [`Credentials::to_bytes`] leaves them out: the database a sync runs on
+/// keeps them beside its position in the log, where the first sync after a restart finds them.
 ///
 /// `Debug` shows only the public parts.
 #[derive(Clone)]
@@ -154,17 +155,17 @@ impl Credentials {
         self.wrap.as_ref().map(WrapSecret::wrap_key)
     }
 
-    /// The key of `device`, if a device list fetched with these credentials held it.
+    /// The key of `device`, if a device list these credentials were given held it.
     pub(crate) fn listed(&self, device: DeviceId) -> Option<VerifyingKey> {
         self.known().get(&device).copied()
     }
 
-    /// Keeps the keys of a device list the server answered, beside those of earlier ones: another
+    /// Keeps the keys of a device list, as the server answered it or as a database kept it, beside those of earlier ones: another
     /// sync with a clone may have kept a later list meanwhile. An id is a hash of its key, so none
     /// kept goes wrong.
-    pub(crate) fn keep_listed(&self, keys: impl Iterator<Item = VerifyingKey>) {
+    pub(crate) fn keep_listed(&self, keys: &[VerifyingKey]) {
         self.known()
-            .extend(keys.map(|key| (DeviceId::of(&key), key)));
+            .extend(keys.iter().map(|key| (DeviceId::of(key), *key)));
     }
 
     fn known(&self) -> MutexGuard<'_, HashMap<DeviceId, VerifyingKey>> {
@@ -277,8 +278,8 @@ mod tests {
         let key = |n| SigningKey::from_bytes(&[n; 32]).verifying_key();
         let (first, second) = (key(1), key(2));
         let credentials = credentials();
-        credentials.clone().keep_listed([first, second].into_iter());
-        credentials.keep_listed([first].into_iter());
+        credentials.clone().keep_listed(&[first, second]);
+        credentials.keep_listed(&[first]);
         for key in [first, second] {
             assert_eq!(credentials.listed(DeviceId::of(&key)), Some(key));
         }

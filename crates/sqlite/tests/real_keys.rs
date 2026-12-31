@@ -480,6 +480,57 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// A mark another SQLite wrote under fifteen digits stays unread while a program whose registry
+/// lacks its collection collects, for the program that has it.
+#[tokio::test]
+async fn a_mark_held_under_fifteen_digits_outlives_a_collect_by_a_registry_lacking_its_collection()
+{
+    let world = World::new(5);
+    let mut u = Device::new(&world, 0).await;
+    if !alike(&mut u.conn).await {
+        return;
+    }
+    let other = Replica::new(
+        Registry::new(vec![Collection::minted("o", "o", "id").field("name")]).unwrap(),
+    );
+    let both = Registry::new(vec![
+        points().collections()[0].clone(),
+        other.registry().collections()[0].clone(),
+    ])
+    .unwrap();
+    u.replica = Replica::new(both);
+    run(
+        &mut u.conn,
+        "CREATE TABLE o (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    run(&mut u.conn, "INSERT INTO p VALUES (0.1 + 0.2, 'a')").await;
+    u.push().await;
+    run(&mut u.conn, "UPDATE p SET label = 'a2'").await;
+    run(
+        &mut u.conn,
+        &format!("UPDATE fongo_dirty SET key = {}", fifteen("key")),
+    )
+    .await;
+    assert_eq!(
+        lines(&mut u.conn, "SELECT key FROM fongo_dirty").await,
+        ["[0.3]"]
+    );
+    run(&mut u.conn, "INSERT INTO o (name) VALUES ('n')").await;
+    other.collect(&mut u.conn).await.unwrap();
+    other.collect(&mut u.conn).await.unwrap();
+    let sent = u.push().await;
+    assert!(
+        sent.iter().any(|c| c.value == Value::Text("a2".into())),
+        "{sent:?}"
+    );
+    assert_eq!(
+        lines(&mut u.conn, "SELECT key FROM fongo_dirty").await,
+        Vec::<String>::new()
+    );
+}
+
 /// A build before this one, under a SQLite writing fifteen digits, collected the mark of a row's
 /// removal as the mark of another row those digits write alike, and the removal went unsent. The
 /// next install under a SQLite writing reals as the kernel sends it.
@@ -579,8 +630,8 @@ async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row(
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
-/// A store this build has installed, or upgraded from layout 6, is of layout 8, which every call
-/// of a build of layout 6 or 7 refuses, changing nothing, as every call of this one refuses a layout
+/// A store this build has installed, or upgraded from layout 6, is of layout 9, which every call
+/// of a build of layout 6, 7 or 8 refuses, changing nothing, as every call of this one refuses a layout
 /// after its own: no build before this one keeps a store under fifteen digits once this one has
 /// moved its keys off them.
 #[tokio::test]
@@ -592,7 +643,7 @@ async fn a_build_before_this_one_refuses_every_call_on_a_store_this_one_installe
     }
     let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
     let layout = "SELECT CAST(value AS TEXT) FROM fongo_meta WHERE key = 'layout'";
-    assert_eq!(lines(&mut u.conn, layout).await, ["8"]);
+    assert_eq!(lines(&mut u.conn, layout).await, ["9"]);
     run(&mut v.conn, "INSERT INTO p VALUES (0.1 + 0.2, 'pt')").await;
     let sent = v.push().await;
     u.take(&sent).await;
@@ -602,11 +653,11 @@ async fn a_build_before_this_one_refuses_every_call_on_a_store_this_one_installe
         ["[0.3]"]
     );
     u.replica.install(&mut u.conn).await.unwrap();
-    assert_eq!(lines(&mut u.conn, layout).await, ["8"]);
+    assert_eq!(lines(&mut u.conn, layout).await, ["9"]);
     run(
         &mut u.conn,
         "INSERT INTO p VALUES (0.3, 'three');
-         UPDATE fongo_meta SET value = 9 WHERE key = 'layout'",
+         UPDATE fongo_meta SET value = 10 WHERE key = 'layout'",
     )
     .await;
     let held = "SELECT 'id ' || key FROM fongo_ids UNION ALL SELECT 'mark ' || key FROM fongo_dirty
@@ -623,12 +674,12 @@ async fn a_build_before_this_one_refuses_every_call_on_a_store_this_one_installe
         format!("{:?}", r.inspect(c).await),
     ];
     for answer in answers {
-        assert_eq!(answer, "Err(NewerLayout { found: 9, known: 8 })");
+        assert_eq!(answer, "Err(NewerLayout { found: 10, known: 9 })");
     }
     assert_eq!(lines(&mut u.conn, held).await, before);
     run(
         &mut u.conn,
-        "UPDATE fongo_meta SET value = 8 WHERE key = 'layout'",
+        "UPDATE fongo_meta SET value = 9 WHERE key = 'layout'",
     )
     .await;
     settle(&mut u, &mut v).await;
@@ -1590,7 +1641,7 @@ async fn rows_an_earlier_build_found_under_fifteen_digits_are_adopted_as_themsel
             "SELECT CAST(value AS TEXT) FROM fongo_meta WHERE key = 'layout'"
         )
         .await,
-        ["8"]
+        ["9"]
     );
     while more {
         more = replica.install_step(&mut conn, 1).await.unwrap().more;

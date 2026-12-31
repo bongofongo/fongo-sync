@@ -15,7 +15,7 @@ use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Error, SyncReport, TransportError};
-use fongo_sync_testkit::{Device, TestServer, join, new_library};
+use fongo_sync_testkit::{Device, Endpoint, TestServer, join, new_library};
 use sqlx::ConnectOptions;
 use sqlx::sqlite::SqliteConnectOptions;
 
@@ -346,6 +346,232 @@ async fn failures_back_off_doubling_to_a_cap_and_a_success_resets() {
     assert!(d.ran(&server).await);
     assert_eq!(d.status(), Status::Idle);
     assert_eq!(d.not_due(&server).await.1, Due::Idle);
+}
+
+/// Over a link that drops every sync, each still reads some of a long log and applies it as it
+/// fails, whether the application then records the failure or drops the run first. Only syncs that
+/// got no further lengthen the wait.
+#[tokio::test]
+async fn a_failed_sync_that_got_further_in_the_log_waits_as_after_a_first_failure() {
+    async fn position(d: &mut Synced) -> u64 {
+        let library = d.library();
+        fongo_sync_client::cursor(&mut d.device.conn, library)
+            .await
+            .unwrap()
+    }
+    for dropped in [false, true] {
+        let server = TestServer::new();
+        let t = base();
+        let mut d = opened_and_synced(&server, "further", t).await;
+        let joined = join(&server, &d.device.credentials).await.unwrap();
+        let mut other = Device::in_memory(SCHEMA, replica(), joined).await.unwrap();
+        for n in 0..12 {
+            other
+                .execute(&format!("INSERT INTO books (title) VALUES ('Volume {n}')"))
+                .await
+                .unwrap();
+            other.sync(&server).await.unwrap();
+        }
+        server.page_batches(1);
+        let mut now = t + ms(SchedulePolicy::default().interval);
+        // Whether each sync gets further, and the wait after it.
+        let syncs = [
+            (true, 30),
+            (true, 30),
+            (true, 30),
+            (false, 60),
+            (false, 120),
+            (true, 30),
+            (false, 60),
+            (true, 30),
+        ];
+        for (n, (further, wait)) in syncs.into_iter().enumerate() {
+            d.set_clock(now);
+            let before = position(&mut d).await;
+            let Device {
+                conn,
+                replica,
+                credentials,
+            } = &mut d.device;
+            let (replica, credentials) = (&*replica, &*credentials);
+            let failed = tokio::sync::Notify::new();
+            let sync = d.scheduler.sync_if_due(conn, replica, async |conn| {
+                server.drop_at(Endpoint::Read, if further { 3 } else { 1 });
+                let result =
+                    fongo_sync_client::sync(conn, replica, &server, credentials, || server.time())
+                        .await;
+                failed.notify_one();
+                if dropped {
+                    std::future::pending::<()>().await;
+                }
+                result
+            });
+            tokio::select! {
+                biased;
+                result = sync => assert!(!dropped && result.is_err(), "{result:?}"),
+                () = failed.notified(), if dropped => {}
+            }
+            assert_eq!(position(&mut d).await > before, further, "sync {n}");
+            if n % 2 == 1 {
+                d.reopen("1.0");
+            }
+            let due = Some(now + wait * 1000);
+            let schedule = d.schedule().await;
+            assert_eq!(
+                (schedule.next_at, schedule.why),
+                (due, Some(Due::Retry)),
+                "sync {n}, dropped after it failed: {dropped}"
+            );
+            assert_eq!(d.not_due(&server).await, (due, Due::Retry));
+            assert_eq!(d.status(), Status::Failing(schedule.backoff.unwrap()));
+            now += wait * 1000;
+        }
+    }
+}
+
+/// What a sync sent before it failed is further in the log too.
+#[tokio::test]
+async fn a_failed_sync_that_sent_an_envelope_waits_as_after_a_first_failure() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "sent-some", t).await;
+    server.max_batch_bytes(1_000);
+    for n in 0..60 {
+        let title = "Middlemarch ".repeat(5);
+        d.device
+            .execute(&format!("INSERT INTO books (title) VALUES ('{title}{n}')"))
+            .await
+            .unwrap();
+    }
+    let mut now = t + ms(SchedulePolicy::default().interval);
+    // Whether each sync has an envelope accepted, and the wait after it.
+    for (further, wait) in [
+        (false, 30),
+        (false, 60),
+        (true, 30),
+        (true, 30),
+        (false, 60),
+    ] {
+        d.set_clock(now);
+        let held = server.log_len();
+        server.drop_at(Endpoint::Append, if further { 2 } else { 1 });
+        assert!(d.if_due(&server).await.is_err());
+        assert_eq!(server.log_len() > held, further);
+        now += wait * 1000;
+        assert_eq!(d.not_due(&server).await, (Some(now), Due::Retry));
+    }
+}
+
+/// An uplink too slow for the envelope that waits, or a proxy that refuses it, while another device
+/// goes on writing: each sync reads what is new and sends the whole envelope in vain. What it read
+/// must not bring the next try forward, or the envelope goes up again every half minute.
+#[tokio::test]
+async fn syncs_that_read_on_but_never_send_wait_longer_each_time() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Append {
+        Lost,
+        Refused,
+        CutOff,
+    }
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    for append in [Append::Lost, Append::Refused, Append::CutOff] {
+        let server = TestServer::new();
+        let t = base();
+        let mut d = opened_and_synced(&server, "never-sent", t).await;
+        let joined = join(&server, &d.device.credentials).await.unwrap();
+        let mut other = Device::in_memory(SCHEMA, replica(), joined).await.unwrap();
+        d.device
+            .execute("INSERT INTO books (title) VALUES ('Middlemarch')")
+            .await
+            .unwrap();
+        let mut now = t + ms(SchedulePolicy::default().interval);
+        let (end, mut write_at) = (now + DAY, now);
+        let mut waits = Vec::new();
+        while now < end {
+            while write_at <= now {
+                other
+                    .execute("INSERT INTO books (title) VALUES ('Romola')")
+                    .await
+                    .unwrap();
+                other.sync(&server).await.unwrap();
+                write_at += 5 * 60 * 1000;
+            }
+            d.set_clock(now);
+            let sent = server.count(Endpoint::Append);
+            match append {
+                Append::Lost => {
+                    server.drop_at(Endpoint::Append, 1);
+                    assert!(d.if_due(&server).await.is_err());
+                }
+                Append::Refused => {
+                    server.refuse_appends(Some(ErrorCode::TooLarge));
+                    assert!(d.if_due(&server).await.is_err());
+                    server.refuse_appends(None);
+                }
+                Append::CutOff => {
+                    server.hold_nth_on(Endpoint::Append, 1);
+                    tokio::select! {
+                        result = d.if_due(&server) => panic!("{result:?}"),
+                        () = server.held() => {}
+                    }
+                    server.release();
+                }
+            }
+            // One held never reaches the count: that it was held says that it was sent.
+            assert!(append == Append::CutOff || server.count(Endpoint::Append) > sent);
+            let (next, why) = d.not_due(&server).await;
+            assert_eq!(why, Due::Retry);
+            waits.push((next.unwrap() - now) / 1000);
+            now = next.unwrap();
+        }
+        let doubled = waits.iter().zip([30, 60, 120, 240, 480, 960]);
+        assert!(
+            doubled.clone().all(|(wait, doubled)| *wait == doubled)
+                && waits[6..].iter().all(|&wait| wait == 1800),
+            "{append:?}: {} tries in a day, waiting {:?}",
+            waits.len(),
+            &waits[..10]
+        );
+        assert_eq!(waits.len(), 53, "{append:?}");
+    }
+}
+
+/// What a sync read and had not applied yet is lost where it is cut off, so nothing was got done.
+#[tokio::test]
+async fn a_sync_cut_off_with_what_it_read_not_yet_applied_lengthens_the_wait() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "cut-off", t).await;
+    let joined = join(&server, &d.device.credentials).await.unwrap();
+    let mut other = Device::in_memory(SCHEMA, replica(), joined).await.unwrap();
+    for n in 0..6 {
+        other
+            .execute(&format!("INSERT INTO books (title) VALUES ('Volume {n}')"))
+            .await
+            .unwrap();
+        other.sync(&server).await.unwrap();
+    }
+    server.page_batches(1);
+    let library = d.library();
+    let before = fongo_sync_client::cursor(&mut d.device.conn, library)
+        .await
+        .unwrap();
+    let mut now = t + ms(SchedulePolicy::default().interval);
+    for wait in [30, 60, 120] {
+        d.set_clock(now);
+        server.hold_nth_on(Endpoint::Read, 4);
+        tokio::select! {
+            result = d.if_due(&server) => panic!("{result:?}"),
+            () = server.held() => {}
+        }
+        server.release();
+        let after = fongo_sync_client::cursor(&mut d.device.conn, library)
+            .await
+            .unwrap();
+        assert_eq!(after, before);
+        now += wait * 1000;
+        assert_eq!(d.not_due(&server).await, (Some(now), Due::Retry));
+    }
 }
 
 #[tokio::test]
@@ -2305,6 +2531,14 @@ async fn another_process() {
                 sqlx::query(SCHEMA[0]).execute(&mut db).await.unwrap();
                 let replica = replica();
                 replica.install(&mut db).await.unwrap();
+                // This database only stands in for the one the test's device has, so how far in
+                // the log it is must not be read: a later build's client tables prevent it.
+                for sql in [
+                    "CREATE TABLE fongo_client_meta (layout INTEGER NOT NULL)",
+                    "INSERT INTO fongo_client_meta VALUES (1000)",
+                ] {
+                    sqlx::query(sql).execute(&mut db).await.unwrap();
+                }
                 let run = scheduler.begin(&mut db, &replica).await.unwrap();
                 let result = match line.as_str() {
                     "failed" => Err(Chosen(Ended::Failed)),
@@ -3927,6 +4161,240 @@ async fn an_unreadable_setting_stops_automatic_sync_until_repaired() {
         assert_eq!(d.idle_sync().await, IfDue::Ran(()));
         assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
         assert_eq!(d.not_due(&server).await.1, Due::Idle);
+    }
+}
+
+/// A schedule damaged before the application opened, and one sync the user asks for: the write
+/// after it must not record as the user's choice that automatic sync is off, which is only how
+/// the damaged file was read.
+#[tokio::test]
+async fn a_sync_asked_for_over_a_damaged_schedule_does_not_turn_automatic_sync_off_for_good() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "damaged-then-asked", base()).await;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), br#"{"layout":1,"only_wh"#).unwrap();
+    d.reopen("1.0");
+    assert_eq!(
+        d.scheduler.health().borrow().file,
+        FileState::Unreadable,
+        "the damage is told at open"
+    );
+    d.asked(&server).await.unwrap();
+    d.reopen("1.0");
+    let health = d.scheduler.health().borrow().clone();
+    assert!(
+        health.automatic,
+        "automatic sync is off and nothing says why: {health:?}, {}",
+        String::from_utf8_lossy(&d.file().unwrap())
+    );
+}
+
+/// Ways a schedule can be damaged so that the setting in it cannot be read.
+const SETTING_LOST: [&[u8]; 5] = [
+    b"",
+    br#"{"layout":1,"only_wh"#,
+    &[0; 64],
+    br#"{"layout":1,"only_when_asked":null}"#,
+    br#"{"layout":"one"}"#,
+];
+
+/// Whatever first replaces a schedule damaged before the open, however it was damaged, saves
+/// automatic sync on, as with no file, and the edits made since then go out on their own.
+#[tokio::test]
+async fn whatever_replaces_a_damaged_schedule_leaves_automatic_sync_on() {
+    let server = TestServer::new();
+    let t = base();
+    let interval = ms(SchedulePolicy::default().interval);
+    for damaged in SETTING_LOST {
+        for change in ["synced", "failed", "dropped", "stopped", "anew"] {
+            let case = format!("{change} over {:?}", String::from_utf8_lossy(damaged));
+            let mut d = opened_and_synced(&server, "damaged-replaced", t).await;
+            std::fs::write(d.dir.join(SCHEDULE_FILE), damaged).unwrap();
+            d.reopen("1.0");
+            assert_eq!(d.idle_sync().await, IfDue::Off, "{case}");
+            let health = d.scheduler.health().borrow().clone();
+            assert_eq!(
+                (health.automatic, health.file),
+                (false, FileState::Unreadable),
+                "{case}"
+            );
+            let library = d.library();
+            let Device { conn, replica, .. } = &mut d.device;
+            match change {
+                "stopped" => d.scheduler.stop(Stop::LibraryLapsed).await,
+                "anew" => d.scheduler.anew(library).await,
+                _ => {
+                    let run = d.scheduler.begin(conn, replica).await.unwrap();
+                    match change {
+                        "synced" => run.end(&Ok::<_, Error>(())).await,
+                        "failed" => run.end(&Err::<(), _>(Chosen(Ended::Failed))).await,
+                        _ => drop(run),
+                    }
+                }
+            }
+            assert_eq!(kept(&d)["only_when_asked"], false, "{case}");
+            d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1)
+                .await;
+            for reopened in [false, true] {
+                if reopened {
+                    d.reopen("1.0");
+                }
+                let health = d.scheduler.health().borrow().clone();
+                assert_eq!(
+                    (health.automatic, health.file),
+                    (true, FileState::Written),
+                    "{case}"
+                );
+            }
+            d.set_clock(t + interval);
+            let IfDue::Ran(report) = d.if_due(&server).await.unwrap() else {
+                panic!("{case}: the edit was never sent");
+            };
+            assert!(report.sent > 0, "{case}");
+        }
+    }
+}
+
+/// A scheduler that read the setting before the file was damaged saves that one, on or off.
+#[tokio::test]
+async fn a_schedule_damaged_while_the_scheduler_runs_keeps_the_setting_known() {
+    let server = TestServer::new();
+    for damaged in SETTING_LOST {
+        for on in [true, false] {
+            let mut d = opened_and_synced(&server, "damaged-running", base()).await;
+            d.scheduler.set_automatic(on).await.unwrap();
+            std::fs::write(d.dir.join(SCHEDULE_FILE), damaged).unwrap();
+            assert_eq!(d.idle_sync().await, IfDue::Off);
+            assert_eq!(
+                d.scheduler.health().borrow().file,
+                FileState::Unreadable,
+                "the damage is told"
+            );
+            d.asked(&server).await.unwrap();
+            assert_eq!(kept(&d)["only_when_asked"], !on);
+            assert_eq!(d.scheduler.health().borrow().automatic, on);
+            d.reopen("1.0");
+            assert_eq!(d.scheduler.health().borrow().automatic, on);
+        }
+    }
+}
+
+/// An opt-out that can still be read is the user's, whatever else in the file is damaged.
+#[tokio::test]
+async fn an_opt_out_read_from_a_damaged_schedule_outlives_a_sync_asked_for() {
+    let server = TestServer::new();
+    for (field, value) in [
+        ("failures", serde_json::json!("x")),
+        ("library", serde_json::json!("1234")),
+        ("layout", serde_json::json!("one")),
+    ] {
+        let mut d = opened_and_synced(&server, "damaged-opt-out", base()).await;
+        d.scheduler.set_automatic(false).await.unwrap();
+        let mut damaged = kept(&d);
+        damaged[field] = value;
+        std::fs::write(d.dir.join(SCHEDULE_FILE), damaged.to_string()).unwrap();
+        d.reopen("1.0");
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+        d.asked(&server).await.unwrap();
+        assert_eq!(kept(&d)["only_when_asked"], true, "{field}");
+        d.reopen("1.0");
+        assert_eq!(d.idle_sync().await, IfDue::Off, "{field}");
+    }
+}
+
+/// While the sync asked for over a damaged schedule runs, the user turns automatic sync off in
+/// another process: the end of the sync takes that in.
+#[tokio::test]
+async fn an_opt_out_saved_elsewhere_during_a_sync_over_a_damaged_schedule_stands() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "damaged-off-elsewhere", base()).await;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), b"").unwrap();
+    d.reopen("1.0");
+    let Device { conn, replica, .. } = &mut d.device;
+    let run = d.scheduler.begin(conn, replica).await.unwrap();
+    Other::start(&d).tell("off");
+    run.end(&Ok::<_, Error>(())).await;
+    assert_eq!(kept(&d)["only_when_asked"], true);
+    assert_eq!(d.idle_sync().await, IfDue::Off);
+}
+
+/// A process killed before the rename leaves the damaged file and a cut temporary one: the next
+/// open still tells of the damage, and the next sync asked for replaces it. A write that fails
+/// is made again at the next ask.
+#[tokio::test]
+async fn a_damaged_schedule_not_replaced_is_told_again_and_replaced_later() {
+    let server = TestServer::new();
+    let t = base();
+    let mut d = opened_and_synced(&server, "damaged-killed", t).await;
+    let damaged = br#"{"layout":1,"only_wh"#;
+    std::fs::write(d.dir.join(SCHEDULE_FILE), damaged).unwrap();
+    std::fs::write(d.dir.join(format!(".{SCHEDULE_FILE}.1.0")), b"{\"ended").unwrap();
+    d.reopen("1.0");
+    {
+        let _read_only = ReadOnly::new(&d.dir);
+        d.asked(&server).await.unwrap();
+        assert_eq!(d.file().unwrap(), damaged);
+        let health = d.scheduler.health().borrow().clone();
+        assert_eq!(
+            (health.automatic, health.file),
+            (true, FileState::NotWritten)
+        );
+        d.reopen("1.0");
+        let health = d.scheduler.health().borrow().clone();
+        assert_eq!(
+            (health.automatic, health.file),
+            (false, FileState::Unreadable)
+        );
+        d.asked(&server).await.unwrap();
+    }
+    assert_eq!(d.not_due(&server).await.1, Due::Idle);
+    assert_eq!(kept(&d)["only_when_asked"], false);
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Written);
+}
+
+/// Values no scheduler would write, in a schedule that reads whole or in part, put an edit off
+/// by no more than the longest wait.
+#[tokio::test]
+async fn absurd_values_in_a_schedule_never_hold_an_edit_for_good() {
+    let server = TestServer::new();
+    let t = base();
+    let lapsed = serde_json::json!({"stop":"library_lapsed"});
+    let cases = [
+        serde_json::json!({"ended_at": i64::MAX}),
+        serde_json::json!({"ended_at": i64::MIN}),
+        serde_json::json!({"failures": u32::MAX, "ended_at": i64::MAX, "failed_from": u64::MAX}),
+        serde_json::json!({"failures": u32::MAX, "ended_at": null}),
+        serde_json::json!({"failures": -1}),
+        serde_json::json!({"started": {"node": "0".repeat(32), "written": i64::MAX}}),
+        serde_json::json!({"started": {"node": "f".repeat(32), "written": i64::MAX,
+            "examined": i64::MAX}}),
+        serde_json::json!({"stopped": lapsed, "stopped_at": i64::MAX}),
+        serde_json::json!({"stopped": lapsed, "stopped_at": i64::MIN}),
+        serde_json::json!({"generation": (1_u64 << 62) - 1}),
+        serde_json::json!({"generation": u64::MAX}),
+        serde_json::json!({"cadence": "weekly", "next_at": i64::MAX}),
+    ];
+    for case in cases {
+        for reopened in [false, true] {
+            let mut d = opened_and_synced(&server, "absurd", t).await;
+            let mut absurd = kept(&d);
+            for (field, value) in case.as_object().unwrap() {
+                absurd[field] = value.clone();
+            }
+            std::fs::write(d.dir.join(SCHEDULE_FILE), absurd.to_string()).unwrap();
+            if reopened {
+                d.reopen("1.0");
+            }
+            d.write_at("INSERT INTO books (title) VALUES ('Romola')", t + 1)
+                .await;
+            let mut sent = 0;
+            for at in [t + 2, t + 2 + ms(SchedulePolicy::default().max_backoff)] {
+                d.set_clock(at);
+                if let IfDue::Ran(report) = d.if_due(&server).await.unwrap() {
+                    sent += report.sent;
+                }
+            }
+            assert!(sent > 0, "{case}, reopened: {reopened}");
+        }
     }
 }
 

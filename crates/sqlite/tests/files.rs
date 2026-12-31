@@ -756,6 +756,101 @@ async fn a_purge_elsewhere_is_no_work_lost_to_the_delete() {
     assert_eq!((applied.accepted, applied.conflicts), (1, Vec::new()));
 }
 
+/// Two devices that hold a book with a cover, and an edit of `column` one of them has not sent.
+/// The other then runs `ends` in turn, each dated after the edit. Returns the work the first says
+/// it lost in each apply: of all that at once, or of each statement's changes alone.
+async fn lost_to(seed: u64, column: &str, ends: &[&str], at_once: bool) -> Vec<usize> {
+    let world = World::new(seed);
+    let replica = Replica::new(registry(2));
+    let mut a = database(&world, 1, &replica).await;
+    let mut b = database(&world, 2, &replica).await;
+    with_file(
+        &mut a,
+        "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?1)",
+        file(1),
+    )
+    .await;
+    replica.collect(&mut a).await.unwrap();
+    let made = sent(&replica, &mut a).await;
+    replica.apply(&mut b, &made).await.unwrap();
+    with_file(&mut b, &format!("UPDATE books SET {column} = ?1"), file(2)).await;
+    replica.collect(&mut b).await.unwrap();
+    let mut batches = Vec::new();
+    for end in ends {
+        world.later(1_000);
+        if *end == "purge" {
+            let steps = purge(&replica, &mut a, u64::MAX, 10).await;
+            assert_eq!(steps.iter().map(|p| p.cleared).sum::<usize>(), 1);
+        } else {
+            run(&mut a, end).await;
+            replica.collect(&mut a).await.unwrap();
+        }
+        batches.push(sent(&replica, &mut a).await);
+    }
+    if at_once {
+        batches = vec![batches.concat()];
+    }
+    let mut lost = Vec::new();
+    for batch in batches {
+        let applied = replica.apply(&mut b, &batch).await.unwrap();
+        for c in &applied.conflicts {
+            assert_eq!((c.field.as_str(), c.remote_won), (DELETED, true), "{c:?}");
+        }
+        lost.push(applied.conflicts.len());
+    }
+    lost
+}
+
+/// Clearing a file is no work, but what it cleared may be: an edit not sent is lost to the
+/// deletion that comes with the clearing, as an edit of any other field is.
+#[tokio::test]
+async fn an_unsent_file_lost_to_a_delete_that_cleared_the_field_too_is_reported() {
+    const DELETE: &str = "DELETE FROM books";
+    let mut told = Vec::new();
+    for (column, ends) in [
+        ("cover", [DELETE, "purge"]),
+        ("cover", ["UPDATE books SET cover = NULL", DELETE]),
+        ("title", ["UPDATE books SET title = NULL", DELETE]),
+    ] {
+        let at_once = lost_to(31, column, &ends, true).await;
+        told.push((column, ends[0], at_once));
+    }
+    assert_eq!(
+        told,
+        [
+            ("cover", DELETE, vec![1]),
+            ("cover", "UPDATE books SET cover = NULL", vec![1]),
+            ("title", "UPDATE books SET title = NULL", vec![1]),
+        ]
+    );
+}
+
+/// In applies of their own, the deletion is told of when it comes first, and the clearing after it
+/// adds nothing. An edit cleared in an earlier apply was lost to the clearing, in a field that
+/// reports no conflicts, and the deletion after it took nothing: neither apply says anything.
+#[tokio::test]
+async fn an_unsent_file_cleared_in_an_earlier_apply_is_not_lost_to_the_delete_after_it() {
+    const DELETE: &str = "DELETE FROM books";
+    let purged = lost_to(32, "cover", &[DELETE, "purge"], false).await;
+    assert_eq!(purged, [1, 0]);
+    let cleared = lost_to(
+        33,
+        "cover",
+        &["UPDATE books SET cover = NULL", DELETE],
+        false,
+    )
+    .await;
+    assert_eq!(cleared, [0, 0]);
+    let titled = lost_to(
+        34,
+        "title",
+        &["UPDATE books SET title = NULL", DELETE],
+        false,
+    )
+    .await;
+    assert_eq!(titled, [0, 0]);
+}
+
 /// A field already cleared, or whose winner a clearing cannot beat, is not written again.
 #[tokio::test]
 async fn purging_writes_only_where_its_null_wins() {
@@ -1014,7 +1109,7 @@ async fn an_upgrade_indexes_the_files_already_held() {
         }
         let refused = one.refers(&mut b, &[hash(1)]).await;
         assert!(
-            matches!(refused, Err(Error::OlderLayout { found, known: 8 }) if found == layout),
+            matches!(refused, Err(Error::OlderLayout { found, known: 9 }) if found == layout),
             "{refused:?}"
         );
         one.install(&mut b).await.unwrap();
@@ -1409,6 +1504,7 @@ async fn nothing_pending_holds_only_when_the_state_is_what_was_merged() {
     // A first install in steps that has not adopted every row it found.
     assert!(replica.install_step(&mut a, 1).await.unwrap().more);
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 2);
     support::collect_in_steps(&replica, &mut a, 1).await;
     // Changes waiting in the outbox.
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
@@ -1417,12 +1513,27 @@ async fn nothing_pending_holds_only_when_the_state_is_what_was_merged() {
     // A row written and not collected.
     run(&mut a, "UPDATE books SET title = 'Felix Holt' WHERE id = 1").await;
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 1);
     replica.collect(&mut a).await.unwrap();
+    // Its change waits, and it is written again: one row all the same. A new row, not collected,
+    // has no entity yet, and a deleted one still has.
+    for (sql, rows) in [
+        ("UPDATE books SET title = 'Silas Marner' WHERE id = 1", 1),
+        ("INSERT INTO books (title) VALUES ('Adam Bede')", 2),
+        ("DELETE FROM books WHERE id = 2", 3),
+    ] {
+        run(&mut a, sql).await;
+        assert_eq!(replica.pending_rows(&mut a).await.unwrap(), rows, "{sql}");
+    }
+    replica.collect(&mut a).await.unwrap();
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 3);
     sent(&replica, &mut a).await;
     assert!(replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 0);
     // Capture suspended: what is written meanwhile is not known.
     replica.suspend(&mut a).await.unwrap();
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert!(replica.pending_rows(&mut a).await.is_err());
     replica
         .resume(&mut a, fongo_sync_sqlite::Resume::Send)
         .await
@@ -2055,7 +2166,7 @@ async fn an_upgrade_records_which_fields_name_files_with_it() {
                 records,
                 [
                     ("files:books".into(), String::new()),
-                    ("layout".into(), "8".into()),
+                    ("layout".into(), "9".into()),
                     ("plain:books".into(), "cover,title".into()),
                 ]
             );

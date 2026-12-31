@@ -1040,6 +1040,53 @@ async fn an_apply_that_brings_no_deletion_asks_nothing_about_work_lost() {
     );
 }
 
+/// A deletion of rows this device never wrote to took none of its work, however much of that waits
+/// to be sent: the apply reads none of it, and costs as many statements with more of it waiting.
+#[tokio::test]
+async fn a_deletion_of_rows_only_others_wrote_reads_none_of_what_waits_to_be_sent() {
+    let mut costs = Vec::new();
+    for waiting in [0, 5, 500] {
+        let mut hub = Vec::new();
+        let mut peers = [Peer::new().await, Peer::new().await];
+        peers[0]
+            .run("INSERT INTO books (title) VALUES ('Middlemarch')")
+            .await;
+        peers[0]
+            .run("INSERT INTO notes (book_id, body) VALUES (1, 'a')")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        let [a, b] = &mut peers;
+        b.run(&format!(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {waiting})
+             INSERT INTO books (title) SELECT 'mine ' || x FROM n WHERE x <= {waiting}"
+        ))
+        .await;
+        b.replica.collect(&mut b.conn).await.unwrap();
+        later();
+        a.run("DELETE FROM books WHERE id = 1").await;
+        a.push(&mut hub).await;
+        let statements = support::statements::Statements::watch(&mut b.conn).await;
+        let applied = b
+            .replica
+            .apply(&mut b.conn, &hub[b.cursor..])
+            .await
+            .unwrap();
+        assert_eq!(applied.touched.len(), 2, "{applied:#?}");
+        assert_eq!(applied.conflicts, []);
+        costs.push(statements.count());
+        for table in ["fongo_outbox", "fongo_bases"] {
+            for text in statements.texts().iter().filter(|t| t.contains(table)) {
+                let plan =
+                    support::rows(&mut b.conn, &format!("EXPLAIN QUERY PLAN {text}"), &[]).await;
+                let plan = format!("{plan:?}");
+                assert!(!plan.contains("SCAN"), "{waiting} waiting: {text}: {plan}");
+            }
+        }
+    }
+    eprintln!("statements: {costs:?}");
+    assert_eq!(costs[1], costs[2], "{costs:?}");
+}
+
 #[tokio::test]
 async fn a_reused_local_id_is_a_new_entity() {
     let mut hub = Vec::new();

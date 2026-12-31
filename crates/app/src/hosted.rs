@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::LibraryStatus;
 use fongo_sync_client::sqlite::Installed;
-use fongo_sync_client::{Credentials, Method, Request, Transport};
+use fongo_sync_client::{Credentials, FileStore, Method, Request, Transport};
 use serde::Deserialize;
 use sqlx::sqlite::SqliteConnection;
 use tokio::time::Instant;
@@ -28,8 +28,8 @@ use zeroize::Zeroizing;
 
 use crate::library::{Hooks, Library};
 use crate::membership::{
-    Ask, CredentialStore, Identity, MembershipError, Purpose, Registration, drop_next, keep,
-    keep_next,
+    Ask, CredentialStore, Identity, Losses, MembershipError, Purpose, Registration, drop_next,
+    keep, keep_next,
 };
 use crate::moving::{Going, still_served};
 
@@ -530,6 +530,8 @@ pub(crate) struct PendingLink {
     /// For a link to a library this one moves to: the library the caller saw this one sync with.
     /// Only such a link finishes a remake, and only from that library.
     moving_from: Option<LibraryId>,
+    /// The user chose to give up what only the library moved from has.
+    discard: bool,
     device_code: Zeroizing<String>,
     interval: Duration,
     slow_down: Duration,
@@ -702,6 +704,17 @@ impl<H: Hooks> Library<H> {
     /// A link's tokens are for the library it was made for, so the old link cannot make the new
     /// library.
     ///
+    /// What only the old library's server holds is looked for as by [`Library::remake`], through
+    /// `from` and in `files`: files this device does not hold, and changes of other devices it has
+    /// not read. Where there is any, or it cannot be told, this returns
+    /// [`MembershipError::WouldLose`] or [`MembershipError::NotChecked`] and nothing is changed;
+    /// `force` does not give it up, and
+    /// [`start_remake_link_and_discard`](Library::start_remake_link_and_discard) does. It is looked
+    /// for again as the library moves, by [`Library::poll_link`]. The old recovery code,
+    /// or a device still on the old library, can still reach what was left there while the server
+    /// keeps it, so have the user save that code first
+    /// ([`Credentials::recovery_code`]): the move replaces it.
+    ///
     /// `seen` is the library the caller saw this one sync with, and `from` reaches its server,
     /// which is asked first whether it still serves it, unless `force`, as [`Library::remake`]
     /// asks. The new library's credentials are stored first, beside the device's own, so that
@@ -712,7 +725,27 @@ impl<H: Hooks> Library<H> {
     /// `seen` ([`MembershipError::LibraryChanged`]). [`MembershipError::NotLinked`] where this
     /// library has no link: remake it with a token instead.
     #[allow(clippy::too_many_arguments)]
-    pub async fn start_remake_link<T: Transport, U: Transport, S: CredentialStore>(
+    pub async fn start_remake_link<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        site: &HostedSite<T>,
+        from: &U,
+        store: &S,
+        files: &F,
+        seen: LibraryId,
+        force: bool,
+        label: &str,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<LinkStarted, MembershipError> {
+        let losses = Losses::Refuse { from, files };
+        self.start_remake_with(site, from, store, losses, seen, force, label, &now)
+            .await
+    }
+
+    /// [`Library::start_remake_link`] without looking at what is lost, then or as the library
+    /// moves, as [`Library::remake_and_discard`] is of [`Library::remake`]. Only for a user who was
+    /// told so and chose it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_remake_link_and_discard<T: Transport, U: Transport, S: CredentialStore>(
         &self,
         site: &HostedSite<T>,
         from: &U,
@@ -722,6 +755,24 @@ impl<H: Hooks> Library<H> {
         label: &str,
         now: impl Fn() -> u64 + Sync,
     ) -> Result<LinkStarted, MembershipError> {
+        let losses = Losses::<U, ()>::Discard;
+        self.start_remake_with(site, from, store, losses, seen, force, label, &now)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_remake_with<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        site: &HostedSite<T>,
+        from: &U,
+        store: &S,
+        losses: Losses<'_, U, F>,
+        seen: LibraryId,
+        force: bool,
+        label: &str,
+        now: &(impl Fn() -> u64 + Sync),
+    ) -> Result<LinkStarted, MembershipError> {
+        let discard = matches!(losses, Losses::Discard);
         let label = site_label(label)?;
         let mut link = self.link.lock().await;
         if link.as_ref().is_some_and(PendingLink::under_way) {
@@ -738,11 +789,13 @@ impl<H: Hooks> Library<H> {
                 return Err(MembershipError::NotLinked);
             }
             if !force {
-                still_served(from, &current, &now).await?;
+                still_served(from, &current, now).await?;
             }
             let server = current.server.clone();
             let stored = store.load_next().await.map_err(MembershipError::Store)?;
             let library = |identity: &Identity| identity.credentials.library_id();
+            let to = stored.as_ref().map(library);
+            self.may_move(&mut conn, losses, &current, to, now).await?;
             match stored {
                 Some(mut stored)
                     if stored.purpose == Purpose::Create
@@ -775,11 +828,13 @@ impl<H: Hooks> Library<H> {
                 }
             }
         };
-        self.begin(&mut link, site, &server, library, &label, Some(seen))
+        let moving = Some((seen, discard));
+        self.begin(&mut link, site, &server, library, &label, moving)
             .await
     }
 
-    /// Asks the site for a code for `library` and keeps the link under way.
+    /// Asks the site for a code for `library` and keeps the link under way; `moving` for a remake,
+    /// with the library moved from and whether what only it has is given up.
     async fn begin<T: Transport>(
         &self,
         link: &mut Option<PendingLink>,
@@ -787,7 +842,7 @@ impl<H: Hooks> Library<H> {
         server: &str,
         library: LibraryId,
         label: &str,
-        moving_from: Option<LibraryId>,
+        moving: Option<(LibraryId, bool)>,
     ) -> Result<LinkStarted, MembershipError> {
         let started = site.start(library, label).await?;
         let now = Instant::now();
@@ -797,7 +852,8 @@ impl<H: Hooks> Library<H> {
             site: site.origin().to_owned(),
             server: server.to_owned(),
             library,
-            moving_from,
+            moving_from: moving.map(|(from, _)| from),
+            discard: moving.is_some_and(|(_, discard)| discard),
             device_code: started.device_code,
             interval,
             slow_down: site.seconds(SLOW_DOWN),
@@ -829,6 +885,13 @@ impl<H: Hooks> Library<H> {
     /// `transport`, which reaches the server: a create for a plain link, a remake and move for a
     /// remake's ([`LinkPolled::Linked`]).
     ///
+    /// Before it moves a library, it looks again for what only the library left has, through
+    /// `transport`, as that is on the same server, and in `files`, the store [`Library::upload`]
+    /// takes or `&()` for an application that keeps no files, unless the link was started with
+    /// [`Library::start_remake_link_and_discard`]: [`MembershipError::WouldLose`] and
+    /// [`MembershipError::NotChecked`] keep the link and its grant, so sync and fetch, then poll
+    /// again. For a plain link `files` is not looked at.
+    ///
     /// Safe to repeat after any failure: one while polling keeps the link, and one after the
     /// grant is stored is finished by calling again: a plain link also after a restart, from the
     /// grant stored; a remake only by its own link under way, which is kept, with its grant, until
@@ -836,11 +899,12 @@ impl<H: Hooks> Library<H> {
     /// and no grant stored, [`MembershipError::NotLinked`]; [`MembershipError::LinkLost`] where
     /// the site no longer knows the link, or the identity it was started for is gone;
     /// [`MembershipError::OtherSite`] where `site` is not the link's.
-    pub async fn poll_link<T: Transport, U: Transport, S: CredentialStore>(
+    pub async fn poll_link<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
         &self,
         site: &HostedSite<T>,
         transport: &U,
         store: &S,
+        files: &F,
         now: impl Fn() -> u64 + Sync,
     ) -> Result<LinkPolled, MembershipError> {
         let mut link = self.link.lock().await;
@@ -916,8 +980,13 @@ impl<H: Hooks> Library<H> {
             pending.grant_stored = true;
         }
         if let Some(seen) = moving_from {
+            let from = transport;
+            let losses = match pending.discard {
+                true => Losses::Discard,
+                false => Losses::Refuse { from, files },
+            };
             let finished = self
-                .finish_remake(site, transport, store, library, seen, &now)
+                .finish_remake(site, transport, store, losses, library, seen, &now)
                 .await;
             // Kept, with its grant, until the library is made: a poll after a failure tries
             // again, and nothing else finishes a remake.
@@ -1264,11 +1333,13 @@ impl<H: Hooks> Library<H> {
 
     /// Makes `library`, which the remake under way linked, with a token fetched now with the
     /// grant stored with its credentials, and moves this library to it from `seen`.
-    async fn finish_remake<T: Transport, U: Transport, S: CredentialStore>(
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_remake<T: Transport, U: Transport, S: CredentialStore, F: FileStore>(
         &self,
         site: &HostedSite<T>,
         transport: &U,
         store: &S,
+        losses: Losses<'_, U, F>,
         library: LibraryId,
         seen: LibraryId,
         now: &(impl Fn() -> u64 + Sync),
@@ -1311,7 +1382,9 @@ impl<H: Hooks> Library<H> {
         };
         let server = next.server.clone();
         let moved = self
-            .move_to(&mut conn, transport, &server, store, current, going, now)
+            .move_to(
+                &mut conn, transport, &server, store, current, going, losses, now,
+            )
             .await?;
         Ok(LinkPolled::Linked(Box::new(moved)))
     }

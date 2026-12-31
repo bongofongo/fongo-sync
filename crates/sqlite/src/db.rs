@@ -13,6 +13,7 @@ use fongo_sync_core::{Gid, Value};
 use libsqlite3_sys as ffi;
 
 use crate::error::{Error, Result};
+use crate::marks;
 use crate::replica::meta_set;
 use crate::store::APPLYING;
 
@@ -20,6 +21,9 @@ use crate::store::APPLYING;
 pub(crate) enum ApplicationWrite {
     Changed(u64),
     Refused(i32),
+    /// Not made: the database would carry the value it moves into a synced row that is to hold
+    /// another.
+    Followed,
 }
 
 /// How an operation makes its writes to the application's tables.
@@ -32,6 +36,19 @@ enum Writes {
     Repeat,
     /// Each in a savepoint of its own, so that undoing one is certain.
     Apart,
+}
+
+/// Whether an operation finds out what else each of its writes to the application's tables
+/// changes, through triggers of the application's and foreign keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watching {
+    /// It does not.
+    No,
+    /// A write changed more than its own rows where that may be a synced row: the operation is
+    /// undone and starts again, watching.
+    Wanted,
+    /// Each write is rehearsed first; see [`Db::rehearse`].
+    Yes,
 }
 
 /// Whether the capture triggers mark what an operation writes to the application's tables. The
@@ -59,6 +76,9 @@ pub(crate) struct Db {
     /// rollbacks, which may undo such writes; see [`Db::facts_written`].
     facts_written: Cell<u64>,
     writes: Cell<Writes>,
+    watching: Cell<Watching>,
+    /// Whether the last write to an application's table changed more rows than its own.
+    strayed: Cell<bool>,
     /// While application writes are made in a savepoint their maker may undo, whether it must:
     /// one was refused and may have left something. See [`Db::undoable`].
     spoiled: Cell<Option<bool>>,
@@ -66,6 +86,8 @@ pub(crate) struct Db {
     /// written them since they were read whole; see [`Db::hold_settings`].
     settings: RefCell<Option<BTreeMap<String, Value>>>,
     capture: Cell<Capture>,
+    /// Whether the database was found to have a journal; see [`Db::journaled`].
+    journaled: Cell<bool>,
 }
 
 impl Db {
@@ -79,9 +101,12 @@ impl Db {
             altered: Cell::new(0),
             facts_written: Cell::new(0),
             writes: Cell::new(Writes::Plain),
+            watching: Cell::new(Watching::No),
+            strayed: Cell::new(false),
             spoiled: Cell::new(None),
             settings: RefCell::new(None),
             capture: Cell::new(Capture::On),
+            journaled: Cell::new(false),
         }
     }
 
@@ -457,26 +482,34 @@ impl Db {
             Ok(out)
         });
         if outcome.is_err() {
-            // An interrupted statement may already have ended the transaction, so neither
-            // statement is required to succeed. Work not known to be undone must not run again.
+            // An interrupted statement may already have ended the transaction, so none of these
+            // is required to succeed. Work not known to be undone must not run again, nor be left
+            // for a COMMIT to keep: the transaction it is in ends with it.
             if self.exec_unchecked("ROLLBACK TO fongo").is_err() {
                 self.writes.set(Writes::Plain);
+                self.watching.set(Watching::No);
+                let _ = self.exec_unchecked("ROLLBACK");
+            } else {
+                let _ = self.exec_unchecked("RELEASE fongo");
             }
-            let _ = self.exec_unchecked("RELEASE fongo");
         }
         outcome
     }
 
     /// [`Db::atomically`], taking the write lock first when no transaction is open, so that while
     /// another connection writes it waits in the busy handler rather than fail at its first write.
-    /// `work` may run twice, the first run undone; see [`Db::write_application`].
+    /// `work` may run three times, each run but the last undone; see [`Db::write_application`] and
+    /// [`Db::watch`]. A database that undoes nothing is refused before `work` runs at all, leaving
+    /// the caller's transaction as it was.
     pub(crate) fn atomically_writing<T>(&self, work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
         if self.in_transaction() {
+            self.journaled()?;
             return self.repeating(work);
         }
         self.exec("BEGIN IMMEDIATE", &[])?;
         let outcome = self
-            .repeating(work)
+            .journaled()
+            .and_then(|()| self.repeating(work))
             .and_then(|out| self.exec("COMMIT", &[]).map(|_| out));
         if outcome.is_err() {
             let _ = self.exec_unchecked("ROLLBACK");
@@ -485,31 +518,116 @@ impl Db {
     }
 
     /// [`Db::atomically`], and once more, with each application write apart, if the first run
-    /// was undone for a write that only that can undo alone. A first run that succeeded, whatever
+    /// was undone for a write that only that can undo alone, and once more, with each rehearsed,
+    /// if a run was undone for what a write changed besides. A run that succeeded, whatever
     /// refusal it passed over, was not undone and must not run again. The mode is this call's
     /// alone: it starts with writes as they are and puts back what it found.
     fn repeating<T>(&self, mut work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
         let found = self.writes.replace(Writes::Plain);
-        self.spoiled.set(None);
+        let watched = self.watching.replace(Watching::No);
         let owing = self.owes_parents();
-        let mut outcome = self.atomically(|db| {
-            let out = work(db)?;
-            if !owing && self.owes_parents() {
-                self.writes.set(Writes::Repeat);
-                return Err(Error::Sqlite {
-                    code: ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
-                    message: "a deferred foreign key is violated".into(),
-                });
-            }
-            Ok(out)
-        });
-        if outcome.is_err() && self.writes.get() == Writes::Repeat && self.in_transaction() {
-            self.writes.set(Writes::Apart);
+        // Each of the two modes is taken up once, so there are three runs at most.
+        let outcome = loop {
             self.spoiled.set(None);
-            outcome = self.atomically(&mut work);
-        }
+            let outcome = self.atomically(|db| {
+                let out = work(db)?;
+                if self.writes.get() != Writes::Apart && !owing && self.owes_parents() {
+                    self.writes.set(Writes::Repeat);
+                    return Err(Error::Sqlite {
+                        code: ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+                        message: "a deferred foreign key is violated".into(),
+                    });
+                }
+                Ok(out)
+            });
+            let apart = self.writes.get() == Writes::Repeat;
+            let watch = self.watching.get() == Watching::Wanted;
+            if outcome.is_ok() || !(apart || watch) || !self.in_transaction() {
+                break outcome;
+            }
+            if apart {
+                self.writes.set(Writes::Apart);
+            }
+            if watch {
+                self.watching.set(Watching::Yes);
+            }
+        };
         self.writes.set(found);
+        self.watching.set(watched);
         outcome
+    }
+
+    /// Refuses a database without a journal. There `ROLLBACK TO` reports success and undoes
+    /// nothing, and `ROLLBACK` only what has not reached the file, nothing in memory: an operation
+    /// that failed, or one to be run again, would stand half done, the marks of edits yet to be
+    /// sent gone and capture off. Every other mode undoes what a running program did; with MEMORY
+    /// one that dies as it commits can leave the file malformed, as a write of the application's
+    /// can. The mode is read once for as long as this has the connection to itself, since only a
+    /// statement of the application's changes it.
+    fn journaled(&self) -> Result<()> {
+        if self.journaled.get() {
+            return Ok(());
+        }
+        let mode = self.query("PRAGMA main.journal_mode", &[])?;
+        let mode = mode.first().and_then(|r| r.first());
+        if matches!(mode, Some(Value::Text(mode)) if !mode.eq_ignore_ascii_case("off")) {
+            self.journaled.set(true);
+            return Ok(());
+        }
+        Err(Error::Sqlite {
+            code: ffi::SQLITE_ABORT,
+            message: "the sync kernel writes nothing to a database with PRAGMA journal_mode=OFF, \
+                      in which SQLite cannot undo a write that fails; use another journal mode"
+                .into(),
+        })
+    }
+
+    /// Whether the operation is to rehearse its writes to the application's tables.
+    pub(crate) fn watching(&self) -> bool {
+        self.watching.get() == Watching::Yes
+    }
+
+    /// Whether the last write to an application's table changed more rows than its own, through a
+    /// trigger of the application's or a foreign key. It costs no statement.
+    pub(crate) fn strayed(&self) -> bool {
+        self.strayed.get()
+    }
+
+    /// The error that has the operation undone and started again with its writes rehearsed.
+    pub(crate) fn watch(&self) -> Error {
+        self.watching.set(Watching::Wanted);
+        Error::Sqlite {
+            code: ffi::SQLITE_ABORT,
+            message: "a write changed rows besides its own".into(),
+        }
+    }
+
+    /// Makes a write to an application's table with the capture triggers marking, has `seen` read
+    /// what it did, given the number of the last write counted before it, and undoes it, which
+    /// [`Db::journaled`] has made sure the database can. `None` where it refuses the write.
+    pub(crate) fn rehearse<T>(
+        &self,
+        sql: &str,
+        params: &[Value],
+        seen: impl FnOnce(&Db, i64) -> Result<T>,
+    ) -> Result<Option<T>> {
+        // Undone, the pause would be too, while the kernel takes it to stand.
+        self.pause_capture()?;
+        self.exec("SAVEPOINT fongo_rehearsal", &[])?;
+        meta_set(self, APPLYING, Value::Int(0))?;
+        let before = marks::written(self)?;
+        // A REPLACE runs no delete trigger for a row it removes at another key, which only a mark
+        // made before the write tells of, and none is where the row has one. So no row has.
+        self.exec("DELETE FROM main.fongo_dirty", &[])?;
+        self.settings.take();
+        let out = match self.exec(sql, params) {
+            Ok(_) => Some(seen(self, before)?),
+            Err(Error::Sqlite { code, .. }) if refuses(code) && self.in_transaction() => None,
+            Err(e) => return Err(e),
+        };
+        self.exec("ROLLBACK TO fongo_rehearsal", &[])?;
+        self.exec("RELEASE fongo_rehearsal", &[])?;
+        Ok(out)
     }
 
     fn in_transaction(&self) -> bool {
@@ -562,6 +680,7 @@ impl Db {
     ) -> Result<ApplicationWrite> {
         self.pause_capture()?;
         self.settings.take();
+        self.strayed.set(false);
         let apart = self.writes.get() == Writes::Apart;
         if apart {
             self.exec("SAVEPOINT fongo_write", &[])?;
@@ -572,7 +691,11 @@ impl Db {
             Ok(_) if apart && !owing && self.owes_parents() => {
                 ApplicationWrite::Refused(ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
             }
-            Ok(n) => ApplicationWrite::Changed(n),
+            Ok(n) => {
+                let all = u64::try_from(self.total_changes() - before).unwrap_or(0);
+                self.strayed.set(all > n);
+                ApplicationWrite::Changed(n)
+            }
             Err(e) => {
                 let Error::Sqlite { code, message } = &e else {
                     return Err(e);
@@ -898,6 +1021,49 @@ mod tests {
                 Ok(())
             })?;
             assert_eq!(count(db, "log"), 1, "applied once");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// What an operation did and could not undo is never left for a COMMIT to keep.
+    #[tokio::test]
+    async fn an_operation_that_cannot_be_undone_takes_its_whole_transaction_with_it() {
+        unsafe extern "C" fn denies(
+            _: *mut std::ffi::c_void,
+            _: c_int,
+            does: *const c_char,
+            to: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+        ) -> c_int {
+            // SAFETY: SQLite gives NUL-terminated text or a null pointer.
+            let is = |text: *const c_char, name: &CStr| unsafe {
+                !text.is_null() && CStr::from_ptr(text) == name
+            };
+            if is(does, c"ROLLBACK") && is(to, c"fongo") {
+                ffi::SQLITE_DENY
+            } else {
+                ffi::SQLITE_OK
+            }
+        }
+        let mut conn = refusing().await;
+        with_db(&mut conn, |db| {
+            // SAFETY: the handle is open, and the callback needs nothing of its own.
+            unsafe {
+                ffi::sqlite3_set_authorizer(db.raw.as_ptr(), Some(denies), ptr::null_mut());
+            }
+            let kept = db.atomically_writing(|db| {
+                let failed: Result<()> = db.atomically_writing(|db| {
+                    db.exec("INSERT INTO log VALUES (1)", &[])?;
+                    Err(Error::Corrupt("stopped".into()))
+                });
+                assert!(matches!(failed, Err(Error::Corrupt(_))), "{failed:?}");
+                Ok(())
+            });
+            assert_eq!(count(db, "log"), 0, "{kept:?}");
+            assert!(kept.is_err());
             Ok(())
         })
         .await

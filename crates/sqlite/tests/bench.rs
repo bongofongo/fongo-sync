@@ -190,9 +190,10 @@ async fn indexed(conn: &mut SqliteConnection, texts: &std::collections::BTreeSet
     }
 }
 
-/// Statements and work of applying a small batch, then collecting a one-row edit, in a library
-/// of `books` books.
-async fn small_costs(books: i64, files: bool) -> [(u64, u64); 2] {
+/// Statements and work of applying a small batch, then collecting a one-row edit, then applying
+/// the deletion of a book with a note, both edited here, while an edit of every book waits to be
+/// sent, in a library of `books` books.
+async fn small_costs(books: i64, files: bool) -> [(u64, u64); 3] {
     let replica = Replica::new(registry_with(files));
     let (mut a, mut b) = library(&replica, books).await;
     let batch = small_batch(&replica, &mut a).await;
@@ -206,8 +207,26 @@ async fn small_costs(books: i64, files: bool) -> [(u64, u64); 2] {
     replica.collect(&mut b).await.unwrap();
     let collected = (statements.count(), work.load(Ordering::Relaxed));
     texts.extend(statements.texts());
+
+    run(&mut b, "UPDATE books SET pages = pages + 1").await;
+    let book = "(SELECT id FROM books WHERE isbn = 'isbn 10')";
+    run(
+        &mut b,
+        &format!("UPDATE notes SET body = 'mine' WHERE book_id = {book}"),
+    )
+    .await;
+    replica.collect(&mut b).await.unwrap();
+    run(&mut a, &format!("DELETE FROM books WHERE id = {book}")).await;
+    replica.collect(&mut a).await.unwrap();
+    let deletion = drain(&replica, &mut a).await;
+    statements.reset();
+    work.store(0, Ordering::Relaxed);
+    let lost = replica.apply(&mut b, &deletion).await.unwrap().conflicts;
+    let deleted = (statements.count(), work.load(Ordering::Relaxed));
+    assert_eq!(lost.len(), 2, "the book and its note: {lost:?}");
+    texts.extend(statements.texts());
     indexed(&mut b, &texts).await;
-    [applied, collected]
+    [applied, collected, deleted]
 }
 
 #[tokio::test]
@@ -215,7 +234,8 @@ async fn a_small_batch_costs_no_more_in_a_larger_library() {
     for files in [false, true] {
         let small = small_costs(500, files).await;
         let large = small_costs(4_000, files).await;
-        for ((what, s), l) in ["apply", "collect"].iter().zip(small).zip(large) {
+        let asked = ["apply", "collect", "apply a deletion of rows edited here"];
+        for ((what, s), l) in asked.iter().zip(small).zip(large) {
             eprintln!(
                 "{what}, files {files}: {} statements, work {}; then {} and {}",
                 s.0, s.1, l.0, l.1

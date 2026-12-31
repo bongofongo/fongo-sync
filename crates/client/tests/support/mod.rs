@@ -1787,6 +1787,26 @@ pub fn is_read(request: &Request) -> bool {
     request.method == Method::Get && request.target.contains("/batches")
 }
 
+/// Puts the client's tables back to layout 8, as a build of that layout would have left them: it
+/// packed into `blobs_seen` what `none_named` and `unreported_since` say. Tests that go further
+/// back begin here.
+pub async fn as_layout_eight(conn: &mut SqliteConnection) {
+    for sql in [
+        "UPDATE fongo_client_state SET blobs_seen =
+            (coalesce(unreported_since, 0) << 2) | 2 | coalesce(blobs_seen, 0)
+          WHERE none_named = 1",
+        "ALTER TABLE fongo_client_state DROP COLUMN none_named",
+        "ALTER TABLE fongo_client_state DROP COLUMN unreported_since",
+        "DROP TABLE fongo_client_listed",
+        "DROP TABLE IF EXISTS fongo_client_unsent",
+        "ALTER TABLE fongo_client_state DROP COLUMN exact_at",
+        "ALTER TABLE fongo_client_state DROP COLUMN devices_rev",
+        "UPDATE fongo_client_meta SET layout = 8",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
+}
+
 /// A directory of its own for one call's files, even where tests running at once in one process
 /// give the same name.
 pub fn scratch(name: &str) -> std::path::PathBuf {

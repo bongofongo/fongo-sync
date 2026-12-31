@@ -665,6 +665,17 @@ impl Registry {
             .contains(&(collection.to_string(), field.to_string()))
     }
 
+    /// The condition, in SQL, that a kernel table's row is of one of these collections. Their
+    /// names are identifiers, so they need no quoting.
+    pub(crate) fn among(&self) -> String {
+        let names: Vec<String> = self
+            .collections
+            .iter()
+            .map(|c| format!("'{}'", c.name))
+            .collect();
+        format!("collection IN ({})", names.join(", "))
+    }
+
     /// The reference model's schema for these collections, which says what replicas using this
     /// registry must converge to. A field in a natural key that refers to another collection owns
     /// the row, since the row's identity goes with its target.

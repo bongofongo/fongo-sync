@@ -8,7 +8,9 @@
 //! by whoever deleted the row, and neither was one dated after the deletion, as every clock is
 //! later than those its replica had seen. A sent edit dated before the deletion may have been
 //! seen, and is not reported here. The other way there is no doubt: a change new to a replica
-//! that has already deleted the row was not known to it.
+//! that has already deleted the row was not known to it. An edit that one from elsewhere replaced
+//! in an earlier apply was lost to that one, not to the deletion, unless its field reports
+//! conflicts or the row holds other writes of this replica.
 //!
 //! Only what someone did is work, not what the kernel recorded for them: the values rows held when
 //! an install or an upgrade found them, or a set it drew anew ([`Replica::works`]). Where the two
@@ -21,9 +23,10 @@ use fongo_sync_core::model::FieldKind;
 use fongo_sync_core::source::{Entry, Source, keep, slot, well_formed};
 use fongo_sync_core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 
-use crate::db::{Db, as_gid, as_int, as_text};
+use crate::db::{Db, as_int, as_text};
 use crate::error::Result;
-use crate::replica::{Conflict, Ctx, Replica, just_past, meta_get, meta_set, same, storable};
+use crate::long::storable;
+use crate::replica::{Conflict, Ctx, Replica, just_past, meta_get, meta_set, same};
 use crate::store::{Facts, NOT_WORK, Remembered};
 
 /// The wall time of a clock at which a row was found, as its text begins.
@@ -32,9 +35,9 @@ const FOUND: &str = "000000000000";
 /// An entity, by collection and id.
 type Entity = (String, Gid);
 
-/// What an entity's writes that no other replica can have seen hold.
-#[derive(Default)]
-struct Unseen {
+/// What an entity's writes not sent hold.
+#[derive(Clone, Copy, Default)]
+struct Unsent {
     /// Work, as [`Replica::works`] tells it.
     work: bool,
     /// The row's creation, as an install found it.
@@ -55,6 +58,9 @@ pub(crate) struct Met {
     /// earlier than the deletion they hold is not kept, and says all the same that its author gave
     /// the row up.
     given_up: BTreeMap<(Entity, Gid), Hlc>,
+    /// Entities of which a change from elsewhere may replace a write of this replica, which the
+    /// facts then no longer show.
+    replaced: BTreeSet<Entity>,
 }
 
 impl Replica {
@@ -72,12 +78,8 @@ impl Replica {
             let Some(c) = self.schema.collection(&change.collection) else {
                 continue;
             };
-            // Clearing the file of a row long deleted, as `Replica::purge_step` does, is no work.
-            let cleared = change.value == Value::Null
-                && self.registry.is_file(&change.collection, &change.field);
             if change.clock.node == cx.node
                 || change.field == ALIAS
-                || cleared
                 || !well_formed(change)
                 || !storable(change, limit)
             {
@@ -91,6 +93,19 @@ impl Replica {
                 read = Some((&change.collection, change.gid, entries));
             }
             let entries = read.as_ref().map_or(&[][..], |(_, _, entries)| entries);
+            if entries
+                .iter()
+                .any(|e| e.field == change.field && e.clock.node == cx.node)
+            {
+                met.replaced.insert((change.collection.clone(), change.gid));
+            }
+            // Clearing the file of a row long deleted, as `Replica::purge_step` does, is no work,
+            // though it may replace some.
+            if change.value == Value::Null
+                && self.registry.is_file(&change.collection, &change.field)
+            {
+                continue;
+            }
             let deletes = change.field == DELETED && change.value == Value::Int(1);
             let deleted_here = deletion(entries).is_some_and(|clock| clock.node == cx.node);
             let has_owner = c
@@ -236,44 +251,74 @@ impl Replica {
         if let Some(earliest) = met.deletions.values().min()
             && !removed.is_empty()
         {
-            let unseen = self.unseen(cx)?;
+            let edits = edits_kept(cx.db)?;
+            let waits = last_sent(cx.db)? > 0;
             // Nothing this replica wrote is later than its clock when the apply began, but what
             // the apply collected, which is not sent.
-            if !unseen.is_empty() || cx.issued > *earliest {
+            if edits || waits || cx.issued > *earliest {
+                // The outbox is asked only about a row that holds a write of this replica or an
+                // edit kept: any other lost no work of its own.
+                let mut unsent = Outboxed::of(cx, waits)?;
                 for (idx, gid) in removed {
                     let collection = &self.collection(idx).name;
+                    let Ok(target) = session.target(collection, gid) else {
+                        continue;
+                    };
+                    let mut members = Vec::new();
+                    for &m in &target.members {
+                        let member = (collection.clone(), m);
+                        let entries = facts.entries(collection, m);
+                        let kept = edits && self.edit_kept(cx.db, &member)?;
+                        if kept
+                            || met.replaced.contains(&member)
+                            || entries.iter().any(|e| e.clock.node == cx.node)
+                        {
+                            members.push((member, entries, kept));
+                        }
+                    }
+                    if members.is_empty() {
+                        continue;
+                    }
                     let deaths = self.deaths(&facts, &mut session, collection, gid);
                     let since = deaths
                         .keys()
                         .filter_map(|e| met.deletions.get(e))
                         .min()
                         .copied();
-                    let here = deaths.iter().any(|(e, clock)| {
-                        clock.node == cx.node || unseen.get(e).is_some_and(|u| u.deleted)
-                    });
-                    let (Some(since), false) = (since, here) else {
+                    let Some(since) = since else {
                         continue;
                     };
-                    let Ok(target) = session.target(collection, gid) else {
+                    let mut deleted_here = false;
+                    for (e, clock) in &deaths {
+                        if clock.node == cx.node || unsent.read(self, e)?.deleted {
+                            deleted_here = true;
+                            break;
+                        }
+                    }
+                    if deleted_here {
                         continue;
-                    };
-                    let worked = target.members.iter().any(|&m| {
-                        let entries = facts.entries(collection, m);
+                    }
+                    let mut worked = false;
+                    for (m, entries, kept) in &members {
+                        let later = entries.iter().any(|e| {
+                            e.clock.node == cx.node
+                                && e.clock > since
+                                && !self.dated_by_stamp(collection, &e.field)
+                        });
                         // A row found that another replica made or deleted too was known to it.
                         let own = || {
                             entries
                                 .iter()
                                 .any(|e| e.field == DELETED && e.clock.node == cx.node)
                         };
-                        unseen
-                            .get(&(collection.clone(), m))
-                            .is_some_and(|u| u.work || u.found && own())
-                            || entries.iter().any(|e| {
-                                e.clock.node == cx.node
-                                    && e.clock > since
-                                    && !self.dated_by_stamp(collection, &e.field)
-                            })
-                    });
+                        if *kept || later || {
+                            let unsent = unsent.read(self, m)?;
+                            unsent.work || unsent.found && own()
+                        } {
+                            worked = true;
+                            break;
+                        }
+                    }
                     if worked {
                         lost.insert(((collection.clone(), target.canonical), true));
                     }
@@ -342,48 +387,97 @@ impl Replica {
         deaths
     }
 
-    /// The entities with writes of this replica that no other can have seen before it deleted
-    /// something, and what those hold: the writes not sent, but for those [`NOT_WORK`] notes, and
-    /// the edits kept until they are read back.
-    fn unseen(&self, cx: &Ctx) -> Result<BTreeMap<Entity, Unseen>> {
-        // Never empty, as a list of values must not be.
-        let mut not_work = String::from("(0, 0)");
-        for (first, last) in ranges(cx.db)? {
-            not_work.push_str(&format!(", ({first}, {last})"));
-        }
-        let rows = cx.db.query(
-            // A clock's text is 12 digits of wall time, 8 of counter and its node's id. The value
-            // and clock of a group are those of its last change.
+    /// Whether an edit of the entity is kept until it is read back: no other replica can have seen
+    /// it before it deleted something.
+    fn edit_kept(&self, db: &Db, (collection, gid): &Entity) -> Result<bool> {
+        let rows = db.query(
             &format!(
-                "WITH not_work(first, last) AS (VALUES {not_work})
-                 SELECT collection, gid, field, substr(clock, 1, 12) = '{FOUND}', value, max(seq)
-                   FROM main.fongo_outbox
-                  WHERE field <> '$alias' AND substr(clock, 21) = ?1
-                    AND (field = '$deleted' OR substr(clock, 1, 12) <> '{FOUND}')
-                    AND NOT EXISTS (SELECT 1 FROM not_work WHERE seq BETWEEN first AND last)
-                  GROUP BY collection, gid, field
-                 UNION ALL
-                 SELECT collection, gid, field, 0, NULL, 0 FROM main.fongo_bases
-                  WHERE local IS NOT base AND substr(local_clock, 1, 12) <> '{FOUND}'"
+                "SELECT field FROM main.fongo_bases
+                  WHERE collection = ?1 AND gid = ?2
+                    AND local IS NOT base AND substr(local_clock, 1, 12) <> '{FOUND}'"
             ),
-            &[Value::Text(cx.node.to_hex())],
+            &[Value::Text(collection.clone()), Value::Ref(*gid)],
         )?;
-        let mut unseen: BTreeMap<Entity, Unseen> = BTreeMap::new();
-        for r in rows {
-            let (collection, field) = (as_text(&r[0])?, as_text(&r[2])?);
-            let of = unseen
-                .entry((collection.to_string(), as_gid(&r[1])?))
-                .or_default();
-            if field != DELETED {
-                of.work |= !self.dated_by_stamp(collection, field);
-            } else if as_int(&r[3])? == 1 {
-                of.found = true;
-            } else {
-                of.work = true;
-                of.deleted = r[4] == Value::Int(1);
+        for r in &rows {
+            if !self.dated_by_stamp(collection, as_text(&r[0])?) {
+                return Ok(true);
             }
         }
-        Ok(unseen)
+        Ok(false)
+    }
+}
+
+/// What the outbox holds of the entities asked about, each read once.
+struct Outboxed<'a> {
+    db: &'a Db,
+    node: Value,
+    /// The question, or none while the outbox is empty.
+    sql: Option<String>,
+    read: BTreeMap<Entity, Unsent>,
+}
+
+impl<'a> Outboxed<'a> {
+    /// `waits` says whether the outbox holds anything.
+    fn of(cx: &Ctx<'a>, waits: bool) -> Result<Outboxed<'a>> {
+        let mut sql = None;
+        if waits {
+            // Never empty, as a list of values must not be.
+            let mut not_work = String::from("(0, 0)");
+            for (first, last) in ranges(cx.db)? {
+                not_work.push_str(&format!(", ({first}, {last})"));
+            }
+            // A clock's text is 12 digits of wall time, 8 of counter and its node's id. The value
+            // and clock of a group are those of its last change. The index is by `gid` alone.
+            sql = Some(format!(
+                "WITH not_work(first, last) AS (VALUES {not_work})
+                 SELECT field, substr(clock, 1, 12) = '{FOUND}', value, max(seq)
+                   FROM main.fongo_outbox
+                  WHERE gid = ?1 AND collection = ?2 AND field <> '$alias'
+                    AND substr(clock, 21) = ?3
+                    AND (field = '$deleted' OR substr(clock, 1, 12) <> '{FOUND}')
+                    AND NOT EXISTS (SELECT 1 FROM not_work WHERE seq BETWEEN first AND last)
+                  GROUP BY field"
+            ));
+        }
+        Ok(Outboxed {
+            db: cx.db,
+            node: Value::Text(cx.node.to_hex()),
+            sql,
+            read: BTreeMap::new(),
+        })
+    }
+
+    /// What the entity's writes of this replica not sent hold, but for those [`NOT_WORK`] notes.
+    fn read(&mut self, replica: &Replica, entity: &Entity) -> Result<Unsent> {
+        let Some(sql) = &self.sql else {
+            return Ok(Unsent::default());
+        };
+        if let Some(read) = self.read.get(entity) {
+            return Ok(*read);
+        }
+        let (collection, gid) = entity;
+        let rows = self.db.query(
+            sql,
+            &[
+                Value::Ref(*gid),
+                Value::Text(collection.clone()),
+                self.node.clone(),
+            ],
+        )?;
+        let mut unsent = Unsent::default();
+        for r in rows {
+            let field = as_text(&r[0])?;
+            if field != DELETED {
+                unsent.work |= !replica.dated_by_stamp(collection, field);
+            } else if as_int(&r[1])? == 1 {
+                unsent.found = true;
+            } else {
+                unsent.work = true;
+                unsent.deleted = r[2] == Value::Int(1);
+            }
+        }
+        self.read.insert(entity.clone(), unsent);
+        Ok(unsent)
     }
 }
 
@@ -391,6 +485,12 @@ impl Replica {
 fn latest<K: Ord>(of: &mut BTreeMap<K, Hlc>, key: K, clock: Hlc) {
     let held = of.entry(key).or_insert(clock);
     *held = clock.max(*held);
+}
+
+/// Whether any edit is kept until it is read back.
+fn edits_kept(db: &Db) -> Result<bool> {
+    let rows = db.query("SELECT min(collection) FROM main.fongo_bases", &[])?;
+    Ok(rows.first().is_some_and(|r| r[0] != Value::Null))
 }
 
 /// The sequence of the last change in the outbox, or 0.

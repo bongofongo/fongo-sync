@@ -469,13 +469,24 @@ impl<S: CredentialStore> Shelf<S> {
         asked: Remake<'_>,
     ) -> Result<Identity, MembershipError> {
         self.library
-            .remake(server, server, SERVER, &self.store, asked, || server.time())
+            .remake(server, server, SERVER, &self.store, &(), asked, || {
+                server.time()
+            })
             .await
     }
 
     async fn remade(&self, server: &Server) -> Result<Identity, MembershipError> {
         let seen = self.on().await;
         self.remake_as(server, asked(seen)).await
+    }
+
+    /// Makes the library anew, whatever only the library it is on has.
+    async fn remade_and_discarded(&self, server: &Server) -> Result<Identity, MembershipError> {
+        let asked = asked(self.on().await);
+        let clock = || server.time();
+        self.library
+            .remake_and_discard(server, server, SERVER, &self.store, asked, clock)
+            .await
     }
 
     /// Makes the library anew; the new library's recovery code.
@@ -494,7 +505,9 @@ impl<S: CredentialStore> Shelf<S> {
         code: &str,
     ) -> Result<Identity, MembershipError> {
         self.library
-            .follow(server, SERVER, &self.store, seen, code, || server.time())
+            .follow(server, server, SERVER, &self.store, &(), seen, code, || {
+                server.time()
+            })
             .await
     }
 
@@ -524,12 +537,14 @@ impl<S: CredentialStore> Shelf<S> {
     }
 
     /// Puts the copy `saved` in the database's place and stores `identity`, as a restore of both
-    /// while the library stays open would.
+    /// while the library stays open would, without the devices' keys that copy kept: what the next
+    /// sync knows of them is then what the open library kept in memory.
     async fn put_back(&self, saved: &Path, identity: &Identity) {
         for beside in ["library.db-wal", "library.db-shm"] {
             let _ = std::fs::remove_file(self.dir.join(beside));
         }
         std::fs::copy(saved, self.dir.join("library.db")).unwrap();
+        self.exec("DELETE FROM fongo_client_listed").await;
         self.store.store(identity).await.unwrap();
     }
 }
@@ -610,7 +625,7 @@ async fn moved_elsewhere(d: &Shelf, to: LibraryId) {
     let from = d.on().await;
     let mut conn = d.conn().await;
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    fongo_sync_client::move_to_library(&mut tx, d.library.replica(), from, to)
+    fongo_sync_client::move_to_library_and_discard(&mut tx, d.library.replica(), from, to)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -809,7 +824,8 @@ async fn a_limited_stored_sync_is_due_again_and_resumes_after_restart() {
     drop(scheduler);
 
     // The in-memory notification is gone. An opening sync still resumes
-    // from the saved cursor, including the one-page verification read.
+    // from the saved cursor, including the one-page verification read and
+    // a second read of the last envelope, which does not open.
     let reopened = Scheduler::new(&b.dir, id, "1");
     let next = reopened
         .schedule(&mut conn, b.library.replica())
@@ -826,7 +842,7 @@ async fn a_limited_stored_sync_is_due_again_and_resumes_after_restart() {
         matches!(outcome, IfDue::Ran(ref synced) if !synced.needs_another_round()),
         "{outcome:?}"
     );
-    assert_eq!(server.count(Endpoint::Read) - reads, 2);
+    assert_eq!(server.count(Endpoint::Read) - reads, 3);
     let requests = server.requests();
     let outcome = limited
         .sync_stored_if_due(&reopened, &server, &b.store, || server.time(), &mut ())
@@ -1159,7 +1175,7 @@ async fn leaving_or_registering_drops_the_identity_a_stopped_move_stored() {
     delete(&server, &a).await;
     a.stopped_at(&server, Stop::Registered).await;
     assert!(a.next_file().exists());
-    a.library.leave(&a.store).await.unwrap();
+    a.library.leave_and_discard(&a.store).await.unwrap();
     assert!(!a.next_file().exists());
     assert_eq!(a.keys.names(), Vec::<String>::new());
 
@@ -1209,7 +1225,7 @@ async fn a_keychain_that_keeps_the_old_item_fails_no_move() {
     assert_eq!(b.titles().await, ["Middlemarch"]);
 
     a.keys.refuse_deletes.store(true, Ordering::SeqCst);
-    a.library.leave(&a.store).await.unwrap();
+    a.library.leave_and_discard(&a.store).await.unwrap();
     assert!(a.store.file.keychain_items_left().unwrap());
     assert_eq!(a.keys.names().len(), 1);
     a.keys.refuse_deletes.store(false, Ordering::SeqCst);
@@ -1421,7 +1437,7 @@ async fn credentials_no_move_takes_up_leave_no_keychain_item() {
         "{got:?}"
     );
     assert_eq!(a.keys.names().len(), 2);
-    a.library.leave(&a.store).await.unwrap();
+    a.library.leave_and_discard(&a.store).await.unwrap();
     assert_eq!(a.keys.names(), Vec::<String>::new());
 }
 
@@ -1594,7 +1610,17 @@ async fn a_move_that_lost_its_credentials_is_finished_by_remaking_again() {
     let a = a.reopen().await;
     assert_eq!(a.moved_away(&server).await, lost);
 
-    let code = a.remake(&server).await;
+    // What the library the database is of holds cannot be asked for without its credentials.
+    let got = a.remade(&server).await;
+    assert!(
+        matches!(
+            got,
+            Err(MembershipError::NotChecked(ClientError::MovedAway { to })) if to == lost
+        ),
+        "{got:?}"
+    );
+    let made = a.remade_and_discarded(&server).await.unwrap();
+    let code = made.credentials.recovery_code();
     assert_ne!(a.on().await, lost);
     b.follow(&server, &code).await;
     converge(&[&a, &b], &server).await;
@@ -1920,6 +1946,7 @@ async fn an_app_schema_change_blocks_a_move_before_or_during_registration() {
             &server,
             SERVER,
             &a.store,
+            &(),
             Remake {
                 force: true,
                 ..asked(from)
@@ -2113,7 +2140,9 @@ async fn a_remake_of_a_library_still_served_is_refused_unless_forced() {
 }
 
 /// A remake goes ahead where the server says that the library was deleted or is not there, or
-/// that it removed this device or does not know it.
+/// that it removed this device or does not know it. The library may still be there after the last
+/// two, with what this device cannot ask for any more, so then only a call that gives it up goes
+/// ahead, and the refusal before it changes nothing.
 #[tokio::test]
 async fn a_remake_goes_ahead_where_the_library_is_not_served_to_this_device() {
     for code in [
@@ -2126,7 +2155,19 @@ async fn a_remake_goes_ahead_where_the_library_is_not_served_to_this_device() {
         let (a, _b) = pair(&server, "not-served").await;
         let from = a.on().await;
         server.refuse(from, code);
-        a.remade(&server).await.unwrap();
+        if matches!(code, ErrorCode::DeviceRemoved | ErrorCode::UnknownDevice) {
+            let got = a.remade(&server).await;
+            assert!(
+                matches!(got, Err(MembershipError::NotChecked(_))),
+                "{got:?}"
+            );
+            assert_eq!(a.on().await, from);
+            assert!(!a.next_file().exists());
+            assert_eq!(server.libraries().len(), 1);
+            a.remade_and_discarded(&server).await.unwrap();
+        } else {
+            a.remade(&server).await.unwrap();
+        }
         assert_ne!(a.on().await, from, "{code:?}");
     }
     let server = Server::default();
@@ -2207,7 +2248,8 @@ async fn a_scheduled_sync_queued_behind_a_move_leaves_the_destination_alone() {
     let (moved, result) = tokio::join!(moving, queued);
     let to = moved.unwrap().credentials.library_id();
     assert_ne!(from, to);
-    assert_eq!(server.count(Endpoint::Read), reads);
+    // The move's own look at what the library left holds.
+    assert_eq!(server.count(Endpoint::Read), reads + 1);
     assert_eq!(server.count(Endpoint::Append), appends);
     let error = result.unwrap_err();
     assert!(
@@ -2578,7 +2620,8 @@ async fn a_move_before_admission_cannot_retarget_a_stored_job() {
         )
         .await;
     assert_ne!(a.on().await, from);
-    assert_eq!(server.count(Endpoint::Read), reads);
+    // The move's own look at what the library left holds.
+    assert_eq!(server.count(Endpoint::Read), reads + 1);
     assert_eq!(server.count(Endpoint::Append), appends);
     assert!(
         matches!(&outcome, Err(SyncError::Identity(e)) if matches!(**e, MembershipError::LibraryChanged)),
@@ -2627,7 +2670,8 @@ async fn a_stored_sync_asks_for_the_device_list_only_for_a_device_not_met_before
     let server = Server::default();
     let (a, b) = pair(&server, "lists").await;
     send(&a, &server, "Romola").await;
-    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    // The sync that made them a pair, though not as the stored identity, left it in the database.
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
     send(&a, &server, "Felix Holt").await;
     assert_eq!(lists_to_receive(&b, &server).await, 0);
 
@@ -2667,6 +2711,43 @@ async fn a_stored_sync_asks_for_the_device_list_only_for_a_device_not_met_before
     );
 }
 
+/// The devices of the library are kept in the database too, so that the first sync that receives
+/// something after a restart asks for no list either, where no device is new.
+#[tokio::test]
+async fn a_stored_sync_after_a_restart_asks_for_no_device_list() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-restart").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let b = b.reopen().await;
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+
+    // The scheduler's syncs go by it as well.
+    let b = b.reopen().await;
+    send(&a, &server, "Adam Bede").await;
+    let asked = server.count(Endpoint::Devices);
+    let scheduler = fongo_sync_app::Scheduler::new(&b.dir, b.on().await, "1");
+    let ran = b
+        .library
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&ran, fongo_sync_app::IfDue::Ran(synced) if synced.received() > 0),
+        "{ran:?}"
+    );
+    assert_eq!(server.count(Endpoint::Devices) - asked, 0);
+
+    let c = shelf("lists-restart-c", &[]).await;
+    c.join(&server, &a.identity().await.credentials.recovery_code())
+        .await;
+    c.sync(&server).await.unwrap();
+    send(&c, &server, "Silas Marner").await;
+    let b = b.reopen().await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+}
+
 /// What was learned of one library's devices is not carried into the library a device moves to,
 /// whether the application asked for the move or a sync finished it.
 #[tokio::test]
@@ -2704,7 +2785,7 @@ async fn a_stored_sync_asks_for_the_device_list_afresh_after_a_rejoin() {
     send(&a, &server, "Romola").await;
     lists_to_receive(&b, &server).await;
     let left = b.identity().await.credentials;
-    b.library.leave(&b.store).await.unwrap();
+    b.library.leave_and_discard(&b.store).await.unwrap();
     b.join(&server, &left.recovery_code()).await;
     assert_ne!(b.identity().await.credentials.device_id(), left.device_id());
     assert_eq!(lists_to_receive(&b, &server).await, 1);
@@ -2724,7 +2805,7 @@ async fn a_stored_sync_goes_as_the_identity_another_process_stored() {
 
     let elsewhere = open(&b.dir).await;
     let store = Stopping::new(&b.dir, &b.keys);
-    elsewhere.leave(&store).await.unwrap();
+    elsewhere.leave_and_discard(&store).await.unwrap();
     elsewhere
         .join(&server, SERVER, &store, &left.recovery_code(), || {
             server.time()
@@ -2774,7 +2855,7 @@ async fn a_scheduled_sync_that_finds_the_library_left_forgets_what_it_synced_as(
             "turned-off" => scheduler.set_automatic(false).await.unwrap(),
             "uninstalled" => {
                 let elsewhere = open(&b.dir).await;
-                elsewhere.leave(&b.store).await.unwrap();
+                elsewhere.leave_and_discard(&b.store).await.unwrap();
             }
             _ => {}
         }
@@ -3037,7 +3118,7 @@ async fn theme_elsewhere(a: &Shelf, server: &Server) -> Vec<String> {
 /// Leaves and joins again, as a new device that takes the rows as it finds them.
 async fn rejoin(a: &Shelf, server: &Server) {
     let code = a.identity().await.credentials.recovery_code();
-    a.library.leave(&a.store).await.unwrap();
+    a.library.leave_and_discard(&a.store).await.unwrap();
     a.join(server, &code).await;
 }
 

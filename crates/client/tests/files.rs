@@ -33,13 +33,13 @@ use fongo_sync_client::protocol::{
 use fongo_sync_client::sqlite::core::{Change, Gid, Hlc, Strategy, Value, wins};
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica, Resume};
 use fongo_sync_client::{
-    Apply, Credentials, Error, FileRefusal, FileStatus, Method, Request, Response, SyncReport,
-    Transport, TransportError, add_device, create_library_with, download, fetch, file_status,
-    join_library_with, may_drop, move_to_library, note_files, remove_device, sync, sync_with,
-    upload,
+    Apply, Credentials, Error, FileRefusal, FileStatus, Method, Pace, Request, Response,
+    SyncReport, Transport, TransportError, add_device, create_library_with, download, fetch,
+    file_status, join_library_with, may_drop, move_to_library_and_discard, note_files,
+    remove_device, remove_this_device_and_discard, sync, sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::Server;
 use support::blobs::DAY;
 use support::seeded::{Wall, control, splitmix};
@@ -321,6 +321,64 @@ impl Device {
             .unwrap()
     }
 
+    /// The contents it remembers that no envelope it knows of in the log names, each with the
+    /// position the changes through do not refer to it.
+    async fn remembered(&mut self) -> Vec<(ContentHash, u64)> {
+        let made: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE name = 'fongo_client_unsent'")
+                .fetch_optional(&mut self.conn)
+                .await
+                .unwrap();
+        if made.is_none() {
+            return Vec::new();
+        }
+        let rows: Vec<(Vec<u8>, i64)> =
+            sqlx::query_as("SELECT hash, through FROM fongo_client_unsent ORDER BY hash")
+                .fetch_all(&mut self.conn)
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(hash, through)| (ContentHash(hash.try_into().unwrap()), through as u64))
+            .collect()
+    }
+
+    /// Writes what `sql` says, collects it and notes the files, and uploads what is due, all
+    /// before any sync of it.
+    async fn write_and_upload(&mut self, server: &Server, sql: &str, file: Option<FileRef>) {
+        self.run(sql, file).await;
+        let collected = self.replica.collect_reported(&mut self.conn).await.unwrap();
+        let library = self.library();
+        note_files(&mut self.conn, library, &collected.files, server.time())
+            .await
+            .unwrap();
+        self.upload(server).await;
+    }
+
+    /// Uploads what is due.
+    async fn upload(&mut self, server: &Server) {
+        let (conn, store) = (&mut self.conn, &self.store);
+        let clock = || server.time();
+        upload(
+            conn,
+            &self.replica,
+            &self.wire,
+            &self.credentials,
+            store,
+            clock,
+            9,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn leave(&mut self, server: &Server) {
+        let clock = || server.time();
+        let removal = remove_this_device_and_discard(&self.wire, &self.credentials, clock)
+            .await
+            .unwrap();
+        assert_eq!(removal, fongo_sync_client::Removal::ThisDevice);
+    }
+
     /// Every reference the rows show.
     async fn shown(&mut self) -> Vec<FileRef> {
         let rows: Vec<Pair> = sqlx::query_as("SELECT cover, back FROM books")
@@ -484,6 +542,10 @@ struct Tally {
     stalled: usize,
     /// Devices removed.
     removed: usize,
+    /// Devices that removed themselves, of those.
+    left: usize,
+    /// Contents found kept as ones no envelope named, after a sync, each checked against the log.
+    unsent: usize,
     /// Uploads set aside as too large, of contents their device holds and names, that an upload
     /// run found not due while the device was due to ask the server about them.
     refused_named: usize,
@@ -519,11 +581,10 @@ struct World {
     lost: BTreeSet<ContentHash>,
     /// Contents some device put into its store; others were only ever named.
     held_once: BTreeSet<ContentHash>,
-    /// Contents a device let go of on `may_drop`'s advice.
-    evicted: BTreeSet<ContentHash>,
-    /// Contents a device wrote a reference to, without their bytes, after some device let go of
-    /// them: the rule that bytes come before the reference was broken, so nobody may hold them.
-    bare_after_eviction: BTreeSet<ContentHash>,
+    /// Contents a device wrote a reference to while its store lacked them and the server did, and
+    /// which the server has not held since: the rule that bytes come before the reference was
+    /// broken, so nobody may hold them, though a device let go of them or left with them before.
+    bare: BTreeSet<ContentHash>,
     /// The clock every database of the world reads.
     wall: Arc<Mutex<Wall>>,
     /// Where the streams of random bytes of the world's connections are drawn from.
@@ -533,6 +594,9 @@ struct World {
     /// Contents only a removed device held, not complete on the server and still queued there to
     /// upload when it was removed: they went with it.
     held_by_removed: BTreeSet<ContentHash>,
+    /// Contents a device that removed itself remembered as named by no envelope, each with the last
+    /// position kept with it. Nothing retires such a file until the server has a grace period.
+    left_behind: BTreeMap<ContentHash, u64>,
     /// Until when the server refuses every file as too large, if it does.
     refused_until: Option<u64>,
     /// The draws of the refusals, apart from the schedule's, so that the rest of a schedule is as
@@ -595,12 +659,12 @@ impl World {
             skips: false,
             lost: BTreeSet::new(),
             held_once: BTreeSet::new(),
-            evicted: BTreeSet::new(),
-            bare_after_eviction: BTreeSet::new(),
+            bare: BTreeSet::new(),
             wall,
             streams,
             removed: Vec::new(),
             held_by_removed: BTreeSet::new(),
+            left_behind: BTreeMap::new(),
             refused_until: None,
             side: Rng::new(!seed),
             tally: Tally::default(),
@@ -620,7 +684,9 @@ impl World {
         conn
     }
 
-    /// Removes device `d`, from another device, as a user does with a lost one: whatever it had
+    /// Removes device `d`, by itself on every other call, as a user who is done with it does, which
+    /// leaves what it uploaded and no envelope names on the server, and otherwise
+    /// from another device, as a user does with a lost one: whatever it had
     /// not sent or uploaded is gone, and the server no longer waits for it to delete files. A
     /// content goes with it only where no device left holds it, the server lacks it whole and the
     /// removed device had not yet uploaded it.
@@ -629,15 +695,30 @@ impl World {
         let e = others[rng.below(others.len() as u64) as usize];
         let server = self.server.clone();
         let device = self.devices[d].credentials.device_id();
-        let removal = remove_device(&*server, &self.devices[e].credentials, device, || {
-            server.time()
-        })
-        .await
-        .unwrap();
-        assert!(
-            matches!(removal, fongo_sync_client::Removal::Removed(_)),
-            "{removal:?}"
-        );
+        if self.tally.steps.is_multiple_of(2) {
+            self.check_unsent(d).await;
+            for (hash, through) in self.devices[d].remembered().await {
+                let kept = self.left_behind.entry(hash).or_default();
+                *kept = through.max(*kept);
+            }
+            let gone = &mut self.devices[d];
+            let clock = || server.time();
+            let removal = remove_this_device_and_discard(&*server, &gone.credentials, clock)
+                .await
+                .unwrap();
+            assert_eq!(removal, fongo_sync_client::Removal::ThisDevice);
+            self.tally.left += 1;
+        } else {
+            let removal = remove_device(&*server, &self.devices[e].credentials, device, || {
+                server.time()
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(removal, fongo_sync_client::Removal::Removed(_)),
+                "{removal:?}"
+            );
+        }
         let mut gone = self.devices.remove(d);
         let queued = gone.queued_uploads().await;
         let files = self.server.files(self.keys.id);
@@ -707,11 +788,12 @@ impl World {
             _ => {}
         }
         // The store cannot serve one queued file throughout the run, or answers so at one
-        // operation.
-        let table = if up {
-            "fongo_client_uploads"
+        // operation. An upload refused as not on the server is none, but the record of a file
+        // found neither there nor in the store.
+        let (table, of) = if up {
+            ("fongo_client_uploads", "refusal IS NOT 5")
         } else {
-            "fongo_client_downloads"
+            ("fongo_client_downloads", "1")
         };
         let mut away = None;
         if faults && rng.one_in(4) {
@@ -723,7 +805,7 @@ impl World {
             .unwrap();
             let queued: Vec<QueuedRow> = match synced {
                 Some(_) => sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT hash, size, tries, retry_at, refusal, added FROM {table}"
+                    "SELECT hash, size, tries, retry_at, refusal, added FROM {table} WHERE {of}"
                 )))
                 .fetch_all(&mut device.conn)
                 .await
@@ -981,6 +1063,17 @@ impl World {
         self.uploads_reached(d, &before).await;
     }
 
+    /// Notes that device `d` is about to write a reference to content `k` without putting its bytes
+    /// into its store first, unless the store or the server holds them.
+    fn wrote_bare(&mut self, d: usize, k: u64) {
+        let file = content(k);
+        let id = self.keys.file_name_key().blob_id(&file.hash);
+        let complete = self.server.files(self.keys.id).is_complete(&id);
+        if !complete && !self.devices[d].store.holds(&file) {
+            self.bare.insert(file.hash);
+        }
+    }
+
     /// Checks that every upload device `d` queued at `before` and queues no more is complete on
     /// the server: the device lets a row go only once the server holds its file whole, and nothing
     /// is deleted while a run goes on.
@@ -994,6 +1087,8 @@ impl World {
                 "device {d} let go of the upload of content {k}, which the server lacks"
             );
         }
+        self.bare
+            .retain(|hash| !files.is_complete(&key.blob_id(hash)));
     }
 
     /// Asks device `d` for content `k` with `fetch`, with a fault at a random request or none.
@@ -1065,7 +1160,6 @@ impl World {
                 .is_complete(&self.keys.file_name_key().blob_id(&file.hash));
             assert!(complete, "may_drop let a copy go that the server lacks");
             device.store.evict(&file);
-            self.evicted.insert(file.hash);
             self.tally.evicted += 1;
         }
     }
@@ -1156,6 +1250,7 @@ impl World {
             }
         }
         device.check_accepts(d).await;
+        self.check_unsent(d).await;
     }
 
     async fn write(&mut self, rng: &mut Rng, d: usize) {
@@ -1169,6 +1264,7 @@ impl World {
             0..4 => {
                 let k = rng.below(8);
                 if rng.one_in(6) {
+                    self.wrote_bare(d, k);
                     self.devices[d].late.push(k);
                 } else {
                     self.devices[d].store.put(&content_bytes(k));
@@ -1297,7 +1393,27 @@ impl World {
             let retired = files.retired[from..].iter().any(|(_, r)| r.device == me);
             assert!(!retired, "a device that skipped an envelope retired a file");
         }
+        self.check_unsent(d).await;
         clean
+    }
+
+    /// Checks that the changes through the position kept with each content device `d` remembers as
+    /// named by no envelope do not refer to it, as the record says.
+    async fn check_unsent(&mut self, d: usize) {
+        let device = &mut self.devices[d];
+        let rows = device.remembered().await;
+        assert!(rows.is_empty() || device.skipped_from.is_none());
+        if rows.is_empty() {
+            return;
+        }
+        let referred = referred_by_prefix(&envelopes(&self.server, &self.keys));
+        for (hash, through) in rows {
+            self.tally.unsent += 1;
+            assert!(
+                !referred[through as usize - 1].contains(&hash),
+                "device {d} remembers {hash:?} as named by no change through {through}"
+            );
+        }
     }
 
     /// Checks every deletion the sweep makes against the log and every device.
@@ -1463,9 +1579,7 @@ impl World {
                 // A new reference whose claiming append is refused for want of room leaves an
                 // id to claim, so the meddling comes before the sync reads its state.
                 let k = rng.below(8);
-                if self.evicted.contains(&content(k).hash) {
-                    self.bare_after_eviction.insert(content(k).hash);
-                }
+                self.wrote_bare(d, k);
                 let device = &mut self.devices[d];
                 device.since_report.insert(content(k).hash);
                 device
@@ -1548,7 +1662,7 @@ impl World {
     /// refused for a reason the final state still gives (a file too large, a library at its limit
     /// of records); and every content a device names that some device once held is held by some
     /// device or complete on the server, unless it was deleted within a limit of the protocol, a
-    /// device wrote a reference to it without its bytes after some device let go of it, or it went
+    /// device wrote a reference to it without its bytes while the server lacked it, or it went
     /// with a removed device before it was uploaded. An upload only a device's look at the contents
     /// its state refers to queued is kept only while it holds the file and refers to it. Every
     /// other upload a device lets go of along the way is complete on the server.
@@ -1714,7 +1828,7 @@ impl World {
                     || held
                     || self.lost.contains(&file.hash)
                     || !self.held_once.contains(&file.hash)
-                    || self.bare_after_eviction.contains(&file.hash)
+                    || self.bare.contains(&file.hash)
                     || self.held_by_removed.contains(&file.hash),
                 "content {k} is named and held nowhere"
             );
@@ -1750,10 +1864,47 @@ impl World {
         }
     }
 
+    /// Whether the file `id` of content `hash` was known only to devices that removed themselves: one
+    /// remembered it, no envelope past the position kept with it names it in any field, and no
+    /// device left has it as a candidate or remembers it. Such a file is an allowed leak; any other
+    /// that nothing names must be deleted.
+    async fn only_left_behind(&mut self, id: BlobId, hash: ContentHash) -> bool {
+        let Some(&through) = self.left_behind.get(&hash) else {
+            return false;
+        };
+        let named_past = envelopes(&self.server, &self.keys)
+            .iter()
+            .skip(through as usize)
+            .flatten()
+            .any(|c| reference(&c.value).is_some_and(|f| f.hash == hash));
+        if named_past
+            || self
+                .server
+                .files(self.keys.id)
+                .retirements
+                .contains_key(&id)
+        {
+            return false;
+        }
+        for device in &mut self.devices {
+            let candidate: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM fongo_client_retiring WHERE hash = ?")
+                    .bind(&hash.0[..])
+                    .fetch_optional(&mut device.conn)
+                    .await
+                    .unwrap();
+            if candidate.is_some() || device.remembered().await.iter().any(|(h, _)| *h == hash) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// No faults from here on: every file the log names is complete, every device writes once more so that the
     /// log grows past any floor, and every device syncs every day until well past the wait. Then
     /// every complete file that no device that never skipped refers to, and no device claims, is
-    /// deleted, where some device never skipped.
+    /// deleted, where some device never skipped, but for one only a device that removed itself
+    /// remembered ([`World::only_left_behind`]).
     async fn quiet(&mut self, rng: &mut Rng) {
         self.server.behave();
         self.server.set_blobs(true);
@@ -1850,7 +2001,7 @@ impl World {
                     .unwrap();
                 named |= claim.iter().any(|f| f.hash == hash);
             }
-            if !named {
+            if !named && !self.only_left_behind(id, hash).await {
                 expected.push(hash);
             }
         }
@@ -1937,6 +2088,8 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         total.evicted += tally.evicted;
         total.stalled += tally.stalled;
         total.removed += tally.removed;
+        total.left += tally.left;
+        total.unsent += tally.unsent;
         total.refused_named += tally.refused_named;
         total.renamed += tally.renamed;
         total.looked_missing += tally.looked_missing;
@@ -1949,6 +2102,8 @@ async fn no_file_a_device_or_the_log_names_is_deleted_and_every_file_nothing_nam
         "no store answered that it could not serve a file now"
     );
     assert!(total.removed > 0, "the schedules removed no device");
+    assert!(total.left > 0, "no device removed itself");
+    assert!(total.unsent > 0, "no content was found unsent");
     assert!(
         total.refused_named > 0,
         "no upload set aside as too large was found while its device was due to ask about it"
@@ -1964,6 +2119,25 @@ async fn the_schedule_of_seed_49_holds() {
         world.tally.renamed > 0,
         "nothing was named anew during a run"
     );
+}
+
+/// Seed 120 of the schedules above: a device writes a reference without its bytes, which only a
+/// device that had left ever held, where no row named them.
+#[tokio::test]
+async fn the_schedule_of_seed_120_holds() {
+    let world = schedule(120, 300).await;
+    assert!(
+        world.bare.contains(&content(2).hash),
+        "nothing named the content without its bytes"
+    );
+}
+
+/// Seed 161 of the schedules above: a device leaves just after uploading a file that no other
+/// device's rows ever showed, though an envelope named it.
+#[tokio::test]
+async fn the_schedule_of_seed_161_holds() {
+    let world = schedule(161, 300).await;
+    assert!(world.tally.left > 0, "no device removed itself");
 }
 
 /// One schedule of `steps` random steps from `seed`, and its quiet end.
@@ -2113,7 +2287,7 @@ impl Device {
         };
         let rows: Vec<QueuedRow> = sqlx::query_as(
             "SELECT hash, size, tries, retry_at, refusal, added FROM fongo_client_uploads
-              WHERE retry_at > ?",
+              WHERE retry_at > ? AND refusal IS NOT 5",
         )
         .bind(now as i64)
         .fetch_all(&mut self.conn)
@@ -2153,6 +2327,7 @@ async fn library(max_ids: Option<u32>, seed: u64) -> World {
     let world = World::new(seed).await;
     world.server.with(|s| {
         s.caps.blobs = true;
+        s.caps.device_removal = true;
         s.caps.max_query_ids = max_ids;
         s.caps.blob_wait_days = Some(1);
     });
@@ -2328,15 +2503,14 @@ async fn a_change_collected_during_a_sync_keeps_it_from_settling_and_retiring() 
     .await;
     a.sync(&server).await.unwrap();
     server.complete_directly(w.keys.id, one);
-    // An envelope appended plainly leaves an id to claim, before the sync reads its state.
-    server.set_blobs(false);
+    // An envelope this sync appends plainly leaves an id to claim, once everything is sent and
+    // before the sync reads its state.
+    a.wire.full_once.store(true, Ordering::SeqCst);
     a.run(
         "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
         Some(content(2)),
     )
     .await;
-    a.sync(&server).await.unwrap();
-    server.set_blobs(true);
     let conn = SqliteConnectOptions::new()
         .filename(&a.path)
         .foreign_keys(true)
@@ -2352,6 +2526,7 @@ async fn a_change_collected_during_a_sync_keeps_it_from_settling_and_retiring() 
     let settled = server.files(w.keys.id).settled.clone();
     let report = a.sync(&server).await.unwrap();
     assert!(a.wire.meddle.lock().await.is_none(), "the claim was made");
+    assert_eq!(report.files.plain, 1);
     assert_eq!((report.files.settled, report.files.retired), (None, 0));
     assert_eq!(server.files(w.keys.id).settled, settled);
     let report = a.sync(&server).await.unwrap();
@@ -2565,6 +2740,12 @@ async fn a_library_without_files_is_synced_without_settled_reports() {
     let from = mark();
     a.sync(&server).await.unwrap();
     assert_eq!(sent(from), ["capabilities", "batches"]);
+    let made: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name = 'fongo_client_unsent'")
+            .fetch_one(&mut a.conn)
+            .await
+            .unwrap();
+    assert_eq!(made, 0, "the table comes with the first file");
 }
 
 /// Once a file is named, the devices that sent and received it report, and go on reporting until
@@ -2923,6 +3104,438 @@ async fn a_file_kept_as_the_devices_own_and_given_up_once_uploaded_is_deleted() 
     }
 }
 
+/// What a device remembers of the files no envelope named is its own record alone, which a server
+/// whose log was restored to an earlier position does not bear out. So a device that removes itself
+/// asks the server for nothing but its removal, and the record stays with it.
+#[tokio::test]
+async fn a_device_that_removes_itself_retires_nothing_it_only_remembers() {
+    let mut w = library(None, 1049).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    let a = &mut w.devices[0];
+    a.run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    a.sync(&server).await.unwrap();
+    a.store.put(&content_bytes(1));
+    let set = "UPDATE books SET cover = ?";
+    a.write_and_upload(&server, set, Some(content(1))).await;
+    let remembered = a.remembered().await;
+    assert_eq!(remembered, [(content(1).hash, 1)]);
+
+    let from = server.with(|s| s.requests.len());
+    a.leave(&server).await;
+    assert_eq!(asked(&server, from), ["capabilities", "remove"]);
+    assert!(server.files(id).retired.is_empty());
+    assert!(server.files(id).is_complete(&blob));
+    assert_eq!(a.remembered().await, remembered);
+}
+
+/// A file uploaded before any envelope named it, whose device then leaves the library, is known to
+/// no device that stays, whether the value naming it was still waiting to be sent or already given
+/// up. It stays on the server however long the others go on reporting: a leak, until the server
+/// itself deletes after a grace period what no device ever claimed. The device that leaves does not
+/// retire it, since it cannot rule out that the log comes to name the file at a position it judged.
+#[tokio::test]
+async fn a_file_no_envelope_named_stays_on_the_server_once_its_device_left() {
+    for (n, given_up, files_before) in [
+        (0, false, false),
+        (1, true, false),
+        (2, false, true),
+        (3, true, true),
+    ] {
+        let case = format!("given up {given_up}, files before {files_before}");
+        let mut w = library(None, 1050 + n).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+        let first = files_before.then(|| content(2));
+        w.devices[0]
+            .run("INSERT INTO books (title, cover) VALUES ('Emma', ?)", first)
+            .await;
+        for d in &mut w.devices {
+            d.sync(&server).await.unwrap();
+        }
+        let a = &mut w.devices[0];
+        a.store.put(&content_bytes(1));
+        let insert = "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)";
+        a.write_and_upload(&server, insert, Some(content(1))).await;
+        assert!(server.files(id).is_complete(&blob), "{case}");
+        if given_up {
+            let clear = "UPDATE books SET cover = NULL WHERE title = 'Persuasion'";
+            a.write_and_upload(&server, clear, None).await;
+        }
+        assert_eq!(a.remembered().await, [(content(1).hash, 1)], "{case}");
+        let table: String = sqlx::query_scalar(
+            "SELECT group_concat(name || ' ' || type || ' ' || \"notnull\" || ' ' || pk, ', ')
+               FROM pragma_table_info('fongo_client_unsent')",
+        )
+        .fetch_one(&mut a.conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            table,
+            "library BLOB 1 1, hash BLOB 1 2, through INTEGER 1 0, sent INTEGER 1 0"
+        );
+        // What it knows outlives a restart.
+        a.conn = connect(&a.path).await;
+        a.leave(&server).await;
+        assert!(server.files(id).retired.is_empty(), "{case}");
+
+        // The others report at the latest a week after they first left a report out.
+        for _ in 0..9 {
+            for d in &mut w.devices[1..] {
+                d.sync(&server).await.unwrap();
+            }
+            server.advance(DAY);
+            server.sweep(id);
+        }
+        assert!(server.files(id).is_complete(&blob), "{case}");
+        assert!(server.files(id).retired.is_empty(), "{case}");
+    }
+}
+
+/// A file whose reference was given up before any envelope carried it goes with the device that
+/// leaves: nothing named it, so it was never queued. A reference another device writes to it
+/// afterwards, without putting the bytes into its store first, names a file held nowhere; that
+/// device says so, and uploads the file once it has the bytes.
+#[tokio::test]
+async fn a_reference_written_without_its_bytes_after_their_holder_left_waits_as_not_held() {
+    let mut w = library(None, 1059).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let file = content(1);
+    let blob = w.keys.file_name_key().blob_id(&file.hash);
+    let mut a = w.devices.remove(0);
+    a.store.put(&content_bytes(1));
+    let insert = "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)";
+    a.run(insert, Some(file)).await;
+    a.run("UPDATE books SET cover = NULL", None).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await;
+    assert!(a.queued_uploads().await.is_empty(), "nothing names it");
+    assert!(!server.files(id).is_complete(&blob));
+    a.leave(&server).await;
+
+    let b = &mut w.devices[0];
+    b.run(insert, Some(file)).await;
+    b.sync(&server).await.unwrap();
+    b.upload(&server).await;
+    let waits = FileStatus::ToUpload {
+        refused: Some(FileRefusal::NotHeld),
+    };
+    assert_eq!(
+        file_status(&mut b.conn, id, &[file]).await.unwrap(),
+        [waits]
+    );
+    assert!(!server.files(id).is_complete(&blob));
+
+    b.store.put(&content_bytes(1));
+    server.advance(DAY);
+    b.upload(&server).await;
+    assert!(server.files(id).is_complete(&blob));
+}
+
+/// A value that lost to a later one as it arrived names its file in the log alone: no row of a
+/// device that reads it ever shows the file. Those devices keep it all the same, so the file is
+/// deleted though the only device that ever showed it uploads it and leaves at once.
+#[tokio::test]
+async fn a_file_named_only_by_a_value_that_lost_is_deleted_though_its_uploader_left() {
+    let mut w = library(None, 1058).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    w.devices[0]
+        .run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    for d in &mut w.devices {
+        d.sync(&server).await.unwrap();
+    }
+    let set = "UPDATE books SET cover = ?";
+    let mut a = w.devices.remove(0);
+    a.store.put(&content_bytes(1));
+    a.run(set, Some(content(1))).await;
+    a.sync(&server).await.unwrap();
+    let b = &mut w.devices[0];
+    b.store.put(&content_bytes(2));
+    b.run(set, Some(content(2))).await;
+    b.sync(&server).await.unwrap();
+    w.devices[1].sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    for d in w.devices.iter_mut().chain([&mut a]) {
+        assert_eq!(d.shown().await, [content(2)]);
+    }
+    a.upload(&server).await;
+    assert!(server.files(id).is_complete(&blob));
+    a.leave(&server).await;
+    assert!(server.files(id).retired.is_empty(), "an envelope named it");
+
+    for _ in 0..4 {
+        for d in &mut w.devices {
+            d.sync(&server).await.unwrap();
+            d.upload(&server).await;
+        }
+        server.advance(DAY);
+        server.sweep(id);
+    }
+    assert!(!server.files(id).is_complete(&blob));
+}
+
+/// What a value kept as the device's own, an envelope whose answer was lost or an envelope read
+/// since names is not retired by a device that leaves, nor is a file another device named meanwhile,
+/// unknown to the one that leaves: it retires nothing.
+#[tokio::test]
+async fn a_device_that_leaves_retires_no_file_something_else_names() {
+    for (n, named_by) in ["kept", "lost answer", "sent", "read", "not read"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut w = library(None, 1060 + n as u64).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+        w.devices[0]
+            .run("INSERT INTO books (title) VALUES ('Emma')", None)
+            .await;
+        for d in &mut w.devices {
+            d.sync(&server).await.unwrap();
+        }
+        let insert = "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)";
+        let [a, b, ..] = &mut w.devices[..] else {
+            unreachable!()
+        };
+        a.store.put(&content_bytes(1));
+        a.write_and_upload(&server, insert, Some(content(1))).await;
+        if named_by == "kept" {
+            // A migration's write, kept as the device's own beside the one waiting to be sent.
+            a.replica.suspend(&mut a.conn).await.unwrap();
+            let set = "UPDATE books SET cover = ? WHERE title = 'Emma'";
+            a.run(set, Some(content(1))).await;
+            let resumed = a
+                .replica
+                .resume_reported(&mut a.conn, Resume::Baseline)
+                .await
+                .unwrap();
+            note_files(&mut a.conn, id, &resumed.files, server.time())
+                .await
+                .unwrap();
+        }
+        assert!(server.files(id).is_complete(&blob), "{named_by}");
+        assert_eq!(a.remembered().await.len(), 1, "{named_by}");
+        match named_by {
+            "lost answer" => {
+                server.lose_if(|r| r.target.ends_with("/claiming"));
+                a.sync(&server).await.unwrap_err();
+                server.behave();
+                assert_eq!(a.remembered().await.len(), 1, "it may not have landed");
+            }
+            "sent" => {
+                a.sync(&server).await.unwrap();
+                assert!(a.remembered().await.is_empty(), "the log names it");
+            }
+            "read" | "not read" => {
+                b.run(insert, Some(content(1))).await;
+                b.sync(&server).await.unwrap();
+                if named_by == "read" {
+                    // It reads the other's envelope, and its own never leaves.
+                    server.fail_if(|r| r.target.ends_with("/claiming"));
+                    a.sync(&server).await.unwrap_err();
+                    server.behave();
+                    assert!(a.remembered().await.is_empty(), "the log names it");
+                }
+            }
+            _ => {}
+        }
+        a.leave(&server).await;
+        assert!(server.files(id).retired.is_empty(), "{named_by}");
+        for _ in 0..9 {
+            for d in &mut w.devices[1..] {
+                d.sync(&server).await.unwrap();
+            }
+            server.advance(DAY);
+            server.sweep(id);
+        }
+        assert!(server.files(id).is_complete(&blob), "{named_by}");
+    }
+}
+
+/// A content only a field this version does not declare names is one the log names, though no
+/// operation reported it: named here too, and never sent, its file is not retired as the device
+/// leaves.
+#[tokio::test]
+async fn a_device_that_leaves_retires_no_file_a_field_unknown_here_names() {
+    // Holds trivially while a device that leaves retires nothing; kept for when one does.
+    let mut w = library(None, 1072).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+    let versions: Vec<u8> = w.devices.iter().map(|d| d.version).collect();
+    let newer = versions.iter().position(|v| *v >= 2).expect("a newer one");
+    let older = versions.iter().position(|v| *v == 1).expect("an older one");
+    w.devices[newer].store.put(&content_bytes(1));
+    for (sql, back) in [
+        (
+            "INSERT INTO books (title, back) VALUES ('Emma', ?)",
+            Some(content(1)),
+        ),
+        ("INSERT INTO books (title) VALUES ('Persuasion')", None),
+    ] {
+        w.devices[newer].run(sql, back).await;
+        w.devices[newer].sync(&server).await.unwrap();
+        w.devices[newer].upload(&server).await;
+        w.devices[older].sync(&server).await.unwrap();
+    }
+    let a = &mut w.devices[older];
+    a.store.put(&content_bytes(1));
+    let set = "UPDATE books SET cover = ? WHERE title = 'Persuasion'";
+    a.write_and_upload(&server, set, Some(content(1))).await;
+    a.leave(&server).await;
+    outlives_the_others_reports(&mut w, &server, older, blob).await;
+    assert!(server.files(id).retired.is_empty());
+}
+
+/// An application need not report that its own operation gave a content up. The log names it still
+/// while that is not sent, so where the device names it again and leaves, its file is not retired,
+/// whether the look at the contents named found it given up meanwhile or the report of it came
+/// late, after the content was named anew.
+#[tokio::test]
+async fn a_device_that_leaves_retires_no_file_given_up_without_a_report() {
+    // Holds trivially while a device that leaves retires nothing; kept for when one does.
+    for (n, late) in [(0, false), (1, true)] {
+        let mut w = library(None, 1073 + n).await;
+        let server = w.server.clone();
+        let blob = w.keys.file_name_key().blob_id(&content(1).hash);
+        let a = &mut w.devices[0];
+        a.store.put(&content_bytes(1));
+        let insert = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        a.write_and_upload(&server, insert, Some(content(1))).await;
+        a.sync(&server).await.unwrap();
+        let title = "INSERT INTO books (title) VALUES ('Persuasion')";
+        a.run(title, None).await;
+        a.sync(&server).await.unwrap();
+        // So that no upload is left that keeps the content as a candidate once it is done.
+        a.upload(&server).await;
+        let clear = "UPDATE books SET cover = NULL WHERE title = 'Emma'";
+        let set = "UPDATE books SET cover = ? WHERE title = 'Persuasion'";
+        if late {
+            // Given up, named again and sent before the first of the two is reported.
+            a.run(clear, None).await;
+            let given_up = a.replica.collect_reported(&mut a.conn).await.unwrap();
+            assert_eq!(given_up.files.dropped, [content(1).hash]);
+            a.run(set, Some(content(1))).await;
+            a.sync(&server).await.unwrap();
+            a.upload(&server).await;
+            let library = a.library();
+            note_files(&mut a.conn, library, &given_up.files, server.time())
+                .await
+                .unwrap();
+            a.sync(&server).await.unwrap();
+            let clear = "UPDATE books SET cover = NULL WHERE title = 'Persuasion'";
+            a.run(clear, None).await;
+            a.replica.collect_reported(&mut a.conn).await.unwrap();
+        } else {
+            a.run(clear, None).await;
+            a.replica.collect_reported(&mut a.conn).await.unwrap();
+        }
+        server.advance(DAY + 1);
+        a.upload(&server).await;
+        a.write_and_upload(&server, set, Some(content(1))).await;
+        a.leave(&server).await;
+        outlives_the_others_reports(&mut w, &server, 0, blob).await;
+        assert!(server.files(w.keys.id).retired.is_empty(), "late: {late}");
+    }
+}
+
+/// Lets the devices but `gone` sync and report for longer than the server waits, and checks that it
+/// still holds the file `blob`.
+async fn outlives_the_others_reports(w: &mut World, server: &Server, gone: usize, blob: BlobId) {
+    let id = w.keys.id;
+    for _ in 0..9 {
+        for (d, device) in w.devices.iter_mut().enumerate() {
+            if d != gone {
+                device.sync(server).await.unwrap();
+            }
+        }
+        server.advance(DAY);
+        server.sweep(id);
+    }
+    assert!(
+        server.files(id).is_complete(&blob),
+        "the server deleted a file the log names, retired as {:?}",
+        server.files(id).retired
+    );
+}
+
+/// The user asked to leave, so a server that refuses to retire files, or fails to answer, keeps no
+/// device in, trivially while one that leaves asks for no retirement; the memory stays, for a device
+/// that comes back.
+#[tokio::test]
+async fn a_device_leaves_though_its_files_cannot_be_retired() {
+    let mut w = library(None, 1070).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    a.sync(&server).await.unwrap();
+    a.store.put(&content_bytes(1));
+    let set = "UPDATE books SET cover = ?";
+    a.write_and_upload(&server, set, Some(content(1))).await;
+    server.fail_if(|r| r.target.ends_with("/blobs/retire"));
+    a.leave(&server).await;
+    assert!(server.files(w.keys.id).retired.is_empty());
+    let refused = w.devices[0].sync(&server).await.unwrap_err();
+    assert!(
+        matches!(refused, Error::Server { code, .. } if code == ErrorCode::DeviceRemoved),
+        "{refused:?}"
+    );
+    assert_eq!(w.devices[0].remembered().await.len(), 1);
+}
+
+/// A position in one library's log says nothing of another's, so a move forgets what it was kept
+/// with.
+#[tokio::test]
+async fn a_move_forgets_the_files_no_envelope_named() {
+    let mut w = library(None, 1071).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.run("INSERT INTO books (title) VALUES ('Emma')", None)
+        .await;
+    a.sync(&server).await.unwrap();
+    a.store.put(&content_bytes(1));
+    let set = "UPDATE books SET cover = ?";
+    a.write_and_upload(&server, set, Some(content(1))).await;
+    assert_eq!(a.remembered().await.len(), 1);
+    let to = Credentials::for_new_library().unwrap();
+    let from = a.library();
+    move_to_library_and_discard(&mut a.conn, &a.replica, from, to.library_id())
+        .await
+        .unwrap();
+    assert!(a.remembered().await.is_empty());
+}
+
+/// Whether the server offers files and whether one was ever named are facts apart: a server that
+/// stops offering them for a while takes nothing from what the device knows of its library, which
+/// still has nothing to report.
+#[tokio::test]
+async fn a_server_that_stopped_offering_files_for_a_while_is_still_owed_no_report() {
+    let mut w = library(None, 1043).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    for (offered, title) in [(true, "Emma"), (false, "Persuasion"), (true, "Romola")] {
+        server.set_blobs(offered);
+        a.run(
+            &format!("INSERT INTO books (title) VALUES ('{title}')"),
+            None,
+        )
+        .await;
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.files.offered, offered);
+        assert_eq!(report.files.settled, None, "after {title}");
+    }
+    server.advance(7 * DAY);
+    assert_eq!(a.sync(&server).await.unwrap().files.settled, Some(3));
+}
+
 /// The week is counted anew where it was counted from a clock that ran ahead, so a clock set right
 /// does not put the report off until it reaches that time.
 #[tokio::test]
@@ -2960,7 +3573,7 @@ async fn a_device_that_moved_here_reports_though_it_knows_of_no_file() {
         .await
         .unwrap();
     let from = a.library();
-    move_to_library(&mut a.conn, &a.replica, from, to.library_id())
+    move_to_library_and_discard(&mut a.conn, &a.replica, from, to.library_id())
         .await
         .unwrap();
     a.credentials = to;
@@ -3136,6 +3749,1122 @@ async fn files_appended_without_their_claims_outlive_an_uninstall() {
         claimed >= Some(at),
         "Y, appended plainly at {at}, was claimed at {claimed:?}"
     );
+}
+
+/// A library whose first device was rebuilt while an envelope naming content 3 it sent without its
+/// claims was in flight, and synced since: it claimed the file and settled. Another device that
+/// let the file go then retired it, and only after that did the envelope land, which the first
+/// device has not read. The server holds the file, sealed from its bytes. With `refusing` it
+/// offers files throughout, but has no room for the claims the envelope is sent with. Gives the
+/// file's id and where the envelope landed.
+async fn landed_after_a_rebuild(seed: u64, refusing: bool) -> (World, BlobId, u64) {
+    landed(seed, refusing, false, false).await
+}
+
+/// [`landed_after_a_rebuild`], where with `known` the envelope sets the cover of a book the log
+/// held before, which the rebuilt device has, and with `past` every device settled past the
+/// retirement before the envelope landed, so that only its claim keeps the file.
+async fn landed(seed: u64, refusing: bool, known: bool, past: bool) -> (World, BlobId, u64) {
+    let mut w = library(None, seed).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = server.complete_with(id, &w.keys, &content_bytes(3));
+    let (first, others) = w.devices.split_at_mut(1);
+    let (z, last) = others.split_at_mut(1);
+    let (a, z) = (&mut first[0], &mut z[0]);
+    if known {
+        a.run("INSERT INTO books (title) VALUES ('Persuasion')", None)
+            .await;
+        a.sync(&server).await.unwrap();
+    }
+    z.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    z.sync(&server).await.unwrap();
+
+    if refusing {
+        server.respond(|r| {
+            let claiming = r.target.ends_with("/batches/claiming");
+            claiming.then(|| refusal(ErrorCode::LibraryFull))
+        });
+    } else {
+        server.set_blobs(false);
+    }
+    let names = if known {
+        "UPDATE books SET cover = ? WHERE title = 'Persuasion'"
+    } else {
+        "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)"
+    };
+    a.run(names, Some(content(3))).await;
+    let (path, credentials) = (a.path.clone(), a.credentials.clone());
+    let hold = server.hold_if(support::is_append, false);
+    let mut old = Box::pin(a.sync(&server));
+    until_reached(&mut old, &hold).await;
+
+    let mut second = connect(&path).await;
+    let replica = Replica::new(registry(1));
+    replica.uninstall(&mut second).await.unwrap();
+    sqlx::query("DELETE FROM books")
+        .execute(&mut second)
+        .await
+        .unwrap();
+    replica.install(&mut second).await.unwrap();
+    server.behave();
+    server.set_blobs(true);
+    let clock = || server.time();
+    let since = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(since.unwrap().files.claimed, 1);
+    z.run(
+        "UPDATE books SET cover = ? WHERE title = 'Emma'",
+        Some(content(4)),
+    )
+    .await;
+    assert_eq!(z.sync(&server).await.unwrap().files.retired, 1);
+    if past {
+        let through = Some(server.log(id).len() as u64);
+        let since = sync(&mut second, &replica, &*server, &credentials, clock).await;
+        assert_eq!(since.unwrap().files.settled, through);
+        assert_eq!(last[0].sync(&server).await.unwrap().files.settled, through);
+    }
+    hold.release();
+    assert!(old.await.is_err());
+    let at = server.log(id).len() as u64;
+    assert!(server.files(id).claimed_at(&y) < at);
+    (w, y, at)
+}
+
+fn refusal(code: ErrorCode) -> Response {
+    Response {
+        status: code.status(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&ErrorBody::new(code)).unwrap(),
+    }
+}
+
+/// Syncs every device and lets the server delete what it may, twice over: never `y`.
+async fn assert_kept(w: &mut World, y: BlobId) {
+    let server = w.server.clone();
+    for _ in 0..2 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+        server.advance(8 * DAY);
+        let deleted = server.sweep(w.keys.id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{deleted:?}");
+    }
+}
+
+/// The ids the device keeps to claim.
+async fn unclaimed(conn: &mut SqliteConnection) -> Vec<Vec<u8>> {
+    sqlx::query_scalar("SELECT id FROM fongo_client_unclaimed")
+        .fetch_all(conn)
+        .await
+        .unwrap()
+}
+
+/// An envelope appended without its claims reaches the server only once the device that sent it was
+/// rebuilt and claimed its files, which it does before it settles: the claim is recorded short of
+/// where the envelope lands. The device claims them there once it reads the envelope, though
+/// another that let the file go has retired it in between.
+#[tokio::test]
+async fn a_file_of_a_plain_append_that_lands_after_a_rebuild_is_kept() {
+    let (mut w, y, _) = landed_after_a_rebuild(1013, false).await;
+    assert_kept(&mut w, y).await;
+}
+
+/// So where the envelope went plainly because the server had no room for its claims.
+#[tokio::test]
+async fn a_file_whose_claims_were_refused_before_a_rebuild_is_kept() {
+    let (mut w, y, _) = landed_after_a_rebuild(1050, true).await;
+    assert_kept(&mut w, y).await;
+}
+
+/// So where the rebuilt device holds no copy, nor any other: it is told to let no copy go until
+/// the file is claimed, and gets this one back from the server.
+#[tokio::test]
+async fn a_file_a_rebuilt_device_let_go_of_is_kept_on_the_server() {
+    let (mut w, y, _) = landed_after_a_rebuild(1051, false).await;
+    let server = w.server.clone();
+    server.complete_directly(w.keys.id, w.keys.file_name_key().blob_id(&content(5).hash));
+    let other = [content(5).hash];
+    let clock = || server.time();
+    let a = &mut w.devices[0];
+    assert!(!a.store.holds(&content(3)));
+    server.respond(|r| {
+        let claim = r.target.ends_with("/blobs/claim");
+        claim.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!(report.files.settled, None);
+    let advice = may_drop(
+        &mut a.conn,
+        &a.replica,
+        &*server,
+        &a.credentials,
+        clock,
+        &other,
+    )
+    .await;
+    assert_eq!(advice.unwrap(), [false]);
+    server.behave();
+    a.sync(&server).await.unwrap();
+    let advice = may_drop(
+        &mut a.conn,
+        &a.replica,
+        &*server,
+        &a.credentials,
+        clock,
+        &other,
+    )
+    .await;
+    assert_eq!(advice.unwrap(), [true]);
+    assert_kept(&mut w, y).await;
+    let a = &mut w.devices[0];
+    download(
+        &mut a.conn,
+        &a.replica,
+        &*server,
+        &a.credentials,
+        &a.store,
+        clock,
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.store.get(&content(3)), Some(content_bytes(3)));
+}
+
+/// Whichever commit or request of the sync that reads the envelope fails, between its pages too,
+/// the cursor is past the envelope only with its file kept to claim or claimed there, and the
+/// next sync claims it.
+#[tokio::test]
+async fn a_file_that_landed_after_a_rebuild_is_kept_whatever_fails_as_it_is_read() {
+    let mut kept_to_claim = 0;
+    for commits in [true, false] {
+        for n in 1.. {
+            let (mut w, y, at) = landed_after_a_rebuild(1052, false).await;
+            let server = w.server.clone();
+            let z = &mut w.devices[1];
+            // More than a page holds after the envelope, each an envelope of its own.
+            for _ in 0..6 {
+                z.run("INSERT INTO books (title) VALUES ('Villette')", None)
+                    .await;
+                z.sync(&server).await.unwrap();
+            }
+            let failed = Arc::new(AtomicBool::new(false));
+            let a = &mut w.devices[0];
+            if commits {
+                let (mut seen, failed) = (0, failed.clone());
+                a.conn.ping().await.unwrap();
+                let mut handle = a.conn.lock_handle().await.unwrap();
+                handle.set_commit_hook(move || {
+                    seen += 1;
+                    failed.fetch_or(seen == n, Ordering::SeqCst);
+                    seen != n
+                });
+            } else {
+                let (mut seen, failed) = (0, failed.clone());
+                server.fail_if(move |_| {
+                    seen += 1;
+                    failed.fetch_or(seen == n, Ordering::SeqCst);
+                    seen == n
+                });
+            }
+            let _ = a.sync(&server).await;
+            a.conn.ping().await.unwrap();
+            a.conn.lock_handle().await.unwrap().remove_commit_hook();
+            server.behave();
+            if a.cursor().await >= at {
+                let kept = unclaimed(&mut a.conn).await.contains(&y.0.to_vec());
+                kept_to_claim += usize::from(kept);
+                assert!(
+                    kept || server.files(w.keys.id).claimed_at(&y) >= at,
+                    "past the envelope without its file, {n}, commits: {commits}"
+                );
+            }
+            assert_kept(&mut w, y).await;
+            if !failed.load(Ordering::SeqCst) {
+                assert!(n > 4, "only {n}");
+                break;
+            }
+        }
+    }
+    // Claimed at once, it is left so only where the claim is not recorded as made.
+    assert!(kept_to_claim > 0, "{kept_to_claim}");
+}
+
+/// The log may hold the envelope twice, and a device reads it again after each rebuild: its file is
+/// kept to claim once. It is claimed though the state no longer refers to it, as another device may
+/// have copied the reference meanwhile.
+#[tokio::test]
+async fn an_envelope_the_database_does_not_know_read_twice_keeps_its_file_to_claim_once() {
+    let (mut w, y, at) = landed_after_a_rebuild(1053, false).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let envelope = server.log(id)[at as usize - 1].clone();
+    server.inject(id, envelope);
+    server.respond(|r| {
+        let claim = r.target.ends_with("/blobs/claim");
+        claim.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    let a = &mut w.devices[0];
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.cursor().await, at + 1);
+    assert_eq!(unclaimed(&mut a.conn).await, [y.0.to_vec()]);
+    server.behave();
+    assert_eq!(a.sync(&server).await.unwrap().files.claimed, 1);
+    assert!(unclaimed(&mut a.conn).await.is_empty());
+
+    a.run("UPDATE books SET cover = NULL", None).await;
+    a.sync(&server).await.unwrap();
+    a.replica.uninstall(&mut a.conn).await.unwrap();
+    a.run("DELETE FROM books", None).await;
+    a.replica.install(&mut a.conn).await.unwrap();
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.received > 0, report.files.claimed), (true, 1));
+    assert!(unclaimed(&mut a.conn).await.is_empty());
+}
+
+/// A device that was not rebuilt knows its own envelopes, one whose answer was lost and one
+/// another connection sent while a sync ran included, and claims nothing again on reading them.
+#[tokio::test]
+async fn an_envelope_the_database_knows_is_not_claimed_again_when_read() {
+    let mut w = library(None, 1054).await;
+    let server = w.server.clone();
+    let claims = format!("/v1/libraries/{}/blobs/claim", w.keys.id.to_hex());
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(1)),
+    )
+    .await;
+    server.lose_if(|r| r.target.ends_with("/batches/claiming"));
+    assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+    server.behave();
+    assert!(a.sync(&server).await.unwrap().sent > 0);
+
+    let (path, credentials) = (a.path.clone(), a.credentials.clone());
+    let hold = server.hold_if(support::is_read, false);
+    let mut first = Box::pin(a.sync(&server));
+    until_reached(&mut first, &hold).await;
+    let mut second = connect(&path).await;
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Persuasion', ?)")
+        .bind(content(2).encode())
+        .execute(&mut second)
+        .await
+        .unwrap();
+    let clock = || server.time();
+    let replica = Replica::new(registry(1));
+    let sent = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(sent.unwrap().files.claimed, 1);
+    hold.release();
+    first.await.unwrap();
+    assert_eq!(server.count(Method::Post, &claims), 0);
+    assert!(unclaimed(&mut second).await.is_empty());
+}
+
+/// Why every append of a device fails, sync after sync, while the server takes its other requests.
+#[derive(Clone, Copy, Debug)]
+enum Stuck {
+    /// The library has no room for another envelope.
+    Full,
+    /// Each append times out.
+    TimesOut,
+    /// The next change alone is longer than the server takes, since it lowered its limit.
+    TooLarge,
+}
+
+impl Stuck {
+    /// Fails every append from now, and the `n`th request.
+    fn begin(self, server: &Server, library: LibraryId, n: usize) {
+        if matches!(self, Stuck::Full) {
+            let held: usize = server.log(library).iter().map(Vec::len).sum();
+            server.with(|s| s.caps.max_library_bytes = Some(held as u64));
+        }
+        if matches!(self, Stuck::TooLarge) {
+            server.with(|s| s.caps.max_batch_bytes = Some(TOO_LONG as u64));
+        }
+        let mut seen = 0;
+        server.fail_if(move |r| {
+            seen += 1;
+            seen == n || (matches!(self, Stuck::TimesOut) && is_any_append(r))
+        });
+    }
+
+    fn end(self, server: &Server) {
+        server.behave();
+        server.with(|s| {
+            s.caps.max_library_bytes = None;
+            s.caps.max_batch_bytes = None;
+        });
+    }
+}
+
+/// A title of this length is more than [`Stuck::TooLarge`] lets through.
+const TOO_LONG: usize = 1_000;
+
+fn is_any_append(r: &Request) -> bool {
+    support::is_append(r) || r.target.ends_with("/batches/claiming")
+}
+
+fn is_claim(r: &Request) -> bool {
+    r.target.ends_with("/blobs/claim")
+}
+
+/// How many requests to claim files the server had.
+fn claims(server: &Server, library: LibraryId) -> usize {
+    let path = format!("/v1/libraries/{}/blobs/claim", library.to_hex());
+    server.count(Method::Post, &path)
+}
+
+/// Syncs every device and lets the server delete what it may, twice over, while each sync of the
+/// first device fails: never `y`.
+async fn assert_kept_while_stuck(w: &mut World, y: BlobId, case: &str) {
+    let server = w.server.clone();
+    for _ in 0..2 {
+        for (d, device) in w.devices.iter_mut().enumerate() {
+            let synced = device.sync(&server).await;
+            assert_eq!(synced.is_err(), d == 0, "{case}: {synced:?}");
+        }
+        server.advance(8 * DAY);
+        let deleted = server.sweep(w.keys.id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{case}: {deleted:?}");
+    }
+}
+
+/// A device that reads the envelope claims its file though none of its own edits goes through, as
+/// in a library with no room left, whatever the edit names, and whichever request of the sync that
+/// reads the envelope fails too.
+#[tokio::test]
+async fn a_file_that_landed_after_a_rebuild_is_kept_though_every_append_fails() {
+    for stuck in [Stuck::Full, Stuck::TimesOut] {
+        for edit in [None, Some(content(3))] {
+            for n in 0..7 {
+                let case = format!("{stuck:?}, {edit:?}, {n}");
+                let (mut w, y, at) = landed(1055, false, false, true).await;
+                let server = w.server.clone();
+                let a = &mut w.devices[0];
+                a.run(
+                    "INSERT INTO books (title, cover) VALUES ('Shirley', ?)",
+                    edit,
+                )
+                .await;
+                stuck.begin(&server, w.keys.id, n);
+                let failed = a.sync(&server).await;
+                assert!(failed.is_err(), "{case}: {failed:?}");
+                assert_kept_while_stuck(&mut w, y, &case).await;
+                assert!(server.files(w.keys.id).claimed_at(&y) >= at, "{case}");
+                stuck.end(&server);
+                assert_kept(&mut w, y).await;
+                assert!(w.devices[0].unsent().await.is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// A file another device has just copied the reference of, from the envelope that landed, is claimed
+/// though a later envelope has replaced that reference by the time the rebuilt device reads both: the
+/// copy arrives only once the wait of the retirement every device settled past is over, by when each
+/// of them may have let its copy of the file go.
+#[tokio::test]
+async fn a_file_that_landed_after_a_rebuild_is_kept_though_it_was_replaced_since() {
+    let (mut w, y, at) = landed(1082, true, false, true).await;
+    let server = w.server.clone();
+    let b = &mut w.devices[2];
+    b.sync(&server).await.unwrap();
+    assert!(b.shown().await.contains(&content(3)));
+    let copied = "UPDATE books SET cover = (SELECT cover FROM books WHERE title = 'Persuasion')
+                   WHERE title = 'Emma'";
+    b.run(copied, None).await;
+    let c = &mut w.devices[1];
+    c.sync(&server).await.unwrap();
+    let replaced = "UPDATE books SET cover = NULL WHERE title = 'Persuasion'";
+    c.run(replaced, None).await;
+    c.sync(&server).await.unwrap();
+    for _ in 0..2 {
+        for device in &mut w.devices[..2] {
+            device.sync(&server).await.unwrap();
+        }
+        server.advance(8 * DAY);
+        let deleted = server.sweep(w.keys.id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{deleted:?}");
+    }
+    assert!(server.files(w.keys.id).claimed_at(&y) >= at);
+    assert_kept(&mut w, y).await;
+    for device in &mut w.devices {
+        assert!(device.shown().await.contains(&content(3)));
+    }
+}
+
+/// The three devices of a library whose first one appended an envelope naming content 3 plainly, as
+/// the server had no room for its claims, and lost the claim it made at the end of that sync.
+/// Every device settled past a retirement of the file before that, so that only a claim keeps it.
+/// Gives the file's id and where the envelope landed.
+async fn sent_plainly(seed: u64) -> (World, BlobId, u64) {
+    let mut w = library(None, seed).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = server.complete_with(id, &w.keys, &content_bytes(3));
+    let z = &mut w.devices[1];
+    z.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    z.sync(&server).await.unwrap();
+    z.run("UPDATE books SET cover = NULL", None).await;
+    for _ in 0..3 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+    }
+    server.respond(|r| {
+        let claiming = r.target.ends_with("/batches/claiming");
+        claiming.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    server.fail_if(is_claim);
+    let a = &mut w.devices[0];
+    for k in [3, 4] {
+        let sql = "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)";
+        a.run(sql, Some(content(k))).await;
+    }
+    let report = a.sync(&server).await.unwrap();
+    assert_eq!((report.files.plain, report.files.settled), (1, None));
+    server.behave();
+    let at = server.log(id).len() as u64;
+    assert!(server.files(id).claimed_at(&y) < at);
+    (w, y, at)
+}
+
+/// A device never rebuilt claims the files of an envelope it sent plainly though none of its later
+/// edits goes through, as in a library with no room left, whatever they name, the same file
+/// included, and whichever request of the next sync fails too.
+#[tokio::test]
+async fn a_file_sent_plainly_is_kept_though_the_library_takes_no_later_append() {
+    assert_kept_as_sent_plainly(Stuck::Full).await;
+}
+
+/// So where each later append times out.
+#[tokio::test]
+async fn a_file_sent_plainly_is_kept_though_every_later_append_times_out() {
+    assert_kept_as_sent_plainly(Stuck::TimesOut).await;
+}
+
+/// So where the next change is longer than the server takes, and is never sealed.
+#[tokio::test]
+async fn a_file_sent_plainly_is_kept_though_the_next_change_is_too_large() {
+    assert_kept_as_sent_plainly(Stuck::TooLarge).await;
+}
+
+async fn assert_kept_as_sent_plainly(stuck: Stuck) {
+    for edit in [None, Some(content(3))] {
+        for n in 0..7 {
+            let case = format!("{stuck:?}, {edit:?}, {n}");
+            let (mut w, y, at) = sent_plainly(1080).await;
+            let server = w.server.clone();
+            let a = &mut w.devices[0];
+            let title = match stuck {
+                Stuck::TooLarge => "x".repeat(TOO_LONG),
+                _ => "Shirley".into(),
+            };
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, edit).await;
+            a.replica.collect(&mut a.conn).await.unwrap();
+            stuck.begin(&server, w.keys.id, n);
+            let failed = a.sync(&server).await;
+            assert!(failed.is_err(), "{case}: {failed:?}");
+            assert_kept_while_stuck(&mut w, y, &case).await;
+            assert!(server.files(w.keys.id).claimed_at(&y) >= at, "{case}");
+            stuck.end(&server);
+            assert_kept(&mut w, y).await;
+            let a = &mut w.devices[0];
+            assert!(a.unsent().await.is_empty(), "{case}");
+            assert!(unclaimed(&mut a.conn).await.is_empty(), "{case}");
+        }
+    }
+}
+
+/// So where the answer to the plain append is lost, and the device learns from the log alone that
+/// the envelope landed, while the next edit names the file again and never goes through.
+#[tokio::test]
+async fn a_file_sent_plainly_whose_answer_was_lost_is_kept_though_every_later_append_fails() {
+    for stuck in [Stuck::Full, Stuck::TimesOut] {
+        let mut w = library(None, 1081).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let z = &mut w.devices[1];
+        z.run(
+            "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+            Some(content(3)),
+        )
+        .await;
+        z.sync(&server).await.unwrap();
+        z.run("UPDATE books SET cover = NULL", None).await;
+        for _ in 0..3 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+        }
+        server.respond(|r| {
+            let claiming = r.target.ends_with("/batches/claiming");
+            claiming.then(|| refusal(ErrorCode::LibraryFull))
+        });
+        server.lose_if(support::is_append);
+        let a = &mut w.devices[0];
+        for title in ["Persuasion", "Shirley"] {
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, Some(content(3))).await;
+            if title == "Persuasion" {
+                assert!(matches!(a.sync(&server).await, Err(Error::Transport(_))));
+            }
+        }
+        server.behave();
+        let at = server.log(id).len() as u64;
+        assert!(server.files(id).claimed_at(&y) < at);
+        stuck.begin(&server, id, 0);
+        assert_kept_while_stuck(&mut w, y, &format!("{stuck:?}")).await;
+        assert!(server.files(id).claimed_at(&y) >= at, "{stuck:?}");
+        stuck.end(&server);
+        assert_kept(&mut w, y).await;
+    }
+}
+
+/// Nor does it wait for the rest of the log, where a page past the envelope never comes.
+#[tokio::test]
+async fn a_file_that_landed_after_a_rebuild_is_kept_though_the_log_is_not_read_on() {
+    let (mut w, y, at) = landed(1062, false, false, true).await;
+    let server = w.server.clone();
+    for _ in 0..4 {
+        let z = &mut w.devices[1];
+        z.run("INSERT INTO books (title) VALUES ('Villette')", None)
+            .await;
+        z.sync(&server).await.unwrap();
+    }
+    server.with(|s| s.caps.max_page_batches = Some(2));
+    let a = &mut w.devices[0];
+    let mut pages = 0;
+    server.fail_if(move |r| {
+        pages += usize::from(support::is_read(r));
+        support::is_read(r) && pages > 1
+    });
+    let failed = a.sync(&server).await;
+    assert!(matches!(failed, Err(Error::Transport(_))), "{failed:?}");
+    assert!((at..at + 4).contains(&a.cursor().await));
+    server.advance(8 * DAY);
+    let deleted = server.sweep(w.keys.id);
+    assert!(!deleted.iter().any(|d| d.id == y), "{deleted:?}");
+    server.behave();
+    assert_kept(&mut w, y).await;
+}
+
+/// While an envelope is recorded as being sent, a file it names is claimed only where one read from
+/// the log names it too, and stays to claim once the envelope being sent has landed.
+#[tokio::test]
+async fn a_file_read_while_an_envelope_naming_it_is_sent_is_claimed_for_each() {
+    let (mut w, y, at) = landed_after_a_rebuild(1056, false).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let envelope = server.log(id)[at as usize - 1].clone();
+    let refuse_claims = |r: &Request| {
+        let claiming = r.target.ends_with("/batches/claiming");
+        claiming.then(|| refusal(ErrorCode::LibraryFull))
+    };
+    server.respond(refuse_claims);
+    server.fail_if(support::is_append);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Shirley', ?)",
+        Some(content(3)),
+    )
+    .await;
+    let before = claims(&server, id);
+    for _ in 0..3 {
+        assert!(a.sync(&server).await.is_err());
+        assert_eq!(claims(&server, id), before + 1, "claimed once, as read");
+        assert_eq!(unclaimed(&mut a.conn).await, [y.0.to_vec()]);
+    }
+    server.inject(id, envelope);
+    for _ in 0..2 {
+        assert!(a.sync(&server).await.is_err());
+        assert_eq!(claims(&server, id), before + 2, "claimed where read again");
+        assert_eq!(server.files(id).claimed_at(&y), at + 1);
+        assert_eq!(unclaimed(&mut a.conn).await, [y.0.to_vec()]);
+    }
+    server.behave();
+    server.respond(refuse_claims);
+    a.sync(&server).await.unwrap();
+    server.behave();
+    a.sync(&server).await.unwrap();
+    let landed = server.log(id).len() as u64;
+    assert_eq!(landed, at + 2);
+    assert!(server.files(id).claimed_at(&y) >= landed);
+    assert!(unclaimed(&mut a.conn).await.is_empty());
+}
+
+/// A device that was not rebuilt claims nothing while its plain append fails, sync after sync.
+#[tokio::test]
+async fn a_file_only_an_envelope_being_sent_names_is_not_claimed() {
+    let mut w = library(None, 1057).await;
+    let server = w.server.clone();
+    server.respond(|r| {
+        let claiming = r.target.ends_with("/batches/claiming");
+        claiming.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    server.fail_if(support::is_append);
+    let a = &mut w.devices[0];
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(1)),
+    )
+    .await;
+    for _ in 0..3 {
+        assert!(a.sync(&server).await.is_err());
+    }
+    assert_eq!(claims(&server, w.keys.id), 0);
+}
+
+/// A plain append that lands while the claim of a file read from the log is answered names the file
+/// past that claim, so it is claimed again.
+#[tokio::test]
+async fn a_file_sent_again_while_it_is_claimed_as_read_is_claimed_again() {
+    let (mut w, y, _) = landed_after_a_rebuild(1058, false).await;
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    let (path, credentials) = (a.path.clone(), a.credentials.clone());
+    server.respond(|r| {
+        let claiming = r.target.ends_with("/batches/claiming");
+        claiming.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    let hold = server.hold_if(is_claim, true);
+    let mut first = Box::pin(a.sync(&server));
+    until_reached(&mut first, &hold).await;
+    let mut second = connect(&path).await;
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Shirley', ?)")
+        .bind(content(3).encode())
+        .execute(&mut second)
+        .await
+        .unwrap();
+    let fails_claims = Arc::new(AtomicBool::new(true));
+    let fails = fails_claims.clone();
+    server.fail_if(move |r| is_claim(r) && fails.load(Ordering::SeqCst));
+    let clock = || server.time();
+    let replica = Replica::new(registry(1));
+    let sent = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(sent.unwrap().files.plain, 1);
+    fails_claims.store(false, Ordering::SeqCst);
+    hold.release();
+    first.await.unwrap();
+    let landed = server.log(w.keys.id).len() as u64;
+    assert!(server.files(w.keys.id).claimed_at(&y) >= landed);
+}
+
+/// An edit this device has not sent may never be: until it is, the log names the file it replaces,
+/// which is claimed as any other.
+#[tokio::test]
+async fn a_file_an_unsent_edit_replaces_is_kept_while_the_log_names_it() {
+    for stuck in [Stuck::Full, Stuck::TimesOut] {
+        let (mut w, y, _) = landed(1059, false, true, true).await;
+        let server = w.server.clone();
+        let a = &mut w.devices[0];
+        a.run(
+            "UPDATE books SET cover = ? WHERE title = 'Persuasion'",
+            Some(content(5)),
+        )
+        .await;
+        stuck.begin(&server, w.keys.id, 0);
+        assert_kept_while_stuck(&mut w, y, &format!("{stuck:?}")).await;
+        // Until the first device is lost with its edit.
+        let shown = w.devices[1].shown().await;
+        assert!(shown.contains(&content(3)), "{shown:?}");
+        stuck.end(&server);
+    }
+}
+
+/// Applies each envelope in a transaction of its own.
+struct OneByOne;
+
+impl Apply for OneByOne {
+    fn pace(&self) -> Pace {
+        Pace {
+            apply: 1,
+            ..Pace::default()
+        }
+    }
+}
+
+/// Rebuilds the first device and syncs it, applying each envelope alone.
+async fn rebuilt(w: &mut World) -> SyncReport {
+    let server = w.server.clone();
+    let a = &mut w.devices[0];
+    a.replica.uninstall(&mut a.conn).await.unwrap();
+    a.run("DELETE FROM books", None).await;
+    a.replica.install(&mut a.conn).await.unwrap();
+    let clock = || server.time();
+    let (conn, own) = (&mut a.conn, &a.credentials);
+    sync_with(conn, &a.replica, &*server, own, clock, &mut OneByOne)
+        .await
+        .unwrap()
+}
+
+/// Forgets every record but `y`'s, as a server that deleted the others' files does, and leaves
+/// room for no other.
+fn no_room_beside(server: &Server, library: LibraryId, y: BlobId) {
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&library).unwrap().files;
+        files.claims.retain(|id, _| *id == y);
+        assert_eq!(files.records(), 1);
+        s.max_records = Some(1);
+    });
+}
+
+/// A rebuilt device reads again every envelope it sent, and passes through states that refer to
+/// files deleted long ago. A server with no room for their records would refuse to have them claimed
+/// for good: they are forgotten, so the device settles, and deleting goes on.
+#[tokio::test]
+async fn files_a_rebuilt_devices_history_no_longer_names_do_not_keep_it_from_settling() {
+    for max_ids in [None, Some(1)] {
+        let mut w = library(max_ids, 1060).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let a = &mut w.devices[0];
+        for title in ["Emma", "Persuasion"] {
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, Some(content(3))).await;
+            a.sync(&server).await.unwrap();
+        }
+        for k in 20..26 {
+            let sql = "UPDATE books SET cover = ? WHERE title = 'Persuasion'";
+            a.run(sql, Some(content(k))).await;
+            a.sync(&server).await.unwrap();
+        }
+        a.run(
+            "UPDATE books SET cover = NULL WHERE title = 'Persuasion'",
+            None,
+        )
+        .await;
+        a.sync(&server).await.unwrap();
+        no_room_beside(&server, id, y);
+        let report = rebuilt(&mut w).await;
+        let head = server.log(id).len() as u64;
+        assert_eq!(
+            report.files.settled,
+            Some(head),
+            "{max_ids:?}: {:?}",
+            report.files
+        );
+        assert_eq!(server.files(id).claimed_at(&y), head);
+        assert!(unclaimed(&mut w.devices[0].conn).await.is_empty());
+    }
+}
+
+/// Files the server has no room to record keep the device from settling, but not the others it has
+/// to claim from being claimed, in the same list or in one after theirs.
+#[tokio::test]
+async fn a_file_beside_ones_the_server_has_no_room_for_is_claimed() {
+    for max_ids in [None, Some(3), Some(1)] {
+        let mut w = library(max_ids, 1061).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let key = w.keys.file_name_key();
+        let before = (20..26).filter(|&k| key.blob_id(&content(k).hash) < y);
+        assert!(before.count() > 0);
+        let a = &mut w.devices[0];
+        for k in [3, 20, 21, 22, 23, 24, 25] {
+            let sql = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+            a.run(sql, Some(content(k))).await;
+            a.sync(&server).await.unwrap();
+        }
+        no_room_beside(&server, id, y);
+        let head = server.log(id).len() as u64;
+        let report = rebuilt(&mut w).await;
+        assert_eq!(report.files.refused, Some(ErrorCode::LibraryFull));
+        assert_eq!(report.files.settled, None);
+        assert_eq!(server.files(id).claimed_at(&y), head, "{max_ids:?}");
+        let a = &mut w.devices[0];
+        assert_eq!(unclaimed(&mut a.conn).await.len(), 6);
+        server.with(|s| s.max_records = None);
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.files.settled, Some(head), "{:?}", report.files);
+        assert!(unclaimed(&mut a.conn).await.is_empty());
+    }
+}
+
+/// A file every device settled past the retirement of, sent again plainly beside ones the server
+/// has no room to record, is claimed by itself, in the same list as theirs or in one after it:
+/// their refusal, sync after sync, would otherwise leave it to be deleted.
+#[tokio::test]
+async fn a_file_sent_plainly_beside_ones_the_server_has_no_room_for_is_claimed() {
+    for max_ids in [None, Some(2)] {
+        let mut w = library(max_ids, 1070).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let key = w.keys.file_name_key();
+        let before = (20..60).filter(|&k| key.blob_id(&content(k).hash) < y);
+        let unknown: Vec<u64> = before.take(2).chain(60..64).collect();
+        assert_eq!(unknown.len(), 6, "two of them in a list before its own");
+        let z = &mut w.devices[1];
+        z.run(
+            "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+            Some(content(3)),
+        )
+        .await;
+        z.sync(&server).await.unwrap();
+        z.run("UPDATE books SET cover = NULL", None).await;
+        for _ in 0..3 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+        }
+        server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+        let a = &mut w.devices[0];
+        for k in [3].iter().chain(&unknown) {
+            let sql = "INSERT INTO books (title, cover) VALUES ('Shirley', ?)";
+            a.run(sql, Some(content(*k))).await;
+        }
+        let report = a.sync(&server).await.unwrap();
+        assert!(report.files.plain > 0, "{max_ids:?}: {:?}", report.files);
+        assert_eq!(report.files.refused, Some(ErrorCode::LibraryFull));
+        assert_eq!(report.files.settled, None);
+        assert_eq!(unclaimed(&mut a.conn).await.len(), 6, "{max_ids:?}");
+        for _ in 0..2 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+            server.advance(2 * DAY);
+            let deleted = server.sweep(id);
+            assert!(
+                !deleted.iter().any(|d| d.id == y),
+                "{max_ids:?}: {deleted:?}"
+            );
+        }
+        server.with(|s| s.max_records = None);
+        let report = w.devices[0].sync(&server).await.unwrap();
+        assert!(report.files.settled.is_some(), "{:?}", report.files);
+        assert!(unclaimed(&mut w.devices[0].conn).await.is_empty());
+    }
+}
+
+/// A claim answered only once another sync claimed the same file, settled past its retirement and
+/// sent it plainly again leaves it to claim: what is kept then is not what the claim read.
+#[tokio::test]
+async fn a_claim_answered_late_leaves_the_file_sent_again_since_to_claim() {
+    let mut w = library(None, 1071).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = server.complete_with(id, &w.keys, &content_bytes(3));
+    let (first, others) = w.devices.split_at_mut(1);
+    let a = &mut first[0];
+    let (path, credentials) = (a.path.clone(), a.credentials.clone());
+    a.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    server.respond(|r| {
+        let claiming = r.target.ends_with("/batches/claiming");
+        claiming.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    let hold = server.hold_if(is_claim, true);
+    let mut late = Box::pin(a.sync(&server));
+    until_reached(&mut late, &hold).await;
+
+    let mut second = connect(&path).await;
+    let replica = Replica::new(registry(1));
+    let clock = || server.time();
+    let synced = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(synced.unwrap().files.claimed, 1);
+    others[0].sync(&server).await.unwrap();
+    others[0].run("UPDATE books SET cover = NULL", None).await;
+    for _ in 0..3 {
+        for device in others.iter_mut() {
+            device.sync(&server).await.unwrap();
+        }
+        let synced = sync(&mut second, &replica, &*server, &credentials, clock).await;
+        synced.unwrap();
+    }
+    sqlx::query("INSERT INTO books (title, cover) VALUES ('Shirley', ?)")
+        .bind(content(3).encode())
+        .execute(&mut second)
+        .await
+        .unwrap();
+    server.fail_if(is_claim);
+    let sent = sync(&mut second, &replica, &*server, &credentials, clock).await;
+    assert_eq!(sent.unwrap().files.plain, 1);
+    let landed = server.log(id).len() as u64;
+    assert_eq!(unclaimed(&mut second).await, [y.0.to_vec()]);
+    hold.release();
+    let _ = late.await;
+    assert_eq!(unclaimed(&mut second).await, [y.0.to_vec()], "still kept");
+
+    server.behave();
+    for _ in 0..2 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+        server.advance(2 * DAY);
+        let deleted = server.sweep(id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{deleted:?}");
+    }
+    assert!(server.files(id).claimed_at(&y) >= landed);
+}
+
+/// Whichever request of a sync the application rebuilds the device during, those that claim files,
+/// retire one and report the position settled at included, what the sync learns from the answer
+/// is not written into the rebuilt database, whose own file is claimed and settled past in turn.
+#[tokio::test]
+async fn a_rebuild_during_any_request_about_files_is_left_alone_by_the_sync() {
+    let during = rebuilt_during_requests_about_files(false).await;
+    for request in [
+        "capabilities",
+        "batches",
+        "claiming",
+        "claim",
+        "query",
+        "retire",
+        "settled",
+    ] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
+}
+
+/// So where the server has no room for the claims of the envelope being sent, which then goes
+/// without them once they are recorded to be made.
+#[tokio::test]
+async fn a_rebuild_while_an_envelopes_claims_are_refused_is_left_alone_by_the_sync() {
+    let during = rebuilt_during_requests_about_files(true).await;
+    for request in ["claiming", "batches", "claim"] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
+}
+
+/// The last parts of the requests a sync was held at, each held in turn while the device was
+/// rebuilt. With `refusing` the server refuses the claims that sync sends an envelope with.
+async fn rebuilt_during_requests_about_files(refusing: bool) -> BTreeSet<String> {
+    let mut during = BTreeSet::new();
+    for n in 1.. {
+        let mut w = library(None, 1012).await;
+        let server = w.server.clone();
+        let key = w.keys.file_name_key();
+        let a = &mut w.devices[0];
+        a.run(
+            "INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)",
+            Some(content(1)),
+        )
+        .await;
+        a.sync(&server).await.unwrap();
+        server.complete_directly(w.keys.id, key.blob_id(&content(1).hash));
+        // Appended without its claim, so that the next sync claims it.
+        server.set_blobs(false);
+        a.run(
+            "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)",
+            Some(content(2)),
+        )
+        .await;
+        a.sync(&server).await.unwrap();
+        server.set_blobs(true);
+        a.run(
+            "UPDATE books SET cover = ? WHERE title = 'Middlemarch'",
+            Some(content(4)),
+        )
+        .await;
+
+        if refusing {
+            server.respond(|r| {
+                let claiming = r.target.ends_with("/batches/claiming");
+                claiming.then(|| Response {
+                    status: ErrorCode::LibraryFull.status(),
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: serde_json::to_vec(&ErrorBody::new(ErrorCode::LibraryFull)).unwrap(),
+                })
+            });
+        }
+        let mut seen = 0;
+        let nth = move |_: &Request| {
+            seen += 1;
+            seen == n
+        };
+        let hold = server.hold_if(nth, true);
+        let (path, credentials) = (a.path.clone(), a.credentials.clone());
+        let mut old = Box::pin(a.sync(&server));
+        let ended = tokio::select! {
+            biased;
+            ended = &mut old => Some(ended),
+            () = hold.reached() => None,
+        };
+        if let Some(ended) = ended {
+            ended.unwrap();
+            break;
+        }
+        let target = server.with(|s| s.requests.last().unwrap().1.clone());
+        let last = target.split('?').next().unwrap().rsplit('/').next();
+        during.insert(last.unwrap().to_string());
+        server.behave();
+
+        let mut second = connect(&path).await;
+        let replica = Replica::new(registry(1));
+        replica.uninstall(&mut second).await.unwrap();
+        sqlx::query("DELETE FROM books")
+            .execute(&mut second)
+            .await
+            .unwrap();
+        replica.install(&mut second).await.unwrap();
+        sqlx::query("INSERT INTO books (title, cover) VALUES ('Emma', ?)")
+            .bind(content(3).encode())
+            .execute(&mut second)
+            .await
+            .unwrap();
+        // A sync since records the new book as being sent, and is cut off before it is.
+        {
+            let appending = server.hold_if(|r| r.target.ends_with("/batches/claiming"), false);
+            let clock = || server.time();
+            let mut cut = Box::pin(sync(&mut second, &replica, &*server, &credentials, clock));
+            until_reached(&mut cut, &appending).await;
+        }
+        server.behave();
+        let version = "PRAGMA main.data_version";
+        let before: i64 = sqlx::query_scalar(version)
+            .fetch_one(&mut second)
+            .await
+            .unwrap();
+        hold.release();
+        // The rows went through before the requests about files, so a sync that fails there says
+        // so in its report.
+        match old.await {
+            Err(error) => assert!(matches!(error, Error::ResolvedMeanwhile), "{n}: {error:?}"),
+            Ok(report) => assert!(report.files.failed.is_some(), "{n}, {target}: {report:?}"),
+        }
+        let after: i64 = sqlx::query_scalar(version)
+            .fetch_one(&mut second)
+            .await
+            .unwrap();
+        assert_eq!(after, before, "written during {target}");
+
+        let a = &mut w.devices[0];
+        let report = a.sync(&server).await.unwrap();
+        let head = server.log(w.keys.id).len() as u64;
+        assert_eq!(a.cursor().await, head, "{target}");
+        assert_eq!(report.files.settled, Some(head), "{target}");
+        let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+            .fetch_all(&mut a.conn)
+            .await
+            .unwrap();
+        assert_eq!(titles, ["Emma", "Middlemarch", "Persuasion"], "{target}");
+        let emma = envelopes(&server, &w.keys)
+            .iter()
+            .flatten()
+            .filter(|c| reference(&c.value) == Some(content(3)))
+            .count();
+        assert_eq!(emma, 1, "{target}");
+        let files = server.files(w.keys.id);
+        assert!(files.claims.contains_key(&key.blob_id(&content(3).hash)));
+    }
+    during
 }
 
 /// Carries a device's requests; before the first whose target ends with `at`, runs `sql` on a

@@ -6,7 +6,8 @@ script that encodes the layouts below. Names marked *new* do not exist yet. Line
 approximate. Section 8 lists what the owner has to decide before any of it is built.
 
 Since it was written, client layout 8 has been taken by the table of skipped envelopes
-(`fongo_client_refused`). The layout this design adds is therefore **9**, and is called that below.
+(`fongo_client_refused`), and layout 9 by the facts layout 8 packed into `blobs_seen`. The layout
+this design adds is therefore **10**, and is called that below.
 C4, the conditional read of 2.8, has been built as designed there: [self-hosting.md](self-hosting.md)
 and `crates/protocol/src/api/mod.rs` are its contract now.
 
@@ -196,6 +197,10 @@ F_s = H(D | 0x01 | F_(s-1) | s as 8 bytes | H(envelope bytes at s))
 All 32 bytes are sent. A server can insert junk envelopes, which readers refuse but still hash, so it
 can search for collisions of a shortened fingerprint offline.
 
+A device that refused an envelope because it never came twice alike chained a marker in the place of
+`H(envelope bytes at s)`, so its F differs from there on though the log is the same. Before F goes on
+the wire, such a device must state none past that position, or 2.5 finds a disagreement that is not one.
+
 ### 2.4 What the author states
 
 Read in the same transaction that seals the envelope (`Sealing::claim`):
@@ -217,7 +222,7 @@ statement is still true.
 
 ### 2.5 What a reader stores, checks and reports
 
-**Stored** (client layout 9, all in `state.rs`):
+**Stored** (client layout 10, all in `state.rs`):
 
 ```sql
 CREATE TABLE fongo_client_chain (
@@ -288,7 +293,7 @@ syncing goes on.
 
 `resend_all` is allowed while an undismissed split is recorded, as well as with a stored fault. It
 clears the window and the undismissed splits. `move_library` clears both tables for the library it
-leaves. The upgrade from layout 8 puts `(chain_seq, chain)` in the window as its first row.
+leaves. The upgrade from layout 9 puts `(chain_seq, chain)` in the window as its first row.
 
 ### 2.6 Sizes
 
@@ -457,7 +462,7 @@ future", so it must change to `NEWEST_BATCH_FORMAT + 1`, or those tests will tes
 
 Two mechanisms, both exact.
 
-**Between releases.** K1 contains the decoder, the checks and layout 9, and no path from `sync` to the
+**Between releases.** K1 contains the decoder, the checks and layout 10, and no path from `sync` to the
 format-2 encoder. The encoder is public in the protocol crate for tests. K2 adds the path. An
 application ships K1 in one release and K2 in a later one.
 
@@ -466,7 +471,7 @@ application ships K1 in one release and K2 in a later one.
 | Value | Meaning | Set when |
 |---|---|---|
 | NULL | undecided, seals format 1 | the library is new here, with cursor 0 |
-| 1 | format 1 | a pull opens a format-1 envelope while NULL; or the layout 9 upgrade finds cursor > 0 |
+| 1 | format 1 | a pull opens a format-1 envelope while NULL; or the layout 10 upgrade finds cursor > 0 |
 | 2 | format 2 | a pull opens a format-2 envelope; or a pull reaches the head while NULL; or the application calls *new* `upgrade_batches(conn, library)` |
 
 It never goes from 2 to 1. Pulls come before sends in a sync, so a new library is decided before its
@@ -691,11 +696,11 @@ Tests come first within each.
    encoded batch, and `seal` stays for format 1. `sync.rs`: `later()`. `newer.rs`:
    `NEWEST_BATCH_FORMAT + 1`. First: a format-2 envelope applies like the same changes in format 1; an
    unknown flag or tag in format 2 stops. Pin a sealed format-2 envelope.
-4. **Client layout 9.** ~500. `state.rs`: `LAYOUT`, `prepare`, `advance`, `record_chain`,
+4. **Client layout 10.** ~500. `state.rs`: `LAYOUT`, `prepare`, `advance`, `record_chain`,
    `move_library`, `resend_all`; the window's writes in `Pull::commit` and `acknowledge`; the `writes`
    column, maintained and unused. First, in `tables.rs`: upgrade from each older layout; a failed
    upgrade leaves the old one; the window holds 1,024 after 3,000 envelopes; gaps are tolerated. The
-   test there that uses layout 9 as "later" becomes 10. `make speed` will show added row writes:
+   test there that uses layout 10 as "later" becomes 11. `make speed` will show added row writes:
    record the new baseline and say so in the commit.
 5. **Check statements and report splits.** ~700. `crates/client/src/splits.rs` (new): the check as a
    pure function of (q, statement, lookup), and the table's readers and writers; `sync.rs`:

@@ -3,6 +3,7 @@ mod support;
 
 use std::future::Future;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::protocol::api::{
@@ -18,7 +19,8 @@ use fongo_sync_client::sqlite::{Applied, Conflict, Held, HeldReason, Replica};
 use fongo_sync_client::{
     Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Refused, Request, Response,
     Standing, SyncReport, Transport, TransportError, add_device, clock_offset, create_library,
-    join_library, log_fault, max_envelope, sync, sync_with, worth_syncing,
+    join_library, log_fault, max_envelope, move_to_library_and_discard, sync, sync_with,
+    worth_syncing,
 };
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -674,13 +676,172 @@ async fn the_device_list_is_fetched_only_for_a_signer_the_last_one_lacks() {
         ["font=serif", "size=large", "theme=dark", "width=wide"]
     );
 
-    // Credentials read back from storage, as after a restart, know no list.
-    a.credentials = Credentials::from_bytes(&a.credentials.to_bytes()).unwrap();
+    // Credentials read back from storage, as after a restart, know no list; the database does.
+    restart(&mut a);
     b.run("INSERT INTO settings VALUES ('zoom', 'far')").await;
     b.sync(&server).await.unwrap();
-    let listed = lists();
+    let (listed, sent) = (lists(), requests());
     assert!(a.sync(&server).await.unwrap().received > 0);
-    assert_eq!(lists() - listed, 1);
+    assert_eq!(lists() - listed, 0);
+    assert_eq!(requests() - sent, 2);
+
+    // And it is asked for again for a signer that one lacks, after a restart too.
+    let added = Credentials::for_new_device(a.credentials.library().clone()).unwrap();
+    let offer = added.device_offer().unwrap();
+    add_device(&server, &b.credentials, &offer, now)
+        .await
+        .unwrap();
+    let mut d = Peer::new(added).await;
+    d.run("INSERT INTO settings VALUES ('pages', 'two')").await;
+    d.sync(&server).await.unwrap();
+    for fetched in [1, 0] {
+        restart(&mut a);
+        let listed = lists();
+        assert!(a.sync(&server).await.unwrap().received > 0);
+        assert_eq!(lists() - listed, fetched);
+        d.run("UPDATE settings SET value = 'one' WHERE key = 'pages'")
+            .await;
+        d.sync(&server).await.unwrap();
+    }
+}
+
+/// What a restart leaves `peer`: its credentials as the application stored them, and its database.
+fn restart(peer: &mut Peer) {
+    peer.credentials = Credentials::from_bytes(&peer.credentials.to_bytes()).unwrap();
+}
+
+/// The device lists `peer` asks for, after a restart, to receive what `other` writes now.
+async fn lists_after_a_restart(peer: &mut Peer, other: &mut Peer, server: &Server) -> usize {
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    other
+        .run(&format!("INSERT INTO settings VALUES ('written {n}', 'x')"))
+        .await;
+    other.sync(server).await.unwrap();
+    restart(peer);
+    let path = devices_path(peer.credentials.library_id());
+    let listed = server.count(Method::Get, &path);
+    let report = peer.sync(server).await.unwrap();
+    assert!(report.received > 0, "{report:?}");
+    server.count(Method::Get, &path) - listed
+}
+
+/// The list kept in the database is of the library and the device it was fetched for: another
+/// device's credentials over the same database learn the library's devices themselves, and a
+/// database moved to another library keeps nothing of the one it left.
+#[tokio::test]
+async fn a_kept_device_list_is_forgotten_with_the_device_and_the_library_it_was_for() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    assert_eq!(lists_after_a_restart(&mut a, &mut b, &server).await, 1);
+    assert_eq!(lists_after_a_restart(&mut a, &mut b, &server).await, 0);
+    let kept = "SELECT hex(library) || ' ' || hex(device) || ' ' || count(*)
+                  FROM fongo_client_listed GROUP BY library, device";
+    let of = |c: &Credentials| -> [String; 1] {
+        let (library, device) = (c.library_id(), c.device_id());
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        // The two devices and the recovery key.
+        [format!("{} {} 3", hex(&library.0), hex(&device.0))]
+    };
+    assert_eq!(a.lines(kept).await, of(&a.credentials));
+
+    let first = a.credentials.clone();
+    a.credentials = join_library(&server, &first.recovery_code(), now)
+        .await
+        .unwrap();
+    assert_eq!(lists_after_a_restart(&mut a, &mut b, &server).await, 1);
+    let replaced = a.lines(kept).await;
+    assert_eq!(replaced.len(), 1, "{replaced:?}");
+    assert!(replaced[0].ends_with(" 4") && replaced != of(&first));
+    assert_eq!(lists_after_a_restart(&mut a, &mut b, &server).await, 0);
+
+    let made = create_library(&server, now).await.unwrap();
+    for peer in [&mut a, &mut b] {
+        let from = peer.credentials.library_id();
+        let to = join_library(&server, &made.recovery_code(), now)
+            .await
+            .unwrap();
+        move_to_library_and_discard(&mut peer.conn, &peer.replica, from, to.library_id())
+            .await
+            .unwrap();
+        peer.credentials = to;
+    }
+    assert_eq!(a.lines(kept).await, [""; 0]);
+    assert_eq!(lists_after_a_restart(&mut a, &mut b, &server).await, 1);
+    assert_eq!(lists_after_a_restart(&mut a, &mut b, &server).await, 0);
+}
+
+/// A list kept in the database, however old, lets in nothing a fetched one would not: the envelope
+/// of a signer it lacks waits until the server lists that signer, a forgery in the name of a device
+/// it holds is refused, and a removed device's envelope is applied where the server placed it, as
+/// by a device that fetches the list. What the row of a damaged database holds in a key's place is
+/// passed over, and the list fetched again.
+#[tokio::test]
+async fn a_device_list_kept_through_a_restart_lets_in_nothing_a_fetched_one_would_not() {
+    let server = Server::new();
+    let [mut a, mut b] = pair(&server).await;
+    let keys = a.credentials.library().clone();
+    assert_eq!(lists_after_a_restart(&mut a, &mut b, &server).await, 1);
+
+    let stranger = generate_signing_key().unwrap();
+    server.inject(
+        keys.id,
+        sealed_by(&setting("stranger", 1), &keys, &stranger),
+    );
+    for _ in 0..2 {
+        restart(&mut a);
+        let report = a.sync(&server).await.unwrap();
+        let device = DeviceId::of(&stranger.verifying_key());
+        assert_eq!(report.blocked, Some(Blocked { seq: 2, device }));
+    }
+    server.register(keys.id, stranger.verifying_key());
+    restart(&mut a);
+    assert_eq!(a.sync(&server).await.unwrap().received, 2);
+
+    // Signed by the stranger, naming b.
+    let sealed = sealed_by(&setting("forged", 2), &keys, &stranger);
+    let mut forged = Envelope::decode(&sealed).unwrap();
+    forged.device = b.credentials.device_id();
+    server.inject(keys.id, forged.encode());
+    restart(&mut a);
+    let report = a.sync(&server).await.unwrap();
+    let refused: Vec<Refusal> = report.refused.iter().map(|r| r.reason).collect();
+    assert_eq!(refused, [Refusal::BadSignature]);
+
+    server.mark_removed(keys.id, b.credentials.device().verifying_key());
+    let late = sealed_by(&setting("late", 3), &keys, b.credentials.device());
+    server.inject(keys.id, late);
+    let mut fetching = Peer::new(
+        join_library(&server, &a.credentials.recovery_code(), now)
+            .await
+            .unwrap(),
+    )
+    .await;
+    restart(&mut a);
+    a.sync(&server).await.unwrap();
+    fetching.sync(&server).await.unwrap();
+    assert!(a.settings().await.contains(&"late=late".to_string()));
+    assert_eq!(a.settings().await, fetching.settings().await);
+
+    let path = devices_path(keys.id);
+    for damaged in ["x'00'", "zeroblob(32)", "randomblob(32)", "'text'"] {
+        // One key's place, and the others gone.
+        a.run("DELETE FROM fongo_client_listed WHERE key <> (SELECT min(key) FROM fongo_client_listed)")
+            .await;
+        a.run(&format!("UPDATE fongo_client_listed SET key = {damaged}"))
+            .await;
+        fetching
+            .run(&format!(
+                "INSERT INTO settings VALUES (hex({damaged}), 'x')"
+            ))
+            .await;
+        fetching.sync(&server).await.unwrap();
+        restart(&mut a);
+        let listed = server.count(Method::Get, &path);
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.blocked, report.refused_total), (None, 0));
+        assert_eq!(server.count(Method::Get, &path) - listed, 1, "{damaged}");
+    }
 }
 
 /// The server alone keeps a removed device out. What its key signed, before or after, is applied
@@ -2920,7 +3081,7 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
         .unwrap();
     assert!(peer.sync(&server).await.unwrap().sent > 0);
 
-    peer.run("UPDATE fongo_meta SET value = 9 WHERE key = 'layout'")
+    peer.run("UPDATE fongo_meta SET value = 10 WHERE key = 'layout'")
         .await;
     let requests = server.with(|s| s.requests.len());
     let file = std::fs::read(&path).unwrap();
@@ -2928,7 +3089,10 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
     assert!(
         matches!(
             refused,
-            Err(Error::Database(Kernel::NewerLayout { found: 9, known: 8 }))
+            Err(Error::Database(Kernel::NewerLayout {
+                found: 10,
+                known: 9
+            }))
         ),
         "{refused:?}"
     );
@@ -2936,7 +3100,10 @@ async fn a_sync_refuses_a_suspended_or_newer_kernel_before_reaching_the_server()
     assert!(
         matches!(
             read,
-            Err(Error::Database(Kernel::NewerLayout { found: 9, known: 8 }))
+            Err(Error::Database(Kernel::NewerLayout {
+                found: 10,
+                known: 9
+            }))
         ),
         "{read:?}"
     );
@@ -2967,7 +3134,7 @@ async fn a_sync_refuses_a_database_not_installed_or_of_layout_three() {
                 "ALTER TABLE fongo_pins DROP COLUMN shown",
                 "UPDATE fongo_meta SET value = 3 WHERE key = 'layout'",
             ][..],
-            "OlderLayout { found: 3, known: 8 }",
+            "OlderLayout { found: 3, known: 9 }",
         ),
         (&[][..], "NotInstalled"),
     ] {

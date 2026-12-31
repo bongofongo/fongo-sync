@@ -6,7 +6,9 @@
 //! signature), the head known when it was recorded, where the pull stopped and the digest there,
 //! an envelope to step past and its digest, a stored fault and a count of resolutions; in
 //! `fongo_client_appended` and `fongo_client_passed`, positions, outbox positions and digests of
-//! this device's envelopes; in `fongo_client_meta`, the layout. The kernel stores the
+//! this device's envelopes; in `fongo_client_listed`, the public keys of the library's devices; in
+//! `fongo_client_unsent`, digests of files' contents, as the kernel's rows hold them; in
+//! `fongo_client_meta`, the layout. The kernel stores the
 //! application's rows and the changes merged from them. Credentials are the application's to
 //! keep: the library secret, every key derived from it, the device's signing key and its wrap
 //! secret are stored nowhere in the database, in any form this test knows.

@@ -96,6 +96,7 @@ async fn every_read(state: &str, path: &Path, library: LibraryId) {
     alike!(state, conn, replica.fetch_of(&mut conn, &hashes));
     alike!(state, conn, replica.files_to_claim(&mut conn));
     alike!(state, conn, replica.nothing_pending(&mut conn));
+    alike!(state, conn, replica.pending_rows(&mut conn));
     alike!(state, conn, replica.settling(&mut conn));
     alike!(state, conn, replica.merged(&mut conn, "books", gid));
     alike!(state, conn, replica.made(&mut conn, "books", gid));

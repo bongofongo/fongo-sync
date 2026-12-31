@@ -124,15 +124,21 @@ impl std::fmt::Display for LogFault {
 
 /// The fingerprint of the server's log through position `seq`, as this device read it.
 ///
-/// It is defined by the log alone, whatever this device did with each envelope: applied it,
-/// refused it, stepped past it or found it to be its own. With `D` = `"fongo-sync/v1/log-chain\0"`
-/// and `H` = SHA-256, the fingerprint at 0 is `H(D ‖ 0x00 ‖ library id)` and the fingerprint at
-/// `s` is `H(D ‖ 0x01 ‖ fingerprint at s-1 ‖ s as 8 big-endian bytes ‖ H(envelope at s))`, over
-/// the envelope's bytes exactly as the server serves them. An envelope the pull stopped at is not
-/// counted until the pull reads past it.
+/// It is defined by the log alone, with one exception below, whatever this device did with each
+/// envelope: applied it, refused it, stepped past it or found it to be its own. With `D` =
+/// `"fongo-sync/v1/log-chain\0"` and `H` = SHA-256, the fingerprint at 0 is `H(D ‖ 0x00 ‖ library
+/// id)` and the fingerprint at `s` is `H(D ‖ 0x01 ‖ fingerprint at s-1 ‖ s as 8 big-endian bytes ‖
+/// H(envelope at s))`, over the envelope's bytes exactly as the server serves them. An envelope the
+/// pull stopped at is not counted until the pull reads past it.
 ///
-/// Two devices whose fingerprints at one `seq` are equal read the same log to that point. Devices
-/// read the log at different paces, so compare at a common `seq`: a device keeps only its latest.
+/// The exception is an envelope this device refused because three syncs each read it three times
+/// and never the same ([`crate::sync`]): with no bytes to go by, a fixed marker stands in the place
+/// of `H(envelope at s)`. From there on the fingerprint differs from that of every device that read
+/// the envelope, though the log is the same.
+///
+/// Two devices whose fingerprints at one `seq` are equal read the same log to that point, but for
+/// any envelope both refused so. Devices read the log at different paces, so compare at a common
+/// `seq`: a device keeps only its latest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Fingerprint {
@@ -156,13 +162,15 @@ pub async fn log_fault(
 /// they reached, 0 before the first. Fails where the client's tables are of a later layout than
 /// this build's.
 ///
-/// Two devices whose fingerprints at one position differ were shown different logs. Nothing in
-/// this crate acts on that: [`resend_all`] needs a fault this device found itself, and no call
-/// records one an application found by comparing fingerprints. What an application can do today
-/// is tell the user the server is not keeping one log, and stop using that server, or have it
-/// repaired, until it serves one log to every device: rebuilding a device helps only after that.
-/// Then choose the log to keep and rebuild each device that followed another, after an export, as
-/// [`resend_all`] describes; what only those devices held is lost unless entered again.
+/// Two devices whose fingerprints at one position differ were shown different logs, unless one of
+/// them refused an envelope at or before it that never came twice alike ([`Fingerprint`]), which
+/// [`crate::SyncReport::refused`] listed as it did any other. Nothing in this crate acts on that:
+/// [`resend_all`] needs a fault this device found itself, and no call records one an application
+/// found by comparing fingerprints. What an application can do today is tell the user the server is
+/// not keeping one log, and stop using that server, or have it repaired, until it serves one log to
+/// every device: rebuilding a device helps only after that. Then choose the log to keep and rebuild
+/// each device that followed another, after an export, as [`resend_all`] describes; what only those
+/// devices held is lost unless entered again.
 pub async fn fingerprint(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -213,8 +221,25 @@ pub async fn fingerprint(
 ///
 /// The other resolutions: leave the fault stored, and the device stays stopped while local edits
 /// gather; or rebuild the device from the server, giving up what it holds that the server lost:
-/// [`Replica::uninstall`] (which also drops the client's tables, and the fault with them), delete
-/// the rows of the synced tables, [`Replica::install`], and sync. Offer an export first.
+/// stop every sync, transfer and fetch on this database, [`Replica::uninstall`] (which also drops
+/// the client's tables, and the fault with them), delete the rows of the synced tables,
+/// [`Replica::install`], and sync. Offer an export first. A sync still running on another
+/// connection writes nothing into the rebuilt database, whose edits stay to be sent and which reads
+/// the log from its start: it fails with [`Error::ResolvedMeanwhile`], or, before a sync has begun
+/// since, with [`Error::Database`], or says so in [`crate::FilesReport::failed`] where only its
+/// requests about files were left. What it had given to the transport may still reach the server,
+/// and comes back as any other device's changes do. The sync that reads such an envelope claims the
+/// files it names once it has read what it reads of the log, before it sends anything, so also
+/// where sending then fails. Where the server does not offer files, the claim fails or is refused,
+/// or what the sync read on shows a fault ([`Error::LogFault`]), they stay to be claimed by a later
+/// sync, but for those the server has no room to record a claim of and does not hold, once the
+/// device, with nothing unsent, no longer refers to them. So sync again once every request that was
+/// in flight has ended, until a sync has read the whole log: one that stops short of the envelope
+/// ([`crate::SyncReport::more`], [`crate::SyncReport::blocked`], [`crate::SyncReport::newer`])
+/// claims nothing of it. An envelope that lands after the rebuilt device settled can name a file
+/// another device retired before, and the server deletes that file unless it is claimed before the
+/// server's wait, which began as the retirement arrived, is over
+/// ([`fongo_sync_protocol::api::Capabilities::blob_wait_days`]).
 pub async fn resend_all(
     conn: &mut SqliteConnection,
     replica: &Replica,

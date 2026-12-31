@@ -29,7 +29,7 @@
 //!
 //! - Tables of a later layout than this build's are refused by every call
 //!   ([`Error::NewerLayout`]).
-//! - Tables of layouts 3 to 7 are upgraded by `install`, `install_step`, `resume` and
+//! - Tables of layouts 3 to 8 are upgraded by `install`, `install_step`, `resume` and
 //!   `suspend`, removed by `uninstall`, and read by `suspended`; every other call refuses them
 //!   ([`Error::OlderLayout`]). [`Replica::installed`] reports an incompatible registry first.
 //! - Tables of any other layout, or that record none, are removed by `uninstall` and refused by
@@ -64,6 +64,9 @@
 //! inside the caller's transaction, it works in a savepoint of it and cannot take the lock
 //! itself: the caller begins that transaction with `BEGIN IMMEDIATE`, since a deferred one that
 //! has read fails with `SQLITE_BUSY` at its first write if another connection wrote meanwhile.
+//! With `PRAGMA journal_mode=OFF`, in which SQLite cannot undo a write that fails, every such call
+//! fails before it writes anything ([`Error::Sqlite`] with `SQLITE_ABORT`), leaving the caller's
+//! transaction as it was.
 //! Every read runs in a savepoint, so it answers from one state of the database; in
 //! rollback-journal mode, another connection's commit waits for it while it lasts.
 //!
@@ -121,6 +124,7 @@
 //!   with nothing of its own pending. The answers above are about what it holds now; only while
 //!   this holds, and every envelope before the last one it merged is merged too, are they about
 //!   the changes through that envelope.
+//! - [`Replica::pending_rows`]: how many rows an uninstall would drop something of.
 //! - [`Replica::purge_step`]: clears, as local writes, the file fields of minted entities
 //!   deleted long enough ago, in a way that never changes what any row shows.
 //!
@@ -165,14 +169,18 @@ mod collect;
 mod db;
 mod error;
 mod files;
+mod follow;
 mod image;
 mod key_text;
+mod long;
 mod lost;
 mod marks;
+mod overwritten;
 mod reconcile;
 mod registry;
 mod rekey;
 mod replica;
+mod shown;
 mod store;
 mod tables;
 

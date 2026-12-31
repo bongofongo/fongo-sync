@@ -12,16 +12,16 @@ use fongo_sync_core::{Change, DELETED, Gid, Strategy, Value, wins};
 use fongo_sync_protocol::{ContentHash, FILE_REF_FORMAT, FileRef};
 use sqlx::SqliteConnection;
 
-use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted};
+use crate::db::{Db, as_gid, as_int, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
 use crate::registry::{Collection, Fetch, Key, Kind, file_of};
 use crate::replica::{Ctx, Replica, files_ever_declared, rows_of, with_db};
-use crate::store::{Facts, MAY_NAME_A_FILE, as_clock, state};
+use crate::store::{Facts, MAY_NAME_A_FILE, State, as_clock, state};
 use crate::tables::{key_params, where_key};
 
 /// What an operation did to the files this replica refers to, as [`Replica::refers`] counts them,
 /// by content hash.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FileChanges {
     /// References to contents that a field declared as naming files, among the changes held or
@@ -1018,10 +1018,12 @@ impl Replica {
     }
 
     /// Whether nothing of this replica's own is pending: capture is not suspended, no row is
-    /// written and not yet collected, no row a first install in steps found waits to be adopted,
-    /// and the outbox is empty. Rows held back and fields kept as this replica's own may remain:
-    /// they are not changes, [`Replica::refers`] counts their files, and a device claims them
-    /// ([`Replica::files_to_claim`]). A device may retire a file only while this holds, and only
+    /// written and not yet collected, whether or not this registry has its collection, no row a
+    /// first install in steps found waits to be adopted, and the outbox is empty. Rows held back
+    /// and fields kept as this replica's own may remain: they are not changes,
+    /// [`Replica::refers`] counts their files, and a device claims them
+    /// ([`Replica::files_to_claim`]). But a row held back of a collection this registry lacks
+    /// counts as pending, as the files it shows cannot be read. A device may retire a file only while this holds, and only
     /// with a `through` such that it has merged every envelope at or before `through` and
     /// nothing past it: never while an envelope of its own lies past an envelope it has not
     /// merged, since this replica holds that envelope's changes and not the other's, so its
@@ -1033,11 +1035,19 @@ impl Replica {
     }
 
     fn pending(&self, db: &Db) -> Result<bool> {
-        if let Err(e) = self.ready(db).and_then(|s| s.state.current()) {
-            return match e {
-                Error::Suspended => Ok(true),
-                e => Err(e),
-            };
+        let kernel = match self.ready(db).and_then(|k| k.state.current().map(|_| k)) {
+            Ok(kernel) => kernel,
+            Err(Error::Suspended) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        // This registry cannot read which files a row held back of a collection it lacks shows,
+        // so it could not claim them.
+        let unread = format!(
+            "SELECT 1 FROM main.fongo_held WHERE NOT {} LIMIT 1",
+            self.registry.among()
+        );
+        if kernel.exceeds(&self.registry) && !db.query(&unread, &[])?.is_empty() {
+            return Ok(true);
         }
         for sql in [
             "SELECT 1 FROM main.fongo_dirty LIMIT 1",
@@ -1049,6 +1059,44 @@ impl Replica {
             }
         }
         Ok(false)
+    }
+
+    /// How many rows an uninstall would drop something of that no other replica was sent, or that
+    /// was received and never written here: rows written or deleted and not collected, those held
+    /// back whole ([`crate::TooLarge`], [`crate::Unsendable`]) among them, rows a first install in
+    /// steps found and has not adopted, entities the outbox has changes of, and entities whose
+    /// rows wait ([`Applied::held`](crate::Applied::held)). Each row counts once, whichever of
+    /// these it is, but for one row's entities known to be one, which count apart. Rows of a
+    /// collection this registry lacks count too. Fields kept as this replica's own on resuming do
+    /// not: they stay in their rows. Refused while capture is suspended, when what was written
+    /// meanwhile is not known; 0 with no kernel tables. Reads everything that waits. A read that
+    /// writes nothing.
+    pub async fn pending_rows(&self, conn: &mut SqliteConnection) -> Result<u64> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                let kernel = self.ready(db)?;
+                if kernel.state == State::Absent {
+                    return Ok(0);
+                }
+                // A row with an entity goes by its id, so that its marks meet its changes; a new
+                // one has none yet and goes by its key.
+                let rows = db.query(
+                    "WITH waiting (collection, key) AS (
+                         SELECT collection, key FROM main.fongo_dirty
+                         UNION SELECT collection, key FROM main.fongo_found WHERE batch >= 0)
+                     SELECT count(*) FROM (
+                         SELECT w.collection, coalesce(i.gid, w.key)
+                           FROM waiting w LEFT JOIN main.fongo_ids i
+                             ON i.collection = w.collection AND i.key = w.key
+                         UNION SELECT collection, gid FROM main.fongo_outbox
+                         UNION SELECT collection, gid FROM main.fongo_held)",
+                    &[],
+                )?;
+                let count = rows.first().map_or(Ok(0), |r| as_int(&r[0]))?;
+                Ok(u64::try_from(count).unwrap_or(0))
+            })
+        })
+        .await
     }
 
     /// [`Replica::files_to_claim`] and whether anything is pending

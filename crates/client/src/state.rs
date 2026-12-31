@@ -6,34 +6,41 @@
 //! it reads the log past it; and where its latest appends that it has read past landed. For files:
 //! the ids the envelope being sent claims, ids appended without their claims and not claimed since,
 //! whether the device ever skipped an envelope, the last position it reported settled at, whether
-//! the server last offered files, with whether no file was ever named, the contents it may retire, the files it is to upload, with
-//! whether only the look at the contents the state refers to queued each, and to download, whether
-//! the state's references are to be walked into the download queue or only into the contents and
-//! the fetch modes they were last walked under, and the contents the state refers to with when the
-//! server was last asked whether it holds each. And the conflicts applies, and
-//! [`crate::Apply::caught_up`] where a sync keeps them, found that no sync has returned yet; the
-//! envelopes skipped that no sync has returned yet; and the libraries the database moved from,
-//! which it syncs no more. No secret is stored here.
+//! the server last offered files, whether no file was ever named and since when a settled report
+//! was left out, the contents it may retire, the files it is to upload, with whether only the look
+//! at the contents the state refers to queued each, and to download, whether the state's references
+//! are to be walked into the download queue or only into the contents and the fetch modes they were
+//! last walked under, and the contents the state refers to with when the server was last asked
+//! whether it holds each. And the conflicts applies, and [`crate::Apply::caught_up`] where a sync
+//! keeps them, found that no sync has returned yet; the envelopes skipped that no sync has returned
+//! yet; the libraries the database moved from, which it syncs no more; and the public keys of the
+//! library's devices, as the server last listed them. No secret is stored here.
 //!
-//! The tables are of layout 8, recorded in `fongo_client_meta`. Layouts 1 to 7 are upgraded in
+//! The tables are of layout 9, recorded in `fongo_client_meta`. Layouts 1 to 8 are upgraded in
 //! place, in one transaction. A device whose tables are upgraded from before layout 4 counts as
 //! having skipped an envelope, since an earlier layout kept no record of it: it never retires a
 //! file again until it joins afresh. One upgraded from before layout 6 is marked (`rescan` 1) to
-//! have the state's references walked into the download queue and the contents it refers to by
-//! the next transfer, whose look at those contents queues the uploads, since no layout before 6
-//! queued downloads, and none before 5 queued uploads; one
-//! upgraded from layout 6 (`rescan` 2) to have them walked into the contents alone, which no
-//! earlier layout kept, without opening a file or queueing one, since its queues are whole. Layout
-//! 6 adds the token of the partial file a download is assembled in, and whether it is being
-//! accepted; layout 7 adds the contents the state refers to, marks an upload only the look at them
-//! queued, and adds the record of the libraries moved from, which builds of layouts 2 to 6 never
-//! read: each refuses these tables by their recorded layout, as below, so none syncs such a
-//! library; layout 8 adds the envelopes skipped that no sync has returned, and what an earlier
-//! layout's sync skipped and never returned is not known. Layout 1 kept no record of its layout: a sync of a layout-1 build on these tables asks
-//! the server for its capabilities, adds a row with cursor 0 for a library that has none, and then
-//! fails reading the column `through`, which layout 2 renamed, before it reads the log or writes
-//! anything else. A build of layout 2 or later reads the layout first, so every sync of it that
-//! begins after the upgrade refuses these tables with [`Error::NewerClientTables`].
+//! have the state's references walked into the download queue and the contents it refers to by the
+//! next transfer, whose look at those contents queues the uploads, since no layout before 6 queued
+//! downloads, and none before 5 queued uploads; one upgraded from layout 6 (`rescan` 2) to have
+//! them walked into the contents alone, which no earlier layout kept, without opening a file or
+//! queueing one, since its queues are whole. Layout 6 adds the token of the partial file a download
+//! is assembled in, and whether it is being accepted; layout 7 adds the contents the state refers
+//! to, marks an upload only the look at them queued, and adds the record of the libraries moved
+//! from, which builds of layouts 2 to 6 never read: each refuses these tables by their recorded
+//! layout, as below, so none syncs such a library; layout 8 adds the envelopes skipped that no sync
+//! has returned, and what an earlier layout's sync skipped and never returned is not known; layout
+//! 9 gives a column each to three facts layout 8 packed into `blobs_seen`, which
+//! [`unpack_blobs_seen`] takes apart, and adds the keys of the library's devices and the contents no
+//! envelope named yet, which a library synced under an earlier layout does not keep, since those
+//! layouts kept no record of every file the log names. It also has three columns that nothing uses
+//! yet, `devices_rev` of `fongo_client_state` and `removed` and `told` of `fongo_client_listed`, so
+//! that a report of the devices added to the library needs no other layout. Layout 1 kept no record of its layout: a sync of a layout-1
+//! build on these tables asks the server for its capabilities, adds a row with cursor 0 for a
+//! library that has none, and then fails reading the column `through`, which layout 2 renamed,
+//! before it reads the log or writes anything else. A build of layout 2 or later reads the layout
+//! first, so every sync of it that begins after the upgrade refuses these tables with
+//! [`Error::NewerClientTables`].
 //!
 //! A sync of a layout-2 build already running when another connection upgrades the tables goes on
 //! with its own statements, which touch none of layout 3's columns. It can move the cursor alone,
@@ -51,7 +58,7 @@
 //! answered at such a position is then read back before it is taken for reuse. It does not see a
 //! stored fault, and goes on applying and sending until it ends.
 
-use fongo_sync_protocol::{BlobId, LibraryId};
+use fongo_sync_protocol::{BlobId, DeviceId, LibraryId, VerifyingKey, random_request_nonce};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
@@ -60,26 +67,43 @@ use crate::error::Error;
 use crate::fault::LogFault;
 
 /// The layout of the client's tables this build reads and writes.
-pub(crate) const LAYOUT: i64 = 8;
-
-/// Added to `blobs_seen`, which is otherwise NULL until the server is seen offering files, then 1
-/// while it offers them and 0 while it does not: no envelope the device read and nothing it holds
-/// ever named a file in the library. Only a row made with the cursor at 0 begins with it, so a
-/// row of an earlier build, which kept no such record, never says so. A build that does not know
-/// it stores 0 or 1 over it, which says no more than that the device cannot tell, but only in a
-/// sync that gets through sending. Should such a build move the cursor past an envelope naming a
-/// file and complete no sync from then on, this stays, and is false. The files that build kept a
-/// record of are found all the same; for any other, the device reports where it settled only once
-/// the log has grown enough or a week has passed, and the server meanwhile keeps a retired file,
-/// never deleting one early.
-///
-/// Beside it, from its third bit on, stands the day since the epoch on which the device first left
-/// a settled report out since its last, or 0: `blobs_seen >> 2`.
-pub(crate) const NONE_NAMED: i64 = 2;
+pub(crate) const LAYOUT: i64 = 9;
 
 pub(crate) const META: &str =
     "CREATE TABLE IF NOT EXISTS main.fongo_client_meta (layout INTEGER NOT NULL)";
 
+/// One row per library. `resets` tells a sync that the record it loaded is still the one it writes
+/// to: it starts where [`first_resets`] says and counts up as a fault is resolved or the database
+/// moves into the library. In a row an earlier build made it started at 0.
+///
+/// Its columns about whether the device reports where it settled:
+///
+/// - `blobs_seen`: whether the server offered files when a sync last looked, 1 or 0, or NULL while
+///   it was never seen offering them.
+/// - `none_named`: 1 while no envelope the device read and nothing it holds ever named a file in the
+///   library; 0 once one was named, and where the device cannot tell. Only a row made with the
+///   cursor at 0 begins with 1. A layout-8 build kept it in `blobs_seen`, and one that did not know
+///   it stored 0 or 1 over it, which says no more than that the device cannot tell, but only in a
+///   sync that got through sending. Where such a build moved the cursor past an envelope naming a
+///   file and completed no sync from then on, this is 1 and false. The files that build kept a
+///   record of are found all the same; for any other, the device reports where it settled only once
+///   the log has grown enough or a week has passed, and the server meanwhile keeps a retired file,
+///   never deleting one early.
+/// - `unreported_since`: the day since the epoch on which such a device first left a settled report
+///   out since its last; NULL while it left none out.
+/// - `exact_at`: a position the state was exactly the changes through, whose files are each in
+///   `fongo_client_named` or `fongo_client_retiring` unless a retirement at or before it found the
+///   content no longer referred to; 0 before the first, and NULL for good in a row an earlier layout
+///   made, whose tables may lack a file the changes refer to.
+///
+/// `stopped_seq` and `stopped_digest` say which envelope the last pull stopped at: one a later
+/// version may have written, or, with [`unlike`] for its digest, one no two reads of which agreed.
+/// An earlier build takes the second for the first, which only has it read that envelope alone.
+///
+/// And one no build writes or reads yet, kept for a report of the devices added to the library:
+///
+/// - `devices_rev`: the server's number for the list of devices `fongo_client_listed` holds, or
+///   NULL while it is not known, as it is in every row so far.
 const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     library BLOB PRIMARY KEY,
     cursor INTEGER NOT NULL DEFAULT 0,
@@ -104,7 +128,11 @@ const STATE: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_state (
     settled_sent INTEGER NOT NULL DEFAULT 0,
     blobs_seen INTEGER,
     rescan INTEGER NOT NULL DEFAULT 0,
-    fetch_digest BLOB)";
+    fetch_digest BLOB,
+    none_named INTEGER NOT NULL DEFAULT 0,
+    unreported_since INTEGER,
+    exact_at INTEGER,
+    devices_rev INTEGER)";
 
 const APPENDED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_appended (
     library BLOB NOT NULL,
@@ -121,12 +149,18 @@ const PASSED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_passed (
 
 /// Ids of files appended without their claims, at the batch path, and not claimed since: each is
 /// claimed before the device next reports that it has settled. `added` counts the times an id
-/// was recorded, so that a claim forgets only what it read.
+/// was recorded, from a random number, so that a claim forgets only what it read, and is at least
+/// [`READ`] where an envelope known to be in the log names it.
 const UNCLAIMED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_unclaimed (
     library BLOB NOT NULL,
     id BLOB NOT NULL,
     added INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (library, id)) WITHOUT ROWID";
+
+/// What an id kept to claim for an envelope the pull read, or one that landed since, counts in
+/// `added`, where one kept for an envelope about to be sent counts one: whether an envelope in the
+/// log names it for certain. An earlier build adds one to it, and claims it as any other.
+pub(crate) const READ: i64 = 1 << 32;
 
 /// Contents the state stopped referring to, to retire once a settled state says nothing refers to
 /// them: since when, when and through what position a retirement or a query was last sent, and
@@ -145,7 +179,8 @@ const RETIRING: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_retiring (
 /// forgets only what it read, which run works on it until when, so that one run at a time does,
 /// across connections and processes, and whether only the look at the contents the state refers
 /// to queued it, so that it is forgotten once this device holds it no more or the state no longer
-/// refers to it.
+/// refers to it. A row [`crate::queue`] keeps of a file found nowhere, and an upload made of one,
+/// has a `tries` below 0 that counts nothing.
 const UPLOADS: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_uploads (
     library BLOB NOT NULL,
     hash BLOB NOT NULL,
@@ -241,6 +276,38 @@ const MOVED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_moved (
     library BLOB PRIMARY KEY,
     moved_to BLOB NOT NULL) WITHOUT ROWID";
 
+/// The public keys of the library's devices, as the server listed them to `device`, this database's
+/// at the time, when it last asked: a sync of that device asks again only on meeting a signer they
+/// lack. Keys alone, as the id of each is its hash.
+///
+/// Two columns no build writes or reads yet, kept for a report of the devices added to the library.
+/// Every row has their defaults, which say of a key that there is nothing to report:
+///
+/// - `removed`: 1 where the server listed the key as removed when the list was last read.
+/// - `told`: 0 from when the key appears, or comes back from removed, until a sync has reported it.
+const LISTED: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_listed (
+    library BLOB NOT NULL,
+    device BLOB NOT NULL,
+    key BLOB NOT NULL,
+    removed INTEGER NOT NULL DEFAULT 0,
+    told INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (library, device, key)) WITHOUT ROWID";
+
+/// Contents this device's own writes named anew that no envelope the server accepted has named
+/// since: only this device knows of them, and an upload may have begun or finished. The changes
+/// through `through` do not refer to the content, which stays true whatever is written later, though
+/// not of a log the server restored to before there, so nothing is retired on this record alone.
+/// `sent` is 1 while an envelope naming it is recorded as being sent.
+///
+/// Made with the first content kept, not with the other tables: opening a library reads its whole
+/// schema, and one without files needs no table for them.
+pub(crate) const UNSENT: &str = "CREATE TABLE IF NOT EXISTS main.fongo_client_unsent (
+    library BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    through INTEGER NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (library, hash)) WITHOUT ROWID";
+
 /// What layout 2 adds to layout 1's `fongo_client_state`, after renaming two of its columns.
 const ADDED_IN_TWO: [(&str, &str); 5] = [
     ("sending_after", "INTEGER"),
@@ -286,12 +353,36 @@ const ADDED_IN_SIX: [(&str, &str); 2] = [
 /// What layout 7 adds to layout 5's `fongo_client_uploads`.
 const ADDED_IN_SEVEN: [(&str, &str); 1] = [("heal", "INTEGER NOT NULL DEFAULT 0")];
 
+/// What layout 9 adds to layout 8's `fongo_client_state`.
+const ADDED_IN_NINE: [(&str, &str); 4] = [
+    ("none_named", "INTEGER NOT NULL DEFAULT 0"),
+    ("unreported_since", "INTEGER"),
+    ("exact_at", "INTEGER"),
+    ("devices_rev", "INTEGER"),
+];
+
 /// How many of this database's appends it keeps a record of once read past, so that an append
 /// answered with the place of an earlier copy of the same envelope is told from reuse.
 const PASSED_KEPT: i64 = 1_024;
 
 /// A SHA-256 of an envelope's bytes.
 pub(crate) type Digest32 = [u8; 32];
+
+/// What stands in the place of an envelope's digest where no two reads of it gave the same bytes,
+/// before a count of the syncs that found so. No envelope is known to have such a digest.
+const UNLIKE: &[u8; 31] = b"fongo-sync/v1/unsettled-reads\0\0";
+
+/// The digest put down for an envelope of which `syncs` syncs each read no bytes twice.
+pub(crate) fn unlike(syncs: u8) -> Digest32 {
+    let mut digest = [syncs; 32];
+    digest[..31].copy_from_slice(UNLIKE);
+    digest
+}
+
+/// How many syncs [`unlike`] made `digest` of; `None` for an envelope's own.
+pub(crate) fn unlike_syncs(digest: &Digest32) -> Option<u8> {
+    digest.strip_prefix(UNLIKE).map(|rest| rest[0])
+}
 
 pub(crate) fn digest(bytes: &[u8]) -> Digest32 {
     Sha256::digest(bytes).into()
@@ -340,10 +431,12 @@ pub(crate) struct State {
     /// An envelope the application chose to step past.
     pub(crate) passing: Option<(u64, Digest32)>,
     pub(crate) fault: Option<LogFault>,
-    /// How many times a fault was resolved; a sync that loaded another count writes nothing.
+    /// Which record this is; a sync that loaded another writes nothing. See [`first_resets`].
     pub(crate) resets: i64,
     /// An envelope was skipped that no sync has returned.
     pub(crate) refused: bool,
+    /// Some file is kept to claim.
+    pub(crate) unclaimed: bool,
 }
 
 /// An envelope recorded before it was appended, with the outbox position it covers and the head
@@ -386,6 +479,7 @@ enum Layout {
     Five,
     Six,
     Seven,
+    Eight,
     Current,
 }
 
@@ -416,14 +510,25 @@ pub(crate) async fn has_column(
 
 /// The layout of the client's tables, refusing a later one or a record that is not one layout.
 async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
-    if !exists(conn, "fongo_client_meta").await? {
-        let any = exists(conn, "fongo_client_state").await?
-            || exists(conn, "fongo_client_appended").await?;
-        return Ok(if any { Layout::One } else { Layout::None });
-    }
-    let found: Vec<i64> = sqlx::query_scalar("SELECT layout FROM main.fongo_client_meta")
+    // Read before asking whether the table is there, which looks through the whole schema: nearly
+    // every read finds it.
+    let read = sqlx::query_scalar("SELECT layout FROM main.fongo_client_meta")
         .fetch_all(&mut *conn)
-        .await?;
+        .await;
+    let found: Vec<i64> = match read {
+        Ok(found) => found,
+        Err(_) if !exists(conn, "fongo_client_meta").await? => {
+            let any = exists(conn, "fongo_client_state").await?
+                || exists(conn, "fongo_client_appended").await?;
+            return Ok(if any { Layout::One } else { Layout::None });
+        }
+        // Another connection may have made the tables since the read; any other error comes again.
+        Err(_) => {
+            sqlx::query_scalar("SELECT layout FROM main.fongo_client_meta")
+                .fetch_all(&mut *conn)
+                .await?
+        }
+    };
     match found[..] {
         [] => Ok(Layout::None),
         [2] => Ok(Layout::Two),
@@ -432,6 +537,7 @@ async fn layout(conn: &mut SqliteConnection) -> Result<Layout, Error> {
         [5] => Ok(Layout::Five),
         [6] => Ok(Layout::Six),
         [7] => Ok(Layout::Seven),
+        [8] => Ok(Layout::Eight),
         [LAYOUT] => Ok(Layout::Current),
         [later] if later > LAYOUT => Err(Error::NewerClientTables {
             found: later,
@@ -452,7 +558,7 @@ pub(crate) enum FileQueues {
 pub(crate) async fn file_queues(conn: &mut SqliteConnection) -> Result<FileQueues, Error> {
     Ok(match layout(conn).await? {
         Layout::Five => FileQueues::Basic,
-        Layout::Six | Layout::Seven | Layout::Current => FileQueues::WithPartials,
+        Layout::Six | Layout::Seven | Layout::Eight | Layout::Current => FileQueues::WithPartials,
         _ => FileQueues::Absent,
     })
 }
@@ -465,23 +571,49 @@ pub async fn check(conn: &mut SqliteConnection) -> Result<(), Error> {
     layout(conn).await.map(|_| ())
 }
 
+/// Where `resets` starts in a row made now: at random, so that a sync that loaded an earlier row of
+/// the library, which an uninstall or a move dropped, is told from one of this row. What such a
+/// sync has read and sent is not this row's: the outbox may count from 1 again since, and the
+/// cursor from 0. Two rows start alike once in 2^61. It is at least 2^61, which no row an earlier
+/// build made at 0 has counted to, and below 2^62, which leaves room to count up.
+fn first_resets() -> Result<i64, Error> {
+    const FROM: u64 = 1 << 61;
+    let random = random_request_nonce().map_err(|_| Error::Randomness)?;
+    let (half, _) = random.split_at(8);
+    let drawn = half.iter().fold(0, |n, &byte| n << 8 | u64::from(byte));
+    as_i64(FROM | (drawn & (FROM - 1)))
+}
+
 /// Makes the client's tables of [`LAYOUT`] if they are of another, and a row for `library`;
 /// refuses a library the database moved from, making no row for it.
 pub(crate) async fn ensure(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
-    if !matches!(layout(conn).await?, Layout::Current) {
-        prepare(conn).await?;
+    if matches!(layout(conn).await?, Layout::Current) {
+        add_record(conn, library).await?;
+    } else {
+        // In one transaction with the row: a sync that began before the tables were dropped would
+        // take tables without it for those of a database moved out of the library.
+        let mut tx = writing(conn).await?;
+        prepare(&mut tx).await?;
+        add_record(&mut tx, library).await?;
+        tx.commit().await?;
     }
+    check_moved(conn, library).await
+}
+
+/// Makes a row for `library` unless there is one or the database moved from it.
+async fn add_record(conn: &mut SqliteConnection, library: LibraryId) -> Result<(), Error> {
     // One statement, so that a move committing on another connection comes wholly before or after
     // it, even outside a transaction: a row the move dropped is never made again.
     sqlx::query(
-        "INSERT OR IGNORE INTO main.fongo_client_state (library, blobs_seen)
-         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
+        "INSERT OR IGNORE INTO main.fongo_client_state (library, none_named, exact_at, resets)
+         SELECT ?1, 1, 0, ?2
+          WHERE NOT EXISTS (SELECT 1 FROM main.fongo_client_moved WHERE library = ?1)",
     )
     .bind(&library.0[..])
-    .bind(NONE_NAMED)
+    .bind(first_resets()?)
     .execute(&mut *conn)
     .await?;
-    check_moved(conn, library).await
+    Ok(())
 }
 
 /// Layout six introduced partial files. Inspect them without migrating the database.
@@ -490,7 +622,7 @@ pub(crate) async fn has_partials(
     library: LibraryId,
 ) -> Result<bool, Error> {
     match layout(conn).await? {
-        Layout::Seven | Layout::Current => check_moved(conn, library).await?,
+        Layout::Seven | Layout::Eight | Layout::Current => check_moved(conn, library).await?,
         Layout::Six => {}
         _ => return Ok(false),
     }
@@ -551,7 +683,7 @@ async fn add_columns(
     Ok(())
 }
 
-/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 7 in place, in one
+/// Makes the client's tables of [`LAYOUT`], upgrading layouts 1 to 8 in place, in one
 /// transaction.
 async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     let mut tx = writing(conn).await?;
@@ -576,7 +708,13 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     }
     if !matches!(
         found,
-        Layout::Three | Layout::Four | Layout::Five | Layout::Six | Layout::Seven | Layout::Current
+        Layout::Three
+            | Layout::Four
+            | Layout::Five
+            | Layout::Six
+            | Layout::Seven
+            | Layout::Eight
+            | Layout::Current
     ) && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_THREE).await?;
@@ -587,7 +725,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
     }
     if !matches!(
         found,
-        Layout::Four | Layout::Five | Layout::Six | Layout::Seven | Layout::Current
+        Layout::Four | Layout::Five | Layout::Six | Layout::Seven | Layout::Eight | Layout::Current
     ) && exists(&mut tx, "fongo_client_state").await?
     {
         add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FOUR).await?;
@@ -597,7 +735,9 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             .await?;
     }
     if !matches!(found, Layout::Current) {
-        if !matches!(found, Layout::Seven) && exists(&mut tx, "fongo_client_state").await? {
+        if !matches!(found, Layout::Seven | Layout::Eight)
+            && exists(&mut tx, "fongo_client_state").await?
+        {
             add_columns(&mut tx, "fongo_client_state", &ADDED_IN_FIVE).await?;
             // No layout before 7 kept the contents the state refers to: the state's references
             // are walked into them, and into the download queue where an earlier layout kept none.
@@ -613,6 +753,10 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
         }
         if exists(&mut tx, "fongo_client_uploads").await? {
             add_columns(&mut tx, "fongo_client_uploads", &ADDED_IN_SEVEN).await?;
+        }
+        if exists(&mut tx, "fongo_client_state").await? {
+            add_columns(&mut tx, "fongo_client_state", &ADDED_IN_NINE).await?;
+            unpack_blobs_seen(&mut tx).await?;
         }
         for sql in [
             STATE,
@@ -630,6 +774,7 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             CONFLICTS,
             REFUSED,
             MOVED,
+            LISTED,
         ] {
             sqlx::query(sql).execute(&mut *tx).await?;
         }
@@ -642,6 +787,29 @@ async fn prepare(conn: &mut SqliteConnection) -> Result<(), Error> {
             .await?;
     }
     tx.commit().await?;
+    Ok(())
+}
+
+/// Takes apart what layout 8 packed into `blobs_seen`, on rows of that layout or an earlier one.
+/// There 2 or more said that no file was ever named: its lowest bit was then whether the server was
+/// seen offering files, and from its third bit on stood the day a settled report was first left out,
+/// or 0. Below 2 it said only whether the server offered files, as it does now, and whether a file
+/// was named was not known.
+///
+/// The column keeps its name and its first fact rather than being dropped: SQLite checks the whole
+/// schema when a column is dropped, so a view of the application's that no longer resolves would
+/// fail the upgrade, and [`crate::file_status`] reads it from tables of layouts 5 on without
+/// upgrading them.
+async fn unpack_blobs_seen(conn: &mut SqliteConnection) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE main.fongo_client_state SET
+            none_named = 1,
+            unreported_since = CASE WHEN blobs_seen >= 4 THEN blobs_seen >> 2 END,
+            blobs_seen = nullif(blobs_seen & 1, 0)
+          WHERE blobs_seen >= 2",
+    )
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -695,18 +863,37 @@ fn fault_columns(fault: LogFault) -> (i64, u64, Option<u64>) {
 
 pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Result<State, Error> {
     ensure(conn, library).await?;
+    // Only a move committed on another connection since `ensure` drops the row.
+    read(conn, library).await?.ok_or(Error::MovedMeanwhile)
+}
+
+/// [`load`], making no record of a library this database has none of: `None` there. Refuses a
+/// library the database moved from.
+pub(crate) async fn existing(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<Option<State>, Error> {
+    if !existing_queue(conn, library).await? {
+        return Ok(None);
+    }
+    read(conn, library).await
+}
+
+async fn read(conn: &mut SqliteConnection, library: LibraryId) -> Result<Option<State>, Error> {
     let row = sqlx::query(
         "SELECT cursor, sending_through, sending_envelope, sending_after, stopped_seq,
                 stopped_digest, passing_seq, passing_digest, anchor, chain_seq, chain,
                 fault_kind, fault_seq, fault_other, resets, anchor_seq, sending_claims,
-                EXISTS (SELECT 1 FROM main.fongo_client_refused r WHERE r.library = s.library)
-         FROM main.fongo_client_state s WHERE library = ?",
+                EXISTS (SELECT 1 FROM main.fongo_client_refused r WHERE r.library = s.library),
+                EXISTS (SELECT 1 FROM main.fongo_client_unclaimed u WHERE u.library = s.library)
+         FROM main.fongo_client_state s WHERE library = ?1",
     )
     .bind(&library.0[..])
     .fetch_optional(&mut *conn)
-    .await?
-    // Only a move committed on another connection since `ensure` drops the row.
-    .ok_or(Error::MovedMeanwhile)?;
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
     let cursor: i64 = row.try_get(0)?;
     let through: Option<i64> = row.try_get(1)?;
     let envelope: Option<Vec<u8>> = row.try_get(2)?;
@@ -737,7 +924,7 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
             .bind(&library.0[..])
             .fetch_all(&mut *conn)
             .await?;
-    Ok(State {
+    Ok(Some(State {
         cursor,
         reach,
         anchor,
@@ -760,7 +947,8 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
         stopped,
         passing,
         refused: row.try_get(17)?,
-    })
+        unclaimed: row.try_get(18)?,
+    }))
 }
 
 /// Ids stored one after another, 32 bytes each.
@@ -923,16 +1111,22 @@ pub(crate) async fn record_chain(
     Ok(())
 }
 
-/// Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault was resolved or the
-/// database moved into the library since the sync loaded `resets`, or with
-/// [`Error::MovedMeanwhile`] when it moved out of it.
+/// The stored cursor. Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault
+/// was resolved, the database moved into the library or was rebuilt since the sync loaded `resets`,
+/// or when the cursor is short of `least`, where the sync last knew it to be, or with
+/// [`Error::MovedMeanwhile`] when the database moved out of the library.
+///
+/// The cursor goes back only with a record of another `resets`, but for a record put back as it was
+/// before, with the rows, by a backup restored into the live file, and one made at 0 by an earlier
+/// build in the place of another such.
 pub(crate) async fn check_turn(
     conn: &mut SqliteConnection,
     library: LibraryId,
     resets: i64,
-) -> Result<(), Error> {
+    least: u64,
+) -> Result<u64, Error> {
     let row = sqlx::query(
-        "SELECT fault_kind, fault_seq, fault_other, resets FROM main.fongo_client_state
+        "SELECT fault_kind, fault_seq, fault_other, resets, cursor FROM main.fongo_client_state
          WHERE library = ?",
     )
     .bind(&library.0[..])
@@ -942,43 +1136,48 @@ pub(crate) async fn check_turn(
     if let Some(fault) = fault_of(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)? {
         return Err(Error::LogFault(fault));
     }
-    if row.try_get::<i64, _>(3)? != resets {
+    let cursor = seq_of(row.try_get(4)?)?;
+    if row.try_get::<i64, _>(3)? != resets || cursor < least {
         return Err(Error::ResolvedMeanwhile);
     }
-    Ok(())
+    Ok(cursor)
 }
 
-/// Stores `fault`, found by a sync that loaded `resets`, in a transaction of its own, unless a
-/// fault is stored already or one was resolved since; returns the fault stored.
+/// Stores `fault`, found by a sync that loaded `resets` and last knew the cursor at `least`, in a
+/// transaction of its own, unless a fault is stored already, or one was resolved or an older copy
+/// of the database put in its place since, as [`check_turn`] tells; returns the fault stored.
 pub(crate) async fn record_fault(
     conn: &mut SqliteConnection,
     library: LibraryId,
     resets: i64,
+    least: u64,
     fault: LogFault,
 ) -> Result<LogFault, Error> {
     let mut tx = writing(conn).await?;
-    let stored = record_fault_in(&mut tx, library, resets, fault).await?;
+    let stored = record_fault_in(&mut tx, library, resets, least, fault).await?;
     tx.commit().await?;
     stored.ok_or(Error::ResolvedMeanwhile)
 }
 
-/// [`record_fault`] in the caller's transaction; `None` when a fault was resolved since.
+/// [`record_fault`] in the caller's transaction; `None` when none is stored.
 pub(crate) async fn record_fault_in(
     conn: &mut SqliteConnection,
     library: LibraryId,
     resets: i64,
+    least: u64,
     fault: LogFault,
 ) -> Result<Option<LogFault>, Error> {
     let (kind, seq, other) = fault_columns(fault);
     sqlx::query(
         "UPDATE main.fongo_client_state SET fault_kind = ?1, fault_seq = ?2, fault_other = ?3
-         WHERE library = ?4 AND fault_kind IS NULL AND resets = ?5",
+         WHERE library = ?4 AND fault_kind IS NULL AND resets = ?5 AND cursor >= ?6",
     )
     .bind(kind)
     .bind(as_i64(seq)?)
     .bind(other.map(as_i64).transpose()?)
     .bind(&library.0[..])
     .bind(resets)
+    .bind(as_i64(least)?)
     .execute(&mut *conn)
     .await?;
     let row = sqlx::query(
@@ -1166,6 +1365,25 @@ pub(crate) async fn still_sending(
     .is_some())
 }
 
+/// Whether the database has a record of where an envelope with `digest` landed, which every sync
+/// that ends one as sent leaves, in the transaction that takes its changes out of the outbox.
+pub(crate) async fn landed(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    digest: Digest32,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.fongo_client_appended
+                         WHERE library = ?1 AND digest = ?2)
+             OR EXISTS (SELECT 1 FROM main.fongo_client_passed
+                         WHERE library = ?1 AND digest = ?2)",
+    )
+    .bind(&library.0[..])
+    .bind(&digest[..])
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 /// What the database knows of an envelope this device signed: where a sync appended it, or the
 /// outbox position it covers if it is the one recorded as being sent.
 pub(crate) enum Known {
@@ -1257,13 +1475,14 @@ pub(crate) async fn record_claims(
     Ok(())
 }
 
-/// Forgets `envelope` as being sent; another envelope recorded since stays.
+/// Forgets `envelope` as being sent; another envelope recorded since stays. Returns whether it was
+/// recorded.
 pub(crate) async fn clear_sending(
     conn: &mut SqliteConnection,
     library: LibraryId,
     envelope: &[u8],
-) -> Result<(), Error> {
-    sqlx::query(
+) -> Result<bool, Error> {
+    let cleared = sqlx::query(
         "UPDATE main.fongo_client_state
          SET sending_through = NULL, sending_envelope = NULL, sending_after = NULL,
              sending_claims = NULL
@@ -1272,14 +1491,16 @@ pub(crate) async fn clear_sending(
     .bind(&library.0[..])
     .bind(envelope)
     .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected();
+    Ok(cleared > 0)
 }
 
-/// Records where the pull stopped at a later version's envelope, unless the stored position is
-/// already past it, and forgets a recorded stop the stored position has passed: the cursor, or
-/// this build's position where a build that keeps no digest moved the cursor past it. Written
-/// after the cursor, so that a stop another sync recorded further on stays.
+/// Records where the pull stopped at a later version's envelope, or before one no two reads of
+/// which agreed, unless the stored position is already past it, and forgets a recorded stop the
+/// stored position has passed: the cursor, or this build's position where a build that keeps no
+/// digest moved the cursor past it. Written after the cursor, so that a stop another sync recorded
+/// further on stays.
 pub(crate) async fn record_stop(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -1435,6 +1656,25 @@ pub(crate) async fn read_chain(
     read
 }
 
+/// Whether a content was ever kept as one no envelope named: only then is there a table of them.
+pub(crate) async fn has_unsent(conn: &mut SqliteConnection) -> Result<bool, Error> {
+    exists(conn, "fongo_client_unsent").await
+}
+
+/// Forgets every content kept as one no envelope named.
+pub(crate) async fn forget_unsent(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<(), Error> {
+    if has_unsent(conn).await? {
+        sqlx::query("DELETE FROM main.fongo_client_unsent WHERE library = ?")
+            .bind(&library.0[..])
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// [`crate::resend_all`] once the connection is checked.
 pub(crate) async fn resend_all(
     conn: &mut SqliteConnection,
@@ -1474,21 +1714,68 @@ pub(crate) async fn resend_all(
             .execute(&mut *tx)
             .await?;
     }
+    forget_unsent(&mut tx, library).await?;
     let sent = replica.resend(&mut tx).await?;
     tx.commit().await?;
     Ok(sent)
+}
+
+/// The keys of the library's devices that the server last listed to `device`. What is no key, as in
+/// a damaged database, is passed over.
+pub(crate) async fn listed(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    device: DeviceId,
+) -> Result<Vec<VerifyingKey>, Error> {
+    let keys: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT CAST(key AS BLOB) FROM main.fongo_client_listed WHERE library = ? AND device = ?",
+    )
+    .bind(&library.0[..])
+    .bind(&device.0[..])
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(keys
+        .iter()
+        .filter_map(|key| VerifyingKey::from_bytes(key.as_slice().try_into().ok()?).ok())
+        .collect())
+}
+
+/// Keeps `keys`, the devices of the library as the server listed them to `device`, in place of what
+/// it listed before, to this device or to another this database was.
+pub(crate) async fn keep_listed(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    device: DeviceId,
+    keys: &[VerifyingKey],
+) -> Result<(), Error> {
+    sqlx::query("DELETE FROM main.fongo_client_listed WHERE library = ?")
+        .bind(&library.0[..])
+        .execute(&mut *conn)
+        .await?;
+    for key in keys {
+        sqlx::query(
+            "INSERT OR IGNORE INTO main.fongo_client_listed (library, device, key) VALUES (?, ?, ?)",
+        )
+        .bind(&library.0[..])
+        .bind(&device.0[..])
+        .bind(&key.as_bytes()[..])
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Moves this database's record from library `from` to `to`, in one transaction, records that it
 /// moved from `from`, and puts every change the replica keeps in its outbox again; see
 /// [`crate::move_to_library`]. Changes nothing where no record of `from` is kept, where it moved
 /// from `from` to `to` already, or where `from` is `to`; refuses a move from a library it left for
-/// another.
+/// another, and, with `read`, one whose log was read to elsewhere than there.
 pub(crate) async fn move_library(
     conn: &mut SqliteConnection,
     replica: &fongo_sync_sqlite::Replica,
     from: LibraryId,
     to: LibraryId,
+    read: Option<u64>,
 ) -> Result<usize, Error> {
     match layout(conn).await? {
         _ if from == to => return Ok(0),
@@ -1497,6 +1784,7 @@ pub(crate) async fn move_library(
         _ => prepare(conn).await?,
     }
     let mut tx = writing(conn).await?;
+    let left = from;
     let (from, to) = (&from.0[..], &to.0[..]);
     let moved: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT moved_to FROM main.fongo_client_moved WHERE library = ?")
@@ -1518,6 +1806,17 @@ pub(crate) async fn move_library(
     if !kept {
         tx.rollback().await?;
         return Ok(0);
+    }
+    // What was read since the check may name files it did not look for.
+    if let Some(read) = read
+        && cursor(&mut tx, left).await? != read
+    {
+        tx.rollback().await?;
+        return Err(Error::WouldLose {
+            changes: 0,
+            files: 0,
+            unread: None,
+        });
     }
     // Reported by the next sync of `to`; the refusals with their places in `from`'s log.
     for sql in [
@@ -1550,6 +1849,7 @@ pub(crate) async fn move_library(
         "DELETE FROM main.fongo_client_uploads WHERE library = ?",
         "DELETE FROM main.fongo_client_downloads WHERE library = ?",
         "DELETE FROM main.fongo_client_named WHERE library = ?",
+        "DELETE FROM main.fongo_client_listed WHERE library = ?",
     ] {
         sqlx::query(sql).bind(from).execute(&mut *tx).await?;
     }
@@ -1558,6 +1858,13 @@ pub(crate) async fn move_library(
         .bind(to)
         .execute(&mut *tx)
         .await?;
+    if has_unsent(&mut tx).await? {
+        sqlx::query("DELETE FROM main.fongo_client_unsent WHERE library IN (?, ?)")
+            .bind(from)
+            .bind(to)
+            .execute(&mut *tx)
+            .await?;
+    }
     // Moved back to a library it left, the database syncs it again; one it left for `from` it
     // left for `to` now.
     sqlx::query("DELETE FROM main.fongo_client_moved WHERE library = ?")
@@ -1574,8 +1881,9 @@ pub(crate) async fn move_library(
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("INSERT OR IGNORE INTO main.fongo_client_state (library) VALUES (?)")
+    sqlx::query("INSERT OR IGNORE INTO main.fongo_client_state (library, resets) VALUES (?, ?)")
         .bind(to)
+        .bind(first_resets()?)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
@@ -1608,6 +1916,7 @@ async fn read_cursor(
         | Layout::Five
         | Layout::Six
         | Layout::Seven
+        | Layout::Eight
         | Layout::Current => {
             "SELECT CASE WHEN anchor_seq < cursor AND chain_seq <= anchor_seq THEN anchor_seq
                          ELSE cursor END

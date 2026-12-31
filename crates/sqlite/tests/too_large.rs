@@ -757,6 +757,7 @@ async fn a_row_held_for_its_size_keeps_its_files_as_they_were_and_is_pending() {
     let applied = replica.apply(c, &[]).await.unwrap();
     assert_eq!(applied.files, Default::default());
     assert!(!replica.nothing_pending(c).await.unwrap());
+    assert_eq!(replica.pending_rows(c).await.unwrap(), 1);
     let settling = replica.settling(c).await.unwrap();
     assert!(
         settling.pending && settling.claim.is_empty(),
@@ -1021,6 +1022,76 @@ async fn an_edits_base_goes_once_every_change_of_it_gave_way() {
         assert_eq!(replica.give_way(&mut p.conn).await.unwrap(), gives_way);
     }
     assert!(waiting(&replica, &mut p.conn).await.is_empty());
+}
+
+/// Whether another change of an edit that gives way still waits is asked of its row alone: the work
+/// does not grow with what waits of other rows, all of it past what is read at once.
+#[tokio::test]
+async fn edits_that_give_way_cost_the_same_however_much_waits_behind_them() {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("t", "t", "id").field_reporting_conflicts("a"),
+        ])
+        .unwrap()
+    };
+    let mut costs = Vec::new();
+    for waiting in [2_000, 8_000] {
+        let mut p = Peer::new(
+            &["CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)"],
+            registry(),
+        )
+        .await;
+        p.checking = false;
+        let replica = Replica::new(registry());
+        p.run(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20)
+             INSERT INTO t SELECT x, 'base' FROM n",
+        )
+        .await;
+        replica.collect(&mut p.conn).await.unwrap();
+        sent(&replica, &mut p.conn).await;
+        p.run(&format!("UPDATE t SET a = '{}'", long())).await;
+        replica.collect(&mut p.conn).await.unwrap();
+        replica
+            .record_max_envelope(&mut p.conn, Some(MAX))
+            .await
+            .unwrap();
+        let theirs: Vec<Change> = replica
+            .outbox(&mut p.conn, 100)
+            .await
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|mut change| {
+                change.value = Value::Text("theirs".into());
+                change.clock.wall_ms += 1;
+                change.clock.node = Gid([9; 16]);
+                change
+            })
+            .collect();
+        assert_eq!(theirs.len(), 20);
+        let met = replica.apply(&mut p.conn, &theirs).await.unwrap();
+        assert_eq!(met.conflicts.len(), 20);
+        p.run(&format!(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {waiting})
+             INSERT INTO t (a) SELECT 'mine' FROM n"
+        ))
+        .await;
+        replica.collect(&mut p.conn).await.unwrap();
+        let visits = support::visits::Visits::watch(&mut p.conn).await;
+        assert!(replica.give_way(&mut p.conn).await.unwrap());
+        let cost = visits.take().total();
+        let bases = p
+            .int("SELECT count(*) FROM fongo_bases WHERE local LIKE 'xx%'")
+            .await;
+        assert_eq!(bases, 0);
+        eprintln!(
+            "{waiting} waiting: {} statements, {} steps, {} rows scanned, {} pages",
+            cost.statements, cost.steps, cost.scanned, cost.pages
+        );
+        costs.push(cost.steps);
+    }
+    assert!(costs[1] < costs[0] * 11 / 10, "{costs:?}");
 }
 
 /// With the front of the outbox go the changes behind it that are too large for the recorded limit

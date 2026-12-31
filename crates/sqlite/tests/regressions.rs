@@ -3680,6 +3680,13 @@ async fn set_back(seed: u64, apart: bool) -> Vec<Vec<(String, String, String, bo
         .run("INSERT INTO books (title, status, note) VALUES ('one', 'reading', 'x')")
         .await;
     settle(&mut peers, &mut hub).await;
+    // As an application does once it has read the log past what it sent: the others have seen x.
+    let made = &mut peers[0];
+    let replica = made.replica.clone();
+    replica
+        .release_bases(&mut made.conn, i64::MAX)
+        .await
+        .unwrap();
     peers[2].run("UPDATE books SET note = 'z'").await;
     peers[2].push(&mut hub).await;
     peers[1].pull(&hub).await;
@@ -4703,6 +4710,204 @@ async fn new_rows_take_values_other_rows_follow_while_a_swap_of_them_waits() {
     let pairs = "SELECT n.body || p.body FROM notes n JOIN notes p ON p.id = n.pair ORDER BY 1";
     let pairs = peers[1].lines(pairs).await;
     assert_eq!(pairs, ["ac", "bd", "ef", "fe"], "{applied:?}");
+}
+
+/// A shelf that is to have no code can let go of the one it has first, whatever follows it: that
+/// NULL is its own and stays, so the shelf that takes the code and gives up its name can go next.
+#[tokio::test]
+async fn a_row_that_ends_without_a_value_other_rows_follow_gives_it_up_first() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE labels (body TEXT, code TEXT REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("code")
+                .field("name")
+                .identity(&["code"])
+                .identity(&["name"]),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run("INSERT INTO shelves VALUES (1, 'x', 'p'), (2, 'y', 'q')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("INSERT INTO labels SELECT name, code FROM shelves")
+        .await;
+    later();
+    for sql in [
+        "UPDATE shelves SET code = NULL WHERE id = 1",
+        "UPDATE shelves SET code = 'x', name = 'r' WHERE id = 2",
+        "UPDATE shelves SET name = 'q' WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.waiting, 0, "{applied:?}");
+    let shelves = "SELECT coalesce(code, 'none') || name FROM shelves ORDER BY 1";
+    assert_eq!(peers[1].lines(shelves).await, ["noneq", "xr"]);
+    let labels = "SELECT body || coalesce(code, ' none') FROM labels ORDER BY 1";
+    assert_eq!(peers[1].lines(labels).await, ["p none", "qx"]);
+}
+
+/// Shelves with a code and a name, each an identity, at (x, p) and (y, q) on two devices, and a
+/// label naming each by its code, which follows it: of a registered table, or in the second
+/// device's alone.
+async fn shelves_with_followers(registered: bool) -> (Vec<Peer>, Vec<Change>) {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE labels (id INTEGER PRIMARY KEY, body TEXT,
+                              code TEXT REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        let shelves = Collection::minted("shelves", "shelves", "id")
+            .field("code")
+            .field("name")
+            .identity(&["code"])
+            .identity(&["name"]);
+        let labels = Collection::minted("labels", "labels", "id")
+            .field("body")
+            .field("code");
+        let mut all = vec![shelves];
+        all.extend(registered.then_some(labels));
+        Registry::new(all).unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    let labels = "INSERT INTO labels (body, code) SELECT name, code FROM shelves";
+    peers[0]
+        .run("INSERT INTO shelves VALUES (1, 'x', 'p'), (2, 'y', 'q')")
+        .await;
+    if registered {
+        peers[0].run(labels).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    if !registered {
+        peers[1].run(labels).await;
+    }
+    later();
+    (peers, hub)
+}
+
+const SHELVES: &str = "SELECT coalesce(code, 'none') || ' ' || name FROM shelves ORDER BY 1";
+
+/// A NULL the row is to end with is written ahead of the rest of the row's values. Where those are
+/// refused, the row holds what it held, and so do the shelf that took its code and their labels.
+#[tokio::test]
+async fn a_row_refused_after_it_gave_up_a_value_for_good_has_it_again() {
+    let (mut peers, mut hub) = shelves_with_followers(false).await;
+    for sql in [
+        "UPDATE shelves SET code = NULL WHERE id = 1",
+        "UPDATE shelves SET code = 'x', name = 'r' WHERE id = 2",
+        "UPDATE shelves SET name = 'q' WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF name ON shelves WHEN NEW.name = 'q'
+             BEGIN SELECT RAISE(ABORT, 'not here'); END",
+        )
+        .await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(peers[1].lines(SHELVES).await, ["x p", "y q"], "{applied:?}");
+    assert_eq!(peers[1].lines(LABELS).await, ["p x", "q y"], "{applied:?}");
+    assert_eq!(applied.waiting, 2, "{applied:?}");
+    assert!(applied.touched.is_empty(), "{applied:?}");
+    peers[1].run("DROP TRIGGER refuse").await;
+    let applied = peers[1].apply(&[]).await;
+    assert_eq!(applied.waiting, 0, "{applied:?}");
+    assert_eq!(
+        same_everywhere(&mut peers, SHELVES).await,
+        ["none q", "x r"]
+    );
+}
+
+/// A shelf takes the code another moved on from, and labels of a synced table follow both. Each
+/// label is to show, on the device that receives this, the code it was sent with.
+async fn labels_that_follow_a_moved_code(then: &[&str], shown: [&str; 2]) {
+    let (mut peers, mut hub) = shelves_with_followers(true).await;
+    for sql in [
+        "UPDATE shelves SET code = 'z' WHERE id = 1",
+        "UPDATE shelves SET code = 'x' WHERE id = 2",
+    ] {
+        peers[0].run(sql).await;
+    }
+    for sql in then {
+        peers[0].run(sql).await;
+    }
+    assert_eq!(peers[0].lines(LABELS).await, shown);
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(peers[1].lines(SHELVES).await, ["x q", "z p"], "{applied:?}");
+    assert_eq!(peers[1].lines(LABELS).await, shown, "{applied:?}");
+}
+
+#[tokio::test]
+async fn a_synced_label_that_followed_a_moved_code_shows_what_was_sent() {
+    labels_that_follow_a_moved_code(&[], ["p z", "q x"]).await;
+}
+
+#[tokio::test]
+async fn a_synced_label_put_back_on_a_moved_code_shows_what_was_sent() {
+    let back = "UPDATE labels SET code = 'x' WHERE body = 'p'";
+    labels_that_follow_a_moved_code(&[back], ["p x", "q x"]).await;
+}
+
+/// A shelf that is to have no code would give it up first, but labels of a synced table follow it,
+/// and one is to name that code in the end. SQLite would take the label along to NULL, and nothing
+/// would bring it back, so the shelves wait and every label shows what it is to.
+#[tokio::test]
+async fn a_value_synced_rows_follow_is_not_given_up_first_even_for_good() {
+    for put_back in [false, true] {
+        let (mut peers, mut hub) = shelves_with_followers(true).await;
+        for sql in [
+            "UPDATE shelves SET code = NULL WHERE id = 1",
+            "UPDATE shelves SET code = 'x', name = 'r' WHERE id = 2",
+            "UPDATE shelves SET name = 'q' WHERE id = 1",
+        ] {
+            peers[0].run(sql).await;
+        }
+        if put_back {
+            // The label holds what it held before, so nothing of it is sent.
+            let back = "UPDATE labels SET code = 'x' WHERE body = 'p'";
+            peers[0].run(back).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        let labels = sent.iter().filter(|c| c.collection == "labels").count();
+        assert_eq!(labels, 2 - usize::from(put_back), "{sent:?}");
+        let applied = peers[1].pull(&hub).await;
+        let shown = peers[1].lines(LABELS).await;
+        let first = if put_back { "p x" } else { "p none" };
+        assert_eq!(shown, [first, "q x"], "{applied:?}");
+        assert_eq!(peers[1].lines(SHELVES).await, ["x p", "y q"]);
+        assert_eq!(applied.waiting, 2, "{applied:?}");
+        let cycle = |h: &Held| h.reason == Some(HeldReason::ConstraintCycle);
+        assert!(applied.held.iter().all(cycle), "{applied:?}");
+        assert!(peers[1].push(&mut hub).await.is_empty());
+
+        // Another name for the first shelf leaves nothing for either to wait on but the code.
+        later();
+        peers[0].run("UPDATE labels SET code = NULL").await;
+        peers[0]
+            .run("UPDATE shelves SET name = 's' WHERE id = 1")
+            .await;
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].pull(&hub).await;
+        assert_eq!(applied.waiting, 0, "{applied:?}");
+        assert_eq!(
+            same_everywhere(&mut peers, SHELVES).await,
+            ["none s", "x r"]
+        );
+        same_everywhere(&mut peers, LABELS).await;
+    }
 }
 
 /// Where nothing need hold a value for a while, the rows are written in turn, and those that

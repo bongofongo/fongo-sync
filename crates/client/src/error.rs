@@ -1,3 +1,5 @@
+use std::fmt;
+
 use fongo_sync_protocol::RecoveryError;
 use fongo_sync_protocol::api::ErrorCode;
 use thiserror::Error;
@@ -7,7 +9,9 @@ use crate::transport::TransportError;
 
 /// Why a call failed. None of them leaves the database or the server's log inconsistent: the
 /// next call picks up where this one stopped.
-#[derive(Debug, Error)]
+///
+/// `Debug` shows a row's key by its length alone, as it may hold what the user typed.
+#[derive(Error)]
 #[non_exhaustive]
 pub enum Error {
     /// The transport had no response to give. Retry later. Whether the server acted on the
@@ -107,10 +111,12 @@ pub enum Error {
     /// until the application resolves it. See [`crate::LogFault`].
     #[error("{0}")]
     LogFault(crate::LogFault),
-    /// A fault was resolved, or the database moved into this library with
-    /// [`crate::move_to_library`], on another connection, while this sync ran: it wrote nothing
-    /// after that. Sync again.
-    #[error("a fault was resolved while this sync ran; sync again")]
+    /// A fault was resolved, the database moved into this library with
+    /// [`crate::move_to_library`], it was rebuilt, as [`crate::resend_all`] describes, or an older
+    /// copy was restored into its file, on another connection, while this sync ran: it wrote nothing
+    /// after that. So too where another sync found refused the envelope whose answer came to this
+    /// one, whose changes are then sent again. Sync again.
+    #[error("a fault was resolved or the database replaced while this sync ran; sync again")]
     ResolvedMeanwhile,
     /// The database moved out of this library with [`crate::move_to_library`], on another
     /// connection, while this sync ran: it wrote nothing after that. Sync the library it moved to
@@ -123,6 +129,28 @@ pub enum Error {
     /// it moved to from there, or on to since; sync that one instead.
     #[error("the database moved from this library to another")]
     MovedAway { to: fongo_sync_protocol::LibraryId },
+    /// Going ahead would lose something for good, or put it out of this device's reach: this device
+    /// leaving the library, removing itself from it or moving to another. Nothing was changed, here
+    /// or on the server. [`crate::check_leave`] says what each count holds, and
+    /// [`crate::check_move`] how a move's differ: rows with `changes` not sent or not written here,
+    /// `files`, and envelopes `unread`, of which there may be more; `None` where the server could
+    /// not say, or, from [`crate::move_to_library`], where the log was read on since the check.
+    /// Sync, upload and fetch, then call again; a call whose name ends in `_and_discard` goes
+    /// ahead all the same.
+    #[error(
+        "this would lose what only this device or the server holds: {changes} changed rows, \
+         {files} files and {} envelopes not read",
+        unread.map_or("an unknown number of".into(), |n| n.to_string())
+    )]
+    WouldLose {
+        changes: u64,
+        files: u64,
+        unread: Option<u64>,
+    },
+    /// [`crate::remove_device`] was asked to remove the device asking, which may hold what no other
+    /// device has: [`crate::remove_this_device`] looks first. Nothing was sent.
+    #[error("a device removes itself with a call of its own, which checks what it would lose")]
+    ThisDevice,
     /// [`crate::resend_all`] was called with no fault stored. Nothing changed.
     #[error("no fault in the server's log is stored to resolve")]
     NoLogFault,
@@ -173,6 +201,99 @@ pub enum Error {
     NotListed { removed: bool },
 }
 
+/// A key by its length.
+struct Bytes(usize);
+
+impl fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({} bytes)", self.0)
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Transport(a) => f.debug_tuple("Transport").field(a).finish(),
+            Error::Server { status, code } => f
+                .debug_struct("Server")
+                .field("status", status)
+                .field("code", code)
+                .finish(),
+            Error::ClockSkew => f.write_str("ClockSkew"),
+            Error::MalformedResponse(a) => f.debug_tuple("MalformedResponse").field(a).finish(),
+            Error::NewerProtocol { server, client } => f
+                .debug_struct("NewerProtocol")
+                .field("server", server)
+                .field("client", client)
+                .finish(),
+            Error::ChangeTooLarge {
+                collection,
+                field,
+                gid,
+                key,
+                bytes,
+                max,
+            } => f
+                .debug_struct("ChangeTooLarge")
+                .field("collection", collection)
+                .field("field", field)
+                .field("gid", gid)
+                .field("key", &key.as_ref().map(|key| Bytes(key.len())))
+                .field("bytes", bytes)
+                .field("max", max)
+                .finish(),
+            Error::MaxBatchTooSmall { max } => f
+                .debug_struct("MaxBatchTooSmall")
+                .field("max", max)
+                .finish(),
+            Error::RegisteredOtherwise { credentials } => f
+                .debug_struct("RegisteredOtherwise")
+                .field("credentials", credentials)
+                .finish(),
+            Error::WrapKeyNotSigned => f.write_str("WrapKeyNotSigned"),
+            Error::RecoveryCode(a) => f.debug_tuple("RecoveryCode").field(a).finish(),
+            Error::Randomness => f.write_str("Randomness"),
+            Error::Database(a) => f.debug_tuple("Database").field(a).finish(),
+            Error::NewerClientTables { found, known } => f
+                .debug_struct("NewerClientTables")
+                .field("found", found)
+                .field("known", known)
+                .finish(),
+            Error::LogFault(a) => f.debug_tuple("LogFault").field(a).finish(),
+            Error::ResolvedMeanwhile => f.write_str("ResolvedMeanwhile"),
+            Error::MovedMeanwhile => f.write_str("MovedMeanwhile"),
+            Error::MovedAway { to } => f.debug_struct("MovedAway").field("to", to).finish(),
+            Error::WouldLose {
+                changes,
+                files,
+                unread,
+            } => f
+                .debug_struct("WouldLose")
+                .field("changes", changes)
+                .field("files", files)
+                .field("unread", unread)
+                .finish(),
+            Error::ThisDevice => f.write_str("ThisDevice"),
+            Error::NoLogFault => f.write_str("NoLogFault"),
+            Error::NotStoppedAt { seq } => {
+                f.debug_struct("NotStoppedAt").field("seq", seq).finish()
+            }
+            Error::Application(a) => f.debug_tuple("Application").field(a).finish(),
+            Error::TransactionEnded => f.write_str("TransactionEnded"),
+            Error::ConnectionUnsound { source } => f
+                .debug_struct("ConnectionUnsound")
+                .field("source", source)
+                .finish(),
+            Error::Store(a) => f.debug_tuple("Store").field(a).finish(),
+            Error::NotOffered(a) => f.debug_tuple("NotOffered").field(a).finish(),
+            Error::NotListed { removed } => f
+                .debug_struct("NotListed")
+                .field("removed", removed)
+                .finish(),
+        }
+    }
+}
+
 impl Error {
     /// Whether the call failed because the transport had no response ([`Error::Transport`]) or
     /// because the server is over one of its temporary limits ([`ErrorCode::RateLimited`]), and
@@ -204,5 +325,47 @@ impl Error {
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Error {
         Error::Database(error.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fongo_sync_sqlite::core::{Gid, Value};
+
+    use super::Error;
+    use crate::SyncReport;
+
+    #[test]
+    fn the_debug_output_of_a_sync_hides_values_and_keys() {
+        let refused = Error::ChangeTooLarge {
+            collection: "books".into(),
+            field: "title".into(),
+            gid: Gid([1; 16]),
+            key: Some("[\"s3cret-title\"]".into()),
+            bytes: 900,
+            max: 800,
+        };
+        let mut report = SyncReport::default();
+        report.applied.conflicts.push(fongo_sync_sqlite::Conflict {
+            collection: "books".into(),
+            gid: Gid([1; 16]),
+            key: None,
+            field: "title".into(),
+            base: None,
+            local: Value::Text("s3cret-title".into()),
+            remote: Value::Null,
+            remote_won: false,
+        });
+        for text in [
+            format!("{refused:?}"),
+            format!("{refused:#?}"),
+            refused.to_string(),
+            format!("{report:?}"),
+            format!("{report:#?}"),
+        ] {
+            assert!(!text.contains("s3cret"), "{text}");
+            assert!(text.contains("books") && text.contains("title"), "{text}");
+        }
+        assert!(format!("{refused:?}").contains("bytes: 900"));
     }
 }

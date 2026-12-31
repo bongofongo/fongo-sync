@@ -141,15 +141,16 @@ impl Dev {
     }
 
     /// The files of `table`'s rows in the order a run takes them, each with its tries, when it is
-    /// due, its refusal, its progress and whether a run holds it.
+    /// due, its refusal, its progress and whether a run holds it. The upload table's records of files
+    /// found neither on the server nor in the store, which no run takes, are left out.
     async fn queue(&mut self, table: &str) -> Vec<QueueRow> {
-        let (order, progress) = match table {
-            "fongo_client_uploads" => ("queued_at, hash, size", "0"),
-            _ => ("requested DESC, size, queued_at, hash", "chunks_done"),
+        let (order, progress, of) = match table {
+            "fongo_client_uploads" => ("queued_at, hash, size", "0", "refusal IS NOT 5"),
+            _ => ("requested DESC, size, queued_at, hash", "chunks_done", "1"),
         };
         let rows: Vec<RawRow> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT hash, size, tries, retry_at, refusal, {progress}, lease_owner IS NOT NULL
-               FROM {table} ORDER BY {order}"
+               FROM {table} WHERE {of} ORDER BY {order}"
         )))
         .fetch_all(&mut self.conn)
         .await
@@ -4592,6 +4593,7 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
             .await
             .unwrap();
     }
+    support::as_layout_eight(&mut b.conn).await;
     for sql in [
         "DROP TABLE fongo_client_named",
         "ALTER TABLE fongo_client_uploads DROP COLUMN heal",
@@ -4641,7 +4643,7 @@ async fn tables_of_layout_five_are_upgraded_in_place_and_then_download() {
     }
 
     let report = b.download(&server).await.unwrap();
-    assert_eq!(layout_of(&mut b).await, 8);
+    assert_eq!(layout_of(&mut b).await, 9);
     assert_eq!(report.done, 1, "{report:?}");
     assert_eq!(b.store.get(&cover), Some(bytes(60, 700)));
     for (table, rows) in kept.iter().zip(&before) {
@@ -5067,8 +5069,359 @@ async fn held_contents_are_asked_about_once_a_day_and_one_lost_goes_up_again() {
     assert!(complete(&server, &b, &files[2]));
 }
 
+/// Makes the server lose `file`, whose blob it held complete.
+fn lose(server: &Server, dev: &Dev, file: &FileRef) {
+    let id = id_of(dev, file);
+    let library = dev.credentials.library_id();
+    server.with(|s| {
+        let files = &mut s.libraries.get_mut(&library).unwrap().files;
+        assert!(files.complete.remove(&id));
+        files.uploads.remove(&id);
+    });
+}
+
+const LOST: FileStatus = FileStatus::ToUpload {
+    refused: Some(FileRefusal::NotOnServer),
+};
+
+/// Two devices that name one on-demand file, which the server held and both let go of or never
+/// had, each having asked about it once.
+async fn a_file_let_go() -> (Server, [Dev; 2], FileRef, Vec<u8>) {
+    let (server, [mut a, mut b]) = blob_server().await;
+    let data = bytes(81, 700);
+    let file = a.write("Middlemarch", "text", &data).await;
+    a.sync(&server).await.unwrap();
+    a.upload(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    for dev in [&mut a, &mut b] {
+        dev.upload(&server).await.unwrap();
+        dev.download(&server).await.unwrap();
+    }
+    assert_eq!(a.may_drop(&server, &[file]).await, [true]);
+    a.store.evict(&file);
+    (server, [a, b], file, data)
+}
+
+/// A file the server lost after every device let go of its copy is reported, once, by each device
+/// that names it, at the first look a day after one that found it missing, and says so until the
+/// server holds it again.
+#[tokio::test]
+async fn a_file_neither_the_server_nor_the_store_holds_is_reported_once_until_it_is_back() {
+    let (server, mut devs, file, data) = a_file_let_go().await;
+    lose(&server, &devs[0], &file);
+    for day in 1..=5 {
+        server.advance(DAY);
+        for dev in &mut devs {
+            dev.sync(&server).await.unwrap();
+            let before = queries(&server);
+            let report = dev.upload(&server).await.unwrap();
+            assert_eq!(uploaded(&report), (0, usize::from(day == 2), None), "{day}");
+            assert_eq!(report.waiting, 0, "{day}");
+            assert_eq!(queries(&server) - before, 1, "{day}");
+            // The same day's next run says nothing more.
+            assert_eq!(uploaded(&dev.upload(&server).await.unwrap()), (0, 0, None));
+            let status = if day == 1 { FileStatus::Idle } else { LOST };
+            assert_eq!(dev.status(&[file]).await, [status], "{day}");
+            // This device has no bytes of it to send.
+            let library = dev.credentials.library_id();
+            let queued = queued_uploads(&mut dev.conn, library).await.unwrap();
+            assert_eq!(queued, [], "{day}");
+        }
+    }
+    let library = devs[0].credentials.library_id();
+    server.complete_with(library, devs[0].credentials.library(), &data);
+    server.advance(DAY);
+    for dev in &mut devs {
+        assert_eq!(uploaded(&dev.upload(&server).await.unwrap()), (0, 0, None));
+        assert_eq!(dev.status(&[file]).await, [FileStatus::Idle]);
+    }
+    // Lost again, it is reported again.
+    lose(&server, &devs[0], &file);
+    let mut parked = 0;
+    for _ in 0..3 {
+        server.advance(DAY);
+        parked += devs[0].upload(&server).await.unwrap().parked;
+    }
+    assert_eq!(parked, 1);
+}
+
+/// A file a device still holds goes up again and is reported by none; one whose holder comes back
+/// only after it was reported goes up too, and is reported no longer.
+#[tokio::test]
+async fn a_lost_file_some_device_holds_goes_up_again_and_its_report_ends() {
+    for late in [false, true] {
+        let (server, [mut a, mut b], file, data) = a_file_let_go().await;
+        b.store.put(&data);
+        lose(&server, &a, &file);
+        server.advance(DAY);
+        assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 0, None));
+        assert_eq!(a.status(&[file]).await, [FileStatus::Idle]);
+        if late {
+            server.advance(DAY);
+            assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 1, None));
+            assert_eq!(a.status(&[file]).await, [LOST]);
+        }
+        assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
+        assert!(complete(&server, &b, &file));
+        assert_eq!(b.status(&[file]).await, [FileStatus::Idle]);
+        for _ in 0..3 {
+            server.advance(DAY);
+            assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 0, None));
+            assert_eq!(a.status(&[file]).await, [FileStatus::Idle]);
+        }
+    }
+}
+
+/// A device that comes to hold a file it reported sends it at its next look, as one it never
+/// reported.
+#[tokio::test]
+async fn a_reported_file_that_comes_into_the_store_goes_up() {
+    let (server, [mut a, _b], file, data) = a_file_let_go().await;
+    lose(&server, &a, &file);
+    for _ in 0..2 {
+        server.advance(DAY);
+        a.upload(&server).await.unwrap();
+    }
+    assert_eq!(a.status(&[file]).await, [LOST]);
+    a.store.put(&data);
+    server.advance(DAY);
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &a, &file));
+    assert_eq!(a.status(&[file]).await, [FileStatus::Idle]);
+}
+
+/// A device whose copy of a file is not what its reference names holds it as little as one with
+/// none: where the server lost the file, it is reported once, and goes up once the copy is whole.
+#[tokio::test]
+async fn a_lost_file_whose_copy_here_is_damaged_is_reported_once() {
+    let (server, [mut a, _b], file, data) = a_file_let_go().await;
+    let mut wrong = data.clone();
+    wrong[9] ^= 1;
+    a.store.with(|s| s.held.insert(file, wrong));
+    lose(&server, &a, &file);
+    for day in 1..=4 {
+        server.advance(DAY);
+        let report = a.upload(&server).await.unwrap();
+        assert_eq!(uploaded(&report), (0, usize::from(day == 2), None), "{day}");
+        let status = if day == 1 { FileStatus::Idle } else { LOST };
+        assert_eq!(a.status(&[file]).await, [status], "{day}");
+    }
+    assert!(!complete(&server, &a, &file));
+    a.store.put(&data);
+    server.advance(DAY);
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+    assert!(complete(&server, &a, &file));
+    assert_eq!(a.status(&[file]).await, [FileStatus::Idle]);
+}
+
+/// The run that would report a file, cut short at any request by a failure, a lost answer or the
+/// end of the process, leaves the report to the next run, which makes it once: at a request of the
+/// look, and at one of an upload that comes after the look found the file lost.
+#[tokio::test]
+async fn a_lost_file_is_reported_once_though_the_run_is_cut_short() {
+    #[derive(Debug, Clone, Copy)]
+    enum Cut {
+        Fail,
+        Lose,
+        Hang(bool),
+    }
+    for cut in [Cut::Fail, Cut::Lose, Cut::Hang(false), Cut::Hang(true)] {
+        let mut cuts = 0;
+        for n in 1.. {
+            let (server, [mut a, _b], file, _) = a_file_let_go().await;
+            lose(&server, &a, &file);
+            server.advance(DAY);
+            a.upload(&server).await.unwrap();
+            server.advance(DAY);
+            let sent = a.write("Romola", "text", &bytes(83, 300)).await;
+            a.sync(&server).await.unwrap();
+            match cut {
+                Cut::Fail => server.fail_at(n),
+                Cut::Lose => server.lose_at(n),
+                Cut::Hang(handled) => server.hang_at(n, handled),
+            }
+            let first = tokio::select! {
+                result = a.upload(&server) => result.ok(),
+                () = server.hung() => None,
+            };
+            server.behave();
+            let again = a.upload(&server).await.unwrap();
+            let done = first.is_some();
+            let parked = first.map_or(0, |r| r.parked) + again.parked;
+            assert_eq!(parked, 1, "{cut:?} at {n}");
+            assert_eq!(a.status(&[file]).await, [LOST], "{cut:?} at {n}");
+            // Past the hold of a run that hung on the other file.
+            server.advance(3_600);
+            assert_eq!(a.upload(&server).await.unwrap().parked, 0);
+            assert!(complete(&server, &a, &sent), "{cut:?} at {n}");
+            if done {
+                break;
+            }
+            cuts += 1;
+        }
+        // The capabilities, the look's question and the upload.
+        assert!(cuts >= 3, "{cut:?}: {cuts}");
+    }
+}
+
+/// A file the look queued again, whose upload the server refused once, that then goes from the
+/// store too.
+async fn a_heal_refused_and_then_let_go() -> (Server, Dev, FileRef) {
+    let (server, [a, mut b], file, data) = a_file_let_go().await;
+    b.store.put(&data);
+    lose(&server, &a, &file);
+    server.advance(DAY);
+    server.respond(|r| {
+        r.target.ends_with("/whole").then(|| {
+            let code = ErrorCode::BlobMismatch;
+            fongo_sync_client::Response {
+                status: code.status(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&ErrorBody::new(code)).unwrap(),
+            }
+        })
+    });
+    assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (0, 1, None));
+    server.behave();
+    b.store.evict(&file);
+    (server, b, file)
+}
+
+/// An upload set aside for another reason, whose file then goes from the store, is reported as
+/// lost as any other: not the day it is first found nowhere, and once the day after.
+#[tokio::test]
+async fn a_file_lost_after_its_upload_was_refused_is_reported_a_day_later() {
+    let (server, mut b, file) = a_heal_refused_and_then_let_go().await;
+    let refused = FileStatus::ToUpload { refused: None };
+    assert_eq!(b.status(&[file]).await, [refused]);
+    let mut told = Vec::new();
+    for _ in 0..5 {
+        server.advance(DAY);
+        let parked = b.upload(&server).await.unwrap().parked;
+        told.push((parked, b.status(&[file]).await[0]));
+    }
+    assert_eq!(
+        told,
+        [
+            (0, FileStatus::Idle),
+            (1, LOST),
+            (0, LOST),
+            (0, LOST),
+            (0, LOST)
+        ]
+    );
+}
+
+/// An upload only the look queued, whose file the state stops naming and the store then lets go
+/// of, is forgotten: nothing names the file, so it is not lost.
+#[tokio::test]
+async fn an_upload_whose_file_nothing_names_any_more_is_not_reported_as_lost() {
+    let (server, mut b, file) = a_heal_refused_and_then_let_go().await;
+    sqlx::query("UPDATE books SET text = NULL")
+        .execute(&mut b.conn)
+        .await
+        .unwrap();
+    // Told to nobody, so that only the look finds it named no more.
+    b.replica.collect(&mut b.conn).await.unwrap();
+    for day in 1..=4 {
+        server.advance(DAY);
+        let report = b.upload(&server).await.unwrap();
+        assert_eq!(uploaded(&report), (0, 0, None), "{day}");
+        assert_eq!(b.status(&[file]).await, [FileStatus::Idle], "{day}");
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_client_uploads")
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// While the look that would report a file waits for the server, another connection names the
+/// file anew with its bytes, or stops naming it: the upload it queued stands and goes up, and a
+/// file nothing names is not reported.
+#[tokio::test]
+async fn a_lost_file_named_anew_or_let_go_during_the_look_is_not_reported() {
+    for renamed in [true, false] {
+        let (server, [joined, _]) = blob_server().await;
+        let path = support::scratch("lost-during-look").join("a.db");
+        let mut a = Dev::at(path.to_str().unwrap(), joined.credentials).await;
+        let replica = Replica::new(registry(Fetch::Automatic));
+        let mut other = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .unwrap();
+        let data = bytes(82, 300);
+        let file = a.write("Middlemarch", "text", &data).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        a.store.evict(&file);
+        lose(&server, &a, &file);
+        server.advance(DAY);
+        assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 0, None));
+        server.advance(DAY);
+        let hold = server.hold_if(
+            |r| r.method == Method::Post && r.target.ends_with("/blobs/query"),
+            true,
+        );
+        let (store, credentials) = (a.store.clone(), a.credentials.clone());
+        let (report, ()) = tokio::join!(a.upload(&server), async {
+            hold.reached().await;
+            let sql = if renamed {
+                store.put(&data);
+                "INSERT INTO books (title, text) SELECT 'Romola', text FROM books"
+            } else {
+                "UPDATE books SET text = NULL"
+            };
+            sqlx::query(sql).execute(&mut other).await.unwrap();
+            sync(&mut other, &replica, &server, &credentials, || {
+                server.time()
+            })
+            .await
+            .unwrap();
+            hold.release();
+        });
+        let report = report.unwrap();
+        assert_eq!(report.parked, 0, "renamed {renamed}: {report:?}");
+        let more = a.upload(&server).await.unwrap();
+        assert_eq!(more.parked, 0, "renamed {renamed}: {more:?}");
+        assert_eq!(a.status(&[file]).await, [FileStatus::Idle]);
+        assert_eq!(complete(&server, &a, &file), renamed);
+        // Not even a record of it stays.
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_client_uploads")
+            .fetch_one(&mut a.conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+}
+
+/// A file reported and then asked for shows its download, and shows the report again only while
+/// no download of it waits.
+#[tokio::test]
+async fn a_reported_file_asked_for_shows_its_download() {
+    let (server, [mut a, _b], file, data) = a_file_let_go().await;
+    lose(&server, &a, &file);
+    for _ in 0..2 {
+        server.advance(DAY);
+        a.upload(&server).await.unwrap();
+    }
+    assert_eq!(a.status(&[file]).await, [LOST]);
+    let absent = to_download(true, Some(FileRefusal::NotOnServer));
+    assert_eq!(a.fetch(&server, file).await.unwrap(), absent);
+    assert_eq!(a.status(&[file]).await, [absent]);
+    server.advance(DAY);
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (0, 0, None));
+    assert_eq!(a.status(&[file]).await, [absent]);
+    let library = a.credentials.library_id();
+    server.complete_with(library, a.credentials.library(), &data);
+    assert_eq!(a.fetch(&server, file).await.unwrap(), FileStatus::Idle);
+    assert_eq!(a.store.get(&file), Some(data));
+}
+
 /// Puts `dev`'s client tables back to layout 6, as a build of that layout would have left them.
 async fn as_layout_six(dev: &mut Dev) {
+    support::as_layout_eight(&mut dev.conn).await;
     for sql in [
         "DROP TABLE fongo_client_named",
         "ALTER TABLE fongo_client_uploads DROP COLUMN heal",
@@ -5093,7 +5446,7 @@ async fn tables_of_layout_six_are_upgraded_and_their_walk_names_what_the_state_r
     b.download(&server).await.unwrap();
     as_layout_six(&mut b).await;
     b.download(&server).await.unwrap();
-    assert_eq!(layout_of(&mut b).await, 8);
+    assert_eq!(layout_of(&mut b).await, 9);
     assert_eq!(rows_of(&mut b, "fongo_client_named").await.len(), 1);
     b.store.put(&data);
     assert_eq!(uploaded(&b.upload(&server).await.unwrap()), (1, 0, None));
@@ -5538,7 +5891,7 @@ async fn an_upgrade_from_layout_six_walks_only_into_the_contents_and_queues_noth
     as_layout_six(&mut b).await;
     let opened = b.store.with(|s| s.opened.len());
     let report = b.upload_up_to(&server, 5).await.unwrap();
-    assert_eq!(layout_of(&mut b).await, 8);
+    assert_eq!(layout_of(&mut b).await, 9);
     assert_eq!(uploaded(&report), (0, 0, None));
     assert_eq!(b.store.with(|s| s.opened.len()), opened);
     assert_eq!(b.queue("fongo_client_uploads").await, parked);
@@ -6132,4 +6485,194 @@ async fn named_anew_while_the_look_asks(field: &str) {
     let before = queries(&server);
     b.upload(&server).await.unwrap();
     assert_eq!(queries(&server) - before, 1, "{field}");
+}
+
+/// A second connection to the database at `path`, over the same store as `store`.
+async fn beside(path: &str, credentials: &Credentials, store: &MemStore) -> Dev {
+    Dev {
+        conn: SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true)
+            .connect()
+            .await
+            .unwrap(),
+        replica: Replica::new(registry(Fetch::Automatic)),
+        credentials: credentials.clone(),
+        store: store.clone(),
+    }
+}
+
+/// The application rebuilds the device from the server, as [`fongo_sync_client::resend_all`]
+/// tells it can.
+async fn rebuild(dev: &mut Dev) {
+    dev.replica.uninstall(&mut dev.conn).await.unwrap();
+    sqlx::query("DELETE FROM books")
+        .execute(&mut dev.conn)
+        .await
+        .unwrap();
+    dev.replica.install(&mut dev.conn).await.unwrap();
+}
+
+/// What the rebuilt database has done before the run that began on the one before it goes on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Since {
+    /// No sync began, so the client has no tables.
+    Nothing,
+    /// A sync ran to its end.
+    Synced,
+    /// So did one, and a run like the first began and was cut off, having made its indexes.
+    Ran,
+}
+
+/// A transfer run of a device waits at its `n`-th request, before the server handles it or after,
+/// while the application rebuilds the database, writes a book with a file of its own and `since`
+/// happens; then the run goes on to its end. After the next sync and the next run every
+/// file the rebuilt rows name is where that run brings it, none waits in a queue, and the server
+/// deletes none of them. Returns the request, or `None` where the run made fewer.
+async fn rebuilt_during_a_transfer(
+    down: bool,
+    n: usize,
+    handled: bool,
+    since: Since,
+) -> Option<String> {
+    let dir = support::scratch("rebuilt-during-a-transfer");
+    let (server, [mut other, _]) = blob_server().await;
+    let made = join_library(&server, &other.credentials.recovery_code(), now)
+        .await
+        .unwrap();
+    let path = dir.join("x.db");
+    let path = path.to_str().unwrap();
+    let mut a = Dev::at(path, made).await;
+    let mut b = beside(path, &a.credentials, &a.store).await;
+    let contents = [bytes(61, 900), bytes(62, FILE_CHUNK_LEN + 40)];
+    let writer = if down { &mut other } else { &mut a };
+    let mut files = Vec::new();
+    for (title, bytes) in ["Middlemarch", "Romola"].into_iter().zip(&contents) {
+        files.push(writer.write(title, "cover", bytes).await);
+    }
+    writer.sync(&server).await.unwrap();
+    if down {
+        writer.upload(&server).await.unwrap();
+        a.sync(&server).await.unwrap();
+    }
+
+    let mut seen = 0;
+    let target = Arc::new(StdMutex::new(String::new()));
+    let last = target.clone();
+    let nth = move |r: &Request| {
+        seen += 1;
+        *last.lock().unwrap() = r.target.clone();
+        seen == n
+    };
+    let hold = server.hold_if(nth, handled);
+    let mut old = Box::pin(async {
+        match down {
+            true => a.download(&server).await,
+            false => a.upload(&server).await,
+        }
+    });
+    tokio::select! {
+        biased;
+        ended = &mut old => {
+            ended.unwrap();
+            return None;
+        }
+        () = hold.reached() => {}
+    }
+    server.behave();
+    let held = target.lock().unwrap().clone();
+    let case = format!("{held}, handled {handled}, {since:?}");
+
+    rebuild(&mut b).await;
+    let own = bytes(63, 700);
+    files.push(b.write("Emma", "cover", &own).await);
+    if since != Since::Nothing {
+        b.sync(&server).await.unwrap();
+    }
+    if since == Since::Ran {
+        let asking = server.hold_if(|_| true, false);
+        let mut cut = Box::pin(async {
+            match down {
+                true => b.download(&server).await,
+                false => b.upload(&server).await,
+            }
+        });
+        tokio::select! {
+            ended = &mut cut => panic!("{case}: the run since was never held: {ended:?}"),
+            () = asking.reached() => {}
+        }
+        drop(cut);
+        server.behave();
+    }
+    hold.release();
+    let ended = old.await;
+
+    // The same run again, on the same connection, in the very second.
+    a.sync(&server).await.unwrap();
+    let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+        .fetch_all(&mut a.conn)
+        .await
+        .unwrap();
+    assert_eq!(titles, ["Emma", "Middlemarch", "Romola"], "{case}");
+    let up = a.upload(&server).await.unwrap();
+    let got = a.download(&server).await.unwrap();
+    assert_eq!((up.parked, got.parked), (0, 0), "{case}");
+    for file in &files {
+        assert!(complete(&server, &a, file), "{case}: {file:?}, {ended:?}");
+        assert!(a.store.holds(file), "{case}: {file:?}, {ended:?}");
+    }
+    assert!(a.accepted().iter().all(|(_, right)| *right), "{case}");
+    for table in ["fongo_client_uploads", "fongo_client_downloads"] {
+        assert_eq!(a.queue(table).await, [], "{case}: {table}, {ended:?}");
+    }
+    // Nor is one retired, once every device has settled past it.
+    for _ in 0..3 {
+        for dev in [&mut a, &mut other] {
+            dev.sync(&server).await.unwrap();
+        }
+        server.advance(8 * DAY);
+        server.sweep(a.credentials.library_id());
+    }
+    for file in &files {
+        assert!(complete(&server, &a, file), "{case}: {file:?} was deleted");
+    }
+    Some(held)
+}
+
+/// Every request of a run, held before the server handles it and after, with a rebuild there.
+async fn rebuilt_at_each_request(down: bool) -> HashSet<String> {
+    let mut during = HashSet::new();
+    let after = [Since::Nothing, Since::Synced, Since::Ran];
+    for (handled, since) in [(false, &[Since::Ran][..]), (true, &after)] {
+        'requests: for n in 1.. {
+            for &since in since {
+                let Some(held) = rebuilt_during_a_transfer(down, n, handled, since).await else {
+                    break 'requests;
+                };
+                let last = held.split('?').next().unwrap().rsplit('/').next();
+                during.insert(last.unwrap().to_string());
+            }
+        }
+    }
+    during
+}
+
+/// Whichever request of an upload run the application rebuilds the device during, the look at what
+/// the server holds included, no file the rebuilt rows name is lost or left out of the queue, and
+/// the next run sends each the server lacks.
+#[tokio::test]
+async fn a_rebuild_during_any_request_of_an_upload_run_leaves_no_file_unsent() {
+    let during = rebuilt_at_each_request(false).await;
+    for request in ["capabilities", "query", "whole", "0", "1", "complete"] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
+}
+
+/// Nor is one lost to a rebuild during a download run: the next brings each the store lacks.
+#[tokio::test]
+async fn a_rebuild_during_any_request_of_a_download_run_leaves_no_file_unfetched() {
+    let during = rebuilt_at_each_request(true).await;
+    for request in ["capabilities", "0", "1"] {
+        assert!(during.contains(request), "{request} is not in {during:?}");
+    }
 }

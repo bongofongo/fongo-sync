@@ -1,12 +1,18 @@
 //! Listing a library's devices and removing one.
 
-use fongo_sync_protocol::api::{Devices, ErrorCode, RemoveDevice, Route, devices_path};
+use fongo_sync_protocol::api::{
+    Capabilities, Devices, ErrorCode, RemoveDevice, Route, devices_path,
+};
 use fongo_sync_protocol::{DeviceId, MemberCheck};
+use fongo_sync_sqlite::Replica;
+use sqlx::SqliteConnection;
 
 use crate::credentials::Credentials;
 use crate::error::Error;
+use crate::losses;
 use crate::rpc::{Body, Rpc, json};
-use crate::standing::Feature;
+use crate::standing::{Feature, Standing};
+use crate::store::FileStore;
 use crate::transport::{Method, Transport};
 
 /// One device of the library as the server lists it.
@@ -132,7 +138,7 @@ pub(crate) fn device_list(
     })
 }
 
-/// What [`remove_device`] did.
+/// What [`remove_device`] or [`remove_this_device`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Removal {
@@ -151,7 +157,9 @@ pub enum Removal {
     ThisDevice,
 }
 
-/// Removes `device` from the library, signed by this device, which may name itself.
+/// Removes `device`, another than this one, from the library, signed by this device. Naming this
+/// one fails with [`Error::ThisDevice`], having sent nothing: [`remove_this_device`] looks for what
+/// that would lose.
 ///
 /// From then on the server refuses every request the removed device makes, reads included, and
 /// closes its notification channel ([`crate::ChannelClosed::DeviceRemoved`]); it no longer waits
@@ -178,18 +186,15 @@ pub enum Removal {
 /// not removed is allowed; the library stays on the server, and only the recovery code adds a
 /// device to it again: warn the user so.
 ///
-/// Repeat the call after a lost response: removing a removed device changes nothing, and this
-/// device's own removal, repeated, is refused [`crate::Standing::DeviceRemoved`], which counts as
-/// [`Removal::ThisDevice`]. Naming another device after this one was removed fails with that
-/// refusal.
+/// Repeat the call after a lost response: removing a removed device changes nothing. Once this
+/// device was removed the call fails with [`crate::Standing::DeviceRemoved`].
 ///
 /// Fails with [`Error::NotOffered`]`(`[`Feature::DeviceRemoval`]`)`, having sent nothing but the
 /// request for the server's capabilities, when the server does not offer removal: tell the user
 /// that this server cannot remove devices. Naming the recovery key, which [`list_devices`] never
 /// lists, is refused [`ErrorCode::Forbidden`]. An answer that lists `device` not removed or as
-/// the recovery key, that lacks the library's recovery key, or that does not list this device
-/// removed when it named itself, is [`Error::MalformedResponse`]; one that does not list this
-/// device not removed when it named another is [`Error::NotListed`].
+/// the recovery key, or that lacks the library's recovery key, is [`Error::MalformedResponse`];
+/// one that does not list this device not removed is [`Error::NotListed`].
 ///
 /// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) means that the
 /// request to remove the device never left this device, as the transport reports it: the call
@@ -200,14 +205,94 @@ pub async fn remove_device<T: Transport>(
     device: DeviceId,
     now: impl Fn() -> u64 + Sync,
 ) -> Result<Removal, Error> {
+    if device == credentials.device_id() {
+        return Err(Error::ThisDevice);
+    }
     let rpc = Rpc {
         transport,
         now: &now,
     };
+    let caps = removing(&rpc).await?;
+    remove(&rpc, &caps, credentials, device).await
+}
+
+/// Removes this device from the library, as [`remove_device`] removes another: the server refuses
+/// every request it makes from then on. Refuses with [`Error::WouldLose`], removing nothing, where
+/// this device holds what it has not sent, or the server what this device has not, as
+/// [`crate::check_leave`] counts it, and with that call's error where that cannot be told: once
+/// removed, the device can neither send nor fetch. What is written here after that look, or while
+/// the server is asked, stays in the database and is sent only if the device rejoins; it is found
+/// by another [`crate::check_leave`] or [`Replica::pending_rows`] before the replica is uninstalled.
+///
+/// Repeat the call after a lost response: the removal, repeated, is refused
+/// [`crate::Standing::DeviceRemoved`], which counts as [`Removal::ThisDevice`]. An answer that does
+/// not list this device removed is [`Error::MalformedResponse`].
+///
+/// A file it uploaded
+/// that nothing it sent names, such as one of a photo whose row was never synced, stays on the
+/// server: this device remembers it in its own database and no other device knows of it, but it does
+/// not retire it, since that record cannot rule out that the log of a server restored from a backup
+/// comes to name the file. Such a file only takes room, until the server has a grace period after
+/// which it deletes files no device ever claimed.
+///
+/// Call it with the database of `credentials`, while no sync or transfer of it runs.
+pub async fn remove_this_device<T: Transport, S: FileStore>(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    transport: &T,
+    credentials: &Credentials,
+    store: &S,
+    now: impl Fn() -> u64 + Sync,
+) -> Result<Removal, Error> {
+    let rpc = Rpc {
+        transport,
+        now: &now,
+    };
+    // The files only this device remembers stay on the server: retiring them on its record alone
+    // could delete one that a restored log names.
+    let caps = removing(&rpc).await?;
+    let found = losses::survey(conn, replica, transport, credentials, store, &now, true).await?;
+    // Removed already, as by an earlier call whose answer was lost.
+    if matches!(&found.unread, Err(e) if e.standing() == Some(Standing::DeviceRemoved)) {
+        return Ok(Removal::ThisDevice);
+    }
+    found.verdict()?;
+    remove(&rpc, &caps, credentials, credentials.device_id()).await
+}
+
+/// [`remove_this_device`] without looking at what this device holds: what it has not sent reaches
+/// the others only if it rejoins, and what it has not read or fetched, this device. Only for a user
+/// who was told so and chose it.
+pub async fn remove_this_device_and_discard<T: Transport>(
+    transport: &T,
+    credentials: &Credentials,
+    now: impl Fn() -> u64 + Sync,
+) -> Result<Removal, Error> {
+    let rpc = Rpc {
+        transport,
+        now: &now,
+    };
+    let caps = removing(&rpc).await?;
+    remove(&rpc, &caps, credentials, credentials.device_id()).await
+}
+
+/// The server's capabilities, where it removes devices.
+async fn removing<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+) -> Result<Capabilities, Error> {
     let caps = rpc.capabilities().await?;
     if !caps.device_removal {
         return Err(Error::NotOffered(Feature::DeviceRemoval));
     }
+    Ok(caps)
+}
+
+async fn remove<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    caps: &Capabilities,
+    credentials: &Credentials,
+    device: DeviceId,
+) -> Result<Removal, Error> {
     let this = device == credentials.device_id();
     let body = serde_json::to_vec(&RemoveDevice { device }).expect("protocol messages serialise");
     let answer = rpc

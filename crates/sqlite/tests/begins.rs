@@ -19,13 +19,14 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "db.rs",
-        "let mut outcome = self.atomically(|db| {",
-        "`atomically_writing`, inside a transaction already open or after `BEGIN IMMEDIATE`",
+        "let outcome = self.atomically(|db| {",
+        "`atomically_writing`, inside a transaction already open or after `BEGIN IMMEDIATE`, and \
+         starting again in the same transaction",
     ),
     (
         "db.rs",
-        "outcome = self.atomically(&mut work);",
-        "`atomically_writing`, starting again in the same transaction",
+        "self.exec(\"SAVEPOINT fongo_rehearsal\", &[])?;",
+        "one write of an operation, made and undone, inside `atomically_writing`",
     ),
     (
         "db.rs",
@@ -34,9 +35,31 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("db.rs", "self.atomically(work)", "`reading`"),
     (
+        "follow.rs",
+        "db.exec(\"SAVEPOINT fongo_followed\", &[])?;",
+        "`Replica::settle`: what an operation writes to bring rows to their targets, inside \
+         `atomically_writing`",
+    ),
+    (
         "replica.rs",
         "db.exec(\"SAVEPOINT fongo_step\", &[])?;",
         "a step of a collect, inside `atomically_writing`",
+    ),
+    (
+        "reconcile.rs",
+        "cx.db.exec(\"SAVEPOINT fongo_around\", &[])?;",
+        "`Around::begin`: some of the writes an operation makes to bring rows to their targets, \
+         inside `atomically_writing`",
+    ),
+    (
+        "reconcile.rs",
+        "db.exec(\"SAVEPOINT fongo_unseen\", &[])?;",
+        "`Replica::write_apart`: one write of an operation, inside `atomically_writing`",
+    ),
+    (
+        "reconcile.rs",
+        "None => Around::begin(cx, until, wrote)?,",
+        "`Replica::reconcile`, which only operations inside `atomically_writing` run",
     ),
 ];
 
