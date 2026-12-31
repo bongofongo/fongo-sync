@@ -1016,6 +1016,7 @@ async fn run<T: Transport, A: Apply>(
         unclaimed: saved.unclaimed,
         refused_claims: HashSet::new(),
         absent_claims: HashSet::new(),
+        alone_claims: HashSet::new(),
         listed: None,
         failed: false,
         held,
@@ -1535,6 +1536,8 @@ pub(crate) struct Steps<'a, A> {
     /// Those of them refused for want of room that the server does not hold complete either, which
     /// it may have an upload of all the same.
     pub(crate) absent_claims: HashSet<BlobId>,
+    /// Those of them refused for want of room by themselves too, so that it has none.
+    pub(crate) alone_claims: HashSet<BlobId>,
     /// The devices of the library, as the server listed them to this one during this sync, until
     /// the next commit of the pull keeps them.
     listed: Option<(DeviceId, Vec<VerifyingKey>)>,

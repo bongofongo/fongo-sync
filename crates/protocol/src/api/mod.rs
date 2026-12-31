@@ -329,7 +329,10 @@
 //!   refused with [`ErrorCode::LibraryFull`], has its ids claimed at [`BLOBS_CLAIM_PATH`], by a
 //!   claim that succeeds, before the device next reports [`Settled`]; it does better to claim them
 //!   as soon as it can, whatever keeps it from appending more, since where it settled before the
-//!   append the server may be waiting for nothing else. It may instead forget such an id only once
+//!   append the server may be waiting for nothing else. Where a list is refused so, which it is
+//!   whole over one id, it does better to claim each id of it alone, those of files the server does
+//!   not hold complete too: one may be of an upload under way, which the server then waits for
+//!   nothing else to delete once it completes. It may instead forget such an id only once
 //!   the server has refused with [`ErrorCode::LibraryFull`] a claim that names it alone, which says
 //!   that it has no record of the id, neither a complete blob nor an upload under way, while the
 //!   device holds nothing unsent and its state does not refer to the file: that state is the
