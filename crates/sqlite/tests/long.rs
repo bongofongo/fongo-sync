@@ -732,6 +732,55 @@ async fn another_row_at_the_id_of_one_removed_does_not_take_its_value_too_long_h
     }
 }
 
+/// So does one renamed where the tables are compared with what the kernel last saw before the value
+/// is taken in, on the connection it is too long for or once that is raised. Not yet: the compare
+/// drops the mark of which key the row left, so the value goes with the removal there.
+#[tokio::test]
+#[ignore = "reachable only in a database written under a lowered limit by a build before the refusal"]
+async fn a_row_given_another_key_before_a_rescan_takes_a_value_too_long_here_along() {
+    for raised in [true, false] {
+        let world = World::new(5);
+        let mut peers = tagged_long(&world, false).await;
+        let other = &mut peers[1];
+        other.run("UPDATE tags SET name = 'u'").await;
+        assert_eq!(collect(other).await.too_large.len(), 2);
+        if raised {
+            limit_length(&mut other.conn, HIGH).await;
+        }
+        other.replica.rescan(&mut other.conn).await.unwrap();
+        let mut mine = to_send(other).await;
+        limit_length(&mut other.conn, HIGH).await;
+        apply(other, &[]).await;
+        mine.extend(to_send(other).await);
+        for peer in &mut peers {
+            apply(peer, &mine).await;
+            assert_eq!(peer.lines(TAG_ROWS).await, ["u red 200000"], "{raised}");
+        }
+    }
+}
+
+/// So does one renamed whose old key another row has taken since, which is a row of its own. Not
+/// yet: that row's mark takes the place of the one that says where the renamed row went.
+#[tokio::test]
+#[ignore = "reachable only in a database written under a lowered limit by a build before the refusal"]
+async fn a_row_given_another_key_takes_a_value_too_long_here_from_one_made_at_its_old_key() {
+    let world = World::new(5);
+    let mut peers = tagged_long(&world, false).await;
+    let other = &mut peers[1];
+    other.run("UPDATE tags SET name = 'u'").await;
+    other
+        .run("INSERT INTO tags VALUES ('t', 'green', 'own')")
+        .await;
+    let mut mine = to_send(other).await;
+    limit_length(&mut other.conn, HIGH).await;
+    apply(other, &[]).await;
+    mine.extend(to_send(other).await);
+    for peer in &mut peers {
+        apply(peer, &mine).await;
+        assert_eq!(peer.lines(TAG_ROWS).await, ["t green 3", "u red 200000"]);
+    }
+}
+
 /// Nor is the removal sent, or the value taken in where the row no longer is, while the row at its
 /// new key waits for a reason of its own.
 #[tokio::test]
