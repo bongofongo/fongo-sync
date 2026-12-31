@@ -15,7 +15,7 @@ use fongo_sync_core::{ALIAS, Change, Gid, Strategy, Value};
 use crate::collect::{Edits, Found, any_made, forget_made, keep_made, kept_made, marked_at};
 use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
-use crate::follow::{Moved, Standing, Writer};
+use crate::follow::{Moved, Standing, Writer, alike};
 use crate::image;
 use crate::registry::{Field, Key, LocalDefault};
 use crate::replica::{Ctx, HeldReason, RETRY_ROUNDS, Replica, key_fields, mapping, rows_of, same};
@@ -112,15 +112,15 @@ struct Stray {
     idx: usize,
     key: String,
     was: Row,
-    /// The fields the kernel's own write set.
-    meant: Option<BTreeSet<String>>,
+    /// The fields the kernel's own write set, and to what.
+    meant: Option<Row>,
     to: String,
 }
 
 impl Stray {
     /// The fields changed to what `now` holds, but those the kernel set.
     fn changed(&self, now: &Row) -> Vec<String> {
-        let meant = |f: &String| self.meant.as_ref().is_some_and(|m| m.contains(f));
+        let meant = |f: &String| self.meant.as_ref().is_some_and(|m| m.contains_key(f));
         let changed = |f: &String| {
             let now = now.get(f).unwrap_or(&Value::Null);
             !same(&self.was[f], now) && !meant(f)
@@ -1406,14 +1406,14 @@ impl Replica {
                     }
                     moved = at.to_string();
                     to = &moved;
-                    fields = Some(set.keys().cloned().collect());
+                    fields = Some((*set).clone());
                 }
                 Meant::Unmapped {
                     idx: Some(i),
                     field,
                     to: local,
                 } if i == idx && mapping(db, &self.collection(*idx).name, key)?.is_none() => {
-                    fields = Some(BTreeSet::from([field.to_string()]));
+                    fields = Some(Row::from([(field.to_string(), Value::Int(*local))]));
                     let c = self.collection(*idx);
                     if let Key::Natural { fields: parts } = &c.key
                         && parts.iter().any(|p| p == field)
@@ -1646,20 +1646,21 @@ impl Replica {
             // The row is gone, or not where the kernel would have it.
             _ => stray.was.keys().cloned().collect(),
         };
+        if pinning {
+            let pins = kept_own(db, name, &stray.key)?;
+            let taken = match now {
+                Some(Some(now)) => {
+                    let put = self.put(stray, now, &pins);
+                    !put.is_empty() && !self.raises(db, stray, now, &pins, &put)?
+                }
+                _ => !pins.is_empty(),
+            };
+            if taken {
+                return Ok(true);
+            }
+        }
         if changed.is_empty() && matches!(now, Some(Some(_))) {
             return Ok(false);
-        }
-        if pinning {
-            let mut pins = kept_own(db, name, &stray.key)?;
-            pins.retain(|f, _| changed.contains(f));
-            if !pins.is_empty() {
-                let Some(Some(now)) = now else {
-                    return Ok(true);
-                };
-                if !self.raises(db, stray, now, &changed, &pins)? {
-                    return Ok(true);
-                }
-            }
         }
         let Some((_, gone)) = marked_at(db, name, &stray.key)? else {
             return Ok(false);
@@ -1671,39 +1672,60 @@ impl Replica {
         Ok(!matches!(now, Some(Some(_))) || changed.iter().any(edited))
     }
 
-    /// Whether a change to a row, which then holds `now`, does no more to `pins`, the values kept
-    /// as this replica's own among the fields `changed`, than raise greatest values that a trigger
-    /// of the application's put there: that is the trigger's to do again, and what it puts there is
+    /// Whether field `f` of collection `idx` is merged by greatest value.
+    fn greatest(&self, idx: usize, f: &str) -> bool {
+        let is = |k: &Field| k.name == *f && k.strategy == Strategy::Max;
+        self.collection(idx).fields.iter().any(is)
+    }
+
+    /// What a change to a row, which then holds `now`, put in place of `pins`, the values it keeps
+    /// as this replica's own. The kernel's own write may set one too, for it to give way for a
+    /// while or to put it back, and a trigger answer that. What one puts there while the value
+    /// gives way counts only where it is greater: the value is put back over any other.
+    fn put(&self, stray: &Stray, now: &Row, pins: &Row) -> Row {
+        let put = |(f, kept): (&String, &Value)| {
+            let is = now.get(f).unwrap_or(&Value::Null);
+            let counts = match stray.meant.as_ref().and_then(|m| m.get(f)) {
+                Some(wrote) if same(is, wrote) => false,
+                Some(wrote) => {
+                    same(wrote, kept)
+                        || self.greatest(stray.idx, f) && is.total_cmp(kept) == Ordering::Greater
+                }
+                None => !same(is, stray.was.get(f).unwrap_or(&Value::Null)),
+            };
+            counts.then(|| (f.clone(), is.clone()))
+        };
+        pins.iter().filter_map(put).collect()
+    }
+
+    /// Whether what a change to a row, which then holds `now`, `put` in place of `pins`, the values
+    /// kept as this replica's own, does no more than raise greatest values that a trigger of the
+    /// application's put there: that is the trigger's to do again, and what it puts there is
     /// kept in its turn. Nothing else holds such a value, so it is not to go or to fall, nor to
     /// be taken for that of a row the trigger puts in its place, which another identity tells. What
     /// the user kept ([`Resume::Baseline`](crate::Resume::Baseline)), the image does not note as a
     /// trigger's.
-    fn raises(
-        &self,
-        db: &Db,
-        stray: &Stray,
-        now: &Row,
-        changed: &[String],
-        pins: &Row,
-    ) -> Result<bool> {
+    fn raises(&self, db: &Db, stray: &Stray, now: &Row, pins: &Row, put: &Row) -> Result<bool> {
         let c = self.collection(stray.idx);
-        if c.identity.iter().flatten().any(|f| changed.contains(f)) {
+        let set = |f: &String| stray.meant.as_ref().and_then(|m| m.get(f));
+        let stands = |f: &String| {
+            let is = now.get(f).unwrap_or(&Value::Null);
+            match set(f) {
+                Some(wrote) => alike(is, wrote),
+                None => same(is, stray.was.get(f).unwrap_or(&Value::Null)),
+            }
+        };
+        if !c.identity.iter().flatten().all(stands) {
             return Ok(false);
         }
         let Some(m) = mapping(db, &c.name, &stray.key)? else {
             return Ok(false);
         };
-        let greatest = |f: &String| {
-            let is = |k: &Field| k.name == *f && k.strategy == Strategy::Max;
-            c.fields.iter().any(is)
-        };
-        Ok(pins.iter().all(|(f, kept)| {
-            greatest(f)
+        Ok(put.iter().all(|(f, now)| {
+            self.greatest(stray.idx, f)
                 && image::strays(&m.image, &stray.was).any(|s| s == f)
-                && same(&stray.was[f], kept)
-                && now
-                    .get(f)
-                    .is_some_and(|now| now.total_cmp(kept) == Ordering::Greater)
+                && (set(f).is_some() || same(&stray.was[f], &pins[f]))
+                && now.total_cmp(&pins[f]) == Ordering::Greater
         }))
     }
 
@@ -1751,8 +1773,12 @@ impl Replica {
             }
             image::baseline(&mut image, &f, now[&f].clone())?;
             image::mark_stray(&mut image, &f);
-            // What a trigger put there before, kept as this replica's own, is now this.
-            if rows.pinning {
+            took = true;
+        }
+        // What a trigger put there before, kept as this replica's own, is now what it put there.
+        if rows.pinning {
+            let pins = kept_own(db, &c.name, &stray.key)?;
+            for (f, value) in self.put(stray, &now, &pins) {
                 self.saw_unpinned(cx, &c.name, &stray.key, Some(&f))?;
                 db.exec(
                     "UPDATE main.fongo_pins SET shown = ?4
@@ -1760,12 +1786,11 @@ impl Replica {
                     &[
                         Value::Text(c.name.clone()),
                         Value::Text(stray.key.clone()),
-                        Value::Text(f.clone()),
-                        now[&f].clone(),
+                        Value::Text(f),
+                        value,
                     ],
                 )?;
             }
-            took = true;
         }
         if took {
             self.write_image(db, &c.name, &stray.key, &image)?;

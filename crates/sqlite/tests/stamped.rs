@@ -1778,11 +1778,110 @@ async fn slotted(seed: u64, then: &str, hub: &mut Vec<Change>) -> (World, Peer, 
     (world, one, other, parked)
 }
 
+/// Seeds of [`slotted`], with whether z is the one to give its best up.
+const PARKED: [(u64, bool); 2] = [(6, false), (9, true)];
+
 /// Swaps the slots of the two scores.
 const SWAP: &str = "UPDATE scores SET slot = 3 WHERE code = 'z';
                     UPDATE scores SET slot = 3 - slot WHERE code = 'y';
                     UPDATE scores SET slot = 3 - (SELECT slot FROM scores WHERE code = 'y')
                      WHERE code = 'z'";
+
+/// A row whose greatest value gives way for a while, for another row to take its place among unique
+/// ones, has it back in a write of the kernel's own, and a trigger may raise it in answer to that
+/// one too: what the trigger puts there is then kept, and put back the next time it gives way. So
+/// too where either apply is stopped at any statement and made again, and where it is made twice.
+#[tokio::test]
+async fn a_greatest_value_a_trigger_raises_as_it_is_put_back_stays() {
+    let then = "raises AFTER UPDATE OF slot ON scores WHEN NEW.code = 'z' AND NEW.slot = 2 BEGIN
+                UPDATE scores SET best = 12 WHERE id = NEW.id";
+    for (seed, z) in PARKED {
+        let mut hub = Vec::new();
+        let (world, mut one, mut from, parked) = slotted(seed, then, &mut hub).await;
+        assert_eq!(parked, z, "{seed}");
+        let mut sent = Vec::new();
+        for writes in [
+            &[SWAP][..],
+            &[
+                "UPDATE scores SET best = 12 WHERE code = 'y'",
+                SWAP,
+                "INSERT INTO visits VALUES (20)",
+            ],
+        ] {
+            for write in writes {
+                one.run(write).await;
+            }
+            sent.push(one.push(&mut hub).await);
+            world.later(5_000);
+        }
+        for n in 1.. {
+            let at = format!("stopped at {n}, z parked: {z}");
+            let mut other = from.copy(&world, 2 + n).await;
+            let statements = Statements::watch(&mut other.conn).await;
+            let mut stopped = false;
+            for (sent, expected) in sent.iter().zip([["z 12 2", "y 9 1"], ["z 12 1", "y 12 2"]]) {
+                statements.stop_at(n);
+                stopped |= other.replica.apply(&mut other.conn, sent).await.is_err();
+                statements.stop_at(0);
+                for _ in 0..2 {
+                    let applied = other.replica.apply(&mut other.conn, sent).await.unwrap();
+                    assert!(applied.held.is_empty(), "{at}: {:?}", applied.held);
+                    assert_eq!(other.lines(SLOTS).await, expected, "{at}");
+                    assert_eq!(other.lines(KEPT).await, ["[1] best 12"], "{at}");
+                }
+                let own = sent_by(&mut other).await;
+                assert!(own.is_empty(), "{at}: {own:?}");
+            }
+            if !stopped {
+                assert!(n > 20, "{at}");
+                break;
+            }
+        }
+    }
+}
+
+/// Where the trigger would leave less there than it was, or nothing, both rows stay as they were
+/// and are reported: nothing else holds the value.
+#[tokio::test]
+async fn a_write_that_puts_a_greatest_value_back_waits_where_a_trigger_would_take_it() {
+    for best in ["5", "NULL"] {
+        let then = format!(
+            "takes AFTER UPDATE OF slot ON scores WHEN NEW.code = 'z' AND NEW.slot = 2 BEGIN
+             UPDATE scores SET best = {best} WHERE id = NEW.id"
+        );
+        for (seed, z) in PARKED {
+            let mut hub = Vec::new();
+            let (world, mut one, mut from, parked) = slotted(seed, &then, &mut hub).await;
+            assert_eq!(parked, z, "{seed}");
+            one.run(SWAP).await;
+            let sent = one.push(&mut hub).await;
+            for n in 1.. {
+                let at = format!("{best}, stopped at {n}, z parked: {z}");
+                let mut other = from.copy(&world, 2 + n).await;
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let stopped = other.replica.apply(&mut other.conn, &sent).await.is_err();
+                statements.stop_at(0);
+                for _ in 0..2 {
+                    let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+                    assert_eq!(other.lines(SLOTS).await, ["z 9 1", "y 9 2"], "{at}");
+                    assert_eq!(other.lines(KEPT).await, ["[1] best 9"], "{at}");
+                    assert_eq!(applied.held.len(), 2, "{at}: {:?}", applied.held);
+                }
+                // Once the trigger lets it be, both are made.
+                other.run("DROP TRIGGER takes").await;
+                let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+                assert!(applied.held.is_empty(), "{at}: {:?}", applied.held);
+                assert_eq!(other.lines(SLOTS).await, ["z 9 2", "y 9 1"], "{at}");
+                assert_eq!(other.lines(KEPT).await, ["[1] best 9"], "{at}");
+                if !stopped {
+                    assert!(n > 20, "{at}");
+                    break;
+                }
+            }
+        }
+    }
+}
 
 /// One that gave way for a while and was put back is still the trigger's to raise, and one the user
 /// kept is still not, whether or not any trigger ran as it was put back.
@@ -1791,13 +1890,10 @@ async fn a_greatest_value_that_gave_way_for_a_while_is_whose_it_was() {
     let then = "raises AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN
                 UPDATE scores SET best = NEW.n WHERE code = 'z'";
     for (kept, watched) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut orders = [false; 2];
-        for seed in 6..14 {
+        for (seed, z) in PARKED {
             let mut hub = Vec::new();
             let (world, mut one, mut other, parked) = slotted(seed, then, &mut hub).await;
-            if std::mem::replace(&mut orders[usize::from(parked)], true) {
-                continue;
-            }
+            assert_eq!(parked, z, "{seed}");
             let at = format!("z parked: {parked}, kept: {kept}, watched: {watched}");
             if kept {
                 // The user's own, as good as y's too.
@@ -1831,7 +1927,6 @@ async fn a_greatest_value_that_gave_way_for_a_while_is_whose_it_was() {
             );
             assert_eq!(other.lines(KEPT).await, [format!("[1] best {best}")]);
         }
-        assert_eq!(orders, [true; 2]);
     }
 }
 
