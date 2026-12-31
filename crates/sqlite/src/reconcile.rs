@@ -180,6 +180,8 @@ impl Around {
         let mut undone = BTreeSet::new();
         if !keep {
             cx.db.exec("ROLLBACK TO fongo_around", &[])?;
+            // What was forgotten of a row since is kept again.
+            cx.kept = None;
             cx.followers.put_back(self.standing);
             for (row, was) in untouch.into_iter().rev() {
                 match was {

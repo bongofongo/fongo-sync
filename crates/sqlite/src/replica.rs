@@ -1420,7 +1420,7 @@ pub(crate) struct Ctx<'d> {
     /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
     pub cascades: Option<Vec<tables::Cascade>>,
     /// Whether anything was kept of a row a trigger made ([`crate::collect::any_made`]), read at the
-    /// operation's first delete.
+    /// operation's first delete, and again at the next once anything done since is undone.
     pub kept: Option<bool>,
     /// What [`tables::cascades_beyond`] finds, read once a delete changed another synced row.
     pub beyond: Option<BTreeSet<(usize, usize)>>,
@@ -1631,6 +1631,8 @@ impl<'d> Ctx<'d> {
         self.unsendable.truncate(saved.unsendable);
         self.behind.truncate(saved.behind);
         self.recorded = saved.recorded;
+        // What was forgotten of a row since is kept again.
+        self.kept = None;
         self.watch = None;
     }
 
