@@ -267,7 +267,11 @@ pub enum MembershipError {
     #[error("the device's credentials for this library are not stored")]
     NoIdentity,
     /// A leave, a move or this device's own removal would lose something for good, or put it out of
-    /// this device's reach. Nothing was changed, here or on the server. [`Library::leave`] says what
+    /// this device's reach. The device syncs as before, and nothing was changed, here or on the
+    /// server, but where a move found it only as the database was to move, the old library's log
+    /// having been read on since the look: the new library is registered by then, and its
+    /// credentials stay stored beside the device's own, so that the move called again goes to it
+    /// rather than make another. [`Library::leave`] says what
     /// each count holds, and [`Library::remake`] how a move's differ: rows with `changes`,
     /// `files`, and envelopes `unread`, of which there may be more, or `None` where the server could
     /// not say. Sync, upload and fetch, then call again; or, once the user was told and chose it,
