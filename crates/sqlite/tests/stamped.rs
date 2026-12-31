@@ -1979,6 +1979,160 @@ async fn a_greatest_value_stays_though_a_trigger_does_otherwise_the_second_time(
     assert!(turned > 1 && !seen.contains(&0), "{turned} {seen:?}");
 }
 
+/// A trigger that reaches the value only in the write, and did not as the write was tried, takes
+/// nothing either, whether or not it wrote another row both times: the write waits and is reported.
+/// So too where the apply is stopped at any statement and made again.
+#[tokio::test]
+async fn a_greatest_value_stays_where_a_trigger_reaches_its_row_only_the_second_time() {
+    let turned = "WHERE code = 'z' AND total_changes() >= (SELECT n FROM bound)";
+    let bound = "CREATE TABLE bound (n INTEGER)";
+    let schema = [VISITS[0], VISITS[1], bound];
+    for takes in [
+        format!(
+            "UPDATE scores SET note = 'x' WHERE code = 'y';
+             UPDATE scores SET best = 3 {turned}"
+        ),
+        format!("UPDATE scores SET best = NULL {turned}"),
+        format!("DELETE FROM scores {turned}"),
+    ] {
+        let then = format!("turns AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN {takes}");
+        let mut hub = Vec::new();
+        let (world, mut one, mut from) = visited_over(&schema, &then, None, &mut hub).await;
+        one.run("INSERT INTO scores (code, note) VALUES ('y', 'b')")
+            .await;
+        let y = one.push(&mut hub).await;
+        from.replica.apply(&mut from.conn, &y).await.unwrap();
+        one.run("INSERT INTO visits VALUES (12)").await;
+        let visit = one.push(&mut hub).await;
+        let mut turned = 0;
+        for more in 0..60 {
+            for n in 0.. {
+                let mut other = from.copy(&world, 3 + more).await;
+                other
+                    .run(&format!(
+                        "INSERT INTO bound SELECT total_changes() + {more}"
+                    ))
+                    .await;
+                let at = format!("{takes}, {more} more, stopped at {n}");
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
+                let turns = statements.started("ROLLBACK TO fongo_again") > 0;
+                statements.stop_at(0);
+                for _ in 0..2 {
+                    let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+                    let held = !applied.held.is_empty();
+                    let code = libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER;
+                    let reason = Some(HeldReason::Sqlite { code });
+                    assert!(applied.held.iter().all(|h| h.reason == reason), "{at}");
+                    let note = if held || !takes.contains("'x'") {
+                        "b"
+                    } else {
+                        "x"
+                    };
+                    let rows = ["z 9 -".to_string(), format!("y - {note}")];
+                    assert_eq!(other.lines(BESTS).await, rows, "{at}");
+                    assert_eq!(other.lines(KEPT).await, ["[1] best 9"], "{at}");
+                    let visits = other.int("SELECT count(*) FROM visits").await;
+                    assert_eq!(visits, if held { 1 } else { 2 }, "{at}");
+                }
+                if n == 0 && turns {
+                    // What the user then changes in the row is all that is sent of it.
+                    other
+                        .run("UPDATE scores SET note = 'm' WHERE code = 'z'")
+                        .await;
+                    let own = sent_by(&mut other).await;
+                    let own: Vec<_> = own.iter().map(|c| c.field.as_str()).collect();
+                    assert_eq!(own, ["note"], "{at}");
+                }
+                // Stopped at each only where the two do differ.
+                turned += u32::from(turns);
+                if n == 0 && !turns || n > 0 && !stopped {
+                    break;
+                }
+            }
+        }
+        assert!(turned > 1, "{takes}: {turned}");
+    }
+}
+
+/// So does an edit of the user's that waits to be sent, here for its size, which nothing else holds
+/// either: where a trigger reaches its row only in the write, or does there what it did not before,
+/// the write waits, and the edit is sent once it can be.
+#[tokio::test]
+async fn an_edit_that_waits_stays_where_a_trigger_reaches_its_row_only_the_second_time() {
+    let turned = "total_changes() >= (SELECT n FROM bound)";
+    let bound = "CREATE TABLE bound (n INTEGER)";
+    let schema = [VISITS[0], VISITS[1], bound];
+    let rows = "SELECT code || ' ' || COALESCE(best, '-') || ' ' || length(note) FROM scores
+                 ORDER BY code DESC";
+    for takes in [
+        format!(
+            "UPDATE scores SET note = 'x' WHERE code = 'y';
+             UPDATE scores SET note = 'taken' WHERE code = 'z' AND {turned}"
+        ),
+        format!("UPDATE scores SET note = iif({turned}, 'taken', note) WHERE code = 'z'"),
+        format!("DELETE FROM scores WHERE code = 'z' AND {turned}"),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &schema, visits()).await;
+        let mut from = Peer::in_world(&world, 2, &schema, visits()).await;
+        from.run(&format!(
+            "CREATE TRIGGER turns AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN {takes}; END"
+        ))
+        .await;
+        one.run("INSERT INTO scores (code, best, note) VALUES ('y', 1, 'b1'), ('z', 2, 'b2')")
+            .await;
+        let found = one.push(&mut hub).await;
+        from.replica.apply(&mut from.conn, &found).await.unwrap();
+        world.later(5_000);
+        limit(&mut from, Some(2_000)).await;
+        from.run("UPDATE scores SET note = printf('%.*c', 5000, 'n') WHERE code = 'z'")
+            .await;
+        assert!(sent_by(&mut from).await.is_empty());
+        one.run("INSERT INTO visits VALUES (12)").await;
+        let visit = one.push(&mut hub).await;
+        let mut turned = 0;
+        for more in 0..60 {
+            for n in 0.. {
+                let mut other = from.copy(&world, 3 + more).await;
+                other
+                    .run(&format!(
+                        "INSERT INTO bound SELECT total_changes() + {more}"
+                    ))
+                    .await;
+                let at = format!("{takes}, {more} more, stopped at {n}");
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
+                let turns = statements.started("ROLLBACK TO fongo_again") > 0;
+                statements.stop_at(0);
+                for _ in 0..2 {
+                    let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+                    let held = applied.held.iter().any(|h| h.collection == "visits");
+                    let y = if held || !takes.contains("'x'") { 2 } else { 1 };
+                    let shown = ["z 2 5000".to_string(), format!("y 1 {y}")];
+                    assert_eq!(other.lines(rows).await, shown, "{at}");
+                    let visits = other.int("SELECT count(*) FROM visits").await;
+                    assert_eq!(visits, i64::from(!held), "{at}");
+                }
+                if n == 0 && turns {
+                    limit(&mut other, None).await;
+                    let own = sent_by(&mut other).await;
+                    let own: Vec<_> = own.iter().map(|c| c.field.as_str()).collect();
+                    assert_eq!(own, ["note"], "{at}");
+                }
+                turned += u32::from(turns);
+                if n == 0 && !turns || n > 0 && !stopped {
+                    break;
+                }
+            }
+        }
+        assert!(turned > 1, "{takes}: {turned}");
+    }
+}
+
 /// Two replicas of the tables `schema` makes. The first wrote the score y, as good as `best`, if
 /// anything, which the second has. There a visit of 9 made another, to which the user gives the
 /// code z as the first gives it to y, so that the two are one record. Returned with what the first
