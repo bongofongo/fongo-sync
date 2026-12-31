@@ -2325,6 +2325,7 @@ async fn a_row_naming_one_a_trigger_made_that_cannot_be_sent_waits_and_is_report
 
 /// Where the one named is longer than the kernel's record of it can be and nothing was kept of it,
 /// as by an earlier build, it is reported all the same, and stops neither a collect nor an apply.
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_row_naming_one_a_trigger_made_too_long_to_keep_waits_and_stops_nothing_else() {
     let world = World::new(6);
@@ -2346,6 +2347,7 @@ async fn a_row_naming_one_a_trigger_made_too_long_to_keep_waits_and_stops_nothin
     let applied = other.replica.apply(&mut other.conn, &archived).await;
     applied.unwrap();
     other.run("DELETE FROM fongo_found").await;
+    other.replica = other.replica.clone().testing_a_lowered_length_limit();
     limit_length(&mut other.conn, 50_000).await;
     other
         .run("INSERT INTO notes (book_id, body) VALUES (2, 'mine')")
@@ -2731,6 +2733,7 @@ async fn a_write_whose_trigger_makes_a_row_that_cannot_be_recorded_waits() {
 
 /// So does one whose trigger makes a row without an identity that its table holds but the kernel's
 /// record of it does not: what the trigger put there could not be told from the user's later.
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_write_whose_trigger_makes_a_row_too_long_to_keep_a_record_of_waits() {
     let world = World::new(6);
@@ -2747,6 +2750,7 @@ async fn a_write_whose_trigger_makes_a_row_too_long_to_keep_a_record_of_waits() 
         .await;
     let tag = peers[0].push(&mut hub).await;
     let other = &mut peers[1];
+    other.replica = other.replica.clone().testing_a_lowered_length_limit();
     limit_length(&mut other.conn, 50_000).await;
     for _ in 0..2 {
         let applied = other.replica.apply(&mut other.conn, &tag).await.unwrap();
@@ -2764,6 +2768,7 @@ async fn a_write_whose_trigger_makes_a_row_too_long_to_keep_a_record_of_waits() 
 /// or puts text in it that cannot be sent, whether the row was made in the same apply or an earlier
 /// one, whether or not it then has an identity, and once the user's edit gave it a record too.
 /// Nothing else waits with it.
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_write_whose_trigger_grows_a_row_it_made_past_what_can_be_kept_waits_alone() {
     const GROWN: &str = "printf('%.*c', 49970, 'x')";
@@ -2807,6 +2812,7 @@ async fn a_write_whose_trigger_grows_a_row_it_made_past_what_can_be_kept_waits_a
             if together {
                 batches = vec![batches.concat()];
             }
+            other.replica = other.replica.clone().testing_a_lowered_length_limit();
             limit_length(&mut other.conn, 50_000).await;
             for _ in 0..2 {
                 for batch in &batches {
@@ -5494,6 +5500,7 @@ async fn limit_variables(conn: &mut SqliteConnection, variables: c_int) {
 }
 
 /// Lowers, or raises, the longest text or blob `conn` stores to `bytes`.
+#[cfg(feature = "testing")]
 async fn limit_length(conn: &mut SqliteConnection, bytes: c_int) {
     let mut handle = support::lock(conn).await;
     // SAFETY: the handle is open and locked.
@@ -5510,6 +5517,7 @@ async fn limit_length(conn: &mut SqliteConnection, bytes: c_int) {
 /// held and reported by every apply, while the rest of its row applies, and goes in with the first
 /// apply on a connection that stores it, though nothing sends it again. So too where an apply is
 /// stopped at any of its statements and made again.
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_received_value_longer_than_the_connection_stores_is_held_until_it_can_be_stored() {
     const ROWS: &str = "SELECT code || ' ' || COALESCE(length(title), '-') FROM items ORDER BY 1";
@@ -5533,6 +5541,7 @@ async fn a_received_value_longer_than_the_connection_stores_is_held_until_it_can
             let mut hub = Vec::new();
             let sent = peers[0].push(&mut hub).await;
             let other = &mut peers[1];
+            other.replica = other.replica.clone().testing_a_lowered_length_limit();
             limit_length(&mut other.conn, 50_000).await;
             let mut stopped = false;
             if !raises {
@@ -5592,6 +5601,7 @@ async fn a_received_value_longer_than_the_connection_stores_is_held_until_it_can
 /// A row that cannot be without such a value waits whole, and says why; so it does where the value
 /// comes again on a connection that stores still less, and where a later registry is the first to
 /// declare its collection.
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_row_that_needs_a_value_longer_than_the_connection_stores_waits_for_it() {
     const SCHEMA: &[&str] = &[
@@ -5620,6 +5630,7 @@ async fn a_row_that_needs_a_value_longer_than_the_connection_stores_waits_for_it
         let mut hub = Vec::new();
         let sent = one.push(&mut hub).await;
         for bytes in [50_000, 20_000, 100_000] {
+            other.replica = other.replica.clone().testing_a_lowered_length_limit();
             limit_length(&mut other.conn, bytes).await;
             let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
             let held: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
@@ -5630,7 +5641,7 @@ async fn a_row_that_needs_a_value_longer_than_the_connection_stores_waits_for_it
         }
         limit_length(&mut other.conn, 1_000_000).await;
         if !declared {
-            other.replica = Replica::new(both());
+            other.replica = Replica::new(both()).testing_a_lowered_length_limit();
             other.replica.install(&mut other.conn).await.unwrap();
         }
         let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();

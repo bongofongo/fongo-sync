@@ -1246,7 +1246,7 @@ impl Replica {
         from: Option<&PurgeFrom>,
         rows: usize,
     ) -> Result<Purged> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;

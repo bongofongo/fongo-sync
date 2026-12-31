@@ -1318,6 +1318,7 @@ async fn what_would_be_lost_is_counted_and_a_refusal_changes_nothing() {
 
 /// A value longer than the connection stores waits outside the merge, which a move resends: it
 /// counts for a move as for a leave, until a connection that stores it takes it in.
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_value_too_long_for_the_connection_is_not_left_behind_by_a_move() {
     let server = Server::new();
@@ -1325,6 +1326,7 @@ async fn a_value_too_long_for_the_connection_is_not_left_behind_by_a_move() {
     a.run("UPDATE notes SET body = printf('%.*c', 200000, 'x')")
         .await;
     a.sync(&server).await.unwrap();
+    b.replica = b.replica.clone().testing_a_lowered_length_limit();
     limit_length(&mut b.conn, 50_000).await;
     b.sync(&server).await.unwrap();
     b.would_lose(&server, (1, 0, Some(0)), (1, 0, Some(0)))
@@ -1337,6 +1339,7 @@ async fn a_value_too_long_for_the_connection_is_not_left_behind_by_a_move() {
 }
 
 /// Lowers, or raises, the longest text or blob `conn` stores to `bytes`.
+#[cfg(feature = "testing")]
 async fn limit_length(conn: &mut SqliteConnection, bytes: std::ffi::c_int) {
     use libsqlite3_sys as ffi;
     let mut handle = conn.lock_handle().await.unwrap();

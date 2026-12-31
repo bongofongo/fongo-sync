@@ -582,6 +582,8 @@ pub struct Replica {
     pub(crate) registry: Registry,
     pub(crate) schema: Schema,
     pub(crate) max_envelope: Option<u64>,
+    #[cfg(feature = "testing")]
+    lowered: bool,
 }
 
 /// The wall time and counter of the reading [`Ctx::successor`] gives.
@@ -1769,7 +1771,35 @@ impl Replica {
             registry,
             schema,
             max_envelope: None,
+            #[cfg(feature = "testing")]
+            lowered: false,
         }
+    }
+
+    /// This replica, writing on a connection that [`Error::LengthLimit`] refuses, as builds before
+    /// that refusal did: how a test makes the state such a build left in a database. Never for an
+    /// application, whose values could be lost so. Only with the `testing` feature, which alone
+    /// changes nothing.
+    #[cfg(feature = "testing")]
+    pub fn testing_a_lowered_length_limit(self) -> Replica {
+        Replica {
+            lowered: true,
+            ..self
+        }
+    }
+
+    /// [`with_db`], for an operation that writes.
+    pub(crate) async fn with_db<T>(
+        &self,
+        conn: &mut SqliteConnection,
+        work: impl FnOnce(&Db) -> Result<T>,
+    ) -> Result<T> {
+        with_db(conn, |db| {
+            #[cfg(feature = "testing")]
+            db.lowered.set(self.lowered);
+            work(db)
+        })
+        .await
     }
 
     /// This replica, with every collect it makes holding back whole each row whose pending
@@ -1818,7 +1848,7 @@ impl Replica {
         if self.recorded_max_envelope(conn).await? == max {
             return Ok(false);
         }
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 if recorded_max_envelope(db)? == max {
@@ -2571,7 +2601,7 @@ impl Replica {
     /// [`Replica::install`], reporting what it did as [`Replica::install_step`] does, with
     /// [`Collected::more`] false.
     pub async fn install_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| self.install_in(db, Install::Normal(None)))
         })
         .await
@@ -2599,7 +2629,7 @@ impl Replica {
         conn: &mut SqliteConnection,
         rows: usize,
     ) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| self.install_in(db, Install::Normal(Some(rows))))
         })
         .await
@@ -2619,7 +2649,7 @@ impl Replica {
     /// the entire operation. Check [`Collected::files`] as for a collect.
     /// Capture must be running. If suspended, call [`Replica::resume`] instead.
     pub async fn rescan(&self, conn: &mut SqliteConnection) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| self.install_in(db, Install::Rescan))
         })
         .await
@@ -3581,7 +3611,7 @@ impl Replica {
     /// [`Replica::suspend`], reporting what adopting the rows a first install in steps found
     /// did to the files referred to.
     pub async fn suspend_reported(&self, conn: &mut SqliteConnection) -> Result<FileChanges> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let mut kernel = read(db)?;
                 if let State::Older(_) = kernel.state {
@@ -3741,7 +3771,7 @@ impl Replica {
         conn: &mut SqliteConnection,
         how: Resume,
     ) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| self.install_in(db, Install::Resume(how)))
         })
         .await
@@ -4009,7 +4039,7 @@ impl Replica {
     /// rest. Removes tables of an earlier layout too, whatever it was, but refuses those of a later
     /// one ([`Error::NewerLayout`]), which may hold what this build does not know to remove.
     pub async fn uninstall(&self, conn: &mut SqliteConnection) -> Result<()> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 if let State::Newer(found) = state(db)? {
                     return Err(Error::NewerLayout {
@@ -4054,7 +4084,7 @@ impl Replica {
     /// [`Replica::collect`], reporting what it did as a step of [`Replica::collect_step`] does,
     /// with [`Collected::more`] false.
     pub async fn collect_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -4144,7 +4174,7 @@ impl Replica {
         conn: &mut SqliteConnection,
         rows: usize,
     ) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -4320,7 +4350,7 @@ impl Replica {
     /// when resuming, and rows held back for a clash, are this replica's alone and were never
     /// sent.
     pub async fn resend(&self, conn: &mut SqliteConnection) -> Result<usize> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -4381,7 +4411,7 @@ impl Replica {
         through: i64,
         sent: &[Change],
     ) -> Result<()> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 let rows = db.query(
@@ -4421,7 +4451,7 @@ impl Replica {
         conn: &mut SqliteConnection,
         through: i64,
     ) -> Result<()> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 db.exec(
@@ -4453,7 +4483,7 @@ impl Replica {
     /// with changes from elsewhere, once no other change of it waits: the one that replaced it was
     /// as it was applied, and no replica ever sees the edit.
     pub async fn give_way(&self, conn: &mut SqliteConnection) -> Result<bool> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 let mut limit = GIVING_WAY;
@@ -4603,7 +4633,7 @@ impl Replica {
     /// Merges changes from other replicas and brings the application's tables in line. Local
     /// writes are collected first, so each has a clock to be compared by.
     pub async fn apply(&self, conn: &mut SqliteConnection, changes: &[Change]) -> Result<Applied> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -4812,7 +4842,7 @@ impl Replica {
         keep: &str,
         fold: &str,
     ) -> Result<Declared> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -5337,7 +5367,7 @@ impl Replica {
     /// in its place, may be past edits made since. Of those it forgets the bases only once they
     /// were sent, which may be before the log is read past them.
     pub async fn release_bases(&self, conn: &mut SqliteConnection, through: i64) -> Result<()> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 // The table has no index by `seq`, and holds a row for each text a first install

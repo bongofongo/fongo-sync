@@ -242,7 +242,7 @@ impl Replica {
         since: &Mark,
         at: i64,
     ) -> Result<u64> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 let after = after(current_mark(db)?, since);

@@ -1,6 +1,8 @@
 //! Values longer than the connection stores (`SQLITE_LIMIT_LENGTH`, which an application may lower),
 //! received and written: whole sets wait for one, no edit made beside one sends what the row holds
-//! for want of it, and one that fits the row but not the kernel's record of it stops nothing.
+//! for want of it, and one that fits the row but not the kernel's record of it stops nothing. The
+//! kernel now refuses such a connection (tests/length_limit.rs); these write on it all the same.
+#![cfg(feature = "testing")]
 
 use std::ffi::c_int;
 
@@ -49,6 +51,13 @@ async fn limit_length(conn: &mut SqliteConnection, bytes: c_int) {
             bytes,
         )
     };
+}
+
+/// Lowers it on a peer that writes all the same, as builds before [`Error::LengthLimit`] did: what
+/// they left in a database is still to come out whole.
+async fn lower(peer: &mut Peer) {
+    peer.replica = peer.replica.clone().testing_a_lowered_length_limit();
+    limit_length(&mut peer.conn, LOW).await;
 }
 
 /// What a peer sends now, without its being acknowledged.
@@ -100,7 +109,7 @@ async fn written_long(world: &World) -> (Vec<Peer>, Vec<Change>) {
         .await;
     let sent = peers[0].push(&mut hub).await;
     apply(&mut peers[2], &sent).await;
-    limit_length(&mut peers[1].conn, LOW).await;
+    lower(&mut peers[1]).await;
     (peers, sent)
 }
 
@@ -267,7 +276,7 @@ async fn an_edit_not_collected_when_a_value_too_long_comes_waits_and_reports_wha
     let world = World::new(5);
     let (mut peers, sent) = written_long(&world).await;
     let other = &mut peers[1];
-    other.replica = fongo_sync_sqlite::Replica::new(telling());
+    other.replica = fongo_sync_sqlite::Replica::new(telling()).testing_a_lowered_length_limit();
     other.replica.install(&mut other.conn).await.unwrap();
     world.later(5);
     other.run("UPDATE notes SET title = 'mine'").await;
@@ -303,7 +312,7 @@ async fn an_edit_whose_two_texts_are_too_long_for_one_record_is_sent() {
     let world = World::new(5);
     let mut one = Peer::in_world(&world, 1, NOTES, telling()).await;
     let mut other = Peer::in_world(&world, 2, NOTES, telling()).await;
-    limit_length(&mut other.conn, LOW).await;
+    lower(&mut other).await;
     one.run("INSERT INTO notes (id, code, body) VALUES (1, 'a', printf('%.*c', 40000, 'x'))")
         .await;
     let first = to_send(&mut one).await;
@@ -347,7 +356,7 @@ async fn a_row_with_a_value_too_long_says_what_else_it_waits_for_and_nothing_onc
     .await;
     let mut hub = Vec::new();
     let sent = one.push(&mut hub).await;
-    limit_length(&mut other.conn, LOW).await;
+    lower(&mut other).await;
     other.run("INSERT INTO items VALUES (7, 'a', 'here')").await;
     let code = ffi::SQLITE_CONSTRAINT_UNIQUE;
     let taken = [Some(HeldReason::Sqlite { code })];
@@ -433,7 +442,7 @@ async fn a_row_replaced_under_its_key_does_not_clear_a_value_too_long_here() {
     ))
     .await;
     let sent = one.push(&mut Vec::new()).await;
-    limit_length(&mut other.conn, LOW).await;
+    lower(&mut other).await;
     assert_eq!(reasons(&apply(&mut other, &sent).await), TOOBIG);
     assert_eq!(other.lines(SHOWN).await, ["t red -"]);
     world.later(5);
@@ -467,7 +476,7 @@ async fn a_received_value_just_under_the_longest_stored_stops_nothing() {
         let world = World::new(5);
         let mut one = Peer::in_world(&world, 1, NOTES, notes()).await;
         let mut other = Peer::in_world(&world, 2, NOTES, notes()).await;
-        limit_length(&mut other.conn, LOW).await;
+        lower(&mut other).await;
         one.run(&format!(
             "INSERT INTO notes VALUES (1, 'a', substr(printf('%.*c', {title} + 1, 'x'), 2),
                                        printf('%.*c', {body}, 'x'), 'o'),
@@ -522,14 +531,14 @@ async fn a_local_row_just_under_the_longest_stored_stops_no_other() {
             let mut one = Peer::in_world(&world, 1, NOTES, notes()).await;
             let mut other = if found {
                 let mut other = Peer::bare(NOTES, notes()).await;
-                limit_length(&mut other.conn, LOW).await;
+                lower(&mut other).await;
                 other.run(&rows).await;
                 let installed = other.replica.install(&mut other.conn).await;
                 installed.unwrap_or_else(|e| panic!("{context}: {e}"));
                 other
             } else {
                 let mut other = Peer::in_world(&world, 2, NOTES, notes()).await;
-                limit_length(&mut other.conn, LOW).await;
+                lower(&mut other).await;
                 other.run(&rows).await;
                 other
             };
@@ -584,7 +593,7 @@ async fn tagged_long(world: &World, together: bool) -> Vec<Peer> {
     ))
     .await;
     let sent = one.push(&mut Vec::new()).await;
-    limit_length(&mut other.conn, LOW).await;
+    lower(&mut other).await;
     assert_eq!(reasons(&apply(&mut other, &sent).await), TOOBIG);
     assert_eq!(other.lines(TAG_ROWS).await, ["t red 5"]);
     world.later(5);
@@ -706,7 +715,7 @@ async fn another_row_at_the_id_of_one_removed_does_not_take_its_value_too_long_h
     let sent = peers[0].push(&mut hub).await;
     apply(&mut peers[2], &sent).await;
     let other = &mut peers[1];
-    limit_length(&mut other.conn, LOW).await;
+    lower(other).await;
     assert_eq!(reasons(&apply(other, &sent).await), TOOBIG);
     world.later(5);
     other.run("DELETE FROM notes").await;
@@ -783,7 +792,7 @@ async fn a_value_just_under_the_longest_stored_in_a_field_an_upgrade_declares_is
             let world = World::new(5);
             let mut one = Peer::in_world(&world, 1, NOTES, before()).await;
             let mut other = Peer::in_world(&world, 2, NOTES, before()).await;
-            limit_length(&mut other.conn, LOW).await;
+            lower(&mut other).await;
             other
                 .run(&format!(
                     "INSERT INTO notes VALUES (1, 'a', printf('%.*c', {title}, 'x'),
@@ -797,7 +806,8 @@ async fn a_value_just_under_the_longest_stored_in_a_field_an_upgrade_declares_is
 
             one.checking = false;
             one.upgrade(after()).await;
-            other.replica = fongo_sync_sqlite::Replica::new(after());
+            other.replica =
+                fongo_sync_sqlite::Replica::new(after()).testing_a_lowered_length_limit();
             let installed = other.replica.install_reported(&mut other.conn).await;
             let refused = match installed {
                 Ok(installed) => {

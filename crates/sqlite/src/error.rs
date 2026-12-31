@@ -102,6 +102,21 @@ pub enum Error {
         "`{collection}` is keyed by reals, and SQLite {release}, linked here, writes a real as other text than the sync kernel keys a row by; link SQLite 3.54.1 or later"
     )]
     RealKeys { collection: String, release: String },
+    /// The connection stores texts, blobs and rows of at most `allowed` bytes
+    /// (`SQLITE_LIMIT_LENGTH`), fewer than the `needed` SQLite stores unless told otherwise: a value
+    /// another device wrote might not fit. Every call that writes refuses such a connection, before
+    /// changing anything; those that only read do not. The application raises the limit on every
+    /// connection it gives the kernel, and calls again; nothing kept in the database is lost
+    /// meanwhile. `needed` is 1,000,000,000, or the most the SQLite linked was compiled to store
+    /// where that is less.
+    ///
+    /// The kernel sees no other connection. One of the application's own that writes to a synced
+    /// table must not have the limit lowered either: SQLite refuses to read or update a row longer
+    /// than it with `SQLITE_TOOBIG`, but deletes and replaces it.
+    #[error(
+        "this connection stores at most {allowed} bytes in a value, and the sync kernel needs {needed} to keep every device's values whole; raise SQLITE_LIMIT_LENGTH on every connection given to it"
+    )]
+    LengthLimit { needed: i64, allowed: i64 },
     /// [`crate::Replica::declare_same`] refused to make two rows one; nothing was written.
     #[error("two rows cannot be declared the same: {0}")]
     Refused(#[from] Refusal),
