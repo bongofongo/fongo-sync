@@ -389,7 +389,7 @@ of the process's memory (RUSTSEC-2026-0459, CVE-2026-119375). An application mov
 | `fongo-sync-sqlite` | the storage adapter: change capture by trigger, the core's facts kept in SQLite, and every row written as the core plans it. |
 | `fongo-sync-protocol` | the wire protocol: batch encoding, keys, encrypted and signed batches, request signatures, recovery codes, the format of stored files and server messages. Builds for `wasm32-unknown-unknown`. |
 | `fongo-sync-client` | a device's side: creating and joining a library, and one sync round against a server, over a transport the application implements with its own HTTP client or takes from `fongo-sync-http`. |
-| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps, and `Library::sync`, which syncs it round after round, one sync of it at a time across processes, trying again while the database is busy; `Library::create`, `join` and `leave`, which store the device's credentials, through the application's `CredentialStore`, before the server is asked, so that a lost answer is repeated without registering anything twice; `Library::prepare_create`, which says what library id a create will use, for a server whose entitlements are each for one library; `Library::list_devices` and `Library::remove_device`, which list the library's devices and remove one, as the identity stored; `IdentityFile`, such a store in one file of the state directory, written whole and readable only by its owner, with the secrets in the system's keychain where it takes them (the `system-keychain` feature; without it, no D-Bus or Security framework crate is built) and in the file where it does not; `Library::notices`, what syncs told (conflicts, rows held back, copies of a database syncing as one device) and what the application tells, kept in the library's database in the transaction that found each, so that a round that fails later loses none, until there are too many of a kind, with what was shown marked seen; `Library::purge`, which clears the fields naming files of deleted rows in paced steps and notes the files they named as candidates to retire; `Library::import_attachment`, which saves a file's bytes durably before the application's transaction writes the reference to it, with `Library::upload` and `download`, which move files' bytes on database connections of their own beside sync, and `DirectoryStore`, a store for those files in a private local directory (it and `import_attachment` are for Unix only); `Library::start_link` and `poll_link`, which link a library to a subscription the user confirms on a `HostedSite`, whose endpoints a `SiteApi` names, and create a new library with a token the site gives, and `Library::renew_by_link`, which renews it with a fresh one; `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does; and `Scheduler`, when a library syncs on its own (at open, once local writes settle, on an interval, after a notification, backing off after failures, stopped by a refusal that stands), with the stream of its sync's health. |
+| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps, and `Library::sync`, which syncs it round after round, one sync of it at a time across processes, trying again while the database is busy; `Library::create`, `join` and `leave`, which store the device's credentials, through the application's `CredentialStore`, before the server is asked, so that a lost answer is repeated without registering anything twice, a leave refusing while it would lose anything; `Library::prepare_create`, which says what library id a create will use, for a server whose entitlements are each for one library; `Library::list_devices` and `Library::remove_device`, which list the library's devices and remove another, as the identity stored, and `Library::remove_this_device`; `IdentityFile`, such a store in one file of the state directory, written whole and readable only by its owner, with the secrets in the system's keychain where it takes them (the `system-keychain` feature; without it, no D-Bus or Security framework crate is built) and in the file where it does not; `Library::notices`, what syncs told (conflicts, rows held back, copies of a database syncing as one device) and what the application tells, kept in the library's database in the transaction that found each, so that a round that fails later loses none, until there are too many of a kind, with what was shown marked seen; `Library::purge`, which clears the fields naming files of deleted rows in paced steps and notes the files they named as candidates to retire; `Library::import_attachment`, which saves a file's bytes durably before the application's transaction writes the reference to it, with `Library::upload` and `download`, which move files' bytes on database connections of their own beside sync, and `DirectoryStore`, a store for those files in a private local directory (it and `import_attachment` are for Unix only); `Library::start_link` and `poll_link`, which link a library to a subscription the user confirms on a `HostedSite`, whose endpoints a `SiteApi` names, and create a new library with a token the site gives, and `Library::renew_by_link`, which renews it with a fresh one; `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does; and `Scheduler`, when a library syncs on its own (at open, once local writes settle, on an interval, after a notification, backing off after failures, stopped by a refusal that stands), with the stream of its sync's health. |
 | `fongo-sync-http` | `HttpTransport`, the client's transport over HTTP (reqwest and rustls) for an application without an HTTP client of its own: only a server's root, `https://` but on this computer or a private network, no redirects, no request sent again once any of it was written, every answer bounded, and nothing of a request's target, headers or body in an error or a log line. |
 | `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; several replicas of the application's own schema synced through it, with a check that they converge; and seeded schedules of writes, syncs, delivery faults and devices going away mid-sync, played against those replicas or the application's own, with a check that they settle. For someone building a server: `conformance::check`, a suite that holds any server a transport reaches to the written contract. |
 
@@ -1628,17 +1628,34 @@ everything it holds in its outbox again, drops its record of the old library and
 later sync and transfer of it, so that rows the devices shared arrive once from each and the merge
 keeps one copy, and the outbox goes to the new library alone. The new library's first sync reads
 its log from the start, its next transfers walk the state's references into its queues, and the
-device never retires a file there, its state holding changes from outside that log.
-`list_devices` lists the library's devices, and `remove_device` removes one, such as a lost phone,
-or this device as it leaves: the server refuses every request of the removed device, closes its
+device never retires a file there, its state holding changes from outside that log. What the device
+does not hold cannot move, so `check_move` looks first, and `move_to_library` takes its answer.
+
+Leaving a library, moving from it and removing this device from it are refused, with nothing
+changed here or on the server, while something would be lost: `Error::WouldLose`, or
+`MembershipError::WouldLose` from `Library::leave`, `remake`, `follow`, `remove_this_device`,
+`start_remake_link` and `poll_link`. It counts the rows with `changes` not sent or not yet written
+here (a move takes those along, and counts none), the `files` this device does not hold, or, as it
+leaves, that the server does not have complete, and the envelopes `unread` in the log. Where the
+server cannot say, as offline or once it removed the device, `unread` is `None`, or the call fails
+with why (`MembershipError::NotChecked`); a library the server deleted has nothing left to lose.
+Files count whatever the other devices hold, since nothing says that those are still in use. Sync,
+upload and fetch, then call again. For a user who was told what would be lost and chose it, each has
+a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the
+call, a row written here is still found; an envelope another device appends to the old library, or a
+file the application drops from its store by itself, is not. The client crate has the look alone as
+`check_leave`.
+
+`list_devices` lists the library's devices, and `remove_device` removes another, such as a lost
+phone: the server refuses every request of the removed device, closes its
 notification channel, which `channel_closed` says not to open again, and stops waiting for it
 before deleting files, which a lost device left in the library would hold back for good. A device
-that leaves goes with `remove_this_device`. The files it uploaded that nothing it sent names it
+that leaves goes with `remove_this_device`, which looks for what would be lost. The files it uploaded that nothing it sent names it
 remembers in its own database but does not retire, since that record cannot rule out that the log of
 a server restored from a backup comes to name one of them: they stay on the server, taking room,
 until the server has a grace period after which it deletes files no device ever claimed. In
-`fongo-sync-app` they are `Library::list_devices` and `Library::remove_device`, which ask as the
-identity stored. The
+`fongo-sync-app` they are `Library::list_devices`, `Library::remove_device` and
+`Library::remove_this_device`, which ask as the identity stored. The
 removed device keeps what it had not sent, and sends it if it rejoins with its stored
 credentials; the application tells the user that until then it will not arrive. To rejoin, the
 application asks for the recovery code, checks that `Credentials::for_recovery_code` reads it as one
@@ -1776,7 +1793,7 @@ again in the transaction that removes the tables. If another process
 upgraded either layout during credential removal, the tables stay intact
 and the app tries to restore the identity.
 
-If a locked keychain prevents `Library::leave` from loading the identity,
+If a locked keychain prevents `Library::leave_and_discard` from loading the identity,
 the app checks that SQLite can take the lock needed to remove the sync tables
 before deleting the identity file. If the database is already busy and the
 wait times out, the file stays in place. The app releases this lock before
@@ -1785,8 +1802,10 @@ or SQLite cannot remove the sync tables,
 `IdentityFile` tries to restore the file that points to the keychain item.
 It defers keychain cleanup until the database commit succeeds. Custom
 stores can implement `CredentialStore::remove_unloaded` for similar recovery.
-By default they remove the identity without restoring it. If the process
-stops partway through removal, retry `leave` to finish.
+By default they remove the identity without restoring it. This is for
+`Library::leave_and_discard`: without an identity `Library::leave` cannot ask
+what would be lost, and changes nothing. If the process stops partway through
+removal, `leave_and_discard` finishes it.
 
 The app checks the registry, client table layout and `Hooks::check_schema`
 in one read transaction before registering a destination for a remake or
@@ -1796,7 +1815,8 @@ ends before the server request. A schema hook failure returns
 If a newer app added a field this version lacks or upgraded
 the client tables beyond this version, update the app before retrying.
 A newer client layout returns `MembershipError::Move` with `NewerClientTables`.
-A hosted remake checks again after approval, before requesting an entitlement.
+A hosted remake checks again after approval, before requesting an entitlement,
+and looks again for what would be lost before it registers the library.
 The move transaction repeats these checks under the write lock in case the database changed during
 registration. A destination already registered stays saved alongside the current
 identity so an updated app can finish the move without creating another library.
