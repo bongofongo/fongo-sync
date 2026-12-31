@@ -2046,8 +2046,35 @@ async fn a_row_made_again_before_marks_are_set_aside_is_the_old_entity_changed()
     assert_eq!(replica.gid_of(&mut c, "books", 1).await.unwrap(), gid);
 }
 
+/// A row found when its collection is first installed that names one the kernel has no entity for,
+/// and that nothing marks, is adopted with it, both as the oldest writes.
+#[tokio::test]
+async fn a_found_row_naming_one_never_recorded_is_adopted_with_it() {
+    let world = World::new(24);
+    let mut c = database(&world, 0).await;
+    let books = Replica::new(Registry::new(vec![registry().collections()[0].clone()]).unwrap());
+    books.install(&mut c).await.unwrap();
+    // As the kernel's own writes are, so the book is neither marked nor mapped.
+    for sql in [
+        "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 1)",
+        "INSERT INTO books (id, title) VALUES (9, 'Middlemarch')",
+        "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 0)",
+        "INSERT INTO notes (book_id, body) VALUES (9, 'found')",
+    ] {
+        run(&mut c, sql).await;
+    }
+    let replica = Replica::new(registry());
+    replica.install(&mut c).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 0);
+    let out = sent(&replica, &mut c).await;
+    assert_eq!(sent_times(&out, "title", "Middlemarch"), 1, "{out:?}");
+    assert_eq!(sent_times(&out, "body", "found"), 1, "{out:?}");
+    assert!(out.iter().all(|ch| ch.clock.wall_ms == 0), "{out:?}");
+}
+
 /// A row found when its collection is first installed that cannot be adopted yet, a note naming
-/// a book the kernel has no entity for, waits marked as the oldest write. A resume, whether it
+/// a book too large to send, waits marked as the oldest write. A resume, whether it
 /// trusts the marks or sets them aside, leaves it so: once it can be collected it is adopted at
 /// clock zero, as it would have been without the resume.
 #[tokio::test]
@@ -2065,10 +2092,12 @@ async fn a_found_row_that_waits_keeps_the_oldest_clock_through_a_resume() {
             .unwrap(),
         );
         books.install(&mut c).await.unwrap();
+        let limited = books.record_max_envelope(&mut c, Some(2_000)).await;
+        limited.unwrap();
         // As the kernel's own writes are, so the book is neither marked nor mapped.
         for sql in [
             "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 1)",
-            "INSERT INTO books (id, title) VALUES (9, 'Middlemarch')",
+            "INSERT INTO books (id, title) VALUES (9, printf('%.*c', 5000, 'x'))",
             "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 0)",
             "INSERT INTO notes (book_id, body) VALUES (9, 'waiting')",
         ] {
@@ -2076,7 +2105,7 @@ async fn a_found_row_that_waits_keeps_the_oldest_clock_through_a_resume() {
         }
         let replica = Replica::new(registry());
         replica.install(&mut c).await.unwrap();
-        assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 1);
+        assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 2);
         match lose {
             Some(true) => drop_triggers(&mut c, "fongo%").await,
             Some(false) => replica.suspend(&mut c).await.unwrap(),
