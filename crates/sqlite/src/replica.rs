@@ -2069,7 +2069,9 @@ impl Replica {
 
     /// [`Replica::merge`], unless an entity the changes affect has a row marked past `place`:
     /// then nothing is merged, and the latest such row's place is returned. `before` is the facts
-    /// as they stand, with what the caller has read of them.
+    /// as they stand, with what the caller has read of them. A change too long to store is passed
+    /// over where it comes from elsewhere, an apply having kept its value. None of this replica's
+    /// own is, since nothing else would tell of it: SQLite stores it, or the operation fails.
     pub(crate) fn merge_unless(
         &self,
         cx: &mut Ctx,
@@ -2081,7 +2083,7 @@ impl Replica {
         let limit = cx.db.length_limit();
         let fits = |c: &&Change| storable(c, limit);
         let kept: Vec<Change>;
-        let changes = if changes.iter().all(|c| fits(&c)) {
+        let changes = if local || changes.iter().all(|c| fits(&c)) {
             changes
         } else {
             kept = changes.iter().filter(fits).cloned().collect();
@@ -3393,7 +3395,8 @@ impl Replica {
     }
 
     /// Defer every field and set of a row if even one would put an unsendable
-    /// change in the outbox. A later collect retries them with their clocks.
+    /// change in the outbox, or is too long for the kernel to record. A later
+    /// collect reports the row, or retries them with their clocks.
     fn check_upgrade(
         &self,
         db: &Db,
@@ -3414,6 +3417,12 @@ impl Replica {
                 if self.too_large_of(&c.name, key, &edits, Some(max)).is_some() {
                     upgrade.waiting.insert(key.clone());
                 }
+            }
+        }
+        let limit = db.length_limit();
+        for (key, changes) in &upgrade.writes {
+            if !changes.iter().all(|ch| storable(ch, limit)) {
+                upgrade.waiting.insert(key.clone());
             }
         }
         let mut pending = BTreeMap::new();

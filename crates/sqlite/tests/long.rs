@@ -5,7 +5,7 @@
 use std::ffi::c_int;
 
 use fongo_sync_core::Change;
-use fongo_sync_sqlite::{Applied, Collected, Collection, HeldReason, Registry};
+use fongo_sync_sqlite::{Applied, Collected, Collection, Error, HeldReason, Registry};
 use libsqlite3_sys as ffi;
 use sqlx::SqliteConnection;
 
@@ -671,5 +671,89 @@ async fn a_row_given_another_key_that_waits_for_its_size_keeps_a_value_too_long_
     for peer in &mut peers {
         apply(peer, &mine).await;
         assert_eq!(peer.lines(TAG_ROWS).await, ["u blue 200000"]);
+    }
+}
+
+/// An upgrade declares a field, alone or in a set, over a value the row stores but the kernel's
+/// record of it does not: the row is reported and waits, as one written after the upgrade does,
+/// and goes once the value can be recorded. Where not even what the row last held can be noted,
+/// the upgrade fails and changes nothing. No value is neither sent nor reported.
+#[tokio::test]
+async fn a_value_just_under_the_longest_stored_in_a_field_an_upgrade_declares_is_sent_or_reported()
+{
+    let before = || {
+        let notes = Collection::minted("notes", "notes", "id");
+        Registry::new(vec![notes.field("code")]).unwrap()
+    };
+    let alone = || {
+        let notes = Collection::minted("notes", "notes", "id");
+        let notes = notes.field("code").field("title").field("body");
+        Registry::new(vec![notes]).unwrap()
+    };
+    let together = || {
+        let notes = Collection::minted("notes", "notes", "id");
+        let notes = notes.field("code").field("title").field("body");
+        Registry::new(vec![notes.together(&["title", "body"])]).unwrap()
+    };
+    let after: [fn() -> Registry; 2] = [alone, together];
+    let shown = "SELECT code || ' ' || COALESCE(length(title), '-')
+        || ' ' || COALESCE(length(body), '-') FROM notes ORDER BY 1";
+    for (set, after) in after.into_iter().enumerate() {
+        for (title, body) in (LOW as usize - 700..LOW as usize - 80)
+            .step_by(20)
+            .flat_map(|n| [(1, n), (n / 2, n - n / 2)])
+        {
+            let context = format!("{title} and {body}, in a set: {}", set == 1);
+            let world = World::new(5);
+            let mut one = Peer::in_world(&world, 1, NOTES, before()).await;
+            let mut other = Peer::in_world(&world, 2, NOTES, before()).await;
+            limit_length(&mut other.conn, LOW).await;
+            other
+                .run(&format!(
+                    "INSERT INTO notes VALUES (1, 'a', printf('%.*c', {title}, 'x'),
+                                               printf('%.*c', {body}, 'x'), 'o'),
+                                              (2, 'b', 'b', 'b', 'b')"
+                ))
+                .await;
+            let mut hub = Vec::new();
+            let first = other.push(&mut hub).await;
+            apply(&mut one, &first).await;
+
+            one.checking = false;
+            one.upgrade(after()).await;
+            other.replica = fongo_sync_sqlite::Replica::new(after());
+            let installed = other.replica.install_reported(&mut other.conn).await;
+            let refused = match installed {
+                Ok(installed) => {
+                    let collected = collect(&mut other).await;
+                    let mine = to_send(&mut other).await;
+                    apply(&mut one, &mine).await;
+                    let lines = one.lines(shown).await;
+                    assert_eq!(lines[1], "b 1 1", "{context}");
+                    if lines[0] != format!("a {title} {body}") {
+                        for too_large in [&installed.too_large, &collected.too_large] {
+                            assert_eq!(too_large.len(), 1, "neither sent nor reported: {context}");
+                            assert_eq!(too_large[0].field, "body", "{context}");
+                        }
+                    }
+                    false
+                }
+                Err(Error::Sqlite { code, .. }) => {
+                    assert_eq!(code, ffi::SQLITE_TOOBIG, "{context}");
+                    assert!(title + body > LOW as usize - 300, "{context}");
+                    true
+                }
+                Err(e) => panic!("{context}: {e}"),
+            };
+            limit_length(&mut other.conn, HIGH).await;
+            if refused {
+                other.replica.install(&mut other.conn).await.unwrap();
+            }
+            let mine = to_send(&mut other).await;
+            apply(&mut one, &mine).await;
+            let whole = [format!("a {title} {body}"), "b 1 1".into()];
+            assert_eq!(one.lines(shown).await, whole, "{context}");
+            assert!(collect(&mut other).await.too_large.is_empty(), "{context}");
+        }
     }
 }
