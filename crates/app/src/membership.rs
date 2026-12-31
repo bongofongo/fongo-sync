@@ -548,7 +548,7 @@ impl<H: Hooks> Library<H> {
     ///   as they are, but no other device would learn of them, and joining again does not send them
     ///   as the changes they were. Values kept as this device's own, such as what a migration wrote
     ///   ([`Resume::Baseline`](fongo_sync_client::sqlite::Resume::Baseline)), are not sent and not
-    ///   counted. Rows a newer version of the application sent that this one cannot write are kept
+    ///   counted. Rows and fields a newer version of the application sent that this one cannot write are kept
     ///   for its update. They are no loss while the server holds the library, but count where it
     ///   deleted it or cannot be asked, since this may be the last copy: have the user update the
     ///   application, which then writes them, or choose to give them up with

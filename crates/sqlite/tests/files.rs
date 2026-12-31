@@ -465,6 +465,35 @@ async fn rows_received_for_a_collection_not_known_here_are_kept_until_deleted() 
     assert_eq!(newer.kept_rows(&mut b).await.unwrap(), 0);
 }
 
+/// A value received for a field the registry does not declare is kept in the same way until its row
+/// is deleted. Cleared, it still counts: the registry that declares the field may show the greatest
+/// value, not the latest.
+#[tokio::test]
+async fn rows_with_a_value_of_a_field_not_declared_here_are_kept_until_deleted() {
+    let world = World::new(4);
+    let newer = Replica::new(registry(2));
+    let older = Replica::new(registry(1));
+    let mut a = database(&world, 0, &newer).await;
+    let mut b = database(&world, 1, &older).await;
+    run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+    for (sql, rows) in [
+        (
+            "INSERT INTO notes (book_id, body) VALUES (1, 'slow'), (1, 'long')",
+            0,
+        ),
+        ("UPDATE notes SET scan = x'01'", 2),
+        ("UPDATE notes SET scan = NULL WHERE id = 1", 2),
+        ("DELETE FROM notes WHERE id = 2", 1),
+    ] {
+        run(&mut a, sql).await;
+        newer.collect(&mut a).await.unwrap();
+        let changes = sent(&newer, &mut a).await;
+        older.apply(&mut b, &changes).await.unwrap();
+        assert_eq!(older.kept_rows(&mut b).await.unwrap(), rows, "{sql}");
+        assert_eq!(older.pending_rows(&mut b).await.unwrap(), 0, "{sql}");
+    }
+}
+
 /// Before the field is declared, either of its two winners could matter. Once declared
 /// as a file it merges by clock, and the older reference can be released.
 #[tokio::test]

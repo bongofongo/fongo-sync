@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fongo_sync_core::model::ALIAS;
 use fongo_sync_core::{Change, DELETED, Gid, Strategy, Value, wins};
 use fongo_sync_protocol::{ContentHash, FILE_REF_FORMAT, FileRef};
 use sqlx::SqliteConnection;
@@ -1090,9 +1091,14 @@ impl Replica {
     /// where this replica may hold the last copy. Counted besides are
     ///
     /// - entities of a collection this registry lacks that changes were received of, unless the
-    ///   last says that the entity is deleted.
+    ///   last says that the entity is deleted;
+    /// - entities not deleted of a collection it has with a value, not NULL, of a field it does not
+    ///   declare, the latest or the greatest, either of which a registry that declares it may show.
+    ///   Nothing tells a value received from one written here before a registry left the field out,
+    ///   so both count.
     ///
-    /// Each row counts once here too. Refused, and 0, as there. A read that writes nothing.
+    /// Each row counts once here too. Refused, and 0, as there. Reads every value the kernel keeps.
+    /// A read that writes nothing.
     pub async fn kept_rows(&self, conn: &mut SqliteConnection) -> Result<u64> {
         self.count_rows(conn, true).await
     }
@@ -1134,13 +1140,41 @@ impl Replica {
 
     /// The entities [`Replica::kept_rows`] counts besides the pending ones, as terms of a union.
     fn kept_sql(&self) -> String {
+        // The names are identifiers, so they need no quoting.
+        let undeclared: Vec<String> = (self.registry.collections().iter())
+            .map(|c| {
+                let key = match &c.key {
+                    // The kernel keeps no value of a row's id, so one under its name is a field's.
+                    Key::Minted { .. } => &[][..],
+                    Key::Natural { fields } => fields,
+                };
+                let fields = c.fields.iter().map(|f| f.name.as_str());
+                let known: Vec<String> = (fields.chain(key.iter().map(String::as_str)))
+                    .chain([DELETED, ALIAS])
+                    .map(|name| format!("'{name}'"))
+                    .collect();
+                let known = known.join(", ");
+                format!("v.collection = '{}' AND v.field NOT IN ({known})", c.name)
+            })
+            .collect();
+        let undeclared = match undeclared.is_empty() {
+            true => "0".to_owned(),
+            false => undeclared.join(" OR "),
+        };
         format!(
             "UNION SELECT collection, gid FROM main.fongo_foreign AS f
               WHERE NOT {} AND NOT coalesce(
                     (SELECT d.value = 1 FROM main.fongo_foreign AS d
                       WHERE d.collection = f.collection AND d.gid = f.gid
                         AND d.field = '{DELETED}'
-                      ORDER BY d.clock DESC LIMIT 1), 0)",
+                      ORDER BY d.clock DESC LIMIT 1), 0)
+             UNION SELECT collection, gid FROM (
+                     SELECT collection, gid, field, value FROM main.fongo_shadow
+                     UNION ALL SELECT collection, gid, field, value FROM main.fongo_foreign) AS v
+              WHERE ({undeclared}) AND v.value IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM main.fongo_shadow AS d
+                     WHERE d.collection = v.collection AND d.gid = v.gid
+                       AND d.field = '{DELETED}' AND d.value = 1)",
             self.registry.among()
         )
     }

@@ -3003,6 +3003,12 @@ async fn an_older_app_does_not_leave_with_the_last_copy_of_rows_it_cannot_write(
     refused_for_the_last_copy("last-rows", without_notes()).await;
 }
 
+/// So may the values of a field it does not declare.
+#[tokio::test]
+async fn an_older_app_does_not_leave_with_the_last_copy_of_values_it_cannot_write() {
+    refused_for_the_last_copy("last-values", without_bodies()).await;
+}
+
 /// A leave whose store keeps the identity it was told to remove stops before the kernel's
 /// tables, and the library syncs as before.
 #[tokio::test]
