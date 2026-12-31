@@ -202,8 +202,9 @@ pub(crate) const TABLES: &[&str] = &[
     // A found row a first install in steps records: its batch (-1 once adopted, kept until
     // every one is), the gid and the counter of the adoption clock a whole install would give
     // it, and its values when the install began. In batch -2, what a trigger of the
-    // application's put in a row it made during an apply, while that row waits to be sent. In
-    // batch -3, a piece of a received value longer than the connection stores (`crate::long`).
+    // application's put in a row it made during an apply, while that row waits to be sent, or for
+    // the user to edit it where no other replica can have its record. In batch -3, a piece of a
+    // received value longer than the connection stores (`crate::long`).
     "CREATE TABLE IF NOT EXISTS main.fongo_found (
         collection TEXT NOT NULL,
         key TEXT NOT NULL,

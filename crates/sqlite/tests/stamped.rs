@@ -1215,6 +1215,68 @@ async fn a_row_a_trigger_makes_is_sent_with_the_greatest_values_it_cannot_be_wit
     }
 }
 
+/// A greatest value a trigger put in a row without an identity is sent with the user's edit of the
+/// row, as no other replica has the record, and left out where the edit gives the row an identity
+/// another's record has. A stamp dates nothing in either.
+#[tokio::test]
+async fn a_greatest_value_a_trigger_made_is_sent_only_where_it_can_win_over_no_ones() {
+    let schema = [
+        "CREATE TABLE items (name TEXT NOT NULL PRIMARY KEY)",
+        "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT UNIQUE, value TEXT,
+             updated_at INTEGER, best INTEGER, note TEXT)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("items", "items", &["name"]).field("name"),
+            Collection::minted("scores", "scores", "id")
+                .field("code")
+                .field_stamped("value", "updated_at")
+                .field_with("updated_at", Merge::Max)
+                .field_with("best", Merge::Max)
+                .field("note")
+                .identity(&["code"]),
+        ])
+        .unwrap()
+    };
+    let rows =
+        "SELECT COALESCE(code, '-') || ' ' || value || ' ' || best || ' ' || COALESCE(note, '-')
+                  FROM scores ORDER BY 1";
+    for (edit, settled) in [
+        ("note = 'n'", &["- grey 9 n", "z red 3 -"][..]),
+        ("code = 'z'", &["z red 3 -"]),
+        ("code = 'z', best = 10", &["z red 10 -"]),
+        ("code = 'z', value = 'blue'", &["z blue 3 -"]),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &schema, registry()).await;
+        let mut other = Peer::in_world(&world, 2, &schema, registry()).await;
+        one.run("INSERT INTO items VALUES ('a')").await;
+        let item = one.push(&mut hub).await;
+        one.run(&format!(
+            "INSERT INTO scores VALUES (1, 'z', 'red', {NOW}, 3, NULL)"
+        ))
+        .await;
+        let red = one.push(&mut hub).await;
+        world.later(5_000);
+        other
+            .run(&format!(
+                "CREATE TRIGGER makes AFTER INSERT ON items BEGIN
+                 INSERT INTO scores (value, updated_at, best) VALUES ('grey', {NOW}, 9); END"
+            ))
+            .await;
+        other.replica.apply(&mut other.conn, &item).await.unwrap();
+        world.later(5_000);
+        other.run(&format!("UPDATE scores SET {edit}")).await;
+        let sent = sent_by(&mut other).await;
+        one.apply(&sent).await;
+        other.replica.apply(&mut other.conn, &red).await.unwrap();
+        for peer in [&mut one, &mut other] {
+            assert_eq!(peer.lines(rows).await, settled, "{edit}: {sent:?}");
+        }
+    }
+}
+
 /// How the user's edit of a row a trigger made comes to the kernel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Seen {

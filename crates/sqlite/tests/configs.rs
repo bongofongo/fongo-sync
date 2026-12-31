@@ -1617,9 +1617,8 @@ async fn a_row_an_application_trigger_makes_during_an_apply_sends_only_what_is_e
 
 /// A row a trigger makes without an identity is no other replica's, and stays unsent. Given an
 /// identity by the user later, it is found to be one with another replica's record, and what the
-/// trigger left in it is sent as written then.
+/// trigger left in it is sent as the oldest write.
 #[tokio::test]
-#[ignore = "data-loss risk K1c: a row a trigger makes without its identity is sent whole once the user gives it one"]
 async fn a_row_an_application_trigger_makes_without_an_identity_does_not_overwrite_the_one_it_joins()
  {
     let world = World::new(6);
@@ -1649,6 +1648,222 @@ async fn a_row_an_application_trigger_makes_without_an_identity_does_not_overwri
     let sent = sent_by(other).await;
     one.apply(&sent).await;
     assert_eq!(one.lines(ITEM_ROWS).await, ["z red"]);
+}
+
+/// What the user changes in a row a trigger made without an identity is an edit made then, and the
+/// rest is no one's, though the trigger wrote in the row again, or the user edited it before
+/// giving it the identity; a row made anew at its id is the user's whole. The record it joins is
+/// edited elsewhere meanwhile, and everything arrives twice.
+#[tokio::test]
+async fn a_users_edits_of_a_row_made_without_an_identity_are_all_that_wins_in_the_one_it_joins() {
+    let cases: [(&[&str], &str); 6] = [
+        (&["UPDATE items SET code = 'z'"], "z blue -"),
+        (&["UPDATE items SET code = 'z', title = 'mine'"], "z mine -"),
+        (
+            &["UPDATE items SET note = 'n'", "UPDATE items SET code = 'z'"],
+            "z blue n",
+        ),
+        (
+            &[
+                "UPDATE items SET title = 'mine'",
+                "UPDATE items SET code = 'z'",
+            ],
+            "z mine -",
+        ),
+        (
+            &["DELETE FROM items; INSERT INTO items VALUES (1, 'z', 'grey LAST', NULL)"],
+            "z grey LAST -",
+        ),
+        (
+            &[
+                "DELETE FROM items",
+                "INSERT INTO items VALUES (1, 'z', 'grey LAST', NULL)",
+            ],
+            "z grey LAST -",
+        ),
+    ];
+    for (edits, settled) in cases {
+        for last in ["a", "b"] {
+            let context = format!("{edits:?} after {last}");
+            let settled = settled.replace("LAST", last);
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+            peers[1]
+                .run(
+                    "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+                     INSERT INTO items (title) SELECT 'grey' WHERE NOT EXISTS (SELECT 1 FROM items);
+                     UPDATE items SET title = 'grey ' || NEW.name WHERE title LIKE 'grey%'; END",
+                )
+                .await;
+            let (one, other) = peers.split_at_mut(1);
+            let (one, other) = (&mut one[0], &mut other[0]);
+            for name in ["a", "b"] {
+                one.run(&format!("INSERT INTO tags VALUES ('{name}', 'red', NULL)"))
+                    .await;
+                let tag = one.push(&mut hub).await;
+                other.replica.apply(&mut other.conn, &tag).await.unwrap();
+                assert!(sent_by(other).await.is_empty(), "{context}");
+                if name == last {
+                    break;
+                }
+            }
+            one.run("INSERT INTO items VALUES (1, 'z', 'red', NULL)")
+                .await;
+            let mut theirs = one.push(&mut hub).await;
+            world.later(5);
+            one.run("UPDATE items SET title = 'blue'").await;
+            theirs.extend(one.push(&mut hub).await);
+            world.later(5);
+            let mut sent = Vec::new();
+            for sql in edits {
+                for sql in sql.split("; ") {
+                    other.run(&sql.replace("LAST", last)).await;
+                }
+                sent.extend(sent_by(other).await);
+                assert!(sent_by(other).await.is_empty(), "{context}");
+            }
+            for _ in 0..2 {
+                one.apply(&sent).await;
+                let applied = other.replica.apply(&mut other.conn, &theirs).await;
+                assert!(applied.unwrap().held.is_empty(), "{context}");
+            }
+            let rows = "SELECT code || ' ' || title || ' ' || COALESCE(note, '-') FROM items";
+            for peer in [&mut *one, &mut *other] {
+                assert_eq!(peer.lines(rows).await, [&*settled], "{context}: {sent:?}");
+            }
+            assert_eq!(other.int("SELECT count(*) FROM fongo_found").await, 0);
+            // What is written after goes both ways, a deletion too.
+            world.later(5);
+            one.run("UPDATE items SET title = 'late'").await;
+            let late = one.push(&mut hub).await;
+            other.replica.apply(&mut other.conn, &late).await.unwrap();
+            let titles = "SELECT title FROM items";
+            assert_eq!(other.lines(titles).await, ["late"], "{context}");
+            other.run("DELETE FROM items").await;
+            one.apply(&sent_by(other).await).await;
+            assert_eq!(one.int("SELECT count(*) FROM items").await, 0, "{context}");
+        }
+    }
+}
+
+/// A row a trigger made without an identity and a trigger removes again is forgotten: one the
+/// user makes at its id is the user's whole.
+#[tokio::test]
+async fn a_row_made_where_a_trigger_made_and_removed_one_without_an_identity_is_the_users() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             DELETE FROM items;
+             INSERT INTO items (title) SELECT 'grey' WHERE NEW.name = 'a'; END",
+        )
+        .await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    for (name, made) in [("a", 1), ("b", 0)] {
+        one.run(&format!("INSERT INTO tags VALUES ('{name}', 'red', NULL)"))
+            .await;
+        let tag = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        assert_eq!(other.int("SELECT count(*) FROM items").await, made);
+        assert_eq!(other.int("SELECT count(*) FROM fongo_found").await, made);
+    }
+    one.run("INSERT INTO items VALUES (1, 'z', 'red', NULL)")
+        .await;
+    one.push(&mut hub).await;
+    world.later(5);
+    other
+        .run("INSERT INTO items VALUES (1, 'z', 'grey', NULL)")
+        .await;
+    one.apply(&sent_by(other).await).await;
+    assert_eq!(one.lines(ITEM_ROWS).await, ["z grey"]);
+}
+
+/// A row a trigger gives an identity after making it without one is recorded then, as the oldest
+/// write.
+#[tokio::test]
+async fn a_row_a_trigger_gives_an_identity_later_is_recorded_as_the_oldest_write() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             UPDATE items SET code = 'z' WHERE title = 'grey';
+             INSERT INTO items (title) SELECT 'grey' WHERE NEW.name = 'a'; END",
+        )
+        .await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    let mut made = Vec::new();
+    for name in ["a", "b"] {
+        assert!(made.is_empty(), "{made:?}");
+        one.run(&format!("INSERT INTO tags VALUES ('{name}', 'red', NULL)"))
+            .await;
+        let tag = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        made = sent_by(other).await;
+    }
+    assert!(!made.is_empty() && oldest(&made), "{made:?}");
+    assert_eq!(other.int("SELECT count(*) FROM fongo_found").await, 0);
+    one.run("INSERT INTO items VALUES (1, 'z', 'red', NULL)")
+        .await;
+    let red = one.push(&mut hub).await;
+    one.apply(&made).await;
+    other.replica.apply(&mut other.conn, &red).await.unwrap();
+    for peer in [one, other] {
+        assert_eq!(peer.lines(ITEM_ROWS).await, ["z red"]);
+    }
+}
+
+/// What a migration changes in a row a trigger made without an identity is the user's edit or the
+/// replica's baseline, as the resume says; the rest is no one's, whenever the user gives it one.
+#[tokio::test]
+async fn a_row_made_without_an_identity_that_a_migration_changes_overwrites_only_with_that() {
+    for (how, changes, settled) in [
+        (Resume::Send, "upper(title)", "z GREY"),
+        (Resume::Baseline, "upper(title)", "z red"),
+        (Resume::Send, "title", "z red"),
+        (Resume::Baseline, "title", "z red"),
+    ] {
+        let context = format!("{how:?} {changes}");
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+        peers[1]
+            .run(
+                "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+                 INSERT INTO items (title) VALUES ('grey'); END",
+            )
+            .await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        one.run("INSERT INTO tags VALUES ('a', 'red', NULL)").await;
+        let tag = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        one.run("INSERT INTO items VALUES (1, 'z', 'red', NULL)")
+            .await;
+        let red = one.push(&mut hub).await;
+        world.later(5);
+        other.replica.suspend(&mut other.conn).await.unwrap();
+        other
+            .run(&format!("UPDATE items SET title = {changes}"))
+            .await;
+        let resumed = other.replica.resume(&mut other.conn, how).await;
+        resumed.unwrap();
+        let mut sent = sent_by(other).await;
+        world.later(5);
+        other.run("UPDATE items SET code = 'z'").await;
+        sent.extend(sent_by(other).await);
+        one.apply(&sent).await;
+        other.replica.apply(&mut other.conn, &red).await.unwrap();
+        for peer in [one, other] {
+            assert_eq!(peer.lines(ITEM_ROWS).await, [settled], "{context}");
+        }
+    }
 }
 
 /// A row a trigger makes without an identity has no record until the user edits it, so a row the
@@ -2029,6 +2244,37 @@ async fn a_write_whose_trigger_makes_a_row_that_cannot_be_recorded_waits() {
             assert_eq!(peer.lines(ITEM_ROWS).await, ["a one", "b two"], "{key}");
         }
     }
+}
+
+/// So does one whose trigger makes a row without an identity that its table holds but the kernel's
+/// record of it does not: what the trigger put there could not be told from the user's later.
+#[tokio::test]
+async fn a_write_whose_trigger_makes_a_row_too_long_to_keep_a_record_of_waits() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             INSERT INTO items (title) VALUES (printf('%.*c', 49900, 'x')); END",
+        )
+        .await;
+    peers[0]
+        .run("INSERT INTO tags VALUES ('a', 'red', NULL)")
+        .await;
+    let tag = peers[0].push(&mut hub).await;
+    let other = &mut peers[1];
+    limit_length(&mut other.conn, 50_000).await;
+    for _ in 0..2 {
+        let applied = other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        assert_eq!(reasons_of(&applied), [ANSWERED]);
+        assert_eq!(other.int("SELECT count(*) FROM items").await, 0);
+        assert!(other.lines(TAG_ROWS).await.is_empty());
+    }
+    other.run("DROP TRIGGER item").await;
+    let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    assert_eq!(other.lines(TAG_ROWS).await, ["a red -"]);
 }
 
 /// An insert whose row its trigger deletes, or gives another key, is not made, however often it is

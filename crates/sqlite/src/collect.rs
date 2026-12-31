@@ -234,9 +234,11 @@ pub(crate) struct Found {
 const MADE: i64 = -1;
 
 /// The batch, which no found row has, of a record in `fongo_found` that holds what a trigger put
-/// in a row [`Found::made`] that waits. Only the row's own collect forgets it. Meanwhile the kernel
-/// makes no write whose triggers would change the row, and changes it itself only to follow a row
-/// it names (`Replica::repoint`), of which this is told: so what else differs is the user's.
+/// in a row [`Found::made`] that waits, or that no record is made of until the user edits it. Only
+/// the row's own collect forgets it, or the kernel's write whose triggers change the row while
+/// nothing marks it, after which it is kept anew. The kernel makes no such write while it is
+/// marked, and changes it itself only to follow a row it names (`Replica::repoint`), of which this
+/// is told: so what else differs is the user's.
 const WAITING: i64 = -2;
 
 /// Keeps `row`, as a trigger made it at `key` of `collection` or as the kernel changed it since,
@@ -274,9 +276,9 @@ pub(crate) fn kept_made(db: &Db, only: Option<&str>) -> Result<BTreeMap<(String,
     Ok(kept)
 }
 
-/// Forgets what [`keep_made`] kept of a row. One statement.
-pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<()> {
-    db.exec(
+/// Forgets what [`keep_made`] kept of a row, and says whether it kept any. One statement.
+pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<bool> {
+    let forgotten = db.exec(
         "DELETE FROM main.fongo_found WHERE collection = ?1 AND key = ?2 AND batch = ?3",
         &[
             Value::Text(collection.into()),
@@ -284,7 +286,7 @@ pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<()> {
             Value::Int(WAITING),
         ],
     )?;
-    Ok(())
+    Ok(forgotten > 0)
 }
 
 /// Has `was`, kept of the row at `key` that now holds `row`, hold what the row does of each field
@@ -329,8 +331,15 @@ pub(crate) fn mark_made(db: &Db, collection: &str, key: &str) -> Result<()> {
 /// wrote for its record. Of one `known` here that is nothing: it holds what it holds. Clocks do not
 /// decide between greatest values, so of those only a stamp goes, as 0, the least there is, and
 /// what the row cannot be without: its key, and a value in a column that takes no NULL, for which
-/// every replica would otherwise hold the row back.
-fn unclaimed(db: &Db, c: &Collection, known: bool, changes: &mut Vec<Change>) -> Result<()> {
+/// every replica would otherwise hold the row back. A row not `shared`, of a record that no other
+/// replica can have written, keeps its greatest values: none is there to win over, and left out
+/// they would be nowhere.
+fn unclaimed(
+    db: &Db,
+    c: &Collection,
+    (known, shared): (bool, bool),
+    changes: &mut Vec<Change>,
+) -> Result<()> {
     if known {
         changes.clear();
     }
@@ -344,7 +353,7 @@ fn unclaimed(db: &Db, c: &Collection, known: bool, changes: &mut Vec<Change>) ->
             ch.value = Value::Int(0);
         }
     }
-    if changes.iter().any(|ch| merged(ch) && !stamps(ch)) {
+    if shared && changes.iter().any(|ch| merged(ch) && !stamps(ch)) {
         let needed = tables::never_null(db, c)?;
         changes.retain(|ch| !merged(ch) || stamps(ch) || needed.contains(&ch.field));
     }
@@ -1077,6 +1086,8 @@ impl Replica {
                 } else {
                     cx.clock.tick(u64::try_from(item.at).unwrap_or(0))
                 };
+                let shared = |row: &Row| self.shared_record(item.idx, row);
+                let shared = item.row.as_ref().is_some_and(shared);
                 // Of a row a trigger made, what the user changed goes as an edit of a record shown
                 // here, and brings back one that is not; the rest is no one's.
                 let mut shown = None;
@@ -1107,7 +1118,7 @@ impl Replica {
                     let rest: Vec<_> = found.iter().filter(|e| !theirs(e)).cloned().collect();
                     let least = Hlc::zero(cx.node);
                     let mut rest = plan::record(&self.schema, &name, &rest, None, Some(new), least);
-                    unclaimed(db, c, new.known, &mut rest)?;
+                    unclaimed(db, c, (new.known, shared), &mut rest)?;
                     let whole = shown.is_none();
                     let mut edits: Vec<_> =
                         whole.then_some(FieldEdit::Created).into_iter().collect();
@@ -1136,7 +1147,8 @@ impl Replica {
                 if item.chosen.is_some() {
                     // Dated above, each part as it is.
                 } else if item.made {
-                    unclaimed(db, c, new.is_some_and(|n| n.known), &mut recorded)?;
+                    let known = new.is_some_and(|n| n.known);
+                    unclaimed(db, c, (known, shared), &mut recorded)?;
                 } else if let Some(row) = &after {
                     let written = u64::try_from(item.at).unwrap_or(0);
                     self.date_by_stamps(cx, c, row, written, &mut recorded)?;

@@ -3651,9 +3651,9 @@ impl Replica {
     /// waiting row to tell the edit by. One whose natural key no row has at the resume is taken for
     /// deleted, as a row already sent is, and its record, which this device may never have shown, is
     /// then deleted everywhere. Of a row that a trigger of the application's made during an
-    /// apply and that waits it keeps one: with [`Resume::Send`] the fields changed meanwhile are
-    /// sent as edits, and the rest, as ever, as the oldest write; with [`Resume::Baseline`] the
-    /// whole row still is. The order of writing meanwhile is not known: the rows
+    /// apply and that is not sent yet it keeps one: with [`Resume::Send`] the fields changed
+    /// meanwhile are sent as edits, and the rest, as ever, as the oldest write; with
+    /// [`Resume::Baseline`] the whole row still is. The order of writing meanwhile is not known: the rows
     /// changed meanwhile are dated after every write captured before the suspend, all as one
     /// write, and a row captured before keeps its place among the writes captured, even if it
     /// was written again meanwhile (see [`Replica::collect`]).
@@ -3872,6 +3872,12 @@ impl Replica {
                     let marked = marked_at(db, &c.name, key)?.map(|(seq, _)| seq);
                     match (marked, how) {
                         (None, _) if !changed => mark_made(db, &c.name, key)?,
+                        // Nothing says that a user's edit was captured, which a mark set aside may
+                        // have.
+                        (None, Resume::Baseline) if !untrusted.contains(&idx) => {
+                            keep_made(db, &c.name, key, row)?;
+                            mark_made(db, &c.name, key)?;
+                        }
                         (Some(0), Resume::Send) if changed => {
                             db.exec(
                                 &format!(

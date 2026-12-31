@@ -1437,10 +1437,16 @@ impl Replica {
             let itself = |s: &Stray| s.meant.is_some() && s.idx == *idx && s.to == *key;
             !strays.iter().any(itself)
         });
-        // One that cannot be recorded could never be told from the user's.
+        // One that cannot be recorded, or what the trigger put in it kept, could never be told from
+        // the user's.
         let lost = |at: &(usize, String)| {
-            let row = rehearsed[at].as_ref();
-            unsendable.contains(at) && row.is_some_and(|row| self.shared_record(at.0, row))
+            rehearsed[at].as_ref().is_some_and(|row| {
+                let name = &self.collection(at.0).name;
+                match self.shared_record(at.0, row) {
+                    true => unsendable.contains(at),
+                    false => image::too_long(name, &at.1, row, db.length_limit()).is_some(),
+                }
+            })
         };
         if made.iter().any(lost) {
             return Ok(None);
@@ -1543,7 +1549,7 @@ impl Replica {
 
     /// Whether `row` of collection `idx` is of a record another replica may have written: one known
     /// by a natural key, or by an identity the row has.
-    fn shared_record(&self, idx: usize, row: &Row) -> bool {
+    pub(crate) fn shared_record(&self, idx: usize, row: &Row) -> bool {
         let c = self.collection(idx);
         let holds = |f: &String| row.get(f).is_some_and(|v| *v != Value::Null);
         matches!(c.key, Key::Natural { .. }) || c.identity.iter().any(|set| set.iter().all(holds))
@@ -1555,8 +1561,9 @@ impl Replica {
     /// send it whole as made then, and what the trigger put in it would replace what another
     /// replica wrote for the same record; the record could not show here either, its key being
     /// taken. That can be of a record known by a natural key, or by an identity the row has: any
-    /// other row is no other replica's, and stays unsent until the user edits it. Returns the
-    /// entities recorded.
+    /// other row is no other replica's, and stays unsent until the user edits it. The edit may give
+    /// it an identity, so what the trigger put in it is kept, for the collect to send as the user's
+    /// only what the user changed. Returns the entities recorded.
     pub(crate) fn record_made(&self, cx: &mut Ctx) -> Result<BTreeSet<(String, Gid)>> {
         let db = cx.db;
         let mut records = Vec::new();
@@ -1566,10 +1573,11 @@ impl Replica {
             let Some(row) = tables::read_row(db, c, &key)? else {
                 continue;
             };
-            if !self.shared_record(idx, &row)
-                || mapping(db, &c.name, &key)?.is_some()
-                || marked_at(db, &c.name, &key)?.is_some()
-            {
+            if mapping(db, &c.name, &key)?.is_some() || marked_at(db, &c.name, &key)?.is_some() {
+                continue;
+            }
+            if !self.shared_record(idx, &row) {
+                keep_made(db, &c.name, &key, &row)?;
                 continue;
             }
             records.push(Found {
@@ -1635,11 +1643,20 @@ impl Replica {
     }
 
     /// Has the image of a row take what a write changed in it besides, or its mapping go with it.
-    /// The fields a row's own write set are left to that write.
+    /// The fields a row's own write set are left to that write. A row a trigger made of which no
+    /// record is made yet, and that nothing marks, is then as a trigger made it anew, or gone: what
+    /// was kept of it would have a row made later at its key taken for it.
     fn take_stray(&self, cx: &mut Ctx, rows: &mut Rows, stray: &Stray) -> Result<()> {
         let db = cx.db;
         let c = self.collection(stray.idx);
         let Some(m) = mapping(db, &c.name, &stray.key)? else {
+            let now = tables::read_row(db, c, &stray.to)?;
+            if now.is_none_or(|now| !stray.changed(&now).is_empty())
+                && marked_at(db, &c.name, &stray.key)?.is_none()
+                && forget_made(db, &c.name, &stray.key)?
+            {
+                cx.made.insert((stray.idx, stray.to.clone()));
+            }
             return Ok(());
         };
         let marked = marked_at(db, &c.name, &stray.key)?;
