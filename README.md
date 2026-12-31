@@ -1455,8 +1455,9 @@ stays as the record, on every replica, with what was written to it and not what 
 deleted had. Where such a row is
 too long for the kernel to keep what the trigger put in it, the write that set the trigger off
 waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
-three runs, each write of the last made twice, but only where a write set off a trigger or action
-that may write a synced column. A trigger on a synced table may therefore
+three runs, each write of the last made twice, or three times where it writes more than its own row
+while something here is held back or kept as this replica's own, but only where a write set off a
+trigger or action that may write a synced column. A trigger on a synced table may therefore
 write to synced tables only what the kernel writes there itself when it applies the same change.
 The case that arises is a trigger that, when a row is deleted, sets to NULL the references to it
 that the registry declares with `reference`: the kernel clears such a reference before it

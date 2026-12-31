@@ -644,6 +644,9 @@ impl Db {
     /// Makes a write to an application's table with the capture triggers marking, has `seen` read
     /// what it did, given the number of the last write counted before it, and undoes it, which
     /// [`Db::journaled`] has made sure the database can. `None` where it refuses the write.
+    ///
+    /// The savepoint `fongo_rehearsal` stays open, for the write itself to be undone to where it
+    /// turns out to do otherwise, and is the caller's to release.
     pub(crate) fn rehearse<T>(
         &self,
         sql: &str,
@@ -665,7 +668,6 @@ impl Db {
             Err(e) => return Err(e),
         };
         self.exec("ROLLBACK TO fongo_rehearsal", &[])?;
-        self.exec("RELEASE fongo_rehearsal", &[])?;
         Ok(out)
     }
 

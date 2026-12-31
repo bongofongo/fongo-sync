@@ -18,8 +18,10 @@ use crate::error::{Error, Result};
 use crate::follow::{Moved, Standing, Writer, alike};
 use crate::image;
 use crate::registry::{Field, Key, LocalDefault};
-use crate::replica::{Ctx, HeldReason, RETRY_ROUNDS, Replica, key_fields, mapping, rows_of, same};
-use crate::store::Facts;
+use crate::replica::{
+    Ctx, HeldReason, RETRY_ROUNDS, Replica, key_fields, mapping, meta_get, meta_set, rows_of, same,
+};
+use crate::store::{APPLYING, Facts, WRITTEN};
 use crate::tables::{self, local_of, minted_key, where_key};
 
 /// SQLite's error with what was being done added to its message.
@@ -1329,6 +1331,22 @@ impl Replica {
             }
             return Ok(Some(written));
         }
+        let written = self.write_rehearsed(cx, rows, by, (sql, params), meant)?;
+        db.exec("RELEASE fongo_rehearsal", &[])?;
+        Ok(written)
+    }
+
+    /// [`Replica::write_apart`] in an operation that rehearses its writes. It leaves the savepoint
+    /// of [`Db::rehearse`] open.
+    fn write_rehearsed(
+        &self,
+        cx: &mut Ctx,
+        rows: &mut Rows,
+        by: Option<Writer>,
+        (sql, params): (&str, &[Value]),
+        meant: Meant,
+    ) -> Result<Option<ApplicationWrite>> {
+        let db = cx.db;
         let rehearsed = db.rehearse(sql, params, |db, before| {
             let mut found = BTreeMap::new();
             // The rows found whose text no change can carry as it is written.
@@ -1533,37 +1551,46 @@ impl Replica {
         }
         // The write runs the triggers again, and one that goes by chance, by the time or by the
         // connection's count of changes may do otherwise than it did: to a row it changed then, or
-        // to one it did not reach.
-        let reached = |at: &(usize, String)| {
-            rehearsed.contains_key(at) || strays.iter().any(|s| s.idx == at.0 && s.to == at.1)
+        // to one it did not reach. Where it did nothing then, and does nothing now, which costs
+        // nothing to tell, there is no more to ask.
+        let mut written = None;
+        if strays.is_empty() {
+            let made = db.write_application(sql, params)?;
+            let alone = matches!(made, ApplicationWrite::Refused(_)) || !db.strayed();
+            if alone || !self.holds_own(cx, rows.pinning)? {
+                written = Some(made);
+            } else {
+                db.exec("ROLLBACK TO fongo_rehearsal", &[])?;
+            }
+        } else if !self.holds_own(cx, rows.pinning)? {
+            written = Some(db.write_application(sql, params)?);
+        }
+        let written = match written {
+            Some(written) => written,
+            None => {
+                let reached = |at: &(usize, String)| {
+                    let to = |s: &Stray| s.idx == at.0 && s.to == at.1;
+                    rehearsed.contains_key(at) || strays.iter().any(to)
+                };
+                db.exec("SAVEPOINT fongo_again", &[])?;
+                let written = self.write_marking(db, (sql, params), reached)?;
+                let mut taken = written.is_none();
+                if matches!(written, Some(ApplicationWrite::Changed(_))) {
+                    for stray in &strays {
+                        let now = tables::read_row(db, self.collection(stray.idx), &stray.to)?;
+                        taken |= self.overwrites(db, stray, Some(&now), rows.pinning)?;
+                    }
+                }
+                if taken {
+                    db.exec("ROLLBACK TO fongo_again", &[])?;
+                }
+                db.exec("RELEASE fongo_again", &[])?;
+                match written {
+                    Some(written) if !taken => written,
+                    _ => return Ok(None),
+                }
+            }
         };
-        let (any, others) = self.held_nowhere_else(cx, rows.pinning, reached)?;
-        let again = any && !(strays.is_empty() && others.is_empty());
-        if again {
-            db.exec("SAVEPOINT fongo_again", &[])?;
-        }
-        let written = db.write_application(sql, params)?;
-        if again {
-            let mut taken = false;
-            if !matches!(written, ApplicationWrite::Refused(_)) {
-                // Nothing was read of what else the write did to one of these, so it is to do none.
-                let others = others.iter().filter(|_| db.strayed());
-                for ((idx, key), was) in others {
-                    taken |= tables::read_row(db, self.collection(*idx), key)? != *was;
-                }
-                for stray in &strays {
-                    let now = tables::read_row(db, self.collection(stray.idx), &stray.to)?;
-                    taken |= self.overwrites(db, stray, Some(&now), rows.pinning)?;
-                }
-            }
-            if taken {
-                db.exec("ROLLBACK TO fongo_again", &[])?;
-            }
-            db.exec("RELEASE fongo_again", &[])?;
-            if taken {
-                return Ok(None);
-            }
-        }
         if !matches!(written, ApplicationWrite::Refused(_)) {
             for stray in &strays {
                 self.take_stray(cx, rows, stray)?;
@@ -1574,45 +1601,71 @@ impl Replica {
         Ok(Some(written))
     }
 
-    /// The rows that hold what nothing else does, a value kept as this replica's own, where any row
-    /// is `pinning` one, or a local edit not collected yet, but for those `reached` tells of, each
-    /// as it is; and whether there is any such row at all, those included. One statement, and one
-    /// for each row.
+    /// Whether any row holds what nothing else does: a value kept as this replica's own, where any
+    /// row is `pinning` one, or a local edit not collected yet. An apply collects first, so few
+    /// edits are left then: those held back. A bounded step leaves any number, which would be put
+    /// aside around each write ([`Replica::write_marking`]), and is not told of them.
+    fn holds_own(&self, cx: &Ctx, pinning: bool) -> Result<bool> {
+        Ok(pinning
+            || cx.watch.is_none()
+                && !cx
+                    .db
+                    .query("SELECT 1 FROM main.fongo_dirty LIMIT 1", &[])?
+                    .is_empty())
+    }
+
+    /// Makes a write to an application's table with the capture triggers marking, so that the
+    /// write itself says which rows it reached, whatever its triggers did when it was rehearsed,
+    /// and then takes its marks away. `None`, for the caller to undo it all, where it reached a row
+    /// that holds a value kept as this replica's own or an edit not collected yet, but for those
+    /// `reached` tells of: nothing was read of what such a row held. The statements are as many
+    /// however many such rows there are.
     ///
-    /// An apply collects first, so few edits are left then: those held back. A bounded step leaves
-    /// any number, too many to read around each write, and is not told of them.
-    #[allow(clippy::type_complexity)]
-    fn held_nowhere_else(
+    /// The marks there were are put aside meanwhile, under names no collection has: a REPLACE runs
+    /// no delete trigger, and tells of no row it removes that has a mark ([`Db::rehearse`]).
+    fn write_marking(
         &self,
-        cx: &Ctx,
-        pinning: bool,
+        db: &Db,
+        (sql, params): (&str, &[Value]),
         reached: impl Fn(&(usize, String)) -> bool,
-    ) -> Result<(bool, Vec<((usize, String), Option<Row>)>)> {
-        let db = cx.db;
-        let edits = "SELECT collection, CAST(key AS BLOB) FROM main.fongo_dirty";
-        let kept = "SELECT collection, CAST(key AS BLOB) FROM main.fongo_pins";
-        let found = match (pinning, cx.watch.is_none()) {
-            (true, true) => db.query(&format!("{edits} UNION {kept}"), &[])?,
-            (true, false) => db.query(&format!("{kept} GROUP BY collection, key"), &[])?,
-            (false, true) => db.query(edits, &[])?,
-            (false, false) => Vec::new(),
-        };
-        let mut rows = Vec::new();
-        for r in &found {
-            let Some(idx) = self.registry.index(as_text(&r[0])?) else {
-                continue;
-            };
-            // A key that is not UTF-8 names no row the kernel maps.
-            let Ok(key) = std::str::from_utf8(as_blob(&r[1])?) else {
-                continue;
-            };
-            let at = (idx, key.to_string());
-            if !reached(&at) {
-                let row = tables::read_row(db, self.collection(idx), key)?;
-                rows.push((at, row));
+    ) -> Result<Option<ApplicationWrite>> {
+        let count = meta_get(db, WRITTEN)?;
+        db.exec(
+            "UPDATE main.fongo_dirty SET collection = '$' || collection",
+            &[],
+        )?;
+        meta_set(db, APPLYING, Value::Int(0))?;
+        let written = db.write_application(sql, params)?;
+        meta_set(db, APPLYING, Value::Int(1))?;
+        for r in db.query(
+            "SELECT d.collection, CAST(d.key AS BLOB) FROM main.fongo_dirty AS d
+              WHERE substr(d.collection, 1, 1) <> '$'
+                AND (EXISTS (SELECT 1 FROM main.fongo_pins AS p
+                              WHERE p.collection = d.collection AND p.key = d.key)
+                     OR EXISTS (SELECT 1 FROM main.fongo_dirty AS w
+                                 WHERE w.collection = '$' || d.collection AND w.key = d.key))",
+            &[],
+        )? {
+            let idx = self.registry.index(as_text(&r[0])?);
+            let key = std::str::from_utf8(as_blob(&r[1])?).ok();
+            let at = idx.zip(key.map(str::to_string));
+            if !at.is_some_and(|at| reached(&at)) {
+                return Ok(None);
             }
         }
-        Ok((!found.is_empty(), rows))
+        db.exec(
+            "DELETE FROM main.fongo_dirty WHERE substr(collection, 1, 1) <> '$'",
+            &[],
+        )?;
+        db.exec(
+            "UPDATE main.fongo_dirty SET collection = substr(collection, 2)",
+            &[],
+        )?;
+        // No mark is left of the writes counted, and an application is told of the count.
+        if let Some(count @ Value::Int(_)) = count {
+            meta_set(db, WRITTEN, count)?;
+        }
+        Ok(Some(written))
     }
 
     /// Whether a delete of a row of collection `idx`, found to change `strays` as `rehearsed` has

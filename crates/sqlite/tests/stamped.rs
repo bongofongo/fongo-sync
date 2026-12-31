@@ -2133,6 +2133,67 @@ async fn an_edit_that_waits_stays_where_a_trigger_reaches_its_row_only_the_secon
     }
 }
 
+/// A trigger that replaces the row of such an edit only in the write, which runs no trigger of the
+/// row it removes, takes nothing either. One that writes elsewhere, a row at a key it draws anew
+/// each time included, has its write made beside the edit, which is left as it was, as is the count
+/// of the writes made here.
+#[tokio::test]
+async fn an_edit_that_waits_stays_where_a_trigger_replaces_its_row_only_the_second_time() {
+    let turned = "total_changes() >= (SELECT n FROM bound)";
+    let unique = "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT UNIQUE, best INTEGER,
+                  note TEXT)";
+    let schema = [VISITS[0], unique, "CREATE TABLE bound (n INTEGER)"];
+    let marks = "SELECT key || ' ' || at || ' ' || seq || ' ' || gone FROM fongo_dirty";
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut one = Peer::in_world(&world, 1, &schema, visits()).await;
+    let mut from = Peer::in_world(&world, 2, &schema, visits()).await;
+    from.run(&format!(
+        "CREATE TRIGGER turns AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN
+         INSERT INTO scores (id, note) VALUES (1000 + abs(random() % 1000000), 'drawn');
+         INSERT OR REPLACE INTO scores (id, code, note) SELECT 50, 'z', 'taken' WHERE {turned};
+         END"
+    ))
+    .await;
+    one.run("INSERT INTO scores (code, best, note) VALUES ('y', 1, 'b1'), ('z', 2, 'b2')")
+        .await;
+    let found = one.push(&mut hub).await;
+    from.replica.apply(&mut from.conn, &found).await.unwrap();
+    world.later(5_000);
+    limit(&mut from, Some(2_000)).await;
+    from.run("UPDATE scores SET note = printf('%.*c', 5000, 'n') WHERE code = 'z'")
+        .await;
+    assert!(sent_by(&mut from).await.is_empty());
+    one.run("INSERT INTO visits VALUES (12)").await;
+    let visit = one.push(&mut hub).await;
+    let (mut turned, mut made) = (0, 0);
+    for more in 0..60 {
+        let mut other = from.copy(&world, 3 + more).await;
+        other
+            .run(&format!(
+                "INSERT INTO bound SELECT total_changes() + {more}"
+            ))
+            .await;
+        let edits = other.lines(marks).await;
+        let mark = other.replica.mark(&mut other.conn).await.unwrap();
+        let statements = Statements::watch(&mut other.conn).await;
+        let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+        let held = applied.held.iter().any(|h| h.collection == "visits");
+        turned += u32::from(statements.started("ROLLBACK TO fongo_again") > 0);
+        made += u32::from(!held);
+        let z = "SELECT best || ' ' || length(note) FROM scores WHERE code = 'z'";
+        assert_eq!(other.lines(z).await, ["2 5000"], "{more}");
+        let visits = other.int("SELECT count(*) FROM visits").await;
+        assert_eq!(visits, i64::from(!held), "{more}");
+        let drawn = other.int("SELECT count(*) FROM scores WHERE note = 'drawn'");
+        assert_eq!(drawn.await, visits, "{more}");
+        assert_eq!(other.lines(marks).await, edits, "{more}");
+        let now = other.replica.mark(&mut other.conn).await.unwrap();
+        assert_eq!(now, mark, "{more}");
+    }
+    assert!(turned > 1 && made > 1, "{turned} {made}");
+}
+
 /// Two replicas of the tables `schema` makes. The first wrote the score y, as good as `best`, if
 /// anything, which the second has. There a visit of 9 made another, to which the user gives the
 /// code z as the first gives it to y, so that the two are one record. Returned with what the first
