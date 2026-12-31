@@ -1720,6 +1720,121 @@ async fn a_value_the_user_keeps_in_place_of_a_triggers_is_not_the_triggers_to_ch
     assert!(applied.held.is_empty(), "{:?}", applied.held);
 }
 
+/// Scores known by a code, each the best of its slot, where no two of a slot are as good.
+const SLOTTED: [&str; 2] = [
+    VISITS[0],
+    "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT UNIQUE, best INTEGER,
+         slot INTEGER NOT NULL, note TEXT, UNIQUE (best, slot))",
+];
+
+const SLOTS: &str = "SELECT code || ' ' || COALESCE(best, '-') || ' ' || slot FROM scores
+      ORDER BY code DESC";
+
+/// Two replicas of [`SLOTTED`]. At the second a visit of 9 made the score z in slot 1, to which the
+/// user has given its code, and the first wrote y, a 9 in slot 2: a swap of their slots has one of
+/// them give up its best for a while. The trigger `then` is there besides. Returned with whether z
+/// is the one that does.
+async fn slotted(seed: u64, then: &str, hub: &mut Vec<Change>) -> (World, Peer, Peer, bool) {
+    let registry = || {
+        Registry::new(vec![
+            Collection::natural("visits", "visits", &["n"]).field("n"),
+            Collection::minted("scores", "scores", "id")
+                .field("code")
+                .field_with("best", Merge::Max)
+                .field("slot")
+                .field("note")
+                .identity(&["code"]),
+        ])
+        .unwrap()
+    };
+    let world = World::new(seed);
+    let mut one = Peer::in_world(&world, 1, &SLOTTED, registry()).await;
+    let mut other = Peer::in_world(&world, 2, &SLOTTED, registry()).await;
+    other
+        .run(&format!(
+            "CREATE TRIGGER makes AFTER INSERT ON visits WHEN NEW.n = 9 BEGIN
+             INSERT INTO scores (best, slot) VALUES (NEW.n, 1); END;
+             CREATE TRIGGER notes AFTER INSERT ON visits WHEN NEW.n = 20 BEGIN
+             UPDATE scores SET note = 'x' WHERE code = 'y'; END;
+             CREATE TRIGGER {then}; END"
+        ))
+        .await;
+    one.run("INSERT INTO visits VALUES (9)").await;
+    let visit = one.push(hub).await;
+    other.replica.apply(&mut other.conn, &visit).await.unwrap();
+    world.later(5_000);
+    other.run("UPDATE scores SET code = 'z'").await;
+    one.apply(&sent_by(&mut other).await).await;
+    one.run("INSERT INTO scores (code, best, slot) VALUES ('y', 9, 2)")
+        .await;
+    let y = one.push(hub).await;
+    let applied = other.replica.apply(&mut other.conn, &y).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    assert_eq!(other.lines(SLOTS).await, ["z 9 1", "y 9 2"]);
+    assert_eq!(other.lines(KEPT).await, ["[1] best 9"]);
+    let id = other.int("SELECT id FROM scores WHERE code = 'y'").await;
+    let parked = other.gid("scores", 1).await < other.gid("scores", id).await;
+    world.later(5_000);
+    (world, one, other, parked)
+}
+
+/// Swaps the slots of the two scores.
+const SWAP: &str = "UPDATE scores SET slot = 3 WHERE code = 'z';
+                    UPDATE scores SET slot = 3 - slot WHERE code = 'y';
+                    UPDATE scores SET slot = 3 - (SELECT slot FROM scores WHERE code = 'y')
+                     WHERE code = 'z'";
+
+/// One that gave way for a while and was put back is still the trigger's to raise, and one the user
+/// kept is still not, whether or not any trigger ran as it was put back.
+#[tokio::test]
+async fn a_greatest_value_that_gave_way_for_a_while_is_whose_it_was() {
+    let then = "raises AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN
+                UPDATE scores SET best = NEW.n WHERE code = 'z'";
+    for (kept, watched) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut orders = [false; 2];
+        for seed in 6..14 {
+            let mut hub = Vec::new();
+            let (world, mut one, mut other, parked) = slotted(seed, then, &mut hub).await;
+            if std::mem::replace(&mut orders[usize::from(parked)], true) {
+                continue;
+            }
+            let at = format!("z parked: {parked}, kept: {kept}, watched: {watched}");
+            if kept {
+                // The user's own, as good as y's too.
+                for best in [8, 9] {
+                    other.replica.suspend(&mut other.conn).await.unwrap();
+                    other
+                        .run(&format!("UPDATE scores SET best = {best} WHERE code = 'z'"))
+                        .await;
+                    let resumed = other.replica.resume(&mut other.conn, Resume::Baseline);
+                    resumed.await.unwrap();
+                }
+            }
+            one.run(SWAP).await;
+            if watched {
+                one.run("INSERT INTO visits VALUES (20)").await;
+            }
+            let swapped = one.push(&mut hub).await;
+            let applied = other.replica.apply(&mut other.conn, &swapped).await;
+            assert!(applied.unwrap().held.is_empty(), "{at}");
+            assert_eq!(other.lines(SLOTS).await, ["z 9 2", "y 9 1"], "{at}");
+            assert_eq!(other.lines(KEPT).await, ["[1] best 9"], "{at}");
+            world.later(5_000);
+            one.run("INSERT INTO visits VALUES (12)").await;
+            let visit = one.push(&mut hub).await;
+            let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+            let best = if kept { 9 } else { 12 };
+            assert_eq!(applied.held.len(), usize::from(kept), "{at}: {applied:?}");
+            assert_eq!(
+                other.lines(SLOTS).await,
+                [format!("z {best} 2"), "y 9 1".into()]
+            );
+            assert_eq!(other.lines(KEPT).await, [format!("[1] best {best}")]);
+        }
+        assert_eq!(orders, [true; 2]);
+    }
+}
+
 /// How the user's edit of a row a trigger made comes to the kernel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Seen {

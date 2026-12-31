@@ -94,6 +94,11 @@ pub(crate) fn mark_stray(row: &mut Row, field: &str) {
     row.insert(format!("{STRAY}{field}"), Value::Null);
 }
 
+/// Whether [`mark_stray`] noted `field`.
+pub(crate) fn is_stray(row: &Row, field: &str) -> bool {
+    row.contains_key(&format!("{STRAY}{field}"))
+}
+
 /// Forgets what [`mark_stray`] noted, as the kernel writes the field.
 pub(crate) fn clear_stray(row: &mut Row, field: &str) {
     row.remove(&format!("{STRAY}{field}"));

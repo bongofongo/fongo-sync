@@ -1917,22 +1917,31 @@ impl Replica {
         // The plan has the row hold what it kept as this replica's own when the plan was made. A
         // trigger may have raised that since, and what it is now stays. A value the row is only to
         // hold for a while is not the one the plan has for it.
-        if rows.pinning && db.watching() {
-            for (f, kept) in kept_own(db, &c.name, &key)? {
-                let due = cx.followers.target(i).and_then(|t| t.get(&f));
-                if kept == Value::Null || due.is_none() || values.get(&f) != due {
-                    continue;
-                }
-                if image.get(&f).is_some_and(|shown| same(shown, &kept)) {
-                    values.remove(&f);
-                } else {
-                    values.insert(f, kept);
-                }
+        let noted = |f: &String| image::is_stray(&image, f);
+        let mut own = Row::new();
+        if rows.pinning && (db.watching() || values.keys().any(noted)) {
+            own = kept_own(db, &c.name, &key)?;
+        }
+        for (f, kept) in own.iter().filter(|_| db.watching()) {
+            let due = cx.followers.target(i).and_then(|t| t.get(f));
+            if *kept == Value::Null || due.is_none() || values.get(f) != due {
+                continue;
+            }
+            if image.get(f).is_some_and(|shown| same(shown, kept)) {
+                values.remove(f);
+            } else {
+                values.insert(f.clone(), kept.clone());
             }
         }
+        // One that gives way for a while and is put back is whose it was: a trigger's, or the
+        // user's.
+        own.retain(|f, _| values.contains_key(f));
+        let triggers: BTreeSet<String> = own.keys().filter(|f| noted(f)).cloned().collect();
         let mut gave = Vec::new();
         for f in values.keys() {
-            image::clear_stray(&mut image, f);
+            if !triggers.contains(f) {
+                image::clear_stray(&mut image, f);
+            }
             if let Some(clock) = image::gave_way_to(&image, f)? {
                 let found = image.get(f).cloned().unwrap_or(Value::Null);
                 gave.push((f.clone(), found, clock));
@@ -2056,7 +2065,13 @@ impl Replica {
                 );
             }
         }
-        let (now, image) = self.stored_row(db, idx, now, image, &values)?;
+        let (now, mut image) = self.stored_row(db, idx, now, image, &values)?;
+        for f in own.keys() {
+            match triggers.contains(f) {
+                true => image::mark_stray(&mut image, f),
+                false => image::clear_stray(&mut image, f),
+            }
+        }
         if now != key {
             cx.looked_at(&c.name, &now);
             for table in ["fongo_ids", "fongo_pins"] {
