@@ -1421,13 +1421,14 @@ which the stamp is then given. While such a row waits, being too long to send or
 waits, the kernel keeps what the trigger put in it: what the user changes in it meanwhile, also
 while capture is suspended or lost, is sent as the user's edit, and only the rest as the oldest
 write. Any other row a trigger makes, as one without its identity, stays unsent until the user
-edits it or a resume compares it. Then too only what the user changed is sent as an edit, and the
-rest as the oldest write: where the edit gives the row an identity another replica's record has, it
-replaces nothing else there. Until it has one, what it holds of a field merged by greatest value is
-sent as well. Where such a row is too long for the kernel to keep what the trigger put in it, the
-write that set the trigger off waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a
-trigger wrote takes the apply up to three runs, each write of the last made twice, but only where a
-write set off a trigger or action that may write a synced column. A trigger on a synced table may therefore
+edits it, a resume compares it, or a row that is sent names it, which would otherwise wait for it.
+Then too only what the user changed is sent as an edit, and the rest as the oldest write: where the
+edit gives the row an identity another replica's record has, it replaces nothing else there. Until
+it has one, what it holds of a field merged by greatest value is sent as well. Where such a row is
+too long for the kernel to keep what the trigger put in it, the write that set the trigger off
+waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
+three runs, each write of the last made twice, but only where a write set off a trigger or action
+that may write a synced column. A trigger on a synced table may therefore
 write to synced tables only what the kernel writes there itself when it applies the same change.
 The case that arises is a trigger that, when a row is deleted, sets to NULL the references to it
 that the registry declares with `reference`: the kernel clears such a reference before it

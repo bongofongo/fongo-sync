@@ -465,19 +465,31 @@ async fn an_apply_that_triggers_answer_killed_at_any_statement_is_made_whole_whe
 }
 
 /// The process ends at any statement of the apply whose trigger makes a book without its identity,
-/// or of the collect of the user's edit that gives it one: what is left on disk is opened by
-/// another, which does all of it again. The user's edit is sent, and what the trigger put in the
-/// book never replaces what the record it joins holds.
+/// or of the collect of the user's edit that gives it one, or of a note that names it: what is left
+/// on disk is opened by another, which does all of it again. The user's edit is sent, a note with
+/// the book it names, and what the trigger put in the book never replaces what the record it joins
+/// holds.
 #[tokio::test]
 async fn a_row_a_trigger_made_without_an_identity_outlives_a_kill_at_any_statement() {
     const ROWS: &str = "SELECT 'book ' || title || ' ' || COALESCE(isbn, '-') FROM books
         UNION ALL SELECT 'note ' || n.body || ' on ' || b.title
           FROM notes AS n JOIN books AS b ON b.id = n.book_id
         ORDER BY 1";
-    let cases: [(&str, &[&str]); 1] = [(
-        "UPDATE books SET isbn = 'z' WHERE title = 'made'",
-        &["book Emma! x", "book Real z"],
-    )];
+    let cases: [(&str, &[&str]); 2] = [
+        (
+            "UPDATE books SET isbn = 'z' WHERE title = 'made'",
+            &["book Emma! x", "book Real z"],
+        ),
+        (
+            "INSERT INTO notes (book_id, body) SELECT id, 'mine' FROM books WHERE title = 'made'",
+            &[
+                "book Emma! x",
+                "book Real z",
+                "book made -",
+                "note mine on made",
+            ],
+        ),
+    ];
     let dir = Scratch(
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("made-{}", std::process::id())),
     );

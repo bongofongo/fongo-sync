@@ -1561,9 +1561,10 @@ impl Replica {
     /// send it whole as made then, and what the trigger put in it would replace what another
     /// replica wrote for the same record; the record could not show here either, its key being
     /// taken. That can be of a record known by a natural key, or by an identity the row has: any
-    /// other row is no other replica's, and stays unsent until the user edits it. The edit may give
-    /// it an identity, so what the trigger put in it is kept, for the collect to send as the user's
-    /// only what the user changed. Returns the entities recorded.
+    /// other row is no other replica's, and stays unsent until the user edits it or a row that is
+    /// sent names it ([`Replica::take_named`]). The user's edit may give it an identity, so what the
+    /// trigger put in it is kept, for the collect to send as the user's only what the user changed.
+    /// Returns the entities recorded.
     pub(crate) fn record_made(&self, cx: &mut Ctx) -> Result<BTreeSet<(String, Gid)>> {
         let db = cx.db;
         let mut records = Vec::new();

@@ -9,6 +9,8 @@
 //! A row a merge gave up still stands for the entity it stood for, a member of the group it
 //! joined: its edits are that entity's, and a row that names it names that entity. A row that names
 //! a row the kernel has not yet given an entity is not collected: it stays marked until it has one.
+//! One that nothing would give an entity, as a trigger of the application's made it while the kernel
+//! applied, gets one with the first row collected that names it, as the oldest write.
 //!
 //! Marked rows are collected in the order the application last wrote them, by the number the
 //! capture triggers gave that write, then by collection and key (rows the kernel marks together
@@ -532,6 +534,7 @@ impl Replica {
             let start = decided;
             decided = items.len();
             for i in start..decided {
+                self.take_named(db, &mut items, &mut index, &mut names, through, i)?;
                 if !matches!(self.collection(items[i].idx).key, Key::Minted { .. }) {
                     continue;
                 }
@@ -1379,6 +1382,15 @@ impl Replica {
             )?;
         }
         for item in items.iter().filter(|i| i.waits && i.found) {
+            if item.made {
+                // What is kept of it stays, or is kept from now on.
+                let name = &self.collection(item.idx).name;
+                mark_made(db, name, &item.key)?;
+                if let (None, Some(row)) = (&item.was, &item.row) {
+                    keep_made(db, name, &item.key, row)?;
+                }
+                continue;
+            }
             db.exec(
                 "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
                 &[
@@ -2422,6 +2434,79 @@ impl Replica {
             }
         }
         item.was = Some(was);
+        Ok(())
+    }
+
+    /// Adds to `items` the rows that the row of `items[i]` names, that stand for no entity and that
+    /// nothing marks, so that no collect would give them one: rows a trigger made, of which nothing
+    /// is recorded or only what it put there ([`keep_made`]). Without them the row would wait for
+    /// as long as the user leaves them alone, and nothing say so. They go as the oldest writes, and
+    /// one held back is reported as any row is. A found row that waits to be adopted is not such a
+    /// row. A statement for each reference, whose answer [`Replica::will`] uses, and a few more for
+    /// one to a row that stands for no entity.
+    fn take_named(
+        &self,
+        db: &Db,
+        items: &mut Vec<Item>,
+        index: &mut BTreeMap<(usize, String), usize>,
+        names: &mut Names,
+        through: Option<&Place>,
+        i: usize,
+    ) -> Result<()> {
+        let item = &items[i];
+        let Some(row) = &item.row else { return Ok(()) };
+        // Found rows are recorded with those they name.
+        if item.unsendable.is_some() || names.adopting && !item.made {
+            return Ok(());
+        }
+        let c = self.collection(item.idx);
+        let named: Vec<(usize, i64)> = c
+            .fields
+            .iter()
+            .filter_map(|f| match (self.target_of(c, &f.name), row.get(&f.name)) {
+                (Some(t), Some(Value::Int(local))) => Some((t, *local)),
+                _ => None,
+            })
+            .collect();
+        for (t, local) in named {
+            let (tc, key) = (self.collection(t), minted_key(local));
+            if index.contains_key(&(t, key.clone())) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(e) = names.cache.entry((t, local)) {
+                e.insert(mapping(db, &tc.name, &key)?);
+            }
+            if names.cache[&(t, local)].is_some()
+                || read_row(db, tc, &key)?.is_none()
+                || marked_at(db, &tc.name, &key)?.is_some()
+            {
+                continue;
+            }
+            let kept = db.query(
+                "SELECT batch, image FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
+                &[Value::Text(tc.name.clone()), Value::Text(key.clone())],
+            )?;
+            let was = match kept.first() {
+                Some(r) if as_int(&r[0])? != WAITING => continue,
+                Some(r) => Some(image::decode(as_blob(&r[1])?)?),
+                None => None,
+            };
+            let mut made = self.item(db, t, key, (MADE, 0), 0, true)?;
+            made.made = true;
+            if let Some(was) = was {
+                self.chosen_of(db, &mut made, was)?;
+            }
+            // `closed` does not know of this row, so what it names may be marked past the prefix.
+            if let (Some(edge), Some(row)) = (through, &made.row) {
+                let mut to = edge.clone();
+                self.named_past(db, t, row, &mut to)?;
+                if to > *edge {
+                    names.past(to);
+                }
+            }
+            index.insert((t, made.key.clone()), items.len());
+            items.push(made);
+        }
         Ok(())
     }
 
