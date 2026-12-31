@@ -2483,6 +2483,9 @@ async fn abandoning_after_a_remake_committed_leaves_the_link_to_the_library_move
     let h = Hosting::new();
     let d = device("abandon-committed").await;
     d.linked(&h).await;
+    // The record a sync keeps of the old library is what the move changes, and what finishing it
+    // reads.
+    d.sync(&h).await;
     let old = d.on().await;
     h.server.delete(old);
     d.store.stop_switch(true);

@@ -311,7 +311,9 @@ impl<H: Hooks> Library<H> {
     /// credentials. So too where the database has not moved, though the credentials are registered:
     /// it may have synced since the move looked for what it would lose, so call
     /// [`Library::remake`] or [`Library::follow`] again, which looks again and takes up the same
-    /// credentials. Takes the turn and the sync lock
+    /// credentials. A database that never synced the library left keeps no record of it, so a move
+    /// from there leaves nothing to tell that it committed, and is refused and asked for again in
+    /// the same way. Takes the turn and the sync lock
     /// as [`Library::sync`] does. Start the schedule anew once it returns.
     pub async fn finish_move<S: CredentialStore>(
         &self,

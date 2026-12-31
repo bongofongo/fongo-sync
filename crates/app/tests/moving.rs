@@ -1095,6 +1095,76 @@ async fn a_move_that_stopped_before_it_committed_is_not_finished_on_an_old_check
     }
 }
 
+/// Wherever a move stops once its new library is registered, a move that gives nothing up is
+/// finished without discarding: asked for again it takes up the same library, and where the server
+/// deleted the old one a stored sync finishes it too. A device that never synced the old library
+/// keeps no record of it for the move to change, so there `finish_move` cannot tell a move that
+/// committed from one that did not, and refuses both.
+#[tokio::test]
+async fn a_stopped_move_that_gives_nothing_up_is_finished_without_discarding() {
+    for synced in [false, true] {
+        for stop in [Stop::Registered, Stop::Moved] {
+            for (deleted, by_sync) in [(false, false), (true, false), (true, true)] {
+                let case = format!("{synced} {stop:?} {deleted} {by_sync}");
+                let server = Server::default();
+                let a = shelf("nothing-given-up-a", &["Middlemarch"]).await;
+                a.create(&server).await;
+                if synced {
+                    a.sync(&server).await.unwrap();
+                }
+                a.add("Felix Holt").await;
+                let from = a.on().await;
+                if deleted {
+                    delete(&server, &a).await;
+                }
+                let forced = Remake {
+                    force: true,
+                    ..asked(from)
+                };
+                *a.store.stop.lock().unwrap() = Some(stop);
+                let stopped = a.remake_as(&server, forced).await;
+                assert!(
+                    matches!(stopped, Err(MembershipError::Store(_))),
+                    "{case}: {stopped:?}"
+                );
+                let to = a.next().await.credentials.library_id();
+                let a = a.reopen().await;
+
+                if !(synced && stop == Stop::Moved) {
+                    let finished = a.finish(to).await;
+                    assert!(
+                        matches!(finished, Err(MembershipError::MoveUnfinished)),
+                        "{case}: {finished:?}"
+                    );
+                    assert_eq!(a.on().await, from, "{case}");
+                    assert_eq!(a.next().await.credentials.library_id(), to, "{case}");
+                }
+                if by_sync {
+                    let moved = a
+                        .library
+                        .sync_stored(&server, &a.store, || server.time(), &mut ())
+                        .await
+                        .unwrap();
+                    assert_eq!(moved.moved_to, Some(to), "{case}");
+                } else {
+                    a.remake_as(&server, forced).await.unwrap();
+                }
+                assert_eq!(a.on().await, to, "{case}");
+                assert!(!a.next_file().exists(), "{case}");
+                assert_eq!(server.libraries().len(), 2, "{case}");
+
+                let b = shelf("nothing-given-up-b", &[]).await;
+                let code = a.identity().await.credentials.recovery_code();
+                b.join(&server, &code).await;
+                converge(&[&a, &b], &server).await;
+                for d in [&a, &b] {
+                    assert_eq!(d.titles().await, ["Felix Holt", "Middlemarch"], "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// The identity stored is still the old library's, which the server may go on serving: the devices
 /// asked about there are not those of the library the database is on, so neither call asks the
 /// server, and both name the library to finish the move to, as a sync does.
