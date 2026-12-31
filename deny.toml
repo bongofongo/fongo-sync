@@ -1,6 +1,6 @@
 # `cargo deny check bans licenses sources` is part of `make check`. `cargo deny check advisories`
-# is `make advisories`, run on its own: the advisory database moves without this repository
-# changing, and would fail a change for a reason its author cannot fix.
+# is `make advisories`, part of `make release-check`: the advisory database moves without this
+# repository changing, and would fail a change for a reason its author cannot fix.
 
 [advisories]
 version = 2

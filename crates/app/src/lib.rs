@@ -7,7 +7,9 @@
 //!   upgraded) and later takes, in paced steps, what that left to do; [`Library::sync`], which
 //!   syncs it round after round, one sync of it at a time; and [`Library::create`],
 //!   [`Library::join`] and [`Library::leave`], with the device's credentials kept by the
-//!   application's [`CredentialStore`] and stored before the server is asked; [`Library::remake`]
+//!   application's [`CredentialStore`] and stored before the server is asked;
+//!   [`Library::list_devices`] and [`Library::remove_device`], which list the library's devices
+//!   and remove a lost one; [`Library::remake`]
 //!   and [`Library::follow`], which move a library to one made anew, as when the server deleted
 //!   the one it synced with, keeping every row's identity; and [`Library::purge`], which clears
 //!   the fields naming files of deleted rows in paced steps. [`Library::rescan`] recovers local
@@ -39,6 +41,7 @@ mod fence;
 mod hosted;
 mod identity;
 mod keychain;
+mod lapsed;
 mod library;
 mod membership;
 mod moving;

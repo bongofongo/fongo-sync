@@ -14,7 +14,7 @@ use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Inspection, Replica};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::Counted;
 use support::library::{self, existing, registry, write};
 use support::world::World;
@@ -80,7 +80,7 @@ async fn tables(conn: &mut SqliteConnection) -> Vec<Vec<Vec<Value>>> {
 async fn database(world: &World, n: u64) -> SqliteConnection {
     let mut conn = world.connect(n).await;
     for sql in library::SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     conn
 }
@@ -133,7 +133,10 @@ async fn finish_migrated(
     .await;
     let mut other = database(world, 7).await;
     for sql in migration {
-        sqlx::query(sql).execute(&mut other).await.unwrap();
+        sqlx::query(AssertSqlSafe(*sql))
+            .execute(&mut other)
+            .await
+            .unwrap();
     }
     replica.install(&mut other).await.unwrap();
     replica.apply(&mut other, &outbox).await.unwrap();
@@ -649,11 +652,29 @@ fn found_rows_not_adopted_yet_count_as_uncollected() {
     });
 }
 
-/// A database of layout 3, as it was without or with the index of marks, or of layout 4, 5 or 6,
-/// is upgraded in place by its next install, whole or in steps: what it held is kept and it goes
-/// on collecting.
+/// The kernel's tables with their columns, but for the defaults an upgrade needs to add one, and
+/// the text of its indexes and triggers.
+async fn kernel_schema(conn: &mut SqliteConnection) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT t.name || '.' || c.cid || ' ' || c.name || ' ' || c.type || ' ' || c.\"notnull\"
+                || ' ' || c.pk
+           FROM sqlite_master t, pragma_table_info(t.name) c
+          WHERE t.type = 'table' AND t.name GLOB 'fongo_*'
+         UNION ALL
+         SELECT sql FROM sqlite_master
+          WHERE type <> 'table' AND name GLOB 'fongo_*' AND sql IS NOT NULL
+         ORDER BY 1",
+    )
+    .fetch_all(conn)
+    .await
+    .unwrap()
+}
+
+/// A database of layout 3, as it was without or with the index of marks, or of layout 4 to 8,
+/// is upgraded in place by its next install, whole or in steps, to the tables, indexes and triggers
+/// a first install lays: what it held is kept and it goes on collecting.
 #[test]
-fn layouts_three_to_six_are_upgraded_in_place() {
+fn layouts_three_to_eight_are_upgraded_in_place() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -669,12 +690,17 @@ fn layouts_three_to_six_are_upgraded_in_place() {
             (5, true, true),
             (6, true, false),
             (6, true, true),
+            (7, true, false),
+            (7, true, true),
+            (8, true, false),
+            (8, true, true),
         ] {
             let world = World::new(10);
             let mut a = database(&world, 0).await;
             existing(&mut a, 8).await;
             let replica = Replica::new(registry());
             replica.install(&mut a).await.unwrap();
+            let fresh = kernel_schema(&mut a).await;
             library::run(&mut a, "UPDATE books SET title = 'kept' WHERE id = 3").await;
             // Read before the downgrade: no call but an install works on an older layout.
             let before = (
@@ -685,6 +711,10 @@ fn layouts_three_to_six_are_upgraded_in_place() {
             let set = format!("UPDATE fongo_meta SET value = {layout} WHERE key = 'layout'");
             if layout < 6 {
                 support::unnumbered_marks(&mut a).await;
+            } else if layout < 8 {
+                support::uncleared_marks(&mut a).await;
+            } else {
+                support::unindexed_outbox(&mut a).await;
             }
             let mut downgrade = vec![set.as_str()];
             if layout < 5 {
@@ -702,7 +732,7 @@ fn layouts_three_to_six_are_upgraded_in_place() {
                 downgrade.push("DROP INDEX fongo_dirty_order");
             }
             for sql in downgrade {
-                sqlx::query(sql).execute(&mut a).await.unwrap();
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut a).await.unwrap();
             }
             if stepped {
                 replica.install_step(&mut a, 3).await.unwrap();
@@ -714,7 +744,7 @@ fn layouts_three_to_six_are_upgraded_in_place() {
                     .fetch_one(&mut a)
                     .await
                     .unwrap();
-            assert_eq!(now, 7);
+            assert_eq!(now, 9);
             let objects: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM sqlite_master WHERE name IN ('fongo_found', 'fongo_found_batch',
                     'fongo_dirty_order', 'fongo_shadow_files', 'fongo_foreign_files',
@@ -724,6 +754,11 @@ fn layouts_three_to_six_are_upgraded_in_place() {
             .await
             .unwrap();
             assert_eq!(objects, 6);
+            assert_eq!(
+                kernel_schema(&mut a).await,
+                fresh,
+                "layout {layout}, indexed {indexed}, stepped {stepped}"
+            );
             replica.collect(&mut a).await.unwrap();
             let after = (
                 replica.outbox(&mut a, u32::MAX).await.unwrap().changes,
@@ -1050,7 +1085,7 @@ fn a_migration_while_records_wait() {
                 before.suspend(conn).await.unwrap();
                 w.later(1);
                 for sql in migration {
-                    sqlx::query(sql).execute(&mut *conn).await.unwrap();
+                    sqlx::query(*sql).execute(&mut *conn).await.unwrap();
                 }
                 after
                     .resume(conn, fongo_sync_sqlite::Resume::Baseline)

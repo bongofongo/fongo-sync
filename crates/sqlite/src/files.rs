@@ -21,7 +21,7 @@ use crate::tables::{key_params, where_key};
 
 /// What an operation did to the files this replica refers to, as [`Replica::refers`] counts them,
 /// by content hash.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FileChanges {
     /// References to contents that a field declared as naming files, among the changes held or
@@ -38,9 +38,9 @@ pub struct FileChanges {
     /// was.
     pub automatic: Vec<FileRef>,
     /// Contents that the state referred to before the operation, at any size, and does not after
-    /// it: files to consider retiring. Every such content that a field declared as naming files
-    /// or a row held back named before the operation is reported; one that only data this
-    /// registry cannot interpret, or a field kept as this replica's own, named may not be.
+    /// it: files to consider retiring. Every such content that a field declared as naming files,
+    /// a field kept as this replica's own or a row held back named before the operation is
+    /// reported; one that only data this registry cannot interpret named may not be.
     ///
     /// A candidate, never a decision: a device retires one only from a settled state
     /// ([`Replica::settling`] reports nothing pending), with `through` such that it has merged
@@ -476,7 +476,18 @@ impl Replica {
             return Ok(());
         };
         let named = watch.names_files(change);
-        if !watch.seen.contains_key(&file.hash) {
+        self.look_before(cx, &file)?;
+        if named && let Some(seen) = cx.files.as_mut().and_then(|w| w.seen.get_mut(&file.hash)) {
+            seen.met.insert(file.encode());
+        }
+        Ok(())
+    }
+
+    /// Notes what refers to `file` before the operation changes it, unless it was noted already.
+    fn look_before(&self, cx: &mut Ctx, file: &FileRef) -> Result<()> {
+        if let Some(watch) = &cx.files
+            && !watch.seen.contains_key(&file.hash)
+        {
             let fields = watch.fields.iter().map(|(c, f)| (c.as_str(), f.as_str()));
             let declared = declared_holds(cx.db, fields, &file.hash)?;
             let automatic = declared
@@ -495,9 +506,86 @@ impl Replica {
                 watch.seen.insert(file.hash, seen);
             }
         }
-        if named && let Some(seen) = cx.files.as_mut().and_then(|w| w.seen.get_mut(&file.hash)) {
-            seen.met.insert(file.encode());
+        Ok(())
+    }
+
+    /// Notes, before what is kept as this replica's own of the row at `key`, in `field` or in every
+    /// field, goes or is kept anew, the files it shows: no change may ever have named them, and then
+    /// nothing else tells that the state stops referring to them.
+    pub(crate) fn saw_unpinned(
+        &self,
+        cx: &mut Ctx,
+        collection: &str,
+        key: &str,
+        field: Option<&str>,
+    ) -> Result<()> {
+        if cx.files.is_none() {
+            return Ok(());
         }
+        for r in cx.db.query(
+            "SELECT shown FROM main.fongo_pins
+              WHERE collection = ?1 AND key = ?2 AND (?3 IS NULL OR field = ?3)",
+            &[
+                Value::Text(collection.into()),
+                Value::Text(key.into()),
+                field.map_or(Value::Null, |f| Value::Text(f.into())),
+            ],
+        )? {
+            if let Some(file) = file_of(&r[0]) {
+                self.look_before(cx, &file)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The files the fields kept as this replica's own of the row at `key`, declared as naming
+    /// files, show.
+    pub(crate) fn pinned_at(&self, db: &Db, collection: &str, key: &str) -> Result<Vec<FileRef>> {
+        let ever = files_ever_declared(db)?;
+        let mut out = Vec::new();
+        for r in db.query(
+            "SELECT shown, field FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
+            &[Value::Text(collection.into()), Value::Text(key.into())],
+        )? {
+            if let Some(file) = file_of(&r[0])
+                && self.names_files_ever(&ever, collection, as_text(&r[1])?)
+            {
+                out.push(file);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Notes files that values kept as this replica's own showed, once those are gone
+    /// ([`crate::rekey::remark`]): each was referred to until then.
+    pub(crate) fn saw_dropped_pins(&self, cx: &mut Ctx, files: &[FileRef]) -> Result<()> {
+        for file in files {
+            self.look_before(cx, file)?;
+            if let Some(seen) = cx.files.as_mut().and_then(|w| w.seen.get_mut(&file.hash)) {
+                seen.any = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends what is kept as this replica's own of the row at `key`, in `field` or in every field.
+    pub(crate) fn unpin(
+        &self,
+        cx: &mut Ctx,
+        collection: &str,
+        key: &str,
+        field: Option<&str>,
+    ) -> Result<()> {
+        self.saw_unpinned(cx, collection, key, field)?;
+        cx.db.exec(
+            "DELETE FROM main.fongo_pins
+              WHERE collection = ?1 AND key = ?2 AND (?3 IS NULL OR field = ?3)",
+            &[
+                Value::Text(collection.into()),
+                Value::Text(key.into()),
+                field.map_or(Value::Null, |f| Value::Text(f.into())),
+            ],
+        )?;
         Ok(())
     }
 
@@ -930,10 +1018,12 @@ impl Replica {
     }
 
     /// Whether nothing of this replica's own is pending: capture is not suspended, no row is
-    /// written and not yet collected, no row a first install in steps found waits to be adopted,
-    /// and the outbox is empty. Rows held back and fields kept as this replica's own may remain:
-    /// they are not changes, [`Replica::refers`] counts their files, and a device claims them
-    /// ([`Replica::files_to_claim`]). A device may retire a file only while this holds, and only
+    /// written and not yet collected, whether or not this registry has its collection, no row a
+    /// first install in steps found waits to be adopted, and the outbox is empty. Rows held back
+    /// and fields kept as this replica's own may remain: they are not changes,
+    /// [`Replica::refers`] counts their files, and a device claims them
+    /// ([`Replica::files_to_claim`]). But a row held back of a collection this registry lacks
+    /// counts as pending, as the files it shows cannot be read. A device may retire a file only while this holds, and only
     /// with a `through` such that it has merged every envelope at or before `through` and
     /// nothing past it: never while an envelope of its own lies past an envelope it has not
     /// merged, since this replica holds that envelope's changes and not the other's, so its
@@ -945,11 +1035,19 @@ impl Replica {
     }
 
     fn pending(&self, db: &Db) -> Result<bool> {
-        if let Err(e) = self.ready(db).and_then(|s| s.state.current()) {
-            return match e {
-                Error::Suspended => Ok(true),
-                e => Err(e),
-            };
+        let kernel = match self.ready(db).and_then(|k| k.state.current().map(|_| k)) {
+            Ok(kernel) => kernel,
+            Err(Error::Suspended) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        // This registry cannot read which files a row held back of a collection it lacks shows,
+        // so it could not claim them.
+        let unread = format!(
+            "SELECT 1 FROM main.fongo_held WHERE NOT {} LIMIT 1",
+            self.registry.among()
+        );
+        if kernel.exceeds(&self.registry) && !db.query(&unread, &[])?.is_empty() {
+            return Ok(true);
         }
         for sql in [
             "SELECT 1 FROM main.fongo_dirty LIMIT 1",
@@ -1020,6 +1118,9 @@ impl Replica {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
                 let mut cx = Ctx::begin(db, &kernel)?;
+                // A write whatever the step finds: in a caller's deferred transaction it fails
+                // for the lock always, not only where there is something to remove.
+                db.pause_capture()?;
                 self.watch_files(&mut cx)?;
                 let mut purged = self.purge_in(&mut cx, before, from, rows.max(1))?;
                 purged.files = self.file_changes(&mut cx)?;

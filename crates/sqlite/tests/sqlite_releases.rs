@@ -1,6 +1,8 @@
 //! One set of database files, keyed by reals, passed between a SQLite that writes reals as
-//! SQLite 3.54.1 does and the bundled one, which writes fifteen digits: `make test-sqlite-pair`
-//! runs the stages in turn, the odd ones under the other SQLite. `FONGO_RELEASES_DIR` holds the
+//! SQLite 3.54.1 does and one that writes fifteen digits, as SQLite 3.46 does. One of them is the
+//! release this workspace bundles, and `make test-sqlite-pair` is given the other: it asks each
+//! which way it writes ([`way`]), refuses two that write alike, and runs the stages in turn, the
+//! odd ones under the first and the even ones under the second. `FONGO_RELEASES_DIR` holds the
 //! files and `FONGO_RELEASES_STAGE` names the stage.
 //!
 //! 1. Two devices make rows keyed by reals, among them pairs fifteen digits write alike, and
@@ -24,7 +26,7 @@ use std::str::FromStr;
 use fongo_sync_sqlite::core::{Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS p (x REAL NOT NULL PRIMARY KEY, label TEXT)",
@@ -62,7 +64,7 @@ impl Device {
             .await
             .unwrap();
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         Device {
             conn,
@@ -71,14 +73,14 @@ impl Device {
     }
 
     async fn run(&mut self, sql: &str) {
-        sqlx::query(sql)
+        sqlx::query(AssertSqlSafe(sql))
             .execute(&mut self.conn)
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
     async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap()
@@ -298,6 +300,29 @@ const FIFTEEN: &str = "CREATE TEMP TABLE fifteen AS SELECT collection, key,
     DELETE FROM fongo_ids WHERE key NOT IN (SELECT written FROM temp.fifteen f
         WHERE f.collection = fongo_ids.collection);
     UPDATE fongo_meta SET value = 6 WHERE key = 'layout'";
+
+/// Writes to the file `FONGO_RELEASES_WAY` names how the SQLite linked writes a real: with
+/// `seventeen` digits where they are needed, as SQLite 3.54.1, or with `fifteen`.
+#[tokio::test]
+#[ignore = "asked by make test-sqlite-pair"]
+async fn way() {
+    let mut device = Device {
+        conn: SqliteConnectOptions::new()
+            .in_memory(true)
+            .connect()
+            .await
+            .unwrap(),
+        replica: Replica::new(registry()),
+    };
+    check_source(&mut device.conn).await;
+    let way = if alike(&mut device).await {
+        "seventeen"
+    } else {
+        "fifteen"
+    };
+    let file = std::env::var_os("FONGO_RELEASES_WAY").expect("FONGO_RELEASES_WAY");
+    std::fs::write(file, way).unwrap();
+}
 
 #[tokio::test]
 #[ignore = "a stage of make test-sqlite-pair"]

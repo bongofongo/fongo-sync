@@ -185,4 +185,22 @@ mod tests {
         assert_eq!(Reader::new(&[2, 0, 0]).len(2), Err(DecodeError::Truncated));
         assert_eq!(Reader::new(&[2, 0, 0]).len(1), Ok(2));
     }
+
+    /// Multiplied without a check, such a count wraps round to a few bytes, and a decoder would
+    /// then ask for memory for all of it.
+    #[test]
+    fn a_count_whose_length_in_bytes_overflows_is_refused() {
+        for unit in [2usize, 9, 32, 47] {
+            let count = usize::MAX / unit + 1;
+            assert!(count.wrapping_mul(unit) < unit);
+            let mut out = Vec::new();
+            put_varint(&mut out, count as u64);
+            out.extend_from_slice(&[0; 64]);
+            assert_eq!(
+                Reader::new(&out).len(unit),
+                Err(DecodeError::Truncated),
+                "{unit}"
+            );
+        }
+    }
 }

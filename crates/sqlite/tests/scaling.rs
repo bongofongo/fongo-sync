@@ -16,7 +16,7 @@ use std::str::FromStr;
 use fongo_sync_sqlite::core::Change;
 use fongo_sync_sqlite::{Collection, Registry, Replica};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::visits::{Tally, Visits};
 
 const N: u32 = 150;
@@ -42,8 +42,12 @@ const SCHEMA: &[&str] = &[
 /// Books, minted, with an identity; a note on a book, minted; a book's tag, keyed by its book.
 /// With `identity` false, books are declared without theirs.
 fn registry(identity: bool) -> Registry {
-    let books = Collection::minted("books", "books", "id")
-        .field("title")
+    registry_with(identity, Collection::field)
+}
+
+/// [`registry`], with a book's title and a note's body declared as `text` declares them.
+fn registry_with(identity: bool, text: fn(Collection, &str) -> Collection) -> Registry {
+    let books = text(Collection::minted("books", "books", "id"), "title")
         .field("isbn")
         .field("year");
     Registry::new(vec![
@@ -52,9 +56,10 @@ fn registry(identity: bool) -> Registry {
         } else {
             books
         },
-        Collection::minted("notes", "notes", "id")
-            .owner("book_id", "books")
-            .field("body"),
+        text(
+            Collection::minted("notes", "notes", "id").owner("book_id", "books"),
+            "body",
+        ),
         Collection::natural("tags", "tags", &["book_id", "tag"])
             .owner("book_id", "books")
             .field("tag"),
@@ -76,7 +81,7 @@ async fn database() -> SqliteConnection {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 /// Writes `books` books, from the `from`th, each with an isbn of its own, a note and a tag.
@@ -266,11 +271,11 @@ async fn opened(shelves: usize) -> (Tally, u64) {
     (visits.take(), schema.unsigned_abs())
 }
 
-/// Opening a library passes over its whole schema, which has no index, about four times for each
-/// collection: SQLite drops each capture trigger the open lays again by a pass, and the open looks
-/// for each collection's table. The schema grows with the collections, so a further question of it
-/// for every collection or trigger costs in their square: one for each trigger makes about eight
-/// passes a collection, and fails.
+/// Opening a library whose capture is as this build lays it passes over its whole schema, which has
+/// no index, twice however many collections it has. Where the open lays the capture triggers
+/// again, SQLite drops each by a pass, about three for each collection. The schema grows with the
+/// collections, so a further question of it for every collection or trigger costs in their square.
+/// The speed ratchet holds the two passes; the bound here has room for laying them.
 #[tokio::test]
 #[ignore = "part of the speed suite: make speed"]
 async fn opening_passes_over_the_schema_a_few_times_a_collection() {
@@ -335,11 +340,11 @@ async fn an_identity_declared_over_rows_held_costs_in_proportion_to_them() {
 
 /// What a first install in steps over `books` books the application wrote before it cost: later
 /// steps adopt the rows the first one found.
-async fn first_install(books: u32) -> Tally {
+async fn first_install(books: u32, registry: Registry) -> Tally {
     let mut conn = database().await;
     write_books(&mut conn, 1, books).await;
-    let tally = installed_in_steps(&Replica::new(registry(true)), &mut conn).await;
-    let replica = Replica::new(registry(true));
+    let replica = Replica::new(registry);
+    let tally = installed_in_steps(&replica, &mut conn).await;
     let changes = drain(&replica, &mut conn).await;
     assert!(
         changes.len() >= 3 * books as usize,
@@ -352,9 +357,130 @@ async fn first_install(books: u32) -> Tally {
 #[tokio::test]
 #[ignore = "part of the speed suite: make speed"]
 async fn a_first_install_in_steps_costs_in_proportion_to_the_rows() {
-    let small = first_install(N).await;
-    let large = first_install(N * 10).await;
+    let small = first_install(N, registry(true)).await;
+    let large = first_install(N * 10, registry(true)).await;
     linear("a first install in steps", &small, &large);
+}
+
+/// Each text found in a field that reports conflicts is remembered until it is sent.
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn a_first_install_of_fields_that_report_conflicts_costs_in_proportion_to_the_rows() {
+    let reporting = || registry_with(true, Collection::field_reporting_conflicts);
+    let small = first_install(N, reporting()).await;
+    let large = first_install(N * 10, reporting()).await;
+    linear(
+        "a first install in steps, reporting conflicts",
+        &small,
+        &large,
+    );
+}
+
+/// What forgetting the texts a first install over `books` books found cost, each page of what it
+/// sends released as it is read back, as a client does, with a text of every tenth book edited
+/// after the install and `kept` reports waiting for an apply.
+async fn released(books: u32, kept: u32) -> Tally {
+    let mut conn = database().await;
+    write_books(&mut conn, 1, books).await;
+    let replica = Replica::new(registry_with(true, Collection::field_reporting_conflicts));
+    installed_in_steps(&replica, &mut conn).await;
+    run(
+        &mut conn,
+        "UPDATE books SET title = title || '!' WHERE id % 10 = 0",
+    )
+    .await;
+    collect_in_steps(&replica, &mut conn).await;
+    // As a report kept, whose values nothing here reads.
+    run(
+        &mut conn,
+        &format!(
+            "INSERT INTO fongo_bases (collection, gid, field, local, local_clock, seq)
+             SELECT '$overwritten', id, 'title', x'', '', {} FROM books WHERE id <= {kept}",
+            i64::MAX
+        ),
+    )
+    .await;
+    let mut all = Tally::default();
+    loop {
+        let outbox = replica.outbox(&mut conn, PAGE).await.unwrap();
+        if outbox.changes.is_empty() {
+            break;
+        }
+        replica
+            .acknowledge(&mut conn, outbox.through)
+            .await
+            .unwrap();
+        let visits = Visits::watch(&mut conn).await;
+        replica
+            .release_bases(&mut conn, outbox.through)
+            .await
+            .unwrap();
+        for (text, cost) in visits.take().0 {
+            *all.0.entry(text).or_default() += cost;
+        }
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_bases")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(left, i64::from(kept), "bases left once all is released");
+    all
+}
+
+/// A release passes over the texts it forgets and no other still remembered, so that what a first
+/// install found is forgotten in proportion to it, however many releases that takes.
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn releasing_what_a_first_install_found_costs_in_proportion_to_it() {
+    let small = released(N, 10).await;
+    let large = released(N * 10, 10).await;
+    linear("releases after a first install", &small, &large);
+}
+
+/// What the apply cost that reports the title of each of `books` books that gave way to the
+/// library's, which came before the field was declared, as an install found; and how long it took.
+async fn reported(books: u32) -> (Tally, std::time::Duration) {
+    let wide = Replica::new(registry_with(true, Collection::field_reporting_conflicts));
+    let mut library = database().await;
+    wide.install(&mut library).await.unwrap();
+    write_books(&mut library, 1, books).await;
+    collect_in_steps(&wide, &mut library).await;
+    let changes = drain(&wide, &mut library).await;
+    let mut conn = database().await;
+    let nothing = Registry::new(vec![
+        Collection::minted("books", "books", "id").field("year"),
+    ]);
+    let narrow = Replica::new(nothing.unwrap());
+    narrow.install(&mut conn).await.unwrap();
+    apply_in_parts(&narrow, &mut conn, &changes).await;
+    run(&mut conn, "UPDATE books SET title = 'found ' || id").await;
+    wide.install(&mut conn).await.unwrap();
+    let visits = Visits::watch(&mut conn).await;
+    let began = std::time::Instant::now();
+    let applied = wide.apply(&mut conn, &[]).await.unwrap();
+    let took = began.elapsed();
+    let told: std::collections::BTreeSet<_> = applied
+        .conflicts
+        .iter()
+        .map(|c| (c.collection.clone(), c.gid, c.field.clone()))
+        .collect();
+    assert_eq!(
+        (applied.conflicts.len(), told.len()),
+        (books as usize, books as usize),
+        "each text once"
+    );
+    (visits.take(), took)
+}
+
+/// Each text that gave way is looked for once among what the apply reports already. The counts
+/// tell of the statements, and the times printed of the comparing, which no count here sees.
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn reporting_what_an_install_found_to_give_way_costs_in_proportion_to_it() {
+    let (small, took) = reported(N).await;
+    let (large, took_10) = reported(N * 10).await;
+    eprintln!("reporting {N} texts took {took:?}, and ten times as many {took_10:?}");
+    linear("reports of what gave way", &small, &large);
 }
 
 /// What the application's own writes cost with the replica's capture on them: `books` books

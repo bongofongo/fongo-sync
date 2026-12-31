@@ -45,7 +45,7 @@ use fongo_sync_protocol::{
     random_request_nonce,
 };
 use fongo_sync_sqlite::{Fetch, FilesFrom, Replica};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
 use crate::credentials::Credentials;
 use crate::error::Error;
@@ -55,8 +55,8 @@ use crate::queue::{
 use crate::state;
 use crate::store::{FileStore, PartialFile, PartialToken};
 use crate::transfer::{
-    DAY, FetchModes, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, begin_transfer,
-    file_failure, not_now, read_count, refused, store_error, write,
+    DAY, FetchModes, Held, Outcome, READ_LEN, READ_ON, Run, TransferReport, begin, begin_transfer,
+    file_failure, not_now, read_count, refused, server_failure, store_error, write, write_held,
 };
 use crate::transport::Transport;
 
@@ -170,7 +170,13 @@ pub async fn queued_partials(
     read
 }
 
-const KEY: &str = "library = ?1 AND hash = ?2 AND size = ?3";
+/// The condition naming one download's row, by the first three parameters: a macro, so that the
+/// statements it is part of are literals.
+macro_rules! key {
+    () => {
+        "library = ?1 AND hash = ?2 AND size = ?3"
+    };
+}
 
 #[derive(Clone, Copy)]
 enum Selection<'a> {
@@ -185,6 +191,7 @@ struct Local<'a> {
     library: LibraryId,
     token: [u8; 16],
     clock: &'a (dyn Fn() -> u64 + Sync),
+    held: &'a Held,
 }
 
 impl Local<'_> {
@@ -203,18 +210,19 @@ async fn claim(
     let (library, owner, now) = (run.library, &run.token, run.now());
     let fresh = PartialToken(random_request_nonce().map_err(|_| Error::Randomness)?);
     let size = size_of(file)?;
-    write(conn, async |tx: &mut SqliteConnection| {
+    write_held(run.held, conn, async |tx: &mut SqliteConnection| {
         if let Selection::Due(observed) = selection
             && observed.pending(tx, library).await?.is_none()
         {
             return Ok(Claimed::Superseded);
         }
-        let found = sqlx::query(&format!(
+        let found = sqlx::query(AssertSqlSafe(format!(
             "SELECT added, requested, chunks_done, partial, accepting, lease_owner, lease_until,
                     retry_at, {}
-               FROM main.fongo_client_downloads WHERE {KEY}",
-            queue::download_wait_sql()
-        ))
+               FROM main.fongo_client_downloads WHERE {}",
+            queue::download_wait_sql(),
+            key!()
+        )))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size)
@@ -275,17 +283,15 @@ async fn claim(
         // correction after cancellation can start that same wait again.
         // Offline recovery may run before the deadline and must preserve it.
         let claimed_retry = match selection {
-            Selection::Due(_) => 0,
+            Selection::Due(_) => retry_at.min(0),
             Selection::Local | Selection::Requested => {
                 let wait: i64 = r.try_get(8)?;
                 retry_at.min(at(now).saturating_add(wait))
             }
         };
-        sqlx::query(&format!(
-            "UPDATE main.fongo_client_downloads
+        sqlx::query(concat!("UPDATE main.fongo_client_downloads
                 SET partial = ?4, chunks_done = ?5, lease_owner = ?6, lease_until = ?7, retry_at = ?8
-              WHERE {KEY}"
-        ))
+              WHERE ", key!()))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size)
@@ -319,10 +325,8 @@ async fn progress(
     token: &PartialToken,
     chunks: u64,
 ) -> Result<bool, Error> {
-    let updated = sqlx::query(&format!(
-        "UPDATE main.fongo_client_downloads SET chunks_done = ?4, lease_owner = ?5, lease_until = ?6
-          WHERE {KEY} AND partial IS ?7 AND accepting = 0"
-    ))
+    let updated = sqlx::query(concat!("UPDATE main.fongo_client_downloads SET chunks_done = ?4, lease_owner = ?5, lease_until = ?6
+          WHERE ", key!(), " AND partial IS ?7 AND accepting = 0"))
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -347,12 +351,14 @@ async fn let_go<S: FileStore>(
     delete: Option<i64>,
 ) -> Result<bool, Error> {
     let (library, token) = (run.library, &claim.token);
-    let named = write(conn, async |tx: &mut SqliteConnection| {
+    let named = write_held(run.held, conn, async |tx: &mut SqliteConnection| {
         let mut named = 0;
         if let Some(added) = delete {
-            named += sqlx::query(&format!(
+            named += sqlx::query(concat!(
                 "DELETE FROM main.fongo_client_downloads
-                  WHERE {KEY} AND partial IS ?4 AND added = ?5 AND lease_owner IS ?6"
+                  WHERE ",
+                key!(),
+                " AND partial IS ?4 AND added = ?5 AND lease_owner IS ?6"
             ))
             .bind(&library.0[..])
             .bind(&file.hash.0[..])
@@ -364,9 +370,11 @@ async fn let_go<S: FileStore>(
             .await?
             .rows_affected();
         }
-        named += sqlx::query(&format!(
+        named += sqlx::query(concat!(
             "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
-              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5"
+              WHERE ",
+            key!(),
+            " AND partial IS ?4 AND lease_owner IS ?5"
         ))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
@@ -396,9 +404,11 @@ async fn discard_if_unnamed<S: FileStore>(
     file: &FileRef,
     token: &PartialToken,
 ) -> Result<(), Error> {
-    let named: bool = sqlx::query_scalar(&format!(
+    let named: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS(SELECT 1 FROM main.fongo_client_downloads
-         WHERE {KEY} AND partial IS ?4)"
+         WHERE ",
+        key!(),
+        " AND partial IS ?4)"
     ))
     .bind(&library.0[..])
     .bind(&file.hash.0[..])
@@ -447,13 +457,14 @@ async fn replace_expired(
     }
     let chunks = copy.map_or(0, |claim| claim.chunks_done);
     let wait = queue::download_wait_sql();
-    let changed = sqlx::query(&format!(
+    let changed = sqlx::query(AssertSqlSafe(format!(
         "UPDATE main.fongo_client_downloads SET partial = ?5, chunks_done = ?6,
                 lease_owner = NULL, lease_until = ?10,
                 retry_at = CASE WHEN retry_at - ({wait}) > ?11 THEN ?11 + ({wait}) ELSE retry_at END
-         WHERE {KEY} AND partial IS ?4 AND accepting = 0 AND lease_owner IS ?9
-           AND lease_until = ?7 AND chunks_done = ?8"
-    ))
+         WHERE {} AND partial IS ?4 AND accepting = 0 AND lease_owner IS ?9
+           AND lease_until = ?7 AND chunks_done = ?8",
+        key!()
+    )))
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])
     .bind(size_of(file)?)
@@ -485,7 +496,7 @@ async fn mark(
     replace: Option<Expired>,
 ) -> Result<Marked, Error> {
     let (library, owner) = (run.library, run.token);
-    write(conn, async |tx: &mut SqliteConnection| {
+    write_held(run.held, conn, async |tx: &mut SqliteConnection| {
         let now = run.now();
         let until = lease_end(now);
         if let Some(source) = replace
@@ -495,11 +506,9 @@ async fn mark(
         }
         // A recovery taking over a marked partial keeps its token. Check
         // the owner too, since verification can outlast the lease.
-        let requested: Option<bool> = sqlx::query_scalar(&format!(
-            "SELECT requested FROM main.fongo_client_downloads
-              WHERE {KEY} AND partial IS ?4 AND accepting = ?5
-                AND (?5 = 0 OR lease_owner IS ?6)"
-        ))
+        let requested: Option<bool> = sqlx::query_scalar(concat!("SELECT requested FROM main.fongo_client_downloads
+              WHERE ", key!(), " AND partial IS ?4 AND accepting = ?5
+                AND (?5 = 0 OR lease_owner IS ?6)"))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
@@ -514,11 +523,19 @@ async fn mark(
         let mode = run.replica.fetch_of(tx, &[file.hash]).await?[0];
         if !wanted(mode, requested) {
             for sql in [
-                "DELETE FROM main.fongo_client_downloads WHERE {KEY} AND partial IS ?4 AND added = ?5",
-                "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
-                  WHERE {KEY} AND partial IS ?4",
+                concat!(
+                    "DELETE FROM main.fongo_client_downloads WHERE ",
+                    key!(),
+                    " AND partial IS ?4 AND added = ?5"
+                ),
+                concat!(
+                    "UPDATE main.fongo_client_downloads SET partial = NULL, chunks_done = 0, accepting = 0
+                  WHERE ",
+                    key!(),
+                    " AND partial IS ?4"
+                ),
             ] {
-                sqlx::query(&sql.replace("{KEY}", KEY))
+                sqlx::query(sql)
                     .bind(&library.0[..])
                     .bind(&file.hash.0[..])
                     .bind(size_of(file)?)
@@ -534,11 +551,9 @@ async fn mark(
         // Record all verified chunks atomically with the acceptance mark.
         let chunks = i64::try_from(queue::chunks_of(file))
             .map_err(|_| state::corrupt("a chunk count exceeds i64"))?;
-        sqlx::query(&format!(
-            "UPDATE main.fongo_client_downloads
+        sqlx::query(concat!("UPDATE main.fongo_client_downloads
                 SET accepting = 1, lease_owner = ?5, lease_until = ?6, chunks_done = ?7
-              WHERE {KEY} AND partial IS ?4"
-        ))
+              WHERE ", key!(), " AND partial IS ?4"))
         .bind(&library.0[..])
         .bind(&file.hash.0[..])
         .bind(size_of(file)?)
@@ -563,15 +578,23 @@ async fn accepted(
     claim: &Claim,
 ) -> Result<(), Error> {
     let library = run.library;
-    write(conn, async |tx: &mut SqliteConnection| {
+    write_held(run.held, conn, async |tx: &mut SqliteConnection| {
         for sql in [
-            "DELETE FROM main.fongo_client_downloads
-              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5 AND added = ?6",
-            "UPDATE main.fongo_client_downloads
+            concat!(
+                "DELETE FROM main.fongo_client_downloads
+              WHERE ",
+                key!(),
+                " AND partial IS ?4 AND lease_owner IS ?5 AND added = ?6"
+            ),
+            concat!(
+                "UPDATE main.fongo_client_downloads
                 SET partial = NULL, chunks_done = 0, accepting = 0, lease_owner = NULL
-              WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5",
+              WHERE ",
+                key!(),
+                " AND partial IS ?4 AND lease_owner IS ?5"
+            ),
         ] {
-            sqlx::query(&sql.replace("{KEY}", KEY))
+            sqlx::query(sql)
                 .bind(&library.0[..])
                 .bind(&file.hash.0[..])
                 .bind(size_of(file)?)
@@ -596,16 +619,18 @@ async fn accepted(
 /// and handed to [`FileStore::accept`] only if it matches and the file is still wanted; no
 /// unverified byte is ever accepted, whatever other runs on the same tables do meanwhile.
 ///
-/// A file the server does not hold complete is set aside as [`FileRefusal::NotOnServer`]; one
-/// whose bytes or shape fail verification, as [`FileRefusal::Damaged`], tried again after a
-/// backoff that grows to a week, since a complete blob never changes: one completed with other
-/// content under its reference stays damaged for as long as anything refers to it, a limit of
-/// this version of the protocol. A library that is not entitled still downloads. A store failure,
-/// or an answer this build does not expect, about one file sets that file aside, and the run goes
-/// on with the next; a file the store cannot serve now ([`crate::StoreError::not_now`]) is left
-/// due with its progress, and the run takes the next in its place. A partial file no row names
-/// any more is discarded; one the store cannot discard, now or at all, is left behind, and what
-/// became of its file stands.
+/// A file the server does not hold complete is set aside as [`FileRefusal::NotOnServer`], for 15
+/// seconds, then 1, 4 and 16 minutes, then an hour, doubling up to a day: the row that names a file
+/// reaches the server before the file does, so run again 15 seconds after a run that set files
+/// aside ([`TransferReport::parked`]). One whose bytes or shape fail verification, as
+/// [`FileRefusal::Damaged`], tried again after a backoff that grows to a week, since a complete
+/// blob never changes: one completed with other content under its reference stays damaged for as
+/// long as anything refers to it, a limit of this version of the protocol. A library that is not
+/// entitled still downloads. A store failure, or an answer this build does not expect, about one
+/// file sets that file aside, and the run goes on with the next; a file the store cannot serve now
+/// ([`crate::StoreError::not_now`]) is left due with its progress, and the run takes the next in
+/// its place. A partial file no row names any more is discarded; one the store cannot discard, now
+/// or at all, is left behind, and what became of its file stands.
 ///
 /// If another transfer changes fetch modes, this run may finish its current file
 /// but leaves further claims to a run with the new modes.
@@ -615,14 +640,19 @@ async fn accepted(
 /// ten minutes, after which the next run starts that file afresh.
 ///
 /// It fails, leaving the row as it was, on a transport error, [`Error::ClockSkew`], a removed
-/// device, a server over a temporary limit ([`Error::is_temporary`]) or a database error. Run it
-/// on a connection of its own, beside [`crate::sync`].
+/// device, a server over a temporary limit ([`Error::is_temporary`]) or a database error, and, as
+/// [`crate::upload`] does, where the server fails, until the third run in which that meets the
+/// same file. A store with no room ([`crate::StoreError::full`]) ends it the same way, as
+/// [`Error::Store`]. Run it on a connection of its own, beside [`crate::sync`].
 ///
 /// An [`Error::Transport`] that [`is_unsent`](crate::TransportError::is_unsent) says only that the
 /// request that failed never left this device: an earlier request of the same call may have reached
 /// the server and been acted on. Treat it as any other transport failure.
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
+///
+/// An application of `fongo-sync-app` calls `Library::download` instead, which opens that connection
+/// and keeps a leave or a move of the library from running meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub async fn download<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
@@ -780,6 +810,9 @@ pub async fn queue_missing_downloads<S: FileStore>(
 /// the server and been acted on. Treat it as any other transport failure.
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
+///
+/// An application of `fongo-sync-app` calls `Library::fetch` instead, which opens that connection
+/// and keeps a leave or a move of the library from running meanwhile.
 pub async fn fetch<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -844,7 +877,8 @@ pub async fn fetch<T: Transport, S: FileStore>(
 /// transfer. A missing source or one with no complete recorded chunk
 /// resets progress to zero. A failed copy leaves the expired writer's row intact. Store errors
 /// during copying are returned directly except for [`crate::StoreError::not_now`],
-/// which leaves the file queued. Other store failures are handled as in [`download`].
+/// which leaves the file queued. Other store failures are handled as in [`download`], which
+/// returns only [`crate::StoreError::full`].
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
 pub async fn finish_download<S: FileStore>(
@@ -865,6 +899,7 @@ pub async fn finish_download<S: FileStore>(
             library,
             clock: &now,
             token: random_request_nonce().map_err(|_| Error::Randomness)?,
+            held: &Held::default(),
         };
         match claim(conn, &run, &file, Selection::Local).await? {
             Claimed::Superseded => unreachable!("local recovery uses no transfer modes"),
@@ -925,10 +960,12 @@ pub async fn finish_download<S: FileStore>(
                     Ok(Prepared::Missing) => {
                         // Nothing left to inspect offline. Keep the download
                         // and its retry deadline, but retire the missing token.
-                        sqlx::query(&format!(
+                        sqlx::query(concat!(
                             "UPDATE main.fongo_client_downloads
                                 SET lease_owner = NULL, partial = NULL, chunks_done = 0
-                              WHERE {KEY} AND lease_owner IS ?4 AND partial IS ?5 AND accepting = 0"
+                              WHERE ",
+                            key!(),
+                            " AND lease_owner IS ?4 AND partial IS ?5 AND accepting = 0"
                         ))
                         .bind(&library.0[..])
                         .bind(&file.hash.0[..])
@@ -998,7 +1035,9 @@ async fn download_row<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         library: run.library,
         token: run.token,
         clock: run.rpc.now,
+        held: &run.held,
     };
+    run.held.turn().await;
     let claim = match claim(conn, &local, &row.file, selection).await? {
         Claimed::Superseded => return Ok(Came::Superseded),
         Claimed::Gone => return Ok(Came::Gone),
@@ -1023,6 +1062,13 @@ async fn record(
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if not_now(&error) => Outcome::Away,
+        Err(error)
+            if server_failure(&error)
+                && queue::server_failed(conn, Queue::Downloads, library, &row.file, owner)
+                    .await? =>
+        {
+            return Err(error);
+        }
         Err(error) if file_failure(&error) => Outcome::Park(None, Retry::Backoff),
         Err(error) => {
             // A run that ends lets the file go at once; one dropped holds it until its lease
@@ -1041,10 +1087,12 @@ async fn record(
             };
             // The store was unavailable. Leave the retry as it was, unless
             // another request made the file due again while we held it.
-            sqlx::query(&format!(
+            sqlx::query(concat!(
                 "UPDATE main.fongo_client_downloads SET lease_owner = NULL,
                     retry_at = CASE WHEN added = ?5 THEN ?6 ELSE retry_at END
-                  WHERE {KEY} AND lease_owner IS ?4"
+                  WHERE ",
+                key!(),
+                " AND lease_owner IS ?4"
             ))
             .bind(&library.0[..])
             .bind(&row.file.hash.0[..])
@@ -1066,7 +1114,7 @@ async fn record(
                 added: claim.added,
                 ..*row
             };
-            write(conn, async |tx: &mut SqliteConnection| {
+            write_held(run.held, conn, async |tx: &mut SqliteConnection| {
                 queue::park(
                     tx,
                     Queue::Downloads,
@@ -1468,11 +1516,13 @@ async fn repair_marked<S: FileStore>(
             };
         }
     };
-    let changed = sqlx::query(&format!(
+    let changed = sqlx::query(concat!(
         "UPDATE main.fongo_client_downloads
             SET partial = ?6, chunks_done = ?7, accepting = ?8,
                 lease_owner = CASE WHEN ?8 THEN lease_owner ELSE NULL END
-          WHERE {KEY} AND partial IS ?4 AND lease_owner IS ?5 AND accepting = 1"
+          WHERE ",
+        key!(),
+        " AND partial IS ?4 AND lease_owner IS ?5 AND accepting = 1"
     ))
     .bind(&run.library.0[..])
     .bind(&file.hash.0[..])
@@ -1582,7 +1632,8 @@ async fn verified_bytes<P: PartialFile>(partial: &mut P, file: &FileRef) -> Resu
 /// One indexed upload lookup per hash, with one trip to SQLite per page.
 /// Bind a single buffer of fixed-width hashes to stay within SQLite's
 /// variable limit. The queue key starts with (library, hash), so any
-/// queued size excludes that content.
+/// queued size excludes that content. The look's record of a content it
+/// found nowhere, the only row refused so, is no upload.
 async fn unqueued(
     conn: &mut SqliteConnection,
     library: LibraryId,
@@ -1598,12 +1649,14 @@ async fn unqueued(
              SELECT i FROM positions WHERE NOT EXISTS (
                 SELECT 1 FROM main.fongo_client_uploads
                  WHERE library = ?2 AND hash = substr(?3, 1 + i * ?4, ?4)
+                   AND refusal IS NOT ?5
              ) ORDER BY i",
         )
         .bind(page.len() as i64)
         .bind(&library.0[..])
         .bind(packed)
         .bind(page[0].0.len() as i64)
+        .bind(FileRefusal::NotOnServer.code())
         .fetch_all(&mut *conn)
         .await?;
         candidates.extend(positions.into_iter().map(|i| page[i as usize]));

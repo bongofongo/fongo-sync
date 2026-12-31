@@ -78,10 +78,48 @@ pub(crate) mod serde_digest {
     }
 }
 
+/// [`serde_digest`] for a digest that may be absent.
+pub(crate) mod serde_optional_digest {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Digest(#[serde(with = "super::serde_digest")] [u8; 32]);
+
+    pub(crate) fn serialize<S: Serializer>(
+        digest: &Option<[u8; 32]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        digest.map(Digest).serialize(s)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        Ok(Option::<Digest>::deserialize(d)?.map(|digest| digest.0))
+    }
+}
+
 /// Like [`decode_array`], but only lowercase digits.
 pub(crate) fn decode_lower<const N: usize>(text: &str) -> Option<[u8; N]> {
     if !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     decode_array(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_hex_digits_are_read() {
+        for c in (0..=0x7f).map(char::from) {
+            let value = c.to_digit(16).map(|v| [v as u8]);
+            assert_eq!(decode_array::<1>(&format!("0{c}")), value, "{c:?}");
+            let high = value.map(|[v]| [v << 4]);
+            assert_eq!(decode_array::<1>(&format!("{c}0")), high, "{c:?}");
+            let lower = value.filter(|_| !c.is_ascii_uppercase());
+            assert_eq!(decode_lower::<1>(&format!("0{c}")), lower, "{c:?}");
+        }
+    }
 }

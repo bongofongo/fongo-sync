@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fongo_sync_protocol::api::{DeviceRecord, SignedWrapKey};
 use fongo_sync_protocol::{
-    DeviceId, LibraryId, LibraryKeys, MemberCheck, SigningKey, WrapKey, WrapSecret,
+    DeviceId, LibraryId, LibraryKeys, MemberCheck, SigningKey, VerifyingKey, WrapKey, WrapSecret,
     generate_signing_key,
 };
 use thiserror::Error;
@@ -31,6 +33,11 @@ const LEN: usize = LEN_WITHOUT_WRAP + 32;
 /// any other, but registered no wrap key and no membership proof, and has no way to register them
 /// later under its key.
 ///
+/// Credentials kept from one sync to the next, and their clones, also remember in memory the public
+/// keys of the library's devices, so that a sync asks the server for the device list only for a
+/// device it does not know. [`Credentials::to_bytes`] leaves them out: the database a sync runs on
+/// keeps them beside its position in the log, where the first sync after a restart finds them.
+///
 /// `Debug` shows only the public parts.
 #[derive(Clone)]
 pub struct Credentials {
@@ -38,6 +45,7 @@ pub struct Credentials {
     device: SigningKey,
     epoch: u32,
     wrap: Option<WrapSecret>,
+    listed: Arc<Mutex<HashMap<DeviceId, VerifyingKey>>>,
 }
 
 /// Why stored credentials could not be read.
@@ -64,6 +72,7 @@ impl Credentials {
             device,
             epoch,
             wrap: None,
+            listed: Arc::default(),
         }
     }
 
@@ -146,6 +155,23 @@ impl Credentials {
         self.wrap.as_ref().map(WrapSecret::wrap_key)
     }
 
+    /// The key of `device`, if a device list these credentials were given held it.
+    pub(crate) fn listed(&self, device: DeviceId) -> Option<VerifyingKey> {
+        self.known().get(&device).copied()
+    }
+
+    /// Keeps the keys of a device list, as the server answered it or as a database kept it, beside those of earlier ones: another
+    /// sync with a clone may have kept a later list meanwhile. An id is a hash of its key, so none
+    /// kept goes wrong.
+    pub(crate) fn keep_listed(&self, keys: &[VerifyingKey]) {
+        self.known()
+            .extend(keys.iter().map(|key| (DeviceId::of(key), *key)));
+    }
+
+    fn known(&self) -> MutexGuard<'_, HashMap<DeviceId, VerifyingKey>> {
+        self.listed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Checks another device's record of this library against the secret these credentials hold:
     /// whether its membership proof shows that whoever registered it held the secret. See
     /// [`DeviceRecord::check_member_proof`].
@@ -214,6 +240,7 @@ impl Credentials {
             device: SigningKey::from_bytes(&seed),
             epoch: u32::from_be_bytes(epoch),
             wrap,
+            listed: Arc::default(),
         })
     }
 }
@@ -243,6 +270,19 @@ mod tests {
 
     fn wrapped() -> Credentials {
         credentials().with_wrap_secret(WrapSecret::from_bytes(&[0x7c; 32]))
+    }
+
+    /// Two syncs with clones may each fetch the list, and the one read first be kept last.
+    #[test]
+    fn a_device_listed_once_stays_known_when_an_older_list_is_kept_after() {
+        let key = |n| SigningKey::from_bytes(&[n; 32]).verifying_key();
+        let (first, second) = (key(1), key(2));
+        let credentials = credentials();
+        credentials.clone().keep_listed(&[first, second]);
+        credentials.keep_listed(&[first]);
+        for key in [first, second] {
+            assert_eq!(credentials.listed(DeviceId::of(&key)), Some(key));
+        }
     }
 
     #[test]

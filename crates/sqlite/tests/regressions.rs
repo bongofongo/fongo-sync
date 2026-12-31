@@ -7,7 +7,7 @@ mod support;
 use std::collections::BTreeSet;
 
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
-use fongo_sync_sqlite::{Collection, Registry, Resume};
+use fongo_sync_sqlite::{Applied, Collection, Held, HeldReason, Registry, Resume};
 use support::peer::{Peer, later, make, same_everywhere, settle};
 
 fn change(collection: &str, gid: Gid, field: &str, value: Value, wall_ms: u64) -> Change {
@@ -3680,6 +3680,13 @@ async fn set_back(seed: u64, apart: bool) -> Vec<Vec<(String, String, String, bo
         .run("INSERT INTO books (title, status, note) VALUES ('one', 'reading', 'x')")
         .await;
     settle(&mut peers, &mut hub).await;
+    // As an application does once it has read the log past what it sent: the others have seen x.
+    let made = &mut peers[0];
+    let replica = made.replica.clone();
+    replica
+        .release_bases(&mut made.conn, i64::MAX)
+        .await
+        .unwrap();
     peers[2].run("UPDATE books SET note = 'z'").await;
     peers[2].push(&mut hub).await;
     peers[1].pull(&hub).await;
@@ -3741,11 +3748,14 @@ async fn a_remote_set_back_after_its_change_was_reported_is_reported_again() {
 
 // What a table refuses, or retries, never stops an apply.
 
-/// Applies to a fresh replica `n` books whose titles, unique in the table but not an identity,
-/// all move one place along at once, in the order that lets one write succeed per round. Returns
-/// the statements the second apply ran and how many books it left waiting.
-async fn statements_to_shift_titles(n: u64) -> (u64, usize) {
-    let schema = ["CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT UNIQUE)"];
+/// Applies to a fresh replica `n` books whose titles, held unique by `index` but not an
+/// identity, all move one place along at once, each to the title of the next. Returns the
+/// statements the second apply ran and how many books it left waiting.
+async fn statements_to_shift_titles(n: u64, index: &str) -> (u64, usize) {
+    let schema = [
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+        index,
+    ];
     let registry = || {
         Registry::new(vec![
             Collection::minted("books", "books", "id").field("title"),
@@ -3774,13 +3784,25 @@ async fn statements_to_shift_titles(n: u64) -> (u64, usize) {
     (statements.count(), applied.waiting)
 }
 
-/// Each round of retrying what a table refused writes one book, so without a bound on the rounds
-/// the work would grow as the square of the books.
+/// The plan does not order writes by an index on an expression, and each round of retrying what
+/// the table refused writes one book, so without a bound on the rounds the work would grow as the
+/// square of the books.
 #[tokio::test]
 async fn retrying_refused_writes_takes_a_bounded_number_of_rounds() {
-    let (small, waiting) = statements_to_shift_titles(40).await;
+    let index = "CREATE UNIQUE INDEX titles ON books (lower(title))";
+    let (small, waiting) = statements_to_shift_titles(40, index).await;
     assert!(waiting > 0, "every book was written in one apply");
-    let (large, _) = statements_to_shift_titles(160).await;
+    let (large, _) = statements_to_shift_titles(160, index).await;
+    assert!(large < small * 6, "{small} then {large}");
+}
+
+#[tokio::test]
+async fn a_shift_of_values_only_the_table_holds_unique_takes_work_in_proportion_to_the_rows() {
+    let index = "CREATE UNIQUE INDEX titles ON books (title)";
+    let (small, waiting) = statements_to_shift_titles(40, index).await;
+    assert_eq!(waiting, 0);
+    let (large, waiting) = statements_to_shift_titles(160, index).await;
+    assert_eq!(waiting, 0);
     assert!(large < small * 6, "{small} then {large}");
 }
 
@@ -3893,6 +3915,109 @@ async fn a_value_a_table_or_its_triggers_refuse_is_held_and_everything_else_appl
     assert_eq!(sent.len(), 1, "{sent:#?}");
 }
 
+// A full-text index an application keeps by triggers.
+
+const ITEMS: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT UNIQUE, title TEXT)";
+
+/// An FTS5 index over `items` that reads its text from the table, and the triggers that keep it.
+const TITLES: [&str; 4] = [
+    "CREATE VIRTUAL TABLE titles USING fts5(title, content='items', content_rowid='id')",
+    "CREATE TRIGGER titles_ai AFTER INSERT ON items
+     BEGIN INSERT INTO titles (rowid, title) VALUES (NEW.id, NEW.title); END",
+    "CREATE TRIGGER titles_ad AFTER DELETE ON items
+     BEGIN INSERT INTO titles (titles, rowid, title) VALUES ('delete', OLD.id, OLD.title); END",
+    "CREATE TRIGGER titles_au AFTER UPDATE ON items
+     BEGIN INSERT INTO titles (titles, rowid, title) VALUES ('delete', OLD.id, OLD.title);
+           INSERT INTO titles (rowid, title) VALUES (NEW.id, NEW.title); END",
+];
+
+fn coded_items() -> Registry {
+    Registry::new(vec![
+        Collection::minted("items", "items", "id")
+            .field("code")
+            .field("title")
+            .identity(&["code"]),
+    ])
+    .unwrap()
+}
+
+/// Fails unless the index holds what the table does.
+async fn check_titles(peer: &mut Peer) {
+    peer.run("INSERT INTO titles (titles, rank) VALUES ('integrity-check', 1)")
+        .await;
+}
+
+#[tokio::test]
+async fn a_full_text_index_kept_by_triggers_follows_applies_merges_and_deletes() {
+    let schema: Vec<&str> = [ITEMS].into_iter().chain(TITLES).collect();
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, coded_items).await;
+    // Both make the item coded 'b', so one of the two rows is given up by the merge.
+    peers[0]
+        .run("INSERT INTO items (code, title) VALUES ('a', 'red kite'), ('b', 'red deer')")
+        .await;
+    peers[1]
+        .run("INSERT INTO items (code, title) VALUES ('c', 'grey seal'), ('b', 'roe deer')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    for peer in &mut peers {
+        check_titles(peer).await;
+    }
+    later();
+    peers[0]
+        .run("UPDATE items SET title = 'black kite' WHERE code = 'a'")
+        .await;
+    peers[1].run("DELETE FROM items WHERE code = 'c'").await;
+    settle(&mut peers, &mut hub).await;
+    let rows = "SELECT code || ' ' || title FROM items ORDER BY code";
+    let shown = same_everywhere(&mut peers, rows).await;
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    for peer in &mut peers {
+        check_titles(peer).await;
+        let found = "SELECT i.code FROM titles t JOIN items i ON i.id = t.rowid
+                      WHERE titles MATCH ";
+        assert_eq!(peer.lines(&format!("{found} 'black'")).await, ["a"]);
+        assert_eq!(peer.lines(&format!("{found} 'deer'")).await, ["b"]);
+    }
+}
+
+/// An index made over rows already there and never rebuilt lacks them, so the trigger that takes
+/// a deleted row out of it fails after SQLite counted the delete. The apply ends with that error,
+/// which has to say where to look, since every later sync ends the same way.
+#[tokio::test]
+async fn an_apply_a_stale_full_text_index_fails_names_the_row_and_goes_on_once_it_is_rebuilt() {
+    let mut hub = Vec::new();
+    let mut peers = make(2, &[ITEMS], coded_items).await;
+    peers[0]
+        .run("INSERT INTO items (code, title) VALUES ('a', 'red kite'), ('b', 'red deer')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    let gid = peers[0].gid("items", 1).await;
+    for sql in TITLES {
+        peers[1].run(sql).await;
+    }
+    later();
+    peers[0].run("DELETE FROM items WHERE code = 'a'").await;
+    let changes = peers[0].push(&mut hub).await;
+    let receiver = &mut peers[1];
+    let result = receiver.replica.apply(&mut receiver.conn, &changes).await;
+    let Err(fongo_sync_sqlite::Error::Sqlite { code, message }) = &result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(*code, libsqlite3_sys::SQLITE_CORRUPT_VTAB, "{message}");
+    assert!(message.contains("`items`"), "{message}");
+    assert!(message.contains(&gid.to_hex()), "{message}");
+    assert_eq!(receiver.int("SELECT count(*) FROM items").await, 2);
+
+    receiver
+        .run("INSERT INTO titles (titles) VALUES ('rebuild')")
+        .await;
+    assert!(peers[1].pull(&hub).await.held.is_empty());
+    check_titles(&mut peers[1]).await;
+    let rows = "SELECT code || ' ' || title FROM items ORDER BY code";
+    assert_eq!(same_everywhere(&mut peers, rows).await, ["b red deer"]);
+}
+
 // What a column's affinity converts.
 
 #[tokio::test]
@@ -3986,4 +4111,2331 @@ async fn a_row_still_named_by_a_row_whose_write_was_refused_is_not_removed() {
             .await,
         ["first on Middlemarch"]
     );
+}
+
+// A cycle that goes in only from the side a CHECK allows.
+
+fn albums() -> Registry {
+    Registry::new(vec![
+        Collection::minted("owners", "owners", "id")
+            .field("name")
+            .field("bare")
+            .reference("cover_id", "photos"),
+        Collection::minted("photos", "photos", "id")
+            .field("title")
+            .field("orphan")
+            .owner("owner_id", "owners"),
+    ])
+    .unwrap()
+}
+
+/// Every owner has a cover, one of its own photos, so neither row can go in whole first. The
+/// tables say through `owners` and `photos` which of the two takes NULL in the meantime.
+async fn covers(owners: &str, photos: &str, bare: i64, orphan: i64) -> (Vec<Peer>, Applied) {
+    let owners = format!(
+        "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT, bare INTEGER,
+                              cover_id INTEGER REFERENCES photos(id) ON DELETE SET NULL {owners})"
+    );
+    let photos = format!(
+        "CREATE TABLE photos (id INTEGER PRIMARY KEY, title TEXT, orphan INTEGER,
+                              owner_id INTEGER REFERENCES owners(id) ON DELETE CASCADE {photos})"
+    );
+    let mut hub = Vec::new();
+    let mut peers = make(2, &[&owners, &photos], albums).await;
+    peers[0].run("BEGIN").await;
+    peers[0].run("PRAGMA defer_foreign_keys = ON").await;
+    for i in 1..=5 {
+        peers[0]
+            .run(&format!(
+                "INSERT INTO owners VALUES ({i}, 'owner {i}', {bare}, {i})"
+            ))
+            .await;
+        peers[0]
+            .run(&format!(
+                "INSERT INTO photos VALUES ({i}, 'photo {i}', {orphan}, {i})"
+            ))
+            .await;
+    }
+    peers[0].run("COMMIT").await;
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    (peers, applied)
+}
+
+async fn covers_arrive(owners: &str, photos: &str, bare: i64, orphan: i64) {
+    let (mut peers, applied) = covers(owners, photos, bare, orphan).await;
+    assert!(applied.held.is_empty(), "{:#?}", applied.held);
+    let rows = "SELECT o.name || ' ' || p.title || ' ' || q.title FROM owners o
+                  JOIN photos p ON p.id = o.cover_id JOIN photos q ON q.owner_id = o.id
+                 ORDER BY 1";
+    let shown = same_everywhere(&mut peers, rows).await;
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert_eq!(shown[0], "owner 1 photo 1 photo 1");
+}
+
+const COVER_NEEDED: &str = ", CHECK (cover_id IS NOT NULL OR bare = 1)";
+const OWNER_NEEDED: &str = ", CHECK (owner_id IS NOT NULL OR orphan = 1)";
+
+#[tokio::test]
+async fn an_owner_and_its_cover_arrive_where_a_check_lets_only_one_of_them_in_first() {
+    covers_arrive("", OWNER_NEEDED, 0, 0).await;
+    covers_arrive(COVER_NEEDED, "", 0, 0).await;
+    covers_arrive(COVER_NEEDED, OWNER_NEEDED, 1, 0).await;
+    covers_arrive(COVER_NEEDED, OWNER_NEEDED, 0, 1).await;
+}
+
+/// The rows are tried from both sides, so what SQLite said of the first is kept: the plan alone
+/// would call them all a cycle, and the CHECK is what the application can do something about.
+#[tokio::test]
+async fn a_cycle_no_side_of_which_a_check_lets_in_is_held_with_what_sqlite_said() {
+    let (mut peers, applied) = covers(COVER_NEEDED, OWNER_NEEDED, 0, 0).await;
+    assert_eq!(applied.waiting, 10);
+    let checked = HeldReason::Sqlite {
+        code: libsqlite3_sys::SQLITE_CONSTRAINT_CHECK,
+    };
+    for held in &applied.held {
+        assert_eq!(held.reason, Some(checked), "{held:?}");
+    }
+    assert_eq!(peers[1].int("SELECT count(*) FROM owners").await, 0);
+    let again = peers[1].apply(&[]).await;
+    assert_eq!(again.held, applied.held);
+}
+
+/// Rings of `size` steps, each naming the next, are made at once and pulled. A CHECK lets only the
+/// last step of each ring name none. Returns the statements the pull ran.
+async fn rings_arrive(rings: i64, size: i64) -> u64 {
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("steps", "steps", "id")
+                .field("name")
+                .field("last")
+                .reference("next_id", "steps"),
+        ])
+        .unwrap()
+    };
+    let schema = "CREATE TABLE steps (id INTEGER PRIMARY KEY, name TEXT, last INTEGER,
+                                      next_id INTEGER REFERENCES steps(id),
+                                      CHECK (last = 1 OR next_id IS NOT NULL))";
+    let mut hub = Vec::new();
+    let mut peers = make(2, &[schema], registry).await;
+    peers[0].run("BEGIN").await;
+    peers[0].run("PRAGMA defer_foreign_keys = ON").await;
+    for ring in 0..rings {
+        for i in 0..size {
+            let (id, next) = (ring * size + i + 1, ring * size + (i + 1) % size + 1);
+            let last = i64::from(i == size - 1);
+            peers[0]
+                .run(&format!(
+                    "INSERT INTO steps VALUES ({id}, 'step {id:04}', {last}, {next})"
+                ))
+                .await;
+        }
+    }
+    peers[0].run("COMMIT").await;
+    peers[0].push(&mut hub).await;
+    let statements = support::statements::Statements::watch(&mut peers[1].conn).await;
+    let applied = peers[1].pull(&hub).await;
+    let ran = statements.count();
+    assert_eq!(applied.waiting, 0, "{:#?}", applied.held.first());
+    let shown = same_everywhere(
+        &mut peers,
+        "SELECT s.name || ' to ' || n.name FROM steps s JOIN steps n ON n.id = s.next_id ORDER BY 1",
+    )
+    .await;
+    assert_eq!(shown.len() as i64, rings * size);
+    ran
+}
+
+/// Rows of one collection differ in whether they take the NULL, and which is tried first is
+/// chance: one that refuses it says nothing of the others.
+#[tokio::test]
+async fn a_ring_of_rows_arrives_where_a_check_lets_only_one_of_them_in_first() {
+    rings_arrive(8, 3).await;
+    rings_arrive(3, 7).await;
+}
+
+#[tokio::test]
+async fn a_long_ring_only_one_row_of_which_can_go_first_takes_work_in_proportion_to_it() {
+    let small = rings_arrive(1, 30).await;
+    let large = rings_arrive(1, 120).await;
+    assert!(large < small * 6, "{small} then {large}");
+}
+
+// Values that change rows under a unique constraint the registry does not name.
+
+fn ranked() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field("title"),
+        Collection::minted("notes", "notes", "id")
+            .field("body")
+            .field("place")
+            .field("done")
+            .owner("book_id", "books"),
+    ])
+    .unwrap()
+}
+
+/// Notes a, b, c and d of book 1 at places 1 to 4, their table made with `rules` and `index`,
+/// synced to a second device. `moves` are then made in one transaction and pulled.
+async fn moved(rules: &str, index: &str, moves: &[&str]) -> (Vec<Peer>, Applied) {
+    let books = "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)";
+    let notes = format!(
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, done INTEGER NOT NULL DEFAULT 0,
+                             book_id INTEGER NOT NULL REFERENCES books(id), {rules})"
+    );
+    let mut schema = vec![books, &notes];
+    schema.extend((!index.is_empty()).then_some(index));
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, ranked).await;
+    peers[0].run("INSERT INTO books VALUES (1, 'one')").await;
+    peers[0]
+        .run(
+            "INSERT INTO notes (id, body, book_id, place)
+             VALUES (1, 'a', 1, 1), (2, 'b', 1, 2), (3, 'c', 1, 3), (4, 'd', 1, 4)",
+        )
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[0].run("BEGIN").await;
+    for sql in moves {
+        peers[0].run(sql).await;
+    }
+    peers[0].run("COMMIT").await;
+    let sent = peers[0].push(&mut hub).await;
+    // The places the rows held on the way are the sender's own.
+    assert!(!sent.iter().any(|c| c.value == Value::Int(99)), "{sent:#?}");
+    let applied = peers[1].pull(&hub).await;
+    (peers, applied)
+}
+
+/// Every way of holding places unique that a table can have, with the rest of the table's rules.
+const PLACES_UNIQUE: &[(&str, &str)] = &[
+    ("place INTEGER UNIQUE", ""),
+    ("place INTEGER NOT NULL UNIQUE", ""),
+    ("place INTEGER UNIQUE CHECK (place IS NOT NULL)", ""),
+    ("place INTEGER, UNIQUE (book_id, place)", ""),
+    (
+        "place INTEGER NOT NULL CHECK (place >= 0), UNIQUE (book_id, place)",
+        "",
+    ),
+    ("place TEXT NOT NULL UNIQUE", ""),
+    ("place REAL NOT NULL UNIQUE", ""),
+    ("place INTEGER UNIQUE ON CONFLICT IGNORE", ""),
+    ("place INTEGER NOT NULL UNIQUE ON CONFLICT REPLACE", ""),
+    (
+        "place INTEGER NOT NULL",
+        "CREATE UNIQUE INDEX places ON notes (book_id, place) WHERE done = 0",
+    ),
+];
+
+async fn moves_arrive(moves: &[&str], places: [i64; 4]) {
+    for (rules, index) in PLACES_UNIQUE {
+        let (mut peers, applied) = moved(rules, index, moves).await;
+        assert!(
+            applied.held.is_empty(),
+            "{rules} {index}: {:#?}",
+            applied.held
+        );
+        let mut hub = Vec::new();
+        assert!(peers[1].push(&mut hub).await.is_empty());
+        let shown = same_everywhere(
+            &mut peers,
+            "SELECT body || ' ' || CAST(place AS INTEGER) FROM notes ORDER BY body",
+        )
+        .await;
+        let wanted: Vec<String> = ["a", "b", "c", "d"]
+            .iter()
+            .zip(places)
+            .map(|(body, place)| format!("{body} {place}"))
+            .collect();
+        assert_eq!(shown, wanted, "{rules} {index}");
+    }
+}
+
+#[tokio::test]
+async fn two_rows_that_swap_a_value_only_the_table_holds_unique_arrive() {
+    moves_arrive(
+        &[
+            "UPDATE notes SET place = 99 WHERE id = 1",
+            "UPDATE notes SET place = 1 WHERE id = 2",
+            "UPDATE notes SET place = 2 WHERE id = 1",
+        ],
+        [2, 1, 3, 4],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_value_only_the_table_holds_unique_moves_from_row_to_row() {
+    // Down a chain whose last row takes a place no row had, whichever end is written first.
+    moves_arrive(
+        &[
+            "UPDATE notes SET place = 5 WHERE id = 3",
+            "UPDATE notes SET place = 3 WHERE id = 2",
+            "UPDATE notes SET place = 2 WHERE id = 1",
+        ],
+        [2, 3, 5, 4],
+    )
+    .await;
+    moves_arrive(
+        &[
+            "UPDATE notes SET place = 0 WHERE id = 1",
+            "UPDATE notes SET place = 1 WHERE id = 2",
+            "UPDATE notes SET place = 2 WHERE id = 3",
+        ],
+        [0, 1, 2, 4],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rows_that_change_places_all_round_arrive() {
+    let round = [
+        "UPDATE notes SET place = 99 WHERE id = 1",
+        "UPDATE notes SET place = 1 WHERE id = 3",
+        "UPDATE notes SET place = 3 WHERE id = 2",
+        "UPDATE notes SET place = 2 WHERE id = 1",
+    ];
+    moves_arrive(&round, [2, 3, 1, 4]).await;
+    let pairs = [
+        "UPDATE notes SET place = place + 10",
+        "UPDATE notes SET place = 15 - place",
+    ];
+    moves_arrive(&pairs, [4, 3, 2, 1]).await;
+}
+
+/// A row made at once at the place of one deleted, or of one that moves to its own.
+#[tokio::test]
+async fn a_new_row_takes_the_place_another_leaves() {
+    for (rules, index) in PLACES_UNIQUE {
+        let (mut peers, applied) = moved(
+            rules,
+            index,
+            &[
+                "DELETE FROM notes WHERE id = 1",
+                "UPDATE notes SET place = 7 WHERE id = 2",
+                "INSERT INTO notes (id, body, book_id, place) VALUES (8, 'e', 1, 1), (9, 'f', 1, 2)",
+            ],
+        )
+        .await;
+        assert!(applied.held.is_empty(), "{rules}: {:#?}", applied.held);
+        let shown = same_everywhere(
+            &mut peers,
+            "SELECT body || ' ' || CAST(place AS INTEGER) FROM notes ORDER BY body",
+        )
+        .await;
+        assert_eq!(
+            shown,
+            ["b 7", "c 3", "d 4", "e 1", "f 2"],
+            "{rules} {index}"
+        );
+    }
+}
+
+/// Where the kernel wrote a value of its own to make room, and a row then cannot take its final
+/// values, none of it stands.
+#[tokio::test]
+async fn a_swap_of_required_values_that_a_table_refuses_leaves_the_rows_as_they_were() {
+    let places = "SELECT body || ' ' || place FROM notes ORDER BY body";
+    let swap = [
+        "UPDATE notes SET place = 9 WHERE id = 1",
+        "UPDATE notes SET place = 1 WHERE id = 2",
+        "UPDATE notes SET place = 2 WHERE id = 1",
+    ];
+    // No value of the kernel's own passes the check.
+    let rules = "place INTEGER NOT NULL UNIQUE CHECK (place BETWEEN 0 AND 9)";
+    let (mut peers, applied) = moved(rules, "", &swap).await;
+    assert_eq!(applied.waiting, 2, "{applied:?}");
+    assert!(applied.touched.is_empty(), "{applied:?}");
+    let shown = peers[1].lines(places).await;
+    assert_eq!(shown, ["a 1", "b 2", "c 3", "d 4"]);
+
+    // One row's final value is refused, once whichever row went first has made room.
+    let mut hub = Vec::new();
+    let notes = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, done INTEGER,
+                                     place INTEGER NOT NULL UNIQUE, book_id INTEGER)";
+    let books = "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)";
+    let mut peers = make(2, &[books, notes], ranked).await;
+    peers[0]
+        .run("INSERT INTO notes (id, body, place) VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    for sql in [
+        "UPDATE notes SET place = 9 WHERE id = 1",
+        "UPDATE notes SET place = 1 WHERE id = 3",
+        "UPDATE notes SET place = 3 WHERE id = 2",
+        "UPDATE notes SET place = 2 WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    for body in ["a", "b", "c"] {
+        peers[1]
+            .run(&format!(
+                "CREATE TRIGGER refuse BEFORE UPDATE OF place ON notes
+                   WHEN NEW.body = '{body}' AND NEW.place < 9
+                   BEGIN SELECT RAISE(ABORT, 'not here'); END"
+            ))
+            .await;
+        let applied = peers[1].pull(&hub).await;
+        assert_eq!(applied.waiting, 3, "{applied:?}");
+        assert!(applied.touched.is_empty(), "{applied:?}");
+        assert!(applied.held.iter().all(|h| h.reason.is_some()));
+        assert_eq!(peers[1].lines(places).await, ["a 1", "b 2", "c 3"]);
+        let sent = hub.len();
+        peers[1].push(&mut hub).await;
+        assert_eq!(hub.len(), sent);
+        peers[1].run("DROP TRIGGER refuse").await;
+    }
+    let applied = peers[1].apply(&[]).await;
+    assert!(applied.held.is_empty(), "{:#?}", applied.held);
+    let shown = same_everywhere(&mut peers, places).await;
+    assert_eq!(shown, ["a 2", "b 3", "c 1"]);
+}
+
+/// Shelves at codes x and y, a label naming each, synced to a second device, which then pulls a
+/// swap of the codes. The labels are of a registered table or in the second device's alone, and
+/// name codes by a foreign key with `action`. The code is the shelves' `identity`, or not.
+async fn codes_swapped(
+    identity: bool,
+    code: &str,
+    action: &str,
+    registered: bool,
+    named: &[&str],
+) -> (Vec<Peer>, Applied) {
+    let schema = [
+        &format!("CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT {code} UNIQUE)"),
+        &format!(
+            "CREATE TABLE labels (id INTEGER PRIMARY KEY, body TEXT,
+                                  code TEXT REFERENCES Shelves(code) {action})"
+        ),
+    ];
+    let registry = || {
+        let labels = Collection::minted("labels", "labels", "id")
+            .field("body")
+            .field("code");
+        let shelves = Collection::minted("shelves", "shelves", "id").field("code");
+        let mut all = vec![if identity {
+            shelves.identity(&["code"])
+        } else {
+            shelves
+        }];
+        all.extend(registered.then_some(labels));
+        Registry::new(all).unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema.map(|s| s.as_str()), registry).await;
+    peers[0]
+        .run("INSERT INTO shelves VALUES (1, 'x'), (2, 'y')")
+        .await;
+    if registered {
+        for code in named {
+            let label = format!("INSERT INTO labels (body, code) VALUES ('on {code}', '{code}')");
+            peers[0].run(&label).await;
+        }
+    }
+    settle(&mut peers, &mut hub).await;
+    if !registered {
+        for code in named {
+            let label = format!("INSERT INTO labels (body, code) VALUES ('on {code}', '{code}')");
+            peers[1].run(&label).await;
+        }
+    }
+    later();
+    // The labels keep the codes they name, so nothing of them is sent.
+    peers[0].run("PRAGMA foreign_keys = OFF").await;
+    for sql in [
+        "UPDATE shelves SET code = 'z' WHERE code = 'x'",
+        "UPDATE shelves SET code = 'x' WHERE code = 'y'",
+        "UPDATE shelves SET code = 'y' WHERE code = 'z'",
+    ] {
+        peers[0].run(sql).await;
+    }
+    assert_eq!(peers[0].push(&mut hub).await.len(), 2);
+    let applied = peers[1].pull(&hub).await;
+    (peers, applied)
+}
+
+const LABELS: &str = "SELECT body || ' ' || COALESCE(code, 'none') FROM labels ORDER BY body";
+
+/// Checks that the swap waits, with the shelves and the labels as they were and nothing to send.
+async fn codes_as_they_were((mut peers, applied): (Vec<Peer>, Applied), case: &str) -> Vec<Peer> {
+    let labels = peers[1].lines(LABELS).await;
+    assert!(
+        labels.iter().all(|l| l[3..4] == l[5..]),
+        "{case}: {labels:?}"
+    );
+    assert_eq!(applied.waiting, 2, "{case}: {applied:?}");
+    assert!(applied.held.iter().all(|h| h.reason.is_some()), "{case}");
+    assert!(applied.touched.is_empty(), "{case}: {applied:?}");
+    let codes = "SELECT code FROM shelves ORDER BY code";
+    assert_eq!(peers[1].lines(codes).await, ["x", "y"], "{case}");
+    assert!(peers[1].push(&mut Vec::new()).await.is_empty(), "{case}");
+    peers
+}
+
+/// A row given a value for a while takes along the rows that name its own by a foreign key with
+/// an ON UPDATE action, and those do not all come back: such a swap waits.
+#[tokio::test]
+async fn a_swap_of_values_other_rows_follow_waits_and_leaves_them_as_they_were() {
+    for (identity, code) in [
+        (false, ""),
+        (false, "NOT NULL"),
+        (true, ""),
+        (true, "NOT NULL"),
+    ] {
+        for action in ["CASCADE", "SET NULL", "SET DEFAULT"] {
+            for registered in [false, true] {
+                let case = format!("{identity} {code} {action} {registered}");
+                let action = format!("ON UPDATE {action}");
+                let swapped = codes_swapped(identity, code, &action, registered, &["x", "y"]).await;
+                let cycle = |h: &Held| h.reason == Some(HeldReason::ConstraintCycle);
+                assert_eq!(swapped.1.held.iter().all(cycle), identity, "{case}");
+                let mut peers = codes_as_they_were(swapped, &case).await;
+                if registered {
+                    later();
+                    peers[1]
+                        .run("UPDATE labels SET body = 'by x' WHERE code = 'x'")
+                        .await;
+                    let sent = peers[1].push(&mut Vec::new()).await;
+                    assert_eq!(sent.len(), 1, "{case}: {sent:#?}");
+                    assert_eq!(sent[0].field, "body", "{case}");
+                }
+                // With foreign keys off nothing follows. An identity that refuses NULL takes no
+                // value of the kernel's own, so its swap waits all the same.
+                peers[1].run("PRAGMA foreign_keys = OFF").await;
+                let labels = peers[1].lines(LABELS).await;
+                let applied = peers[1].apply(&[]).await;
+                let waiting = if identity && code == "NOT NULL" { 2 } else { 0 };
+                assert_eq!(applied.waiting, waiting, "{case}: {applied:?}");
+                assert_eq!(peers[1].lines(LABELS).await, labels, "{case}");
+            }
+        }
+    }
+}
+
+/// A book's shelf is deleted and the one it moves to takes the old one's name, so the book would
+/// be on no shelf for a while, and the marks that name it by its shelf would be left with none.
+#[tokio::test]
+async fn a_reference_other_rows_follow_is_not_cleared_for_a_while() {
+    for action in ["CASCADE", "SET NULL"] {
+        let marks = format!(
+            "CREATE TABLE marks (body TEXT, shelf INTEGER REFERENCES books(shelf) ON UPDATE {action})"
+        );
+        let schema = [
+            "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, shelf INTEGER UNIQUE REFERENCES shelves(id))",
+            &marks,
+        ];
+        let registry = || {
+            Registry::new(vec![
+                Collection::minted("shelves", "shelves", "id")
+                    .field("name")
+                    .identity(&["name"]),
+                Collection::minted("books", "books", "id").reference("shelf", "shelves"),
+            ])
+            .unwrap()
+        };
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, registry).await;
+        peers[0].run("INSERT INTO shelves VALUES (1, 'x')").await;
+        peers[0].run("INSERT INTO books VALUES (1, 1)").await;
+        settle(&mut peers, &mut hub).await;
+        peers[1]
+            .run("INSERT INTO marks SELECT 'here', shelf FROM books")
+            .await;
+        later();
+        for sql in [
+            "INSERT INTO shelves VALUES (2, 'z')",
+            "UPDATE books SET shelf = 2",
+            "DELETE FROM shelves WHERE id = 1",
+            "UPDATE shelves SET name = 'x' WHERE id = 2",
+        ] {
+            peers[0].run(sql).await;
+        }
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].pull(&hub).await;
+        let named = "SELECT count(*) FROM marks JOIN books ON books.shelf = marks.shelf";
+        assert_eq!(peers[1].int(named).await, 1, "{action}: {applied:?}");
+        assert_eq!(applied.waiting, 3, "{action}: {applied:?}");
+        let cycle = |h: &Held| h.reason == Some(HeldReason::ConstraintCycle);
+        assert!(applied.held.iter().all(cycle), "{action}: {applied:?}");
+        assert!(applied.touched.is_empty(), "{action}: {applied:?}");
+    }
+}
+
+/// No row names a new one yet, so new rows that name each other go in, one with NULL at first,
+/// though a swap of values in the same column waits.
+#[tokio::test]
+async fn new_rows_take_values_other_rows_follow_while_a_swap_of_them_waits() {
+    let schema = [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT,
+                             pair INTEGER UNIQUE REFERENCES notes(id))",
+        "CREATE TABLE marks (body TEXT, pair INTEGER REFERENCES notes(pair) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("notes", "notes", "id")
+                .field("body")
+                .reference("pair", "notes")
+                .identity(&["pair"]),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run("INSERT INTO notes VALUES (3, 'c', NULL), (4, 'd', NULL), (1, 'a', 3), (2, 'b', 4)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("INSERT INTO marks SELECT body, pair FROM notes WHERE pair IS NOT NULL")
+        .await;
+    later();
+    for sql in [
+        "UPDATE notes SET pair = NULL WHERE id = 1",
+        "UPDATE notes SET pair = 3 WHERE id = 2",
+        "UPDATE notes SET pair = 4 WHERE id = 1",
+        "INSERT INTO notes VALUES (5, 'e', NULL), (6, 'f', 5)",
+        "UPDATE notes SET pair = 6 WHERE id = 5",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    let marks = "SELECT m.body || n.body FROM marks m JOIN notes n USING (pair) ORDER BY 1";
+    assert_eq!(peers[1].lines(marks).await, ["aa", "bb"], "{applied:?}");
+    assert_eq!(applied.waiting, 2, "{applied:?}");
+    let pairs = "SELECT n.body || p.body FROM notes n JOIN notes p ON p.id = n.pair ORDER BY 1";
+    let pairs = peers[1].lines(pairs).await;
+    assert_eq!(pairs, ["ac", "bd", "ef", "fe"], "{applied:?}");
+}
+
+/// A shelf that is to have no code can let go of the one it has first, whatever follows it: that
+/// NULL is its own and stays, so the shelf that takes the code and gives up its name can go next.
+#[tokio::test]
+async fn a_row_that_ends_without_a_value_other_rows_follow_gives_it_up_first() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE labels (body TEXT, code TEXT REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("code")
+                .field("name")
+                .identity(&["code"])
+                .identity(&["name"]),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run("INSERT INTO shelves VALUES (1, 'x', 'p'), (2, 'y', 'q')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("INSERT INTO labels SELECT name, code FROM shelves")
+        .await;
+    later();
+    for sql in [
+        "UPDATE shelves SET code = NULL WHERE id = 1",
+        "UPDATE shelves SET code = 'x', name = 'r' WHERE id = 2",
+        "UPDATE shelves SET name = 'q' WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.waiting, 0, "{applied:?}");
+    let shelves = "SELECT coalesce(code, 'none') || name FROM shelves ORDER BY 1";
+    assert_eq!(peers[1].lines(shelves).await, ["noneq", "xr"]);
+    let labels = "SELECT body || coalesce(code, ' none') FROM labels ORDER BY 1";
+    assert_eq!(peers[1].lines(labels).await, ["p none", "qx"]);
+}
+
+/// Shelves with a code and a name, each an identity, at (x, p) and (y, q) on two devices, and a
+/// label naming each by its code, which follows it: of a registered table, or in the second
+/// device's alone.
+async fn shelves_with_followers(registered: bool) -> (Vec<Peer>, Vec<Change>) {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE labels (id INTEGER PRIMARY KEY, body TEXT,
+                              code TEXT REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        let shelves = Collection::minted("shelves", "shelves", "id")
+            .field("code")
+            .field("name")
+            .identity(&["code"])
+            .identity(&["name"]);
+        let labels = Collection::minted("labels", "labels", "id")
+            .field("body")
+            .field("code");
+        let mut all = vec![shelves];
+        all.extend(registered.then_some(labels));
+        Registry::new(all).unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    let labels = "INSERT INTO labels (body, code) SELECT name, code FROM shelves";
+    peers[0]
+        .run("INSERT INTO shelves VALUES (1, 'x', 'p'), (2, 'y', 'q')")
+        .await;
+    if registered {
+        peers[0].run(labels).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    if !registered {
+        peers[1].run(labels).await;
+    }
+    later();
+    (peers, hub)
+}
+
+const SHELVES: &str = "SELECT coalesce(code, 'none') || ' ' || name FROM shelves ORDER BY 1";
+
+/// A NULL the row is to end with is written ahead of the rest of the row's values. Where those are
+/// refused, the row holds what it held, and so do the shelf that took its code and their labels.
+#[tokio::test]
+async fn a_row_refused_after_it_gave_up_a_value_for_good_has_it_again() {
+    let (mut peers, mut hub) = shelves_with_followers(false).await;
+    for sql in [
+        "UPDATE shelves SET code = NULL WHERE id = 1",
+        "UPDATE shelves SET code = 'x', name = 'r' WHERE id = 2",
+        "UPDATE shelves SET name = 'q' WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF name ON shelves WHEN NEW.name = 'q'
+             BEGIN SELECT RAISE(ABORT, 'not here'); END",
+        )
+        .await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(peers[1].lines(SHELVES).await, ["x p", "y q"], "{applied:?}");
+    assert_eq!(peers[1].lines(LABELS).await, ["p x", "q y"], "{applied:?}");
+    assert_eq!(applied.waiting, 2, "{applied:?}");
+    assert!(applied.touched.is_empty(), "{applied:?}");
+    peers[1].run("DROP TRIGGER refuse").await;
+    let applied = peers[1].apply(&[]).await;
+    assert_eq!(applied.waiting, 0, "{applied:?}");
+    assert_eq!(
+        same_everywhere(&mut peers, SHELVES).await,
+        ["none q", "x r"]
+    );
+}
+
+/// A shelf takes the code another moved on from, and labels of a synced table follow both. Each
+/// label is to show, on the device that receives this, the code it was sent with.
+async fn labels_that_follow_a_moved_code(then: &[&str], shown: [&str; 2]) {
+    let (mut peers, mut hub) = shelves_with_followers(true).await;
+    for sql in [
+        "UPDATE shelves SET code = 'z' WHERE id = 1",
+        "UPDATE shelves SET code = 'x' WHERE id = 2",
+    ] {
+        peers[0].run(sql).await;
+    }
+    for sql in then {
+        peers[0].run(sql).await;
+    }
+    assert_eq!(peers[0].lines(LABELS).await, shown);
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(peers[1].lines(SHELVES).await, ["x q", "z p"], "{applied:?}");
+    assert_eq!(peers[1].lines(LABELS).await, shown, "{applied:?}");
+}
+
+#[tokio::test]
+async fn a_synced_label_that_followed_a_moved_code_shows_what_was_sent() {
+    labels_that_follow_a_moved_code(&[], ["p z", "q x"]).await;
+}
+
+#[tokio::test]
+async fn a_synced_label_put_back_on_a_moved_code_shows_what_was_sent() {
+    let back = "UPDATE labels SET code = 'x' WHERE body = 'p'";
+    labels_that_follow_a_moved_code(&[back], ["p x", "q x"]).await;
+}
+
+/// A shelf that is to have no code would give it up first, but labels of a synced table follow it,
+/// and one is to name that code in the end. SQLite would take the label along to NULL, and nothing
+/// would bring it back, so the shelves wait and every label shows what it is to.
+#[tokio::test]
+async fn a_value_synced_rows_follow_is_not_given_up_first_even_for_good() {
+    for put_back in [false, true] {
+        let (mut peers, mut hub) = shelves_with_followers(true).await;
+        for sql in [
+            "UPDATE shelves SET code = NULL WHERE id = 1",
+            "UPDATE shelves SET code = 'x', name = 'r' WHERE id = 2",
+            "UPDATE shelves SET name = 'q' WHERE id = 1",
+        ] {
+            peers[0].run(sql).await;
+        }
+        if put_back {
+            // The label holds what it held before, so nothing of it is sent.
+            let back = "UPDATE labels SET code = 'x' WHERE body = 'p'";
+            peers[0].run(back).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        let labels = sent.iter().filter(|c| c.collection == "labels").count();
+        assert_eq!(labels, 2 - usize::from(put_back), "{sent:?}");
+        let applied = peers[1].pull(&hub).await;
+        let shown = peers[1].lines(LABELS).await;
+        let first = if put_back { "p x" } else { "p none" };
+        assert_eq!(shown, [first, "q x"], "{applied:?}");
+        assert_eq!(peers[1].lines(SHELVES).await, ["x p", "y q"]);
+        assert_eq!(applied.waiting, 2, "{applied:?}");
+        let cycle = |h: &Held| h.reason == Some(HeldReason::ConstraintCycle);
+        assert!(applied.held.iter().all(cycle), "{applied:?}");
+        assert!(peers[1].push(&mut hub).await.is_empty());
+
+        // Another name for the first shelf leaves nothing for either to wait on but the code.
+        later();
+        peers[0].run("UPDATE labels SET code = NULL").await;
+        peers[0]
+            .run("UPDATE shelves SET name = 's' WHERE id = 1")
+            .await;
+        peers[0].push(&mut hub).await;
+        let applied = peers[1].pull(&hub).await;
+        assert_eq!(applied.waiting, 0, "{applied:?}");
+        assert_eq!(
+            same_everywhere(&mut peers, SHELVES).await,
+            ["none s", "x r"]
+        );
+        same_everywhere(&mut peers, LABELS).await;
+    }
+}
+
+/// Where nothing need hold a value for a while, the rows are written in turn, and those that
+/// name them follow.
+#[tokio::test]
+async fn a_value_other_rows_follow_moves_down_a_chain() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code INTEGER UNIQUE)",
+        "CREATE TABLE labels (body TEXT, code INTEGER REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("code"),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    for code in 1..=20 {
+        let shelf = format!("INSERT INTO shelves VALUES ({code}, {code})");
+        peers[0].run(&shelf).await;
+    }
+    settle(&mut peers, &mut hub).await;
+    peers[1]
+        .run("INSERT INTO labels SELECT 'at ' || code, code FROM shelves")
+        .await;
+    later();
+    for code in (1..=20).rev() {
+        let shelf = format!("UPDATE shelves SET code = code + 1 WHERE id = {code}");
+        peers[0].run(&shelf).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.waiting, 0, "{:?}", applied.held.first());
+    let moved = "SELECT count(*) FROM labels WHERE body = 'at ' || (code - 1)";
+    assert_eq!(peers[1].int(moved).await, 20);
+}
+
+/// A foreign key that lets no named value change refuses the kernel's too: the swap waits.
+#[tokio::test]
+async fn a_swap_of_values_other_rows_hold_in_place_waits() {
+    for (identity, code) in [(false, ""), (false, "NOT NULL"), (true, "")] {
+        for action in ["", "ON UPDATE RESTRICT"] {
+            for registered in [false, true] {
+                let case = format!("{identity} {code} {action} {registered}");
+                let swapped = codes_swapped(identity, code, action, registered, &["x", "y"]).await;
+                codes_as_they_were(swapped, &case).await;
+            }
+        }
+    }
+}
+
+/// A row that holds NULL for a while has its own value again if it cannot take the one it was
+/// to have: a third row holds, on this device alone, a value one of the two needs.
+#[tokio::test]
+async fn a_swap_one_of_whose_rows_is_refused_leaves_no_row_without_its_value() {
+    let registry = |identity: &[&str]| {
+        let notes = Collection::minted("notes", "notes", "id")
+            .field("place")
+            .field("code");
+        let notes = match identity {
+            [] => notes,
+            fields => notes.identity(fields),
+        };
+        Registry::new(vec![notes]).unwrap()
+    };
+    let shown = "SELECT place || ' ' || code FROM notes ORDER BY id";
+    let schema =
+        ["CREATE TABLE notes (id INTEGER PRIMARY KEY, place INTEGER UNIQUE, code TEXT UNIQUE)"];
+    for identity in [&[][..], &["place"]] {
+        // Which of the two is written first is chance.
+        for refused in [1, 2] {
+            let case = format!("{identity:?} {refused}");
+            let mut hub = Vec::new();
+            let mut peers = make(2, &schema, || registry(identity)).await;
+            peers[0]
+                .run("INSERT INTO notes VALUES (1, 1, 'a'), (2, 2, 'b')")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            let before = peers[1].lines(shown).await;
+            peers[1].run("INSERT INTO notes VALUES (3, 3, 'q')").await;
+            later();
+            for sql in [
+                "UPDATE notes SET place = 9 WHERE id = 1",
+                "UPDATE notes SET place = 1 WHERE id = 2",
+                "UPDATE notes SET place = 2 WHERE id = 1",
+                &format!("UPDATE notes SET code = 'q' WHERE id = {refused}"),
+            ] {
+                peers[0].run(sql).await;
+            }
+            peers[0].push(&mut hub).await;
+            let applied = peers[1].pull(&hub).await;
+            assert_eq!(peers[1].lines(shown).await[..2], before[..], "{case}");
+            assert_eq!(applied.waiting, 2, "{case}: {applied:?}");
+            assert!(applied.touched.is_empty(), "{case}: {applied:?}");
+            peers[1]
+                .run("UPDATE notes SET code = 'r' WHERE id = 3")
+                .await;
+            let applied = peers[1].apply(&[]).await;
+            assert_eq!(applied.waiting, 0, "{case}: {applied:?}");
+            settle(&mut peers, &mut hub).await;
+            let shown = "SELECT place || ' ' || code FROM notes ORDER BY place";
+            let wanted = match refused {
+                1 => ["1 b", "2 q", "3 r"],
+                _ => ["1 q", "2 a", "3 r"],
+            };
+            assert_eq!(same_everywhere(&mut peers, shown).await, wanted, "{case}");
+        }
+    }
+}
+
+/// The same of a reference that is a row's identity: it was NULL to let go of the guest it named,
+/// not for want of a row to name.
+#[tokio::test]
+async fn a_swap_of_references_one_of_whose_rows_is_refused_leaves_no_row_without_its_own() {
+    let schema = [
+        "CREATE TABLE guests (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE seats (id INTEGER PRIMARY KEY, code TEXT UNIQUE,
+                             guest INTEGER UNIQUE REFERENCES guests(id))",
+    ];
+    let shown = "SELECT s.code || ' ' || ifnull(g.name, 'nobody')
+                   FROM seats s LEFT JOIN guests g ON g.id = s.guest ORDER BY s.id";
+    for identity in [false, true] {
+        let registry = || {
+            let seats = Collection::minted("seats", "seats", "id")
+                .field("code")
+                .reference("guest", "guests");
+            let seats = if identity {
+                seats.identity(&["guest"])
+            } else {
+                seats
+            };
+            let guests = Collection::minted("guests", "guests", "id").field("name");
+            Registry::new(vec![guests, seats]).unwrap()
+        };
+        // Which of the two is written first is chance.
+        for refused in [1, 2] {
+            let case = format!("{identity} {refused}");
+            let mut hub = Vec::new();
+            let mut peers = make(2, &schema, registry).await;
+            peers[0]
+                .run("INSERT INTO guests VALUES (1, 'ann'), (2, 'bob')")
+                .await;
+            peers[0]
+                .run("INSERT INTO seats VALUES (1, 'a', 1), (2, 'b', 2)")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            let before = peers[1].lines(shown).await;
+            peers[1]
+                .run("INSERT INTO seats VALUES (3, 'q', NULL)")
+                .await;
+            later();
+            for sql in [
+                "UPDATE seats SET guest = NULL WHERE id = 1",
+                "UPDATE seats SET guest = 1 WHERE id = 2",
+                "UPDATE seats SET guest = 2 WHERE id = 1",
+                &format!("UPDATE seats SET code = 'q' WHERE id = {refused}"),
+            ] {
+                peers[0].run(sql).await;
+            }
+            peers[0].push(&mut hub).await;
+            let applied = peers[1].pull(&hub).await;
+            assert_eq!(peers[1].lines(shown).await[..2], before[..], "{case}");
+            assert_eq!(applied.waiting, 2, "{case}: {applied:?}");
+            assert!(applied.touched.is_empty(), "{case}: {applied:?}");
+            peers[1]
+                .run("UPDATE seats SET code = 'r' WHERE id = 3")
+                .await;
+            let applied = peers[1].apply(&[]).await;
+            assert_eq!(applied.waiting, 0, "{case}: {applied:?}");
+            settle(&mut peers, &mut hub).await;
+            let wanted = match refused {
+                1 => ["b ann", "q bob", "r nobody"],
+                _ => ["a bob", "q ann", "r nobody"],
+            };
+            let shown = shown.replace("ORDER BY s.id", "ORDER BY s.code");
+            assert_eq!(same_everywhere(&mut peers, &shown).await, wanted, "{case}");
+        }
+    }
+}
+
+/// Of two new rows that name each other, one is refused for a code in use, and the other goes in
+/// without its reference: it has let go of nothing, though the table's unique indexes were read.
+#[tokio::test]
+async fn a_new_row_stands_without_its_reference_to_one_refused_for_a_value_in_use() {
+    let schema = [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, code TEXT UNIQUE,
+                                       pair INTEGER REFERENCES notes(id))",
+    ];
+    let registry = || {
+        let notes = Collection::minted("notes", "notes", "id")
+            .field("code")
+            .reference("pair", "notes");
+        Registry::new(vec![notes]).unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    // Which of a pair is tried first is chance, and only the refused one going first asks for the
+    // other to be tried after the indexes were read: of eight pairs, some do.
+    let pairs = 1..=8;
+    for n in pairs.clone() {
+        peers[1]
+            .run(&format!("INSERT INTO notes VALUES ({n}, 'q{n}', NULL)"))
+            .await;
+        let (one, other) = (2 * n, 2 * n + 1);
+        peers[0]
+            .run(&format!(
+                "INSERT INTO notes VALUES ({one}, 'a{n}', NULL), ({other}, 'q{n}', {one})"
+            ))
+            .await;
+        peers[0]
+            .run(&format!("UPDATE notes SET pair = {other} WHERE id = {one}"))
+            .await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    let shown = "SELECT n.code || ' ' || ifnull(p.code, 'alone') FROM notes n
+                   LEFT JOIN notes p ON p.id = n.pair ORDER BY 1";
+    let numbered = |lines: &[&str]| -> Vec<String> {
+        let each = |line: &&str| {
+            pairs
+                .clone()
+                .map(|n| line.replace('#', &n.to_string()))
+                .collect()
+        };
+        lines.iter().flat_map::<Vec<_>, _>(each).collect()
+    };
+    let wanted = numbered(&["a# alone", "q# alone"]);
+    assert_eq!(peers[1].lines(shown).await, wanted, "{applied:?}");
+    peers[1]
+        .run("UPDATE notes SET code = replace(code, 'q', 'r') WHERE code LIKE 'q%'")
+        .await;
+    let applied = peers[1].apply(&[]).await;
+    assert_eq!(applied.waiting, 0, "{applied:?}");
+    settle(&mut peers, &mut hub).await;
+    let wanted = numbered(&["a# q#", "q# a#", "r# alone"]);
+    assert_eq!(same_everywhere(&mut peers, shown).await, wanted);
+}
+
+/// One of the shelves could hold NULL for a while, but the other cannot leave the code its label
+/// names.
+#[tokio::test]
+async fn a_swap_of_values_one_of_which_other_rows_hold_in_place_waits() {
+    for action in ["", "ON UPDATE RESTRICT"] {
+        for named in ["x", "y"] {
+            for registered in [false, true] {
+                let case = format!("{action} {named} {registered}");
+                let swapped = codes_swapped(false, "", action, registered, &[named]).await;
+                codes_as_they_were(swapped, &case).await;
+            }
+        }
+    }
+}
+
+/// Rows a partial index does not hold to it may share a value. One that keeps such a value waits
+/// for no other to let go of it.
+#[tokio::test]
+async fn a_row_outside_a_partial_index_that_keeps_a_shared_value_is_written() {
+    let schema = [
+        "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, live INTEGER, tag TEXT NOT NULL UNIQUE,
+                             book_id INTEGER NOT NULL UNIQUE REFERENCES things(id),
+                             shelf_id INTEGER NOT NULL REFERENCES things(id))",
+        "CREATE UNIQUE INDEX live_on ON notes (shelf_id) WHERE live = 1",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("things", "things", "id").field("name"),
+            Collection::minted("notes", "notes", "id")
+                .field("live")
+                .field("tag")
+                .reference("book_id", "things")
+                .reference("shelf_id", "things"),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run(
+            "INSERT INTO things VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 's'),
+                                       (6, 't')",
+        )
+        .await;
+    peers[0]
+        .run(
+            "INSERT INTO notes VALUES (1, 0, 'a', 1, 5), (2, 0, 'c', 2, 5), (3, 0, 'b', 3, 6),
+                                      (4, 1, 'd', 4, 5)",
+        )
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    // The first and third swap tags; the second takes the book the first leaves, and leaves the
+    // shelf the first stays on.
+    for sql in [
+        "UPDATE notes SET tag = 'z' WHERE id = 3",
+        "UPDATE notes SET tag = 'b', book_id = 6 WHERE id = 1",
+        "UPDATE notes SET tag = 'a' WHERE id = 3",
+        "UPDATE notes SET book_id = 1, shelf_id = 6 WHERE id = 2",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert!(applied.held.is_empty(), "{:#?}", applied.held);
+    let shown = "SELECT tag || ' ' || b.name || ' ' || s.name FROM notes
+                   JOIN things b ON b.id = book_id JOIN things s ON s.id = shelf_id ORDER BY tag";
+    assert_eq!(
+        same_everywhere(&mut peers, shown).await,
+        ["a three t", "b t s", "c one t", "d four s"]
+    );
+}
+
+/// A new folder goes in with its cover NULL, the cover being a note in it, and is refused for its
+/// name, which the folder that moves into it has yet to give up. That says nothing of the NULL.
+#[tokio::test]
+async fn a_folder_refused_for_its_name_goes_in_later_with_its_cover_null_at_first() {
+    let schema = [
+        "CREATE TABLE folders (id INTEGER PRIMARY KEY, name TEXT UNIQUE,
+                               parent_id INTEGER REFERENCES folders(id),
+                               cover_id INTEGER REFERENCES notes(id))",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT,
+                             folder_id INTEGER NOT NULL REFERENCES folders(id))",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("folders", "folders", "id")
+                .field("name")
+                .reference("parent_id", "folders")
+                .reference("cover_id", "notes"),
+            Collection::minted("notes", "notes", "id")
+                .field("body")
+                .reference("folder_id", "folders"),
+        ])
+        .unwrap()
+    };
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run("INSERT INTO folders VALUES (1, 'Inbox', NULL, NULL)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    for sql in [
+        "UPDATE folders SET name = 'Old' WHERE id = 1",
+        "INSERT INTO folders VALUES (2, 'Inbox', NULL, NULL)",
+        "INSERT INTO notes VALUES (1, 'cover', 2)",
+        "UPDATE folders SET cover_id = 1 WHERE id = 2",
+        "UPDATE folders SET parent_id = 2 WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let applied = peers[1].pull(&hub).await;
+    assert!(applied.held.is_empty(), "{:#?}", applied.held);
+    let shown = "SELECT f.name || ' in ' || COALESCE(p.name, 'none') || ' ' || COALESCE(n.body, '')
+                   FROM folders f LEFT JOIN folders p ON p.id = f.parent_id
+                   LEFT JOIN notes n ON n.id = f.cover_id ORDER BY f.name";
+    assert_eq!(
+        same_everywhere(&mut peers, shown).await,
+        ["Inbox in none cover", "Old in Inbox "]
+    );
+}
+
+/// A trigger of the application's that writes and then refuses what the kernel puts in a row for
+/// a while keeps the swap waiting, and nothing else.
+#[tokio::test]
+async fn a_trigger_that_fails_on_a_value_held_for_a_while_ends_no_apply() {
+    for (rules, refuses, waiting) in [
+        ("", "NEW.place IS NULL OR NEW.place > 99", 2),
+        ("", "NEW.place IS NULL", 0),
+        ("NOT NULL", "NEW.place > 99", 2),
+        // Of the two final values, one is refused.
+        ("", "NEW.place = 1", 2),
+        ("NOT NULL", "NEW.place = 2", 2),
+    ] {
+        for raise in ["ABORT", "FAIL"] {
+            let case = format!("{rules} {refuses} {raise}");
+            let place = format!("place INTEGER {rules} UNIQUE");
+            let (mut peers, _) =
+                moved(&place, "", &["UPDATE notes SET body = 'a' WHERE id = 1"]).await;
+            let mut hub: Vec<Change> = peers[0].taken.clone();
+            peers[1].run("CREATE TABLE log (body TEXT)").await;
+            peers[1]
+                .run(&format!(
+                    "CREATE TRIGGER logged AFTER UPDATE OF place ON notes WHEN {refuses}
+                     BEGIN INSERT INTO log VALUES (NEW.body);
+                           SELECT RAISE({raise}, 'not here'); END"
+                ))
+                .await;
+            later();
+            for sql in [
+                "UPDATE notes SET place = 9 WHERE id = 1",
+                "UPDATE notes SET place = 1 WHERE id = 2",
+                "UPDATE notes SET place = 2 WHERE id = 1",
+                "UPDATE notes SET body = 'e' WHERE id = 4",
+            ] {
+                peers[0].run(sql).await;
+            }
+            let sent = peers[0].push(&mut hub).await;
+            let applied = peers[1].apply(&sent).await;
+            assert_eq!(applied.waiting, waiting, "{case}: {applied:?}");
+            let shown = "SELECT body || ' ' || place FROM notes ORDER BY body";
+            let wanted = match waiting {
+                0 => ["a 2", "b 1", "c 3", "e 4"],
+                _ => ["a 1", "b 2", "c 3", "e 4"],
+            };
+            assert_eq!(peers[1].lines(shown).await, wanted, "{case}");
+            assert_eq!(peers[1].int("SELECT count(*) FROM log").await, 0, "{case}");
+            peers[1].run("DROP TRIGGER logged").await;
+            assert_eq!(peers[1].apply(&[]).await.waiting, 0, "{case}");
+            let shown = same_everywhere(&mut peers, shown).await;
+            assert_eq!(shown, ["a 2", "b 1", "c 3", "e 4"], "{case}");
+        }
+    }
+}
+
+/// What a trigger copies of a value the kernel gives a row for a while stays where it was copied,
+/// unless the trigger passes over it.
+#[tokio::test]
+async fn a_history_kept_by_a_trigger_holds_the_kernels_values_unless_it_passes_over_them() {
+    let rules = "place TEXT NOT NULL UNIQUE";
+    let (mut peers, _) = moved(rules, "", &["UPDATE notes SET done = 1 WHERE id = 4"]).await;
+    for (table, when) in [
+        ("history", ""),
+        ("clean", "WHEN NEW.place NOT LIKE 'fongo:%'"),
+    ] {
+        peers[1]
+            .run(&format!("CREATE TABLE {table} (place TEXT)"))
+            .await;
+        peers[1]
+            .run(&format!(
+                "CREATE TRIGGER keep_{table} AFTER UPDATE OF place ON notes {when}
+                 BEGIN INSERT INTO {table} VALUES (NEW.place); END"
+            ))
+            .await;
+    }
+    later();
+    for sql in [
+        "UPDATE notes SET place = 9 WHERE id = 1",
+        "UPDATE notes SET place = 1 WHERE id = 2",
+        "UPDATE notes SET place = 2 WHERE id = 1",
+    ] {
+        peers[0].run(sql).await;
+    }
+    let sent = peers[0].push(&mut Vec::new()).await;
+    assert_eq!(peers[1].apply(&sent).await.waiting, 0);
+    let kept = "SELECT place FROM clean ORDER BY place";
+    assert_eq!(peers[1].lines(kept).await, ["1", "2"]);
+    let own = "SELECT count(*) FROM history WHERE place LIKE 'fongo:%'";
+    assert_eq!(peers[1].int(own).await, 1);
+    let left = "SELECT count(*) FROM notes WHERE place LIKE 'fongo:%'";
+    assert_eq!(peers[1].int(left).await, 0);
+}
+
+/// The plan compares values exactly: a swap under a collation is written where the values are the
+/// same, and waits where one row takes what another holds in other letter case.
+#[tokio::test]
+async fn a_swap_of_values_equal_only_by_a_collation_waits() {
+    for (taken, waiting) in [("a", 0), ("A", 2)] {
+        let swap = [
+            "UPDATE notes SET place = 'a' WHERE id = 1",
+            "UPDATE notes SET place = 'b' WHERE id = 2",
+        ];
+        let (mut peers, _) = moved("place TEXT UNIQUE COLLATE NOCASE", "", &swap).await;
+        later();
+        for sql in [
+            "UPDATE notes SET place = 'c' WHERE id = 1",
+            &format!("UPDATE notes SET place = '{taken}' WHERE id = 2"),
+            "UPDATE notes SET place = 'b' WHERE id = 1",
+        ] {
+            peers[0].run(sql).await;
+        }
+        let sent = peers[0].push(&mut Vec::new()).await;
+        let applied = peers[1].apply(&sent).await;
+        assert_eq!(applied.waiting, waiting, "{taken}: {applied:?}");
+        let places = "SELECT place FROM notes WHERE body IN ('a', 'b') ORDER BY body";
+        let wanted = if waiting > 0 { ["a", "b"] } else { ["b", "a"] };
+        assert_eq!(peers[1].lines(places).await, wanted, "{taken}");
+    }
+}
+
+/// The new shelf needs the old one's name, the book the new shelf, and the old shelf cannot go
+/// before the book has moved, so the new shelf goes in under a name of the kernel's own.
+#[tokio::test]
+async fn a_book_moves_to_a_new_shelf_that_takes_the_required_name_of_the_old() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT,
+                             shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("name"),
+            Collection::minted("books", "books", "id")
+                .field("title")
+                .owner("shelf_id", "shelves"),
+        ])
+        .unwrap()
+    };
+    let shown = "SELECT title || ' on ' || name FROM books JOIN shelves ON shelves.id = shelf_id";
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0].run("INSERT INTO shelves VALUES (1, 'read')").await;
+    peers[0]
+        .run("INSERT INTO books VALUES (1, 'Emma', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    for sql in [
+        "INSERT INTO shelves VALUES (2, 'temporary')",
+        "UPDATE books SET shelf_id = 2",
+        "DELETE FROM shelves WHERE id = 1",
+        "UPDATE shelves SET name = 'read'",
+    ] {
+        peers[0].run(sql).await;
+    }
+    peers[0].push(&mut hub).await;
+    let old = peers[1].gid("shelves", 1).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF name ON shelves
+             BEGIN SELECT RAISE(ABORT, 'not here'); END",
+        )
+        .await;
+    let applied = peers[1].pull(&hub).await;
+    assert_eq!(applied.waiting, 3, "{applied:?}");
+    assert!(applied.touched.is_empty(), "{applied:?}");
+    assert_eq!(peers[1].lines(shown).await, ["Emma on read"]);
+    assert_eq!(peers[1].gid("shelves", 1).await, old);
+    peers[1].run("DROP TRIGGER refuse").await;
+    let applied = peers[1].apply(&[]).await;
+    assert!(applied.held.is_empty(), "{:#?}", applied.held);
+    assert_eq!(same_everywhere(&mut peers, shown).await, ["Emma on read"]);
+    assert_eq!(peers[1].int("SELECT count(*) FROM shelves").await, 1);
+}
+
+// What a deletion clears by itself.
+
+fn boxed_things() -> Registry {
+    Registry::new(vec![
+        Collection::minted("boxes", "boxes", "id").field("name"),
+        Collection::minted("things", "things", "id")
+            .field("name")
+            .reference("box_id", "boxes"),
+    ])
+    .unwrap()
+}
+
+const BOXED_THINGS: [&str; 2] = [
+    "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE things (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)",
+];
+
+const PLACES: &str = "SELECT t.name || ' in ' || COALESCE(b.name, 'none')
+                        FROM things t LEFT JOIN boxes b ON b.id = t.box_id ORDER BY t.name";
+
+/// Two peers with a cup and a jug in the box 'old', of which the second has since moved the cup
+/// to the box 'new' and sent nothing yet.
+async fn cup_moved_elsewhere() -> (Vec<Peer>, Vec<Change>) {
+    let mut hub = Vec::new();
+    let mut peers = make(2, &BOXED_THINGS, boxed_things).await;
+    peers[0]
+        .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'new')")
+        .await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[1]
+        .run(
+            "UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')
+              WHERE name = 'cup'",
+        )
+        .await;
+    later();
+    (peers, hub)
+}
+
+#[tokio::test]
+async fn deleting_a_box_does_not_undo_an_earlier_move_out_of_it() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in new", "jug in none"]
+    );
+}
+
+/// The row, its image and the deletion collected with it are the same as where SQLite cleared
+/// the reference: only the box, still there as the cup left it, tells the two apart.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_just_before_the_box_is_deleted_stays_out() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    peers[0]
+        .run("UPDATE things SET box_id = NULL WHERE name = 'cup'")
+        .await;
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in none", "jug in none"]
+    );
+}
+
+/// A box replaced at its own key is the same box, edited, yet SQLite clears what named it while
+/// no row is there: that a reference's target was missing as it was cleared does not say that
+/// the target is deleted.
+#[tokio::test]
+async fn things_a_replaced_box_let_go_of_are_let_go_everywhere() {
+    let mut hub = Vec::new();
+    let mut peers = make(2, &BOXED_THINGS, boxed_things).await;
+    peers[0].run("INSERT INTO boxes VALUES (1, 'old')").await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[0]
+        .run("REPLACE INTO boxes VALUES (1, 'renamed')")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in none"]);
+    let names = "SELECT name FROM boxes";
+    assert_eq!(same_everywhere(&mut peers, names).await, ["renamed"]);
+}
+
+/// SQLite removes a row for a conflict without running its delete triggers, unless recursive
+/// triggers are on, so nothing says why what named it was cleared, and the NULL is sent.
+#[tokio::test]
+async fn a_thing_whose_box_another_box_replaced_is_sent_as_in_none() {
+    let schema = [
+        "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+        BOXED_THINGS[1],
+    ];
+    for (recursive, nulls) in [("OFF", 1), ("ON", 0)] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, boxed_things).await;
+        peers[0]
+            .run(&format!("PRAGMA recursive_triggers = {recursive}"))
+            .await;
+        peers[0].run("INSERT INTO boxes VALUES (1, 'old')").await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'cup', 1)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[0].run("REPLACE INTO boxes VALUES (2, 'old')").await;
+        let sent = peers[0].push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), nulls, "{recursive}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in none"]);
+    }
+}
+
+/// Whether anything in `sent` sets a thing's box.
+fn boxes_set(sent: &[Change]) -> usize {
+    sent.iter().filter(|c| c.field == "box_id").count()
+}
+
+/// The deletion alone says that the things are in no box. The other device clears the reference
+/// itself, with capture quiet, as it applies the deletion, and has nothing to send either.
+#[tokio::test]
+async fn things_left_by_a_deleted_box_are_in_none_everywhere_and_nobody_sends_it() {
+    let mut hub = Vec::new();
+    let mut peers = make(3, &BOXED_THINGS, boxed_things).await;
+    peers[0]
+        .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'new')")
+        .await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    let applied = peers[1].pull(&hub).await;
+    assert!(applied.held.is_empty(), "{applied:#?}");
+    assert!(peers[1].push(&mut hub).await.is_empty());
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in none", "jug in none"]
+    );
+}
+
+/// A move made elsewhere stands whichever side of the deletion its clock falls, and whichever of
+/// the two arrives first at a device that made neither.
+#[tokio::test]
+async fn a_move_made_as_the_old_box_is_deleted_stands_whichever_came_first() {
+    for moved_first in [true, false] {
+        for deletion_first in [true, false] {
+            let mut hub = Vec::new();
+            let mut peers = make(3, &BOXED_THINGS, boxed_things).await;
+            peers[0]
+                .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'new')")
+                .await;
+            peers[0]
+                .run("INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 1)")
+                .await;
+            settle(&mut peers, &mut hub).await;
+            let (mut deletion, mut moved) = (Vec::new(), Vec::new());
+            for moving in [moved_first, !moved_first] {
+                later();
+                if moving {
+                    peers[1]
+                        .run(
+                            "UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')
+                              WHERE name = 'cup'",
+                        )
+                        .await;
+                    moved = peers[1].push(&mut hub).await;
+                } else {
+                    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+                    deletion = peers[0].push(&mut hub).await;
+                }
+            }
+            assert_eq!((boxes_set(&deletion), boxes_set(&moved)), (0, 1));
+            if deletion_first {
+                peers[2].apply(&deletion).await;
+                peers[2].apply(&moved).await;
+            } else {
+                peers[2].apply(&moved).await;
+                peers[2].apply(&deletion).await;
+            }
+            settle(&mut peers, &mut hub).await;
+            assert_eq!(
+                same_everywhere(&mut peers, PLACES).await,
+                ["cup in new", "jug in none"],
+                "moved first {moved_first}, deletion first {deletion_first}"
+            );
+        }
+    }
+}
+
+/// SQLite gives a new row the id of the one just deleted, where that was the greatest.
+#[tokio::test]
+async fn a_move_stands_where_another_box_has_taken_the_deleted_ones_id() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    peers[0].run("INSERT INTO boxes VALUES (1, 'next')").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(boxes_set(&sent), 0, "{sent:#?}");
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in new", "jug in none"]
+    );
+}
+
+/// A mark says one thing of all the writes to its row: once the application has written the row,
+/// before the deletion or after it, everything the row holds is sent. So a reference it cleared
+/// itself is, though SQLite then cleared another in the same row and both targets are gone.
+#[tokio::test]
+async fn a_reference_cleared_by_hand_is_sent_beside_one_its_target_took_along() {
+    let schema = [
+        BOXED_THINGS[0],
+        "CREATE TABLE things (
+            id INTEGER PRIMARY KEY,
+            name TEXT,
+            box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL,
+            spare_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id").field("name"),
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .reference("box_id", "boxes")
+                .reference("spare_id", "boxes"),
+        ])
+        .unwrap()
+    };
+    let by_hand = "UPDATE things SET spare_id = NULL";
+    let delete = |name| format!("DELETE FROM boxes WHERE name = '{name}'");
+    for writes in [
+        [by_hand.to_string(), delete("old"), delete("spare")],
+        [delete("old"), by_hand.to_string(), delete("spare")],
+    ] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, registry).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'spare'), (3, 'new')")
+            .await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'cup', 1, 2)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1]
+            .run("UPDATE things SET spare_id = (SELECT id FROM boxes WHERE name = 'new')")
+            .await;
+        later();
+        for sql in &writes {
+            peers[0].run(sql).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT name || ' ' || (box_id IS NULL) || (spare_id IS NULL) FROM things";
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            ["cup 11"],
+            "{writes:?}"
+        );
+    }
+}
+
+const SPARE_BOXES: [&str; 2] = [
+    BOXED_THINGS[0],
+    "CREATE TABLE things (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL,
+        spare_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)",
+];
+
+fn spare_boxes() -> Registry {
+    Registry::new(vec![
+        Collection::minted("boxes", "boxes", "id").field("name"),
+        Collection::minted("things", "things", "id")
+            .field("name")
+            .reference("box_id", "boxes")
+            .reference("spare_id", "boxes"),
+    ])
+    .unwrap()
+}
+
+/// A row that names two boxes, or one twice, is written once for each reference SQLite clears, in
+/// one deletion or in several: all of them only followed the deletions.
+#[tokio::test]
+async fn a_thing_that_loses_both_its_boxes_sends_nothing_of_it() {
+    for (spare, deletions) in [
+        (2, vec!["DELETE FROM boxes"]),
+        (1, vec!["DELETE FROM boxes WHERE id = 1"]),
+        (
+            2,
+            vec![
+                "DELETE FROM boxes WHERE id = 1",
+                "DELETE FROM boxes WHERE id = 2",
+            ],
+        ),
+    ] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &SPARE_BOXES, spare_boxes).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'spare')")
+            .await;
+        peers[0]
+            .run(&format!("INSERT INTO things VALUES (1, 'cup', 1, {spare})"))
+            .await;
+        settle(&mut peers, &mut hub).await;
+        for sql in &deletions {
+            peers[0].run(sql).await;
+        }
+        let sent = peers[0].push(&mut hub).await;
+        assert!(sent.iter().all(|c| c.field == DELETED), "{sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT name || ' ' || (box_id IS NULL) || (spare_id IS NULL) FROM things";
+        assert_eq!(same_everywhere(&mut peers, rows).await, ["cup 11"]);
+    }
+}
+
+/// A trigger of the application's that skips a deletion runs after the kernel has marked that one
+/// began. What the application clears by hand from then on is its edit all the same, whether the
+/// box is deleted for good next, or with another the thing was in, or after a collect in steps
+/// that took the mark of the skipped deletion alone.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_whose_deletion_was_skipped_stays_out() {
+    for (stepped, deletions) in [
+        (false, vec!["DELETE FROM boxes WHERE name = 'old'"]),
+        (true, vec!["DELETE FROM boxes WHERE name = 'old'"]),
+        (
+            false,
+            vec![
+                "DELETE FROM boxes WHERE name = 'spare'",
+                "DELETE FROM boxes WHERE name = 'old'",
+            ],
+        ),
+        (
+            true,
+            vec![
+                "DELETE FROM boxes WHERE name = 'old'",
+                "DELETE FROM boxes WHERE name = 'spare'",
+            ],
+        ),
+    ] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &SPARE_BOXES, spare_boxes).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'spare'), (3, 'new')")
+            .await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'cup', 1, 2)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1]
+            .run("UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')")
+            .await;
+        later();
+        // SQLite runs the trigger made last first: the kernel's is laid again after this one.
+        peers[0]
+            .run(
+                "CREATE TRIGGER kept BEFORE DELETE ON boxes
+                 WHEN EXISTS (SELECT 1 FROM things WHERE box_id = OLD.id)
+                 BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .await;
+        peers[0]
+            .run("DROP TRIGGER \"fongo_boxes$leaving_ad\"")
+            .await;
+        let a = &mut peers[0];
+        a.replica.install(&mut a.conn).await.unwrap();
+        a.run("DELETE FROM boxes WHERE name = 'old'").await;
+        assert_eq!(a.int("SELECT count(*) FROM boxes").await, 3);
+        let begun = "SELECT count(*) FROM fongo_dirty WHERE cleared < 0";
+        assert_eq!(a.int(begun).await, 1);
+        a.run("UPDATE things SET box_id = NULL").await;
+        if stepped {
+            let step = a.replica.collect_step(&mut a.conn, 1).await.unwrap();
+            assert_eq!((step.rows, step.more), (1, true), "{step:?}");
+        }
+        for sql in &deletions {
+            a.run(sql).await;
+        }
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT name || ' ' || (box_id IS NULL) FROM things";
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            ["cup 1"],
+            "stepped {stepped}, {deletions:?}"
+        );
+    }
+}
+
+/// Lays `trigger` of the application's and then the kernel's before a box goes, which SQLite so
+/// runs first: it runs the trigger made last first.
+async fn behind_the_kernels(p: &mut Peer, trigger: &str) {
+    p.run(trigger).await;
+    p.run("DROP TRIGGER \"fongo_boxes$leaving_ad\"").await;
+    p.replica.install(&mut p.conn).await.unwrap();
+}
+
+/// A removal takes along only what cleared references to the row it removes. A box whose deletion
+/// was skipped stays marked as going, and what a trigger of the application's takes out of it
+/// while another box goes is an edit: the box is there. So it is whether the two deletions are two
+/// statements, or one, or one stopped part of the way, or one within the other.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_that_stayed_as_another_went_stays_out() {
+    let take_out = "UPDATE things SET box_id = NULL WHERE box_id = 1;";
+    for (way, spared, nested, deletions) in [
+        (
+            "two statements",
+            "IGNORE",
+            "",
+            vec![
+                "DELETE FROM boxes WHERE id = 1",
+                "DELETE FROM boxes WHERE id = 2",
+            ],
+        ),
+        (
+            "one statement",
+            "IGNORE",
+            "",
+            vec!["DELETE FROM boxes WHERE id IN (1, 2)"],
+        ),
+        (
+            "a statement that fails",
+            "FAIL, 'spared'",
+            "",
+            vec![
+                "DELETE FROM boxes WHERE id = 1",
+                "DELETE FROM boxes WHERE id = 2",
+            ],
+        ),
+        (
+            "one within the other",
+            "IGNORE",
+            "DELETE FROM boxes WHERE id = 1;",
+            vec!["DELETE FROM boxes WHERE id = 2"],
+        ),
+    ] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &BOXED_THINGS, boxed_things).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'spare'), (3, 'new')")
+            .await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'cup', 1)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1]
+            .run("UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')")
+            .await;
+        later();
+        let a = &mut peers[0];
+        a.run("CREATE TABLE spared (id INTEGER)").await;
+        a.run("INSERT INTO spared VALUES (1)").await;
+        behind_the_kernels(
+            a,
+            &format!(
+                "CREATE TRIGGER spare BEFORE DELETE ON boxes
+                 WHEN OLD.id IN (SELECT id FROM spared) BEGIN SELECT RAISE({spared}); END"
+            ),
+        )
+        .await;
+        behind_the_kernels(
+            a,
+            &format!(
+                "CREATE TRIGGER take_out BEFORE DELETE ON boxes WHEN OLD.id = 2
+                 BEGIN {nested} {take_out} END"
+            ),
+        )
+        .await;
+        for sql in deletions {
+            let done = sqlx::query(sql).execute(&mut a.conn).await;
+            let fails = spared != "IGNORE" && sql.ends_with("id = 1");
+            assert_eq!(done.is_err(), fails, "{way}: {done:?}");
+        }
+        assert_eq!(a.lines(PLACES).await, ["cup in none"], "{way}");
+        assert_eq!(a.int("SELECT count(*) FROM boxes").await, 2, "{way}");
+        a.run("DELETE FROM spared").await;
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        let sent = a.push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), 1, "{way}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, PLACES).await,
+            ["cup in none"],
+            "{way}"
+        );
+    }
+}
+
+/// A trigger of the application's made after the kernel's runs before the one that records a
+/// deletion, and may have put another box at the id by then. The things that name it are in the
+/// new box, and what is taken out of that is an edit.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_its_deletion_made_again_stays_out() {
+    for (taken_out, place) in [(false, "cup in inbox"), (true, "cup in none")] {
+        let (mut peers, mut hub) = cup_moved_elsewhere().await;
+        let a = &mut peers[0];
+        a.run(
+            "CREATE TRIGGER inbox AFTER DELETE ON boxes WHEN OLD.id = 1
+             BEGIN INSERT INTO boxes VALUES (1, 'inbox'); END",
+        )
+        .await;
+        a.run("PRAGMA foreign_keys = OFF").await;
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        if taken_out {
+            a.run("UPDATE things SET box_id = NULL").await;
+        }
+        a.run("DROP TRIGGER inbox").await;
+        a.run("PRAGMA foreign_keys = ON").await;
+        let sent = a.push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), 2, "taken out {taken_out}: {sent:#?}");
+        let gone = sent
+            .iter()
+            .filter(|c| c.field == DELETED && c.value == Value::Int(1))
+            .count();
+        assert_eq!(gone, 1, "{sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let jug = place.replace("cup", "jug");
+        assert_eq!(
+            same_everywhere(&mut peers, PLACES).await,
+            [place, jug.as_str()]
+        );
+        assert_eq!(
+            same_everywhere(&mut peers, "SELECT name FROM boxes ORDER BY name").await,
+            ["inbox", "new"]
+        );
+    }
+}
+
+/// A limit: with foreign keys on, SQLite clears what named the box before such a trigger puts
+/// another at its id, and once one is there the kernel's cannot tell those NULLs from edits. They
+/// are sent, and undo a move made earlier elsewhere.
+#[tokio::test]
+async fn a_box_its_deletion_made_again_has_the_nulls_it_left_sent_as_edits() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    let a = &mut peers[0];
+    a.run(
+        "CREATE TRIGGER inbox AFTER DELETE ON boxes WHEN OLD.id = 1
+         BEGIN INSERT INTO boxes VALUES (1, 'inbox'); END",
+    )
+    .await;
+    a.run("DELETE FROM boxes WHERE id = 1").await;
+    a.run("DROP TRIGGER inbox").await;
+    let sent = a.push(&mut hub).await;
+    assert_eq!(boxes_set(&sent), 2, "{sent:#?}");
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in none", "jug in none"]
+    );
+}
+
+/// A limit: `RAISE(FAIL)` keeps what its statement did so far and runs nothing more of it. From a
+/// trigger that runs before the kernel's, it leaves the box gone and nothing that says so but the
+/// mark that a deletion began, as one that was skipped leaves too, so the NULLs are sent as edits.
+#[tokio::test]
+async fn a_deletion_failed_once_the_box_is_gone_has_the_nulls_it_left_sent_as_edits() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    let a = &mut peers[0];
+    a.run(
+        "CREATE TRIGGER failing AFTER DELETE ON boxes
+         BEGIN SELECT RAISE(FAIL, 'too late'); END",
+    )
+    .await;
+    let deleted = sqlx::query("DELETE FROM boxes WHERE id = 1")
+        .execute(&mut a.conn)
+        .await;
+    assert!(deleted.is_err());
+    assert_eq!(a.int("SELECT count(*) FROM boxes WHERE id = 1").await, 0);
+    a.run("DROP TRIGGER failing").await;
+    let sent = a.push(&mut hub).await;
+    assert_eq!(boxes_set(&sent), 2, "{sent:#?}");
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in none", "jug in none"]
+    );
+}
+
+/// Where the rows that name a deleted row are of its own table, one may itself be marked as going,
+/// by a deletion that was skipped. What the application then clears in it is its edit, and what
+/// the deletion of the row it names clears reads the same everywhere.
+#[tokio::test]
+async fn a_branch_whose_own_deletion_was_skipped_loses_its_parent() {
+    let schema = ["CREATE TABLE boxes (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)"];
+    let nested = || {
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id")
+                .field("name")
+                .reference("box_id", "boxes"),
+        ])
+        .unwrap()
+    };
+    for by_hand in [false, true] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, nested).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old', NULL), (2, 'new', NULL), (3, 'cup', 1)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        if by_hand {
+            peers[1]
+                .run(
+                    "UPDATE boxes SET box_id = (SELECT id FROM boxes WHERE name = 'new')
+                      WHERE name = 'cup'",
+                )
+                .await;
+            later();
+        }
+        let a = &mut peers[0];
+        behind_the_kernels(
+            a,
+            "CREATE TRIGGER spare BEFORE DELETE ON boxes WHEN OLD.id = 3
+             BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .await;
+        a.run("DELETE FROM boxes WHERE id = 3").await;
+        if by_hand {
+            a.run("UPDATE boxes SET box_id = NULL WHERE id = 3").await;
+        }
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        a.run("DROP TRIGGER spare").await;
+        let sent = a.push(&mut hub).await;
+        // The mark of the skipped deletion ends as any write to the row does, so the NULL is sent.
+        assert_eq!(boxes_set(&sent), 1, "by hand {by_hand}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT b.name || ' in ' || COALESCE(p.name, 'none')
+                      FROM boxes b LEFT JOIN boxes p ON p.id = b.box_id ORDER BY 1";
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            ["cup in none", "new in none"],
+            "by hand {by_hand}"
+        );
+    }
+}
+
+/// SQLite may delete what a box holds, and what that holds, before it clears the other references
+/// to the box or after, by which table was made first. Either way it all follows the one deletion,
+/// also in a thing that names several of the rows that went.
+#[tokio::test]
+async fn a_box_deleted_with_all_it_holds_sends_deletions_alone() {
+    let boxes = "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT)";
+    let drawers = "CREATE TABLE drawers (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE CASCADE)";
+    let trays = "CREATE TABLE trays (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        drawer_id INTEGER REFERENCES drawers(id) ON DELETE CASCADE)";
+    let things = "CREATE TABLE things (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL,
+        drawer_id INTEGER REFERENCES drawers(id) ON DELETE SET NULL,
+        tray_id INTEGER REFERENCES trays(id) ON DELETE SET NULL)";
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id").field("name"),
+            Collection::minted("drawers", "drawers", "id")
+                .field("name")
+                .owner("box_id", "boxes"),
+            Collection::minted("trays", "trays", "id")
+                .field("name")
+                .owner("drawer_id", "drawers"),
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .reference("box_id", "boxes")
+                .reference("drawer_id", "drawers")
+                .reference("tray_id", "trays"),
+        ])
+        .unwrap()
+    };
+    for schema in [
+        [boxes, drawers, trays, things],
+        [things, boxes, drawers, trays],
+        [things, trays, drawers, boxes],
+        [drawers, things, boxes, trays],
+    ] {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, registry).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'new')")
+            .await;
+        peers[0]
+            .run("INSERT INTO drawers VALUES (1, 'top', 1), (2, 'low', 1)")
+            .await;
+        peers[0]
+            .run("INSERT INTO trays VALUES (1, 'left', 1), (2, 'right', 2)")
+            .await;
+        peers[0]
+            .run(
+                "INSERT INTO things VALUES (1, 'cup', 1, NULL, NULL), (2, 'jug', NULL, 1, NULL),
+                                           (3, 'mug', NULL, NULL, 1), (4, 'pan', 2, 1, NULL),
+                                           (5, 'pot', 1, 1, NULL), (6, 'tin', 1, NULL, 1),
+                                           (7, 'urn', NULL, 1, 1), (8, 'wok', 1, 1, 1),
+                                           (9, 'yam', 1, 2, 2)",
+            )
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[1]
+            .run(
+                "UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')
+                  WHERE name <> 'pan'",
+            )
+            .await;
+        later();
+        peers[0].run("DELETE FROM boxes WHERE id = 1").await;
+        let sent = peers[0].push(&mut hub).await;
+        assert!(
+            sent.iter().all(|c| c.field == DELETED),
+            "{schema:?}: {sent:#?}"
+        );
+        assert_eq!(sent.len(), 5, "{schema:?}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let rows = "SELECT t.name || ' in ' || COALESCE(b.name, 'none')
+                           || (t.drawer_id IS NULL) || (t.tray_id IS NULL)
+                      FROM things t LEFT JOIN boxes b ON b.id = t.box_id ORDER BY t.name";
+        assert_eq!(
+            same_everywhere(&mut peers, rows).await,
+            [
+                "cup", "jug", "mug", "pan", "pot", "tin", "urn", "wok", "yam"
+            ]
+            .map(|thing| format!("{thing} in new11")),
+            "{schema:?}"
+        );
+    }
+}
+
+/// A box may go while another does, by a trigger of the application's, and be spared in that. What
+/// the trigger then takes out of it is an edit, in a thing the outer deletion cleared as well.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_spared_within_anothers_deletion_stays_out() {
+    let mut hub = Vec::new();
+    let mut peers = make(2, &SPARE_BOXES, spare_boxes).await;
+    peers[0]
+        .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'spare'), (3, 'new')")
+        .await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1, 2)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[1]
+        .run("UPDATE things SET spare_id = (SELECT id FROM boxes WHERE name = 'new')")
+        .await;
+    later();
+    let a = &mut peers[0];
+    behind_the_kernels(
+        a,
+        "CREATE TRIGGER kept BEFORE DELETE ON boxes WHEN OLD.id = 2
+         BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .await;
+    a.run(
+        "CREATE TRIGGER take_out AFTER DELETE ON boxes WHEN OLD.id = 1
+         BEGIN DELETE FROM boxes WHERE id = 2; UPDATE things SET spare_id = NULL; END",
+    )
+    .await;
+    a.run("DELETE FROM boxes WHERE id = 1").await;
+    assert_eq!(a.int("SELECT count(*) FROM boxes").await, 2);
+    a.run("DROP TRIGGER kept").await;
+    a.run("DELETE FROM boxes WHERE id = 2").await;
+    let sent = a.push(&mut hub).await;
+    assert!(sent.iter().any(|c| c.field == "spare_id"), "{sent:#?}");
+    settle(&mut peers, &mut hub).await;
+    let rows = "SELECT name || (box_id IS NULL) || (spare_id IS NULL) FROM things";
+    assert_eq!(same_everywhere(&mut peers, rows).await, ["cup11"]);
+}
+
+/// A box made at the id of a deleted one is another box: a thing put in it and taken out of it by
+/// hand was edited, though that box is deleted too before anything is collected, or after.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_made_again_and_deleted_again_stays_out() {
+    for collected in [false, true] {
+        let (mut peers, mut hub) = cup_moved_elsewhere().await;
+        let a = &mut peers[0];
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        a.run("INSERT INTO boxes VALUES (1, 'again')").await;
+        a.run("UPDATE things SET box_id = 1 WHERE name = 'cup'")
+            .await;
+        if collected {
+            settle(&mut peers, &mut hub).await;
+            later();
+            peers[1]
+                .run(
+                    "UPDATE things SET box_id = (SELECT id FROM boxes WHERE name = 'new')
+                      WHERE name = 'cup'",
+                )
+                .await;
+            later();
+        }
+        let a = &mut peers[0];
+        a.run("UPDATE things SET box_id = NULL WHERE name = 'cup'")
+            .await;
+        a.run("DELETE FROM boxes WHERE id = 1").await;
+        let sent = a.push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), 1, "collected {collected}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        assert_eq!(
+            same_everywhere(&mut peers, PLACES).await,
+            ["cup in none", "jug in none"],
+            "collected {collected}"
+        );
+    }
+}
+
+/// A deletion rolled back leaves nothing that says the box went: what is taken out of it after is
+/// an edit, whether the box stays or is deleted then.
+#[tokio::test]
+async fn a_thing_taken_out_of_a_box_whose_deletion_was_rolled_back_stays_out() {
+    for deleted in [false, true] {
+        let (mut peers, mut hub) = cup_moved_elsewhere().await;
+        let a = &mut peers[0];
+        for sql in [
+            "BEGIN",
+            "SAVEPOINT tried",
+            "DELETE FROM boxes WHERE id = 1",
+            "ROLLBACK TO tried",
+            "RELEASE tried",
+            "UPDATE things SET box_id = NULL WHERE name = 'cup'",
+        ] {
+            a.run(sql).await;
+        }
+        if deleted {
+            a.run("DELETE FROM boxes WHERE id = 1").await;
+        }
+        a.run("COMMIT").await;
+        let sent = a.push(&mut hub).await;
+        assert_eq!(boxes_set(&sent), 1, "deleted {deleted}: {sent:#?}");
+        settle(&mut peers, &mut hub).await;
+        let jug = if deleted { "jug in none" } else { "jug in old" };
+        assert_eq!(
+            same_everywhere(&mut peers, PLACES).await,
+            ["cup in none", jug],
+            "deleted {deleted}"
+        );
+    }
+}
+
+/// What cleared a reference before the upgrade is not known, so it is sent, as it was before.
+#[tokio::test]
+async fn marks_made_before_an_upgrade_send_the_references_they_hold_cleared() {
+    let (mut peers, mut hub) = cup_moved_elsewhere().await;
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    let a = &mut peers[0];
+    support::uncleared_marks(&mut a.conn).await;
+    a.replica.install(&mut a.conn).await.unwrap();
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(
+        same_everywhere(&mut peers, PLACES).await,
+        ["cup in none", "jug in none"]
+    );
+    // From the upgrade on, a deletion takes its references along.
+    peers[0].run("INSERT INTO boxes VALUES (7, 'late')").await;
+    peers[0].run("UPDATE things SET box_id = 7").await;
+    settle(&mut peers, &mut hub).await;
+    peers[0].run("DELETE FROM boxes WHERE id = 7").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+}
+
+/// Boxes of one name are one, but a deleted box is one with none: the things the deletion took out
+/// do not come back with a box made after it, though the merge still says they were in the old one.
+#[tokio::test]
+async fn things_a_deleted_box_let_go_of_stay_out_of_one_made_again_under_its_name() {
+    let named = || {
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id")
+                .field("name")
+                .identity(&["name"]),
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .reference("box_id", "boxes"),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+        BOXED_THINGS[1],
+    ];
+    // Made again before the deletion is collected, after it, and by a device that heard of it.
+    let mut found = Vec::new();
+    for made in 0..3 {
+        let mut hub = Vec::new();
+        let mut peers = make(2, &schema, named).await;
+        peers[0]
+            .run("INSERT INTO boxes VALUES (1, 'old'), (2, 'new')")
+            .await;
+        peers[0]
+            .run("INSERT INTO things VALUES (1, 'cup', 1)")
+            .await;
+        settle(&mut peers, &mut hub).await;
+        later();
+        peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+        if made > 0 {
+            peers[0].push(&mut hub).await;
+        }
+        later();
+        if made == 2 {
+            settle(&mut peers, &mut hub).await;
+            later();
+            peers[1].run("INSERT INTO boxes VALUES (9, 'old')").await;
+        } else {
+            peers[0].run("INSERT INTO boxes VALUES (9, 'old')").await;
+        }
+        settle(&mut peers, &mut hub).await;
+        found.push(same_everywhere(&mut peers, PLACES).await);
+    }
+    assert_eq!(found, [["cup in none"], ["cup in none"], ["cup in none"]]);
+}
+
+/// With foreign keys off, a box deleted and another made at its id leave the things naming the
+/// new one, though nobody wrote them: that is sent, and holds everywhere.
+#[tokio::test]
+async fn things_naming_a_box_made_at_the_id_of_a_deleted_one_are_sent_as_in_the_new_one() {
+    let mut hub = Vec::new();
+    let mut peers = make(2, &BOXED_THINGS, boxed_things).await;
+    peers[0].run("INSERT INTO boxes VALUES (1, 'old')").await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1)")
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[0].run("PRAGMA foreign_keys = OFF").await;
+    peers[0].run("DELETE FROM boxes").await;
+    peers[0].run("INSERT INTO boxes VALUES (1, 'next')").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(boxes_set(&sent), 1, "{sent:#?}");
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in next"]);
+}
+
+/// Two boxes made apart under one name are one, and deleting it deletes only what the device that
+/// did it knew of. The other's box stands for both, so what was in the deleted one is in it, on the
+/// device that deleted it too.
+#[tokio::test]
+async fn things_in_a_deleted_box_are_in_the_one_made_elsewhere_under_its_name() {
+    let named = || {
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id")
+                .field("name")
+                .identity(&["name"]),
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .reference("box_id", "boxes"),
+        ])
+        .unwrap()
+    };
+    let schema = [
+        "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+        BOXED_THINGS[1],
+    ];
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, named).await;
+    peers[0].run("INSERT INTO boxes VALUES (1, 'old')").await;
+    peers[0]
+        .run("INSERT INTO things VALUES (1, 'cup', 1)")
+        .await;
+    peers[0].push(&mut hub).await;
+    later();
+    peers[1].run("INSERT INTO boxes VALUES (5, 'old')").await;
+    peers[1].pull(&hub).await;
+    peers[1].push(&mut hub).await;
+    later();
+    peers[0].run("DELETE FROM boxes WHERE name = 'old'").await;
+    let sent = peers[0].push(&mut hub).await;
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(sent[0].field, DELETED);
+    assert_eq!(peers[0].lines(PLACES).await, ["cup in none"]);
+    settle(&mut peers, &mut hub).await;
+    assert_eq!(same_everywhere(&mut peers, PLACES).await, ["cup in old"]);
+    let boxes = "SELECT name FROM boxes";
+    assert_eq!(same_everywhere(&mut peers, boxes).await, ["old"]);
 }

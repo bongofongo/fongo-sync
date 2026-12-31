@@ -5,9 +5,12 @@
 
 mod support;
 
-use fongo_sync_sqlite::core::Change;
+use std::path::{Path, PathBuf};
+
+use fongo_sync_sqlite::core::{Change, Value};
 use fongo_sync_sqlite::{Collection, Registry, Replica};
-use sqlx::SqliteConnection;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::Counted;
 use support::statements::Statements;
 use support::world::World;
@@ -49,7 +52,7 @@ fn upgraded() -> Registry {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 /// Every object in the schema and every row of every table, the kernel's included.
@@ -160,23 +163,71 @@ async fn setting(world: &World) -> (SqliteConnection, Replica, Vec<Change>) {
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Apply,
+    /// An apply in which one table refuses a delete after another cascaded from it, so that it
+    /// is undone and starts again.
+    Refused,
+    /// An apply in which triggers of the application's write a synced row and delete another, so
+    /// that it is undone and starts again, each write rehearsed.
+    Answered,
     Collect,
+}
+
+/// [`setting`], with what makes `op` do what it says.
+async fn setting_for(op: Op) -> (SqliteConnection, Replica, Vec<Change>) {
+    let (mut conn, replica, batch) = setting(&World::new(7)).await;
+    if matches!(op, Op::Refused) {
+        for sql in [
+            "CREATE TABLE pins (note_id INTEGER REFERENCES notes(id) ON DELETE RESTRICT)",
+            "CREATE TABLE seen (note_id INTEGER REFERENCES notes(id) ON DELETE CASCADE)",
+            "INSERT INTO pins SELECT id FROM notes WHERE body = 'slow'",
+            "INSERT INTO seen SELECT id FROM notes WHERE body = 'slow'",
+        ] {
+            run(&mut conn, sql).await;
+        }
+    }
+    if matches!(op, Op::Answered) {
+        run(
+            &mut conn,
+            "CREATE TRIGGER answers AFTER UPDATE OF title ON books BEGIN
+             UPDATE notes SET body = 'answered' WHERE book_id = NEW.id;
+             DELETE FROM tags WHERE book_id = 1; END",
+        )
+        .await;
+    }
+    (conn, replica, batch)
+}
+
+/// What is sent once the application has edited another field of the row a trigger wrote during
+/// [`Op::Answered`].
+async fn sent_after(replica: &Replica, conn: &mut SqliteConnection) -> Vec<String> {
+    run(conn, "UPDATE notes SET book_id = 1 WHERE body = 'answered'").await;
+    replica.collect(conn).await.unwrap();
+    let sent = replica.outbox(conn, u32::MAX).await.unwrap().changes;
+    let sent = sent.iter();
+    sent.map(|c| format!("{} {} {:?}", c.collection, c.field, c.value))
+        .collect()
 }
 
 async fn perform(op: Op, replica: &Replica, conn: &mut SqliteConnection, batch: &[Change]) -> bool {
     match op {
-        Op::Apply => replica.apply(conn, batch).await.is_ok(),
+        Op::Apply | Op::Refused | Op::Answered => replica.apply(conn, batch).await.is_ok(),
         Op::Collect => replica.collect(conn).await.is_ok(),
     }
 }
 
 async fn every_statement(op: Op) -> u64 {
-    let (mut conn, replica, batch) = setting(&World::new(7)).await;
+    let (mut conn, replica, batch) = setting_for(op).await;
     assert!(perform(op, &replica, &mut conn, &batch).await);
     let expected = shown(&mut conn).await;
+    let answered = matches!(op, Op::Answered);
+    let sends = if answered {
+        sent_after(&replica, &mut conn).await.len()
+    } else {
+        0
+    };
     let mut n = 1;
     loop {
-        let (mut conn, replica, batch) = setting(&World::new(7)).await;
+        let (mut conn, replica, batch) = setting_for(op).await;
         let before = dump(&mut conn).await;
         let statements = Statements::watch(&mut conn).await;
         statements.stop_at(n);
@@ -199,6 +250,11 @@ async fn every_statement(op: Op) -> u64 {
             expected,
             "{op:?} again after statement {n}"
         );
+        if answered {
+            let sent = sent_after(&replica, &mut conn).await;
+            assert_eq!(sent.len(), sends, "{sent:?}");
+            assert!(!sent.iter().any(|c| c.contains("answered")), "{sent:?}");
+        }
         n += 1;
     }
 }
@@ -208,6 +264,319 @@ async fn an_apply_stopped_at_any_statement_changes_nothing_and_completes_when_ru
     let statements = every_statement(Op::Apply).await;
     eprintln!("apply: {statements} statements");
     assert!(statements > 50, "{statements}");
+}
+
+#[tokio::test]
+async fn an_apply_starting_again_stopped_at_any_statement_changes_nothing() {
+    let (mut conn, replica, batch) = setting_for(Op::Refused).await;
+    let statements = Statements::watch(&mut conn).await;
+    assert_eq!(replica.apply(&mut conn, &batch).await.unwrap().waiting, 1);
+    assert!(statements.started("ROLLBACK TO fongo_write") > 0);
+    let statements = every_statement(Op::Refused).await;
+    eprintln!("an apply starting again: {statements} statements");
+}
+
+/// Stopped at any statement and made again, it keeps what the triggers wrote from being sent.
+#[tokio::test]
+async fn an_apply_that_triggers_answer_stopped_at_any_statement_changes_nothing() {
+    let (mut conn, replica, batch) = setting_for(Op::Answered).await;
+    let statements = Statements::watch(&mut conn).await;
+    replica.apply(&mut conn, &batch).await.unwrap();
+    assert!(statements.started("ROLLBACK TO fongo_rehearsal") > 0);
+    let shown = shown(&mut conn).await;
+    assert!(shown.iter().any(|r| r.contains("answered")), "{shown:?}");
+    let sent = sent_after(&replica, &mut conn).await;
+    assert!(
+        sent.iter().any(|c| c.starts_with("notes book_id")),
+        "{sent:?}"
+    );
+    assert!(!sent.iter().any(|c| c.contains("answered")), "{sent:?}");
+    let statements = every_statement(Op::Answered).await;
+    eprintln!("an apply that triggers answer: {statements} statements");
+}
+
+/// A directory removed when dropped, also when a test fails.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Opens the database file at `path`, keeping so few pages in memory that a transaction writes
+/// into the file before it commits.
+async fn open(path: &Path, journal: &str) -> SqliteConnection {
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .connect()
+        .await
+        .unwrap();
+    run(&mut conn, &format!("PRAGMA journal_mode = {journal}")).await;
+    run(&mut conn, "PRAGMA cache_size = 1").await;
+    // The end of a process loses nothing the system was given.
+    run(&mut conn, "PRAGMA synchronous = OFF").await;
+    conn
+}
+
+/// Copies a database file and what stands beside it, as they are at this instant.
+fn copy_files(from: &Path, to: &Path) {
+    for beside in ["", "-journal", "-wal"] {
+        let named = |p: &Path| PathBuf::from(format!("{}{beside}", p.display()));
+        let _ = std::fs::remove_file(named(to));
+        if named(from).exists() {
+            std::fs::copy(named(from), named(to)).unwrap();
+        }
+    }
+    let _ = std::fs::remove_file(format!("{}-shm", to.display()));
+}
+
+/// The process ends at any statement of an apply that triggers answer: what it leaves on disk is
+/// opened by another, which is given the changes again. The edit made before is kept and sent,
+/// what the triggers wrote is not sent as the user's, and the replicas come to show the same.
+#[tokio::test]
+async fn an_apply_that_triggers_answer_killed_at_any_statement_is_made_whole_when_reopened() {
+    let rows = "SELECT 'book ' || title FROM books
+        UNION ALL SELECT 'note ' || n.body || ' on ' || b.title
+          FROM notes AS n JOIN books AS b ON b.id = n.book_id
+        UNION ALL SELECT 'tag ' || t.tag || ' on ' || b.title
+          FROM tags AS t JOIN books AS b ON b.id = t.book_id
+        ORDER BY 1";
+    let world = World::new(8);
+    let replica = Replica::new(registry());
+    let mut a = world.connect(0).await;
+    let mut b = world.connect(1).await;
+    for conn in [&mut a, &mut b] {
+        for sql in SCHEMA {
+            run(conn, sql).await;
+        }
+        replica.install(conn).await.unwrap();
+    }
+    for sql in [
+        "INSERT INTO books (title, isbn) VALUES ('Middlemarch', 'x'), ('Romola', 'y')",
+        "INSERT INTO notes (book_id, body) VALUES (1, 'slow'), (2, 'quick')",
+    ] {
+        run(&mut a, sql).await;
+    }
+    replica.collect(&mut a).await.unwrap();
+    let first = replica.outbox(&mut a, u32::MAX).await.unwrap().changes;
+    replica.apply(&mut b, &first).await.unwrap();
+    run(&mut a, "UPDATE books SET title = 'Romola!' WHERE id = 2").await;
+    replica.collect(&mut a).await.unwrap();
+    let batch = replica.outbox(&mut a, u32::MAX).await.unwrap().changes[first.len()..].to_vec();
+    run(
+        &mut b,
+        "CREATE TRIGGER answers AFTER UPDATE OF title ON books BEGIN
+         UPDATE notes SET body = 'answered' WHERE book_id = NEW.id;
+         INSERT OR IGNORE INTO tags (book_id, tag) VALUES (NEW.id, 'made'); END",
+    )
+    .await;
+    run(&mut b, "UPDATE notes SET body = 'mine' WHERE body = 'slow'").await;
+
+    let dir = Scratch(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("crash-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let at = |name: &str| dir.0.join(name);
+    let mut base = open(&at("base"), "DELETE").await;
+    world.restore(&mut b, &mut base).await;
+    drop(base);
+    for journal in ["DELETE", "WAL"] {
+        let (mut n, mut ended, mut hot) = (0, false, 0);
+        while !ended {
+            n += 1;
+            copy_files(&at("base"), &at("run"));
+            let mut conn = open(&at("run"), journal).await;
+            let statements = Statements::watch(&mut conn).await;
+            let (from, to) = (at("run"), at("killed"));
+            statements.stop_with(n, move || copy_files(&from, &to));
+            let applied = Replica::new(registry()).apply(&mut conn, &batch).await;
+            // A statement that ends before it reads the interrupt is no end of the apply.
+            ended = applied.is_ok() && statements.count() < n;
+            if ended {
+                copy_files(&at("run"), &at("killed"));
+            }
+            drop(conn);
+            hot += usize::from(at("killed-journal").exists());
+
+            let replica = Replica::new(registry());
+            let mut conn = open(&at("killed"), journal).await;
+            let whole: String = sqlx::query_scalar("PRAGMA integrity_check")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(whole, "ok", "{journal}, killed at {n}");
+            let applied = replica.apply(&mut conn, &batch).await.unwrap();
+            assert!(applied.held.is_empty(), "{journal}, killed at {n}");
+            let shown: Vec<String> = sqlx::query_scalar(rows).fetch_all(&mut conn).await.unwrap();
+            assert_eq!(
+                shown,
+                [
+                    "book Middlemarch",
+                    "book Romola!",
+                    "note answered on Romola!",
+                    "note mine on Middlemarch",
+                    "tag made on Romola!"
+                ],
+                "{journal}, killed at {n}"
+            );
+            run(
+                &mut conn,
+                "UPDATE notes SET book_id = (SELECT id FROM books WHERE title = 'Middlemarch')
+                  WHERE body = 'answered'",
+            )
+            .await;
+            replica.collect(&mut conn).await.unwrap();
+            let sent = replica.outbox(&mut conn, u32::MAX).await.unwrap().changes;
+            let named: Vec<(&str, bool)> = sent
+                .iter()
+                .filter(|c| c.clock.wall_ms > 0)
+                .map(|c| (c.field.as_str(), c.value == Value::Text("mine".into())))
+                .collect();
+            assert_eq!(
+                named,
+                [("body", true), ("book_id", false)],
+                "{journal}, killed at {n}"
+            );
+            let mut other = world.copy(&mut a, 2).await;
+            replica.apply(&mut other, &sent).await.unwrap();
+            for conn in [&mut other, &mut conn] {
+                let shown: Vec<String> = sqlx::query_scalar(rows).fetch_all(conn).await.unwrap();
+                assert_eq!(
+                    shown,
+                    [
+                        "book Middlemarch",
+                        "book Romola!",
+                        "note mine on Middlemarch",
+                        "note quick on Middlemarch",
+                        "tag made on Romola!"
+                    ],
+                    "{journal}, killed at {n}"
+                );
+            }
+        }
+        eprintln!("{journal}: {n} statements, {hot} left a journal");
+        assert!(n > 50, "{journal}: {n}");
+        assert!(journal == "WAL" || hot > 10, "{journal}: {hot}");
+    }
+}
+
+/// The process ends at any statement of an apply that moves codes labels follow: one label is
+/// carried off its code and given it again, and with a label here that wants a code that goes, the
+/// shelf at it waits. What is left on disk is opened by another, which is given the changes again:
+/// every label shows what it was sent with or has here, and an edit of it sends nothing else.
+#[tokio::test]
+async fn an_apply_that_carries_followers_killed_at_any_statement_is_made_whole_when_reopened() {
+    let schema = [
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, code TEXT UNIQUE)",
+        "CREATE TABLE labels (id INTEGER PRIMARY KEY, body TEXT,
+                              code TEXT REFERENCES shelves(code) ON UPDATE CASCADE)",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id").field("code"),
+            Collection::minted("labels", "labels", "id")
+                .field("body")
+                .field("code"),
+        ])
+        .unwrap()
+    };
+    let labels = "SELECT body || ' ' || code FROM labels ORDER BY 1";
+    let replica = Replica::new(registry());
+    let dir = Scratch(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("crash-followed-{}", std::process::id())),
+    );
+    for wanted in [false, true] {
+        let world = World::new(9);
+        let mut a = world.connect(0).await;
+        let mut b = world.connect(1).await;
+        for conn in [&mut a, &mut b] {
+            for sql in schema {
+                run(conn, sql).await;
+            }
+            replica.install(conn).await.unwrap();
+        }
+        run(&mut a, "INSERT INTO shelves VALUES (1, 'x'), (2, 'y')").await;
+        run(
+            &mut a,
+            "INSERT INTO labels VALUES (1, 'p', 'x'), (2, 'q', 'y')",
+        )
+        .await;
+        replica.collect(&mut a).await.unwrap();
+        let first = replica.outbox(&mut a, u32::MAX).await.unwrap().changes;
+        replica.apply(&mut b, &first).await.unwrap();
+        for sql in [
+            "UPDATE shelves SET code = 'z' WHERE id = 1",
+            "UPDATE shelves SET code = 'x' WHERE id = 2",
+            "UPDATE labels SET code = 'x' WHERE id = 1",
+        ] {
+            run(&mut a, sql).await;
+        }
+        replica.collect(&mut a).await.unwrap();
+        let batch = replica.outbox(&mut a, u32::MAX).await.unwrap().changes[first.len()..].to_vec();
+        if wanted {
+            run(&mut b, "INSERT INTO labels VALUES (9, 'mine', 'y')").await;
+        }
+        let shown: &[&str] = if wanted {
+            &["mine y", "p x", "q y"]
+        } else {
+            &["p x", "q x"]
+        };
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let at = |name: &str| dir.0.join(name);
+        let mut base = open(&at("base"), "DELETE").await;
+        world.restore(&mut b, &mut base).await;
+        drop(base);
+        {
+            let journal = if wanted { "WAL" } else { "DELETE" };
+            let (mut n, mut ended) = (0, false);
+            while !ended {
+                n += 1;
+                let when = format!("{journal}, wanted {wanted}, killed at {n}");
+                copy_files(&at("base"), &at("run"));
+                let mut conn = open(&at("run"), journal).await;
+                let statements = Statements::watch(&mut conn).await;
+                let (from, to) = (at("run"), at("killed"));
+                statements.stop_with(n, move || copy_files(&from, &to));
+                let applied = Replica::new(registry()).apply(&mut conn, &batch).await;
+                ended = applied.is_ok() && statements.count() < n;
+                if ended {
+                    copy_files(&at("run"), &at("killed"));
+                }
+                drop(conn);
+
+                let replica = Replica::new(registry());
+                let mut conn = open(&at("killed"), journal).await;
+                let applied = replica.apply(&mut conn, &batch).await.unwrap();
+                let now: Vec<String> = sqlx::query_scalar(labels)
+                    .fetch_all(&mut conn)
+                    .await
+                    .unwrap();
+                if wanted {
+                    assert!(!applied.held.is_empty(), "{when}");
+                    assert_eq!(now[0], shown[0], "{when}");
+                } else {
+                    assert!(applied.held.is_empty(), "{when}: {:?}", applied.held);
+                    assert_eq!(now, shown, "{when}");
+                }
+                replica.collect(&mut conn).await.unwrap();
+                let through = replica.outbox(&mut conn, u32::MAX).await.unwrap().through;
+                replica.acknowledge(&mut conn, through).await.unwrap();
+                run(&mut conn, "UPDATE labels SET body = body || '!'").await;
+                replica.collect(&mut conn).await.unwrap();
+                let sent = replica.outbox(&mut conn, u32::MAX).await.unwrap().changes;
+                assert_eq!(sent.len(), now.len(), "{when}: {sent:#?}");
+                assert!(sent.iter().all(|c| c.field == "body"), "{when}: {sent:#?}");
+            }
+            eprintln!("{journal}, wanted {wanted}: {n} statements");
+            assert!(n > 50, "{journal}: {n}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -657,7 +1026,7 @@ async fn no_transaction_left(conn: &mut SqliteConnection) -> Result<(), String> 
         .await
         .map_err(|e| format!("BEGIN: {e}"))?;
     for savepoint in ["fongo", "fongo_step"] {
-        if sqlx::query(&format!("RELEASE {savepoint}"))
+        if sqlx::query(AssertSqlSafe(format!("RELEASE {savepoint}")))
             .execute(&mut *conn)
             .await
             .is_ok()
@@ -695,7 +1064,7 @@ async fn a_step_stopped_at_any_statement_leaves_no_transaction_open() {
         statements.stop_at(0);
         for savepoint in ["fongo", "fongo_step"] {
             assert!(
-                sqlx::query(&format!("RELEASE {savepoint}"))
+                sqlx::query(AssertSqlSafe(format!("RELEASE {savepoint}")))
                     .execute(&mut conn)
                     .await
                     .is_err(),

@@ -356,7 +356,11 @@ impl Collection {
         self
     }
 
-    /// A reference that goes null when its target is deleted (`ON DELETE SET NULL`).
+    /// A reference that goes null when its target is deleted (`ON DELETE SET NULL`). A NULL
+    /// written once the target is gone is not sent, as the deletion has the reference read null
+    /// on every replica, or name a row of the target's identity made elsewhere and not deleted,
+    /// unless the row was also written otherwise since the last collect, or a
+    /// `REPLACE` removed the target without running its delete triggers.
     pub fn reference(self, name: &str, collection: &str) -> Collection {
         self.refer(name, collection, false)
     }
@@ -659,6 +663,17 @@ impl Registry {
     pub(crate) fn retired(&self, collection: &str, field: &str) -> bool {
         self.retired
             .contains(&(collection.to_string(), field.to_string()))
+    }
+
+    /// The condition, in SQL, that a kernel table's row is of one of these collections. Their
+    /// names are identifiers, so they need no quoting.
+    pub(crate) fn among(&self) -> String {
+        let names: Vec<String> = self
+            .collections
+            .iter()
+            .map(|c| format!("'{}'", c.name))
+            .collect();
+        format!("collection IN ({})", names.join(", "))
     }
 
     /// The reference model's schema for these collections, which says what replicas using this

@@ -85,10 +85,12 @@ mod tests {
             Err(DecodeError::TrailingBytes)
         );
         bytes.pop();
-        bytes[0] = 2;
-        assert_eq!(
-            Notification::decode(&bytes),
-            Err(DecodeError::UnsupportedVersion(2))
-        );
+        for version in [0, 2, u8::MAX] {
+            bytes[0] = version;
+            assert_eq!(
+                Notification::decode(&bytes),
+                Err(DecodeError::UnsupportedVersion(version))
+            );
+        }
     }
 }

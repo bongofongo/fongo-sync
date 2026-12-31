@@ -1,6 +1,9 @@
 //! Moving a library to a synced library made anew, as when the server deleted the one it synced
 //! with: one device makes it ([`Library::remake`]), the others follow it ([`Library::follow`]).
 
+use std::fmt;
+use std::sync::atomic::Ordering;
+
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{Error as KernelError, Replica};
 use fongo_sync_client::{Apply, Credentials, Error as ClientError, Standing, Transport};
@@ -17,8 +20,8 @@ use crate::notices::Told;
 use crate::round::{SyncError, Synced};
 use crate::schedule::{IfDue, Scheduler};
 
-/// A remake as its caller asked for it.
-#[derive(Debug, Clone, Copy)]
+/// A remake as its caller asked for it. `Debug` hides the entitlement.
+#[derive(Clone, Copy)]
 pub struct Remake<'a> {
     /// The library the caller saw this one sync with: where it syncs with another by the time the
     /// move holds the sync lock, nothing is done ([`MembershipError::LibraryChanged`]).
@@ -27,8 +30,18 @@ pub struct Remake<'a> {
     /// it.
     pub entitlement: Option<&'a str>,
     /// Makes the library anew even where the server of the library this one syncs with still
-    /// serves it to this device.
+    /// serves it to this device. What only that server holds is given up ([`Library::remake`]).
     pub force: bool,
+}
+
+impl fmt::Debug for Remake<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Remake")
+            .field("seen", &self.seen)
+            .field("entitlement", &self.entitlement.map(|_| ".."))
+            .field("force", &self.force)
+            .finish()
+    }
 }
 
 /// What a move goes to.
@@ -44,8 +57,23 @@ impl<H: Hooks> Library<H> {
     /// library's [`Credentials::recovery_code`], with which each other device follows it
     /// ([`Library::follow`]). Leaving and joining would give every row a new identity on each
     /// device, and so a copy of each row from every device that held it; moved so, the devices
-    /// keep one copy of each. Everything here is sent to the new library by its first sync, what
+    /// keep one copy of each. Every change here is sent to the new library by its first syncs, what
     /// the old library took and what it never did.
+    ///
+    /// What only the old library's server holds does not move, and its credentials are replaced: a
+    /// file a row here names that this device let go of ([`Library::may_drop`]) or never fetched,
+    /// and changes of other devices this one has not read. Where the server still serves the
+    /// library, as `asked.force` allows, sync and fetch those files first, with the checks
+    /// [`Library::leave`] lists: nothing here checks for them, or says that they are given up. While
+    /// the old server keeps the library, its recovery code, or a device still on it, can still
+    /// reach what was left there. The code goes with the credentials, so have the user save the old
+    /// one before the move ([`Credentials::recovery_code`]).
+    ///
+    /// The new library's server may accept less in one change than the old one did. The move goes
+    /// ahead all the same, and where the device holds a longer value, each sync after it receives
+    /// but fails with [`ClientError::ChangeTooLarge`], naming the row and the field, and what
+    /// waits behind that value is not sent until the user shortens it, here or on another device
+    /// whose write arrives. That error says what else clears it, and what does not.
     ///
     /// Unless `asked.force`, the library this one syncs with is asked for its devices first,
     /// through `from`, which reaches its server: the move goes ahead only where the server says
@@ -122,9 +150,15 @@ impl<H: Hooks> Library<H> {
     /// Moves this library to the one `recovery_code` names, on the server `transport` reaches,
     /// called `server` in the store, which another device made from the library both synced with
     /// ([`Library::remake`]): every row keeps its identity, so the devices keep one copy of each.
-    /// Everything here is sent to the new library by its first sync, what the old library took
-    /// and what it never did. `seen` is the library the caller saw this one sync with, as
-    /// [`Remake::seen`]; [`MembershipError::AlreadyOn`] where it syncs with the one the code names.
+    /// Every change here is sent to the new library by its first syncs, what the old library took
+    /// and what it never did, but for a value its server finds too long, as after
+    /// [`Library::remake`]. What only the old library's server holds is given up as there, without
+    /// a check: where it still serves the library, sync and fetch the files wanted first, with the
+    /// checks [`Library::leave`] lists. The old library's recovery code, or a device still on it,
+    /// can still reach what was left there while the server keeps it, so have the user save the old
+    /// code before this ([`Credentials::recovery_code`]): `recovery_code` is the new library's.
+    /// `seen` is the library the caller saw this one sync with, as [`Remake::seen`];
+    /// [`MembershipError::AlreadyOn`] where it syncs with the one the code names.
     ///
     /// As [`Library::remake`]: the credentials are stored beside the device's own before the
     /// server is asked, the database moves only once the server registered them, a call that
@@ -202,7 +236,7 @@ impl<H: Hooks> Library<H> {
         {
             return Err(MembershipError::MoveUnfinished);
         }
-        self.switch(&mut conn, store, &next).await
+        self.switch(&mut conn, store, &current, next).await
     }
 
     /// [`Library::sync`] as the device's identity in `store`, whose server `transport` reaches;
@@ -220,6 +254,15 @@ impl<H: Hooks> Library<H> {
     /// the sync's. Holds the turn and the sync
     /// lock from before reading `store` through any move and the last round, so a leave or a
     /// change of library cannot intervene between choosing the identity and using it.
+    ///
+    /// `store` is read for every call. In between, the library and its clones keep in memory the
+    /// credentials last read, with what they learned of the library's devices, so that a call which
+    /// reads the same ones need not ask the server for the device list again. They are dropped by
+    /// [`Library::leave`], by a call that finds no identity or cannot read it or that finishes a
+    /// move, by a [`Self::sync_stored_if_due`] that finds sync uninstalled or the library changed,
+    /// and with the library. What they learned of the devices, public keys alone, the database
+    /// keeps as well, so that the first sync after a restart need not ask either; a device that
+    /// leaves, moves or joins again learns it afresh.
     pub async fn sync_stored<T: Transport, S: CredentialStore, A: Apply>(
         &self,
         transport: &T,
@@ -239,6 +282,8 @@ impl<H: Hooks> Library<H> {
     /// delay that now prevents the attempt returns [`IfDue::NotDue`].
     /// Cancelling while queued counts as no attempt. Once the stored
     /// sync starts, cancellation counts as a failure.
+    /// Where another operation holds the sync lock ([`SyncError::Busy`]) or the database cannot
+    /// be opened, nothing is counted and the next automatic sync is due a few seconds on.
     /// An interrupted move updates the scheduler as soon as the identity
     /// switches, even if syncing the destination then fails. The job selects
     /// the scheduler's library before opening the database. If the schedule
@@ -266,10 +311,14 @@ impl<H: Hooks> Library<H> {
         let job = scheduler.stored_turn(&self.turn, || {
             SyncError::Identity(Box::new(MembershipError::LibraryChanged))
         });
-        let mut conn = self
-            .connect_for_round()
-            .await
-            .map_err(SyncError::Database)?;
+        let mut conn = match self.connect_for_round().await {
+            Ok(conn) => conn,
+            Err(error) => {
+                // No run began to record it.
+                scheduler.put_off();
+                return Err(SyncError::Database(error));
+            }
+        };
         let result = scheduler
             .sync_if_due_with_turn(
                 &mut conn,
@@ -277,6 +326,9 @@ impl<H: Hooks> Library<H> {
                 Some(job),
                 || self.sync_lock(),
                 async |_, run| {
+                    if scheduler.unentitled() {
+                        self.unentitled.store(true, Ordering::Relaxed);
+                    }
                     let synced = self
                         .sync_stored_held(
                             transport,
@@ -292,6 +344,15 @@ impl<H: Hooks> Library<H> {
                 },
             )
             .await;
+        // A job that ends before it reads the store forgets here what one that read it would.
+        let left = match &result {
+            Ok(IfDue::Off) => matches!(self.replica().installed(&mut conn).await, Ok(false)),
+            Err(SyncError::Identity(e)) => matches!(**e, MembershipError::LibraryChanged),
+            _ => false,
+        };
+        if left {
+            self.forget_synced_as();
+        }
         let _ = conn.close().await;
         result
     }
@@ -337,6 +398,10 @@ impl<H: Hooks> Library<H> {
         if expected.is_some_and(|(scheduler, library)| !scheduler.still_on(library)) {
             return Err(identity(MembershipError::LibraryChanged));
         }
+        if !matches!(loaded, Ok(Some(_))) {
+            // The store gives no secrets now, removed or locked away, so none are kept here.
+            self.forget_synced_as();
+        }
         let current = loaded
             .map_err(|e| identity(MembershipError::Store(e)))?
             .ok_or(identity(MembershipError::NoIdentity))?;
@@ -344,10 +409,8 @@ impl<H: Hooks> Library<H> {
         if expected.is_some_and(|(_, library)| library != from) {
             return Err(identity(MembershipError::LibraryChanged));
         }
-        let refused = match self
-            .rounds_held(transport, &current.credentials, &now, apply)
-            .await
-        {
+        let credentials = self.remembered(current.credentials);
+        let refused = match self.rounds_held(transport, &credentials, &now, apply).await {
             Err(SyncError::Client(refused)) => refused,
             synced => return synced,
         };
@@ -380,9 +443,12 @@ impl<H: Hooks> Library<H> {
                     MembershipError::Busy => SyncError::Busy,
                     error => identity(error),
                 })?;
+        // The library left is synced no more, wherever the one moved to is.
+        self.forget_synced_as();
         switched(next.library);
         let mut synced = if moved.server == current.server {
-            self.rounds_held(transport, &moved.credentials, &now, apply)
+            let credentials = self.remembered(moved.credentials);
+            self.rounds_held(transport, &credentials, &now, apply)
                 .await?
         } else {
             Synced::default()
@@ -543,15 +609,7 @@ impl<H: Hooks> Library<H> {
         {
             return Err(MembershipError::MoveUnfinished);
         }
-        // The site's link covers only the library it was made for: the one moved to is linked
-        // again there.
-        if identity.link.is_none()
-            && let Some(link) = &current.link
-        {
-            identity.link = Some(Link::at(&link.site));
-            keep_next(store, &identity).await?;
-        }
-        self.switch(conn, store, &identity).await
+        self.switch(conn, store, &current, identity).await
     }
 
     /// The kernel's move of the database from `from` to `to`, in a transaction of its own; the
@@ -583,25 +641,36 @@ impl<H: Hooks> Library<H> {
         moved
     }
 
-    /// Makes `next`, which the store holds for a move that committed, the device's identity.
+    /// Makes `next`, which the store holds for a move that committed, the device's identity in
+    /// place of `current`.
     async fn switch<S: CredentialStore>(
         &self,
         conn: &mut SqliteConnection,
         store: &S,
-        next: &Identity,
+        current: &Identity,
+        mut next: Identity,
     ) -> Result<Identity, MembershipError> {
+        // The site's link covers only the library it was made for: the one moved to is linked
+        // again there. `current` holds the link until the switch, so a move that stops before
+        // this is finished with it too.
+        if next.link.is_none()
+            && let Some(link) = &current.link
+        {
+            next.link = Some(Link::at(&link.site));
+            keep_next(store, &next).await?;
+        }
         store
             .switch_to_next()
             .await
             .map_err(MembershipError::Store)?;
         match store.load().await.map_err(MembershipError::Store)? {
-            Some(stored) if stored.same(next) => {}
+            Some(stored) if stored.same(&next) => {}
             _ => return Err(MembershipError::NotStored),
         }
         if store.secrets_in_file().await {
             self.tell_quietly(conn, &Told::SecretsInFile).await;
         }
-        Ok(next.clone())
+        Ok(next)
     }
 }
 
@@ -700,4 +769,24 @@ async fn registered<T: Transport, S: CredentialStore>(
         return Err(MembershipError::Refused(refused));
     }
     Err(MembershipError::Client(refused))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remakes_debug_output_hides_the_entitlement() {
+        let asked = Remake {
+            seen: LibraryId([0xab; 16]),
+            entitlement: Some("token-secret"),
+            force: true,
+        };
+        for text in [format!("{asked:?}"), format!("{asked:#?}")] {
+            assert!(!text.contains("token-secret"), "{text}");
+            for shown in ["LibraryId(abab", "entitlement: Some(", "force: true"] {
+                assert!(text.contains(shown), "no {shown} in {text}");
+            }
+        }
+    }
 }

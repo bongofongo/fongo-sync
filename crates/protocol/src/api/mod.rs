@@ -34,14 +34,51 @@
 //! ([`BLOB_PATH`] to [`BLOBS_RETIRE_PATH`]), [`SETTLED_PATH`], [`STATUS_PATH`] and
 //! [`ENTITLEMENT_PATH`] are served, all together; [`Capabilities::device_removal`] says whether
 //! [`REMOVE_DEVICE_PATH`] is, and [`Capabilities::notifications`] whether [`NOTIFICATIONS_PATH`]
-//! is. A route that is not served answers [`ErrorCode::NotFound`].
+//! is. A route that is not served answers [`ErrorCode::NotFound`]. [`Capabilities::read_have`] says
+//! whether a read may carry [`ReadBatches::have`], as under [Conditional
+//! reads](self#conditional-reads).
 //!
-//! The blob routes, [`SETTLED_PATH`], [`STATUS_PATH`], [`ENTITLEMENT_PATH`] and
+//! The batch routes, reading ([`BATCHES_PATH`] by `GET`) as well as appending, the blob routes,
+//! [`NOTIFICATIONS_PATH`], [`SETTLED_PATH`], [`STATUS_PATH`], [`ENTITLEMENT_PATH`] and
 //! [`REMOVE_DEVICE_PATH`] are for devices only: the recovery key is refused with
-//! [`ErrorCode::Forbidden`]. A removed device is refused on every authenticated route with
+//! [`ErrorCode::Forbidden`]. It may use [`DEVICES_PATH`] alone, to read the device list and to add
+//! a device. A removed device is refused on every authenticated route with
 //! [`ErrorCode::DeviceRemoved`], an append of an envelope the server already holds included. That
 //! answer comes only once the request's signature verifies, so a request that does not verify is
 //! refused for that, and only the holder of a key learns that it was removed.
+//!
+//! # Checking a request
+//!
+//! A server checks a request under a library's path in this order, and answers the first check that
+//! fails:
+//!
+//! 1. the library was not deleted ([`ErrorCode::LibraryDeleted`], see [Deleted
+//!    libraries](self#deleted-libraries));
+//! 2. the library exists ([`ErrorCode::LibraryNotFound`]);
+//! 3. the library lists the key of the device the request names ([`ErrorCode::UnknownDevice`]);
+//! 4. the timestamp is within [`Capabilities::skew_secs`] ([`ErrorCode::StaleRequest`]) and the
+//!    signature verifies ([`ErrorCode::BadSignature`]);
+//! 5. the device has not used the nonce ([`ErrorCode::ReplayedRequest`]);
+//! 6. the key was not removed ([`ErrorCode::DeviceRemoved`]);
+//! 7. on a route for devices only, the key is not the recovery key ([`ErrorCode::Forbidden`]).
+//!
+//! Only then does it act on the body or the query. A missing or malformed header is
+//! [`ErrorCode::Unauthenticated`], when the server comes to need it. A nonce is recorded only for
+//! a signature that verifies, or anyone could use up a device's nonces. It is kept until the
+//! request's timestamp is more than the skew behind the server's clock, which for a timestamp
+//! ahead of that clock is up to twice the skew after the request arrived. This version does not
+//! fix where a body that is too long is refused, which a server may do before it authenticates.
+//!
+//! A [`CreateLibrary`] names its own key, so its body is read first
+//! ([`ErrorCode::MalformedRequest`]). Then come the timestamp, signature and nonce, checked with
+//! its `device_key`; its `proof` and any wrap key's proof ([`ErrorCode::InvalidProof`]); and last
+//! whether the id is taken ([`ErrorCode::LibraryExists`]) and whether the server's policy takes the
+//! entitlement ([`ErrorCode::NotEntitled`]), in either order.
+//!
+//! A server should send a `Date` header, in the form `Sun, 06 Nov 1994 08:49:37 GMT`, with its
+//! answer to `GET` [`CAPABILITIES_PATH`], from the clock it checks timestamps against. A device
+//! whose clock is outside the skew has every signed request refused, and learns from that header
+//! by how much it is off. A client works without the header, but then cannot say.
 //!
 //! # Devices
 //!
@@ -124,6 +161,29 @@
 //! [`ErrorCode::QuotaExceeded`], in an order this version does not fix. So `complete` of a blob
 //! with a chunk missing answers [`ErrorCode::BlobIncomplete`], and one whose stored chunks do not
 //! match the digest [`ErrorCode::BlobMismatch`], whether or not the library is entitled.
+//!
+//! # Conditional reads
+//!
+//! A device begins each sync by checking that the envelope at its cursor is still the one it read
+//! there. A plain read from one before the cursor returns that envelope whole, up to
+//! [`Capabilities::max_batch_bytes`] of it, each time. A server that states
+//! [`Capabilities::read_have`] compares instead: the device asks for what follows `after` and names
+//! in [`ReadBatches::have`] the SHA-256 of the envelope it holds as number `after`, as in
+//! `after=7&limit=256&have=<64 hex digits>`.
+//!
+//! - Where the server stores an envelope at `after` with that hash, it answers the page of the
+//!   envelopes that follow, with [`BatchPage::matched`] set. The page may be empty.
+//! - Otherwise, where the envelope there is another or the log ends before it, it answers byte for
+//!   byte the page that a read of `after - 1` with the same `limit` and no `have` gets, with
+//!   `matched` clear, and the device sees from it what is wrong.
+//!
+//! The hash a server compares with is one it computed itself from the bytes it stores, never one a
+//! device sent. It sets `matched` in no other answer, and a client takes a page with it for
+//! malformed where its request had no `have`. A server that does not state the capability refuses
+//! a query with `have` with [`ErrorCode::MalformedRequest`], as one from before it does and as
+//! [`ReadBatches::parse_query`] does for it, so a client sends `have` only where the capability is
+//! stated. A server must never answer such a query as if it had no `have`: the page after `after`
+//! then lacks the envelope the device asked about, and does not say that it matched.
 //!
 //! # Deleted libraries
 //!
@@ -267,9 +327,23 @@
 //!   number in the same step as the append. An envelope it appends at [`BATCHES_PATH`] instead,
 //!   because [`Capabilities::blobs`] was false when it sent it or because the claiming append was
 //!   refused with [`ErrorCode::LibraryFull`], has its ids claimed at [`BLOBS_CLAIM_PATH`], by a
-//!   claim that succeeds, before the device next reports [`Settled`]. It cuts its envelopes so that
-//!   none sets references to more distinct files than [`Capabilities::max_query_ids`], where the
-//!   server states it, since a claiming append with more ids is refused as malformed.
+//!   claim that succeeds, before the device next reports [`Settled`]; it does better to claim them
+//!   as soon as it can, whatever keeps it from appending more, since where it settled before the
+//!   append the server may be waiting for nothing else. It may instead forget such an id only once
+//!   the server has refused to claim it with [`ErrorCode::LibraryFull`] and then answered at
+//!   [`BLOBS_QUERY_PATH`] that it does not hold the file complete, while the device holds nothing
+//!   unsent and its state does not refer to the file: that state is the changes through the last
+//!   envelope it merged and those of its own envelopes in the log past it, so changes in the log
+//!   have replaced each value of its own that named the file. That they have is not enough where
+//!   the server holds the file: another device may have copied the reference before, and not have
+//!   sent the copy. That answer does not tell a file whose upload is under way from one not there
+//!   at all: should an upload complete after its id was forgotten, a retirement that the claim
+//!   would have voided can delete the file while such a copy is still unsent. A database rebuilt
+//!   from the log under its old key has no record of how an envelope of its own that it reads there
+//!   was appended: before it next reports, it claims every id the envelope sets, or forgets it so.
+//!   A device cuts its envelopes so that none sets references to more distinct files than
+//!   [`Capabilities::max_query_ids`], where the server states it, since a claiming append with more
+//!   ids is refused as malformed.
 //! - retires a file ([`RetireBlobs`]) with `through` only from a state that is exactly the changes
 //!   through `through`: it has merged every envelope through `through` and nothing beyond it, holds
 //!   nothing unsent but values it keeps as its own, has no envelope of its own in the log past the
@@ -371,9 +445,15 @@
 //! the record that held such a claim, the id counts as claimed at the forgotten-claims floor, at or
 //! above it, once it has a record again, and only then can a retirement of it be kept. If it was
 //! appended without its claim and claimed since at [`BLOBS_CLAIM_PATH`], that claim is at a head at
-//! or above the append's number, so above t. Otherwise it was appended without its claim and not
-//! claimed since, or is not yet appended, and its device has not settled since making it: a device
-//! claims what it appended without claims before it next settles, and a device holding unsent
+//! or above the append's number, so above t. If its device forgot the id instead, the server did not
+//! hold the file complete then, so the file has been completed since and this retirement arrived
+//! after that, as one that arrives while the file is not complete is ignored. A change in the log
+//! had replaced the forgotten one by then, and one that lost by clock never wins again, whatever is
+//! added: the log from there on refers to the file, if at all, through another change past t, of
+//! which all this holds in turn, and only a device catching up passes through states before there,
+//! as its limit says. Otherwise it was appended without its claim and neither claimed nor forgotten
+//! since, or is not yet appended, and its device has not settled since making it: a device claims
+//! or forgets what it appended without claims before it next settles, and a device holding unsent
 //! changes does not settle. That device (the recovery key signs no envelope), unless it was
 //! removed, has settled at or above t, so it made the change after settling, which is the first
 //! limit. A removed device need not have settled at all, and a change it appended without its claim
@@ -433,10 +513,12 @@
 //!   it next reports [`Settled`]; that claim needs the same records and is refused too, so the
 //!   device does not settle, and no retirement through a position above its last report can take
 //!   effect. The same holds for a device whose row held back or value kept as its own names a file
-//!   the server has no record for. Deletion stays safe but stops: it goes on only through
-//!   retirements judged at or below that device's last report, whenever they are sent, whose
-//!   deletions free records and so can let its claim succeed, or once the device is removed, with
-//!   the limit on removing a device.
+//!   the server has no record for, and for a database rebuilt from the log that has such a file to
+//!   claim for an envelope of its own it read there, while its state refers to the file or it holds
+//!   something unsent. Deletion stays safe but stops: it goes on only through retirements judged at
+//!   or below that device's last report, whenever they are sent, whose deletions free records and
+//!   so can let its claim succeed, or once the device is removed, with the limit on removing a
+//!   device.
 //! - if every device has skipped an envelope, none retires, and nothing is deleted until one has a
 //!   state that has merged every envelope, built as the obligations say. Where some envelope can be
 //!   merged by no device, such as one that is damaged or forged, no device ever retires again, so
@@ -471,6 +553,8 @@ mod error;
 mod notify;
 mod route;
 
+use std::fmt;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -483,7 +567,7 @@ pub use error::{ErrorBody, ErrorCode};
 pub use notify::{CLOSE_DEVICE_REMOVED, CLOSE_SUPERSEDED, NOTIFICATION_FORMAT, Notification};
 pub use route::{MalformedQuery, Route};
 
-use crate::hex::{serde_key, serde_sig};
+use crate::hex::{serde_key, serde_optional_digest, serde_sig};
 use crate::keys::{DeviceId, LibraryId, LibraryKeys, WrapKey};
 use crate::member::{ListedMemberProof, MemberCheck, MemberProof};
 use crate::wire::{DecodeError, Reader, put_blob, put_varint};
@@ -543,6 +627,7 @@ const PROOF_LABEL: &[u8] = b"fongo-sync/v1/create-library\0";
 const WRAP_PROOF_LABEL: &[u8] = b"fongo-sync/v1/wrap-key\0";
 const PAGE_FORMAT: u8 = 1;
 const PAGE_MORE: u8 = 1;
+const PAGE_MATCHED: u8 = 1 << 1;
 
 /// [`DEVICES_PATH`] for one library.
 pub fn devices_path(library: LibraryId) -> String {
@@ -615,6 +700,10 @@ pub struct Capabilities {
     /// Whether [`REMOVE_DEVICE_PATH`] is served.
     #[serde(default, skip_serializing_if = "is_false")]
     pub device_removal: bool,
+    /// Whether a read may carry [`ReadBatches::have`]; see
+    /// [the module documentation](self#conditional-reads).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_have: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -647,7 +736,9 @@ impl Capabilities {
 /// A device that repeats a create whose answer it lost is refused the id; it learns that its
 /// first create took effect by reading the device list with its own key, and that the library was
 /// deleted since by that read's [`ErrorCode::LibraryDeleted`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` hides `proof` and `entitlement`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawCreateLibrary")]
 pub struct CreateLibrary {
     pub library: LibraryId,
@@ -672,6 +763,20 @@ pub struct CreateLibrary {
     /// present it, as with [`Entitlement`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entitlement: Option<String>,
+}
+
+impl fmt::Debug for CreateLibrary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateLibrary")
+            .field("library", &self.library)
+            .field("device_key", &self.device_key)
+            .field("recovery_key", &self.recovery_key)
+            .field("proof", &"..")
+            .field("wrap", &self.wrap)
+            .field("member_proof", &self.member_proof)
+            .field("entitlement", &self.entitlement.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 impl CreateLibrary {
@@ -1079,12 +1184,25 @@ pub struct Appended {
 
 /// Query of a batch read: envelopes with sequence numbers greater than `after`, oldest first, at
 /// most `limit` of them (at least 1). Sent as [`ReadBatches::to_query`] and read with
-/// [`ReadBatches::parse_query`].
+/// [`ReadBatches::parse_query`], or by a server that states [`Capabilities::read_have`] with
+/// [`ReadBatches::parse_query_with_have`].
+///
+/// `have` makes the read conditional on the envelope at `after`, as under [Conditional
+/// reads](self#conditional-reads). It needs an `after` of at least 1 and a `limit`: the query of a
+/// read without them is one every server refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadBatches {
     pub after: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// SHA-256 of the envelope the reader holds as number `after`. Sent only to a server that
+    /// states [`Capabilities::read_have`].
+    #[serde(
+        default,
+        with = "serde_optional_digest",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub have: Option<[u8; 32]>,
 }
 
 /// One stored envelope.
@@ -1094,19 +1212,24 @@ pub struct StoredBatch {
     pub envelope: Vec<u8>,
 }
 
-/// A page of envelopes in sequence order. `more` says the server holds later ones.
+/// A page of envelopes in sequence order. `more` says the server holds later ones. `matched` says
+/// that the envelope at `after` is the one [`ReadBatches::have`] names, and that the page begins
+/// after it; it is set in no answer to a read without `have`.
 ///
-/// Bytes: format, flags (bit 0 is `more`), a LEB128 count, then per batch a big-endian u64
-/// sequence number and the envelope as LEB128 length then bytes.
+/// Bytes: format, flags (bit 0 is `more`, bit 1 is `matched`), a LEB128 count, then per batch a
+/// big-endian u64 sequence number and the envelope as LEB128 length then bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BatchPage {
     pub batches: Vec<StoredBatch>,
     pub more: bool,
+    pub matched: bool,
 }
 
 impl BatchPage {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![PAGE_FORMAT, if self.more { PAGE_MORE } else { 0 }];
+        let more = if self.more { PAGE_MORE } else { 0 };
+        let matched = if self.matched { PAGE_MATCHED } else { 0 };
+        let mut out = vec![PAGE_FORMAT, more | matched];
         put_varint(&mut out, self.batches.len() as u64);
         for batch in &self.batches {
             out.extend_from_slice(&batch.seq.to_be_bytes());
@@ -1125,7 +1248,7 @@ impl BatchPage {
             return Err(DecodeError::UnsupportedVersion(version));
         }
         let flags = r.u8()?;
-        if flags & !PAGE_MORE != 0 {
+        if flags & !(PAGE_MORE | PAGE_MATCHED) != 0 {
             return Err(DecodeError::UnsupportedFlags(flags));
         }
         let count = r.len(8 + 1)?;
@@ -1139,6 +1262,7 @@ impl BatchPage {
         Ok(BatchPage {
             batches,
             more: flags & PAGE_MORE != 0,
+            matched: flags & PAGE_MATCHED != 0,
         })
     }
 }
@@ -1172,6 +1296,32 @@ mod tests {
         entitled.entitlement = Some("token".into());
         assert!(entitled.verify());
         assert!(!request.verify_wrap());
+    }
+
+    #[test]
+    fn a_create_librarys_debug_output_hides_its_entitlement_and_proof() {
+        let device = SigningKey::from_bytes(&[1; 32]);
+        let recovery = SigningKey::from_bytes(&[2; 32]).verifying_key();
+        let library = LibraryId([3; 16]);
+        let mut request =
+            CreateLibrary::with_wrap_key(library, &device, recovery, WrapKey([5; 32]));
+        let without = format!("{request:?}");
+        assert!(without.contains("entitlement: None"), "{without}");
+        request.entitlement = Some("token-secret".into());
+        let proof = crate::hex::encode(&request.proof.to_bytes()[..32]);
+        assert!(format!("{:?}", request.proof).contains(&proof));
+        for text in [format!("{request:?}"), format!("{request:#?}")] {
+            assert!(!text.contains("token-secret"), "{text}");
+            assert!(!text.contains(&proof), "{text}");
+            for shown in [
+                "LibraryId(0303",
+                "WrapKey(0505",
+                "proof",
+                "entitlement: Some(",
+            ] {
+                assert!(text.contains(shown), "no {shown} in {text}");
+            }
+        }
     }
 
     #[test]
@@ -1365,6 +1515,7 @@ mod tests {
             blob_wait_days: None,
             blob_incomplete_days: None,
             device_removal: false,
+            read_have: false,
         };
         assert_eq!(
             serde_json::to_value(&caps).unwrap(),
@@ -1388,7 +1539,8 @@ mod tests {
             read,
             ReadBatches {
                 after: 7,
-                limit: None
+                limit: None,
+                have: None
             }
         );
         assert!(serde_json::from_value::<AddDevice>(json!({"device_key": "00"})).is_err());
@@ -1516,17 +1668,20 @@ mod tests {
                 envelope: vec![0xaa],
             }],
             more: true,
+            matched: false,
         };
         let bytes = page.encode();
         assert_eq!(bytes, [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0xaa]);
 
-        let mut other = bytes.clone();
-        other[0] = 2;
-        assert_eq!(
-            BatchPage::decode(&other),
-            Err(DecodeError::UnsupportedVersion(2))
-        );
-        for flags in [0x02, 0x03, 0x80, 0xff] {
+        for version in [0, 2, u8::MAX] {
+            let mut other = bytes.clone();
+            other[0] = version;
+            assert_eq!(
+                BatchPage::decode(&other),
+                Err(DecodeError::UnsupportedVersion(version))
+            );
+        }
+        for flags in 0x04..=u8::MAX {
             let mut flagged = bytes.clone();
             flagged[1] = flags;
             assert_eq!(
@@ -1550,6 +1705,21 @@ mod tests {
         assert_eq!(BatchPage::decode(&huge), Err(DecodeError::Truncated));
     }
 
+    #[test]
+    fn a_page_of_empty_envelopes_round_trips() {
+        let page = BatchPage {
+            batches: (1..=100)
+                .map(|seq| StoredBatch {
+                    seq,
+                    envelope: Vec::new(),
+                })
+                .collect(),
+            more: false,
+            matched: true,
+        };
+        assert_eq!(BatchPage::decode(&page.encode()), Ok(page));
+    }
+
     proptest! {
         #![proptest_config(crate::proptest_config())]
 
@@ -1557,10 +1727,12 @@ mod tests {
         fn pages_round_trip(
             raw in proptest::collection::vec((any::<u64>(), proptest::collection::vec(any::<u8>(), 0..64)), 0..8),
             more in any::<bool>(),
+            matched in any::<bool>(),
         ) {
             let page = BatchPage {
                 batches: raw.into_iter().map(|(seq, envelope)| StoredBatch { seq, envelope }).collect(),
                 more,
+                matched,
             };
             let bytes = page.encode();
             prop_assert_eq!(BatchPage::decode(&bytes), Ok(page));

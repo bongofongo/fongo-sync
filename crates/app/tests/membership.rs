@@ -10,14 +10,18 @@ use fongo_sync_app::{
     MembershipError, MemoryKeychain, Notice, Problem, Purpose, Registration, SyncError, SyncLock,
     Told,
 };
+use fongo_sync_client::protocol::DeviceId;
 use fongo_sync_client::protocol::api::{ErrorBody, ErrorCode};
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{Applied, Collected, Collection, Installed, Registry, Replica};
-use fongo_sync_client::{Credentials, Request, Response, Transport, TransportError};
+use fongo_sync_client::{
+    Credentials, DeviceList, Error as ClientError, Feature, Removal, Request, Response, Standing,
+    Transport, TransportError,
+};
 use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
 const SCHEMA: [&str; 2] = [
     "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
@@ -594,6 +598,86 @@ async fn two_apps_recover_a_truncated_second_page_over_http() {
     );
 }
 
+/// A page of the log longer than the transport reads, from a server that states no limit on a
+/// page's bytes, is asked for again with fewer envelopes. One envelope longer than that by itself
+/// still fails the sync, saying so.
+#[tokio::test]
+async fn a_page_larger_than_the_transport_reads_is_asked_for_again_smaller() {
+    let server = TestServer::new();
+    let listener = server.serve().unwrap();
+    let url = listener.url();
+    let http = |page_limit| {
+        let settings = fongo_sync_http::Settings {
+            page_limit,
+            ..Default::default()
+        };
+        HttpTransport::with_settings(Origin::parse(&url).unwrap(), &settings).unwrap()
+    };
+    let now = || server.time();
+    let first = shelf("large-source", &[]).await;
+    let second = shelf("large-target", &[]).await;
+    let a = IdentityFile::new(&first.dir);
+    let b = IdentityFile::new(&second.dir);
+    let whole = http(fongo_sync_http::PAGE_LIMIT);
+    let created = first
+        .library
+        .create(&whole, &url, &a, None, now)
+        .await
+        .unwrap();
+    let code = created.credentials.recovery_code();
+    second
+        .library
+        .join(&whole, &url, &b, &code, now)
+        .await
+        .unwrap();
+    let mut titles = Vec::new();
+    for n in 0..8 {
+        // Text that compresses little: some 1.5 KB of an envelope.
+        titles.push(
+            (0..200u64)
+                .map(|i| {
+                    format!(
+                        "{:016x}",
+                        (n as u64 * 200 + i + 1).wrapping_mul(0x9e3779b97f4a7c15)
+                    )
+                })
+                .collect::<String>(),
+        );
+        sqlx::query("INSERT INTO books (title) VALUES (?)")
+            .bind(&titles[n])
+            .execute(&mut first.conn().await)
+            .await
+            .unwrap();
+        first
+            .library
+            .sync_stored(&whole, &a, now, &mut ())
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.log_len(), 8);
+
+    let result = second
+        .library
+        .sync_stored(&http(1000), &b, now, &mut ())
+        .await;
+    let Err(SyncError::Client(fongo_sync_client::Error::Transport(error))) = result else {
+        panic!("expected an envelope too large: {result:?}");
+    };
+    assert_eq!(
+        error
+            .into_inner()
+            .downcast_ref::<fongo_sync_http::Failure>(),
+        Some(&fongo_sync_http::Failure::TooLarge)
+    );
+    let synced = second
+        .library
+        .sync_stored(&http(6000), &b, now, &mut ())
+        .await;
+    assert!(synced.is_ok(), "{synced:?}");
+    titles.sort();
+    assert_eq!(second.titles().await, titles);
+}
+
 /// Stop the child without dropping its scheduler, database or sync lock.
 /// The second exit is after acceptance but before the client sees the reply.
 struct ExitAtAppend {
@@ -848,10 +932,11 @@ async fn recover_across_exits(journal: &str) {
     let second = shelf("http-exit-b", &[]).await;
     for device in [&first, &second] {
         let mut conn = device.conn().await;
-        let mode: String = sqlx::query_scalar(&format!("PRAGMA journal_mode = {journal}"))
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
+        let mode: String =
+            sqlx::query_scalar(AssertSqlSafe(format!("PRAGMA journal_mode = {journal}")))
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
         assert_eq!(mode, journal);
         conn.close().await.unwrap();
     }
@@ -1293,6 +1378,370 @@ async fn a_join_adopts_the_rows_here_and_a_lost_answer_is_repeated() {
     assert_eq!(second.titles().await, ["Middlemarch", "Romola"]);
 }
 
+/// Two devices of one library that both hold "Adam Bede", "Middlemarch" and "Romola", the second
+/// then removed by the first. The removed one edits all the same, as does the other.
+async fn removed_with_edits(server: &TestServer, name: &str) -> (Shelf, Shelf) {
+    server.offer_removal(true);
+    let a = shelf(
+        &format!("{name}-a"),
+        &["Adam Bede", "Middlemarch", "Romola"],
+    )
+    .await;
+    let b = shelf(&format!("{name}-b"), &[]).await;
+    let created = a.create(server).await.unwrap();
+    a.sync(server).await.unwrap();
+    let joined = b
+        .join(server, &created.credentials.recovery_code())
+        .await
+        .unwrap();
+    b.sync(server).await.unwrap();
+    assert_eq!(b.titles().await, ["Adam Bede", "Middlemarch", "Romola"]);
+    fongo_sync_client::remove_device(
+        server,
+        &created.credentials,
+        joined.credentials.device_id(),
+        || server.time(),
+    )
+    .await
+    .unwrap();
+    for (shelf, edits) in [
+        (
+            &b,
+            &[
+                "INSERT INTO books (title) VALUES ('Felix Holt')",
+                "UPDATE books SET title = 'Middlemarch, 1871' WHERE title = 'Middlemarch'",
+                "DELETE FROM books WHERE title = 'Adam Bede'",
+            ][..],
+        ),
+        (&a, &["INSERT INTO books (title) VALUES ('Silas Marner')"]),
+    ] {
+        let mut conn = shelf.conn().await;
+        for sql in edits {
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
+        }
+    }
+    let refused = b.sync(server).await.unwrap_err();
+    assert!(
+        matches!(&refused, SyncError::Client(e)
+            if e.standing() == Some(fongo_sync_client::Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+    (a, b)
+}
+
+/// Two devices of one library on a server that removes devices, each synced with the other.
+async fn two_devices(server: &TestServer, name: &str) -> (Shelf, Shelf) {
+    server.offer_removal(true);
+    let a = shelf(&format!("{name}-a"), &["Middlemarch"]).await;
+    let b = shelf(&format!("{name}-b"), &[]).await;
+    let created = a.create(server).await.unwrap();
+    a.sync(server).await.unwrap();
+    b.join(server, &created.credentials.recovery_code())
+        .await
+        .unwrap();
+    b.sync(server).await.unwrap();
+    (a, b)
+}
+
+impl Shelf {
+    fn device(&self) -> DeviceId {
+        self.store.kept().unwrap().credentials.device_id()
+    }
+
+    async fn devices(&self, server: &TestServer) -> Result<DeviceList, MembershipError> {
+        self.library
+            .list_devices(server, &self.store, || server.time())
+            .await
+    }
+
+    async fn remove(
+        &self,
+        server: &TestServer,
+        device: DeviceId,
+    ) -> Result<Removal, MembershipError> {
+        self.library
+            .remove_device(server, &self.store, device, || server.time())
+            .await
+    }
+}
+
+/// Each device lists both, and which of them it is; a removed one stays in the list as removed,
+/// and is refused the list as it is refused a sync.
+#[tokio::test]
+async fn the_devices_of_a_library_are_listed_through_it() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "list").await;
+    let (first, second) = (a.device(), b.device());
+    let listed = |list: &DeviceList| -> Vec<(DeviceId, bool, bool)> {
+        let of = list.devices.iter();
+        of.map(|d| (d.id, d.this_device, d.removed)).collect()
+    };
+    let list = a.devices(&server).await.unwrap();
+    assert_eq!(
+        listed(&list),
+        [(first, true, false), (second, false, false)]
+    );
+    let list = b.devices(&server).await.unwrap();
+    assert_eq!(
+        listed(&list),
+        [(first, false, false), (second, true, false)]
+    );
+
+    a.remove(&server, second).await.unwrap();
+    let list = a.devices(&server).await.unwrap();
+    assert_eq!(listed(&list), [(first, true, false), (second, false, true)]);
+    assert_eq!(list.live().count(), 1);
+    let refused = b.devices(&server).await;
+    assert!(
+        matches!(&refused, Err(MembershipError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+}
+
+/// The devices are asked for as the identity stored, of a library that syncs, and beside no other
+/// process's sync; where that cannot be, no server is asked.
+#[tokio::test]
+async fn devices_that_cannot_be_listed_ask_no_server() {
+    let server = TestServer::new();
+    let a = shelf("list-refused", &["Middlemarch"]).await;
+    let got = a.devices(&server).await;
+    assert!(matches!(got, Err(MembershipError::Off)), "{got:?}");
+
+    a.create(&server).await.unwrap();
+    let requests = server.requests();
+    {
+        let _lock = SyncLock::take(&a.dir).unwrap();
+        let got = a.devices(&server).await;
+        assert!(matches!(got, Err(MembershipError::Busy)), "{got:?}");
+    }
+    a.store.remove().await.unwrap();
+    let got = a.devices(&server).await;
+    assert!(matches!(got, Err(MembershipError::NoIdentity)), "{got:?}");
+    assert_eq!(server.requests(), requests);
+}
+
+/// A server that answers for the devices only once it is told to.
+struct SlowToList<'a> {
+    server: &'a TestServer,
+    asked: tokio::sync::Notify,
+    answer: tokio::sync::Notify,
+}
+
+impl Transport for SlowToList<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if Endpoint::of(&request) == Endpoint::Devices {
+            self.asked.notify_one();
+            self.answer.notified().await;
+        }
+        self.server.send(request).await
+    }
+}
+
+/// A settings page that waits for a server slow to list the devices holds up neither this
+/// process's syncs nor another's: only the identity it asks as is read under their locks.
+#[tokio::test]
+async fn a_library_syncs_while_its_devices_are_being_listed() {
+    let server = TestServer::new();
+    let (a, _b) = two_devices(&server, "list-slow").await;
+    let slow = SlowToList {
+        server: &server,
+        asked: Default::default(),
+        answer: Default::default(),
+    };
+    let listing = a.library.list_devices(&slow, &a.store, || server.time());
+    let meanwhile = async {
+        slow.asked.notified().await;
+        let elsewhere = SyncLock::take(&a.dir).map(drop);
+        let synced = tokio::time::timeout(Duration::from_secs(10), a.sync(&server)).await;
+        slow.answer.notify_one();
+        (elsewhere, synced)
+    };
+    let (listed, (elsewhere, synced)) = tokio::join!(listing, meanwhile);
+    assert!(
+        elsewhere.is_ok() && matches!(synced, Ok(Ok(_))),
+        "another process's lock: {elsewhere:?}, this one's sync: {synced:?}"
+    );
+    assert_eq!(listed.unwrap().devices.len(), 2);
+}
+
+/// The removed device's next sync is refused, and its application is told by the refusal and by
+/// its schedule, which stops; the device that removed it syncs on.
+#[tokio::test]
+async fn a_device_removed_through_the_library_is_refused_and_its_application_told() {
+    use fongo_sync_app::{Ended, Scheduler, Status, Stop, SyncFailure};
+
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove").await;
+    let removed = a.remove(&server, b.device()).await.unwrap();
+    let Removal::Removed(list) = &removed else {
+        panic!("{removed:?}")
+    };
+    let live: Vec<_> = list.live().map(|d| d.id).collect();
+    assert_eq!(live, [a.device()]);
+
+    let id = library_of(&b.store.kept().unwrap());
+    let scheduler = Scheduler::new(&b.dir, id, "1");
+    let refused = b
+        .library
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, SyncError::Client(e) if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+    assert_eq!(refused.ended(), Ended::Stopped(Stop::DeviceRemoved));
+    assert_eq!(
+        scheduler.health().borrow().status,
+        Status::Stopped(Stop::DeviceRemoved)
+    );
+    let refused = b.remove(&server, a.device()).await;
+    assert!(
+        matches!(&refused, Err(MembershipError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+
+    // As after an answer that was lost.
+    let again = a.remove(&server, b.device()).await;
+    assert!(matches!(again, Ok(Removal::Removed(_))), "{again:?}");
+    a.sync(&server).await.unwrap();
+}
+
+/// A device that is to go for good removes itself and then leaves: after the leave it has no
+/// credentials to ask with.
+#[tokio::test]
+async fn a_device_removes_itself_and_then_leaves() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove-itself").await;
+    let gone = b.device();
+    for _ in 0..2 {
+        let removed = b.remove(&server, gone).await;
+        assert!(matches!(removed, Ok(Removal::ThisDevice)), "{removed:?}");
+    }
+    assert_eq!(b.device(), gone, "the identity stays until the leave");
+    let refused = b.sync(&server).await;
+    assert!(
+        matches!(&refused, Err(SyncError::Client(e))
+            if e.standing() == Some(Standing::DeviceRemoved)),
+        "{refused:?}"
+    );
+    b.library.leave(&b.store).await.unwrap();
+    assert_eq!(b.titles().await, ["Middlemarch"]);
+    let off = b.remove(&server, gone).await;
+    assert!(matches!(off, Err(MembershipError::Off)), "{off:?}");
+    a.sync(&server).await.unwrap();
+}
+
+/// What cannot be removed is said so, and the devices stay as they were.
+#[tokio::test]
+async fn a_removal_that_cannot_be_made_removes_nothing() {
+    let server = TestServer::new();
+    let (a, b) = two_devices(&server, "remove-refused").await;
+    let unknown = Credentials::for_new_library().unwrap().device_id();
+    let got = a.remove(&server, unknown).await;
+    assert!(matches!(got, Ok(Removal::NotListed(_))), "{got:?}");
+
+    let requests = server.requests();
+    {
+        let _lock = SyncLock::take(&a.dir).unwrap();
+        let busy = a.remove(&server, b.device()).await;
+        assert!(matches!(busy, Err(MembershipError::Busy)), "{busy:?}");
+    }
+    let stored = a.store.kept().unwrap();
+    a.store.remove().await.unwrap();
+    let got = a.remove(&server, b.device()).await;
+    assert!(matches!(got, Err(MembershipError::NoIdentity)), "{got:?}");
+    assert_eq!(server.requests(), requests);
+    a.store.store(&stored).await.unwrap();
+
+    server.offer_removal(false);
+    let got = a.remove(&server, b.device()).await;
+    assert!(
+        matches!(
+            got,
+            Err(MembershipError::Client(ClientError::NotOffered(
+                Feature::DeviceRemoval
+            )))
+        ),
+        "{got:?}"
+    );
+    b.sync(&server).await.unwrap();
+}
+
+/// The way back for a removed device: registering its stored credentials again, once the user gave
+/// the code they show, restores its key, and its next sync sends every edit it made meanwhile.
+#[tokio::test]
+async fn a_removed_device_rejoins_with_its_stored_credentials_and_loses_no_edit() {
+    let server = TestServer::new();
+    let (a, b) = removed_with_edits(&server, "rejoin").await;
+    let stored = b.store.kept().unwrap();
+    let code = stored.credentials.recovery_code();
+
+    // Neither a mistyped code nor another library's passes the check, and nothing is asked.
+    assert!(Credentials::for_recovery_code("not a code").is_err());
+    let other = Credentials::for_new_library().unwrap().recovery_code();
+    let of = |code: &str| Credentials::for_recovery_code(code).unwrap().library_id();
+    assert_ne!(of(&other), stored.credentials.library_id());
+    assert_eq!(of(&code), stored.credentials.library_id());
+    // A join is for a library that does not sync.
+    let join = b.join(&server, &code).await;
+    assert!(
+        matches!(join, Err(MembershipError::AlreadySyncs)),
+        "{join:?}"
+    );
+    assert!(b.sync(&server).await.is_err(), "still removed");
+
+    // The second time the device is not removed, and nothing changes.
+    for _ in 0..2 {
+        let rejoined =
+            fongo_sync_client::join_library_with(&server, &stored.credentials, || server.time())
+                .await
+                .unwrap();
+        assert!(rejoined.proof_kept, "{rejoined:?}");
+        for shelf in [&b, &a, &b] {
+            shelf.sync(&server).await.unwrap();
+        }
+        assert_eq!(server.devices(), 2, "the same device, restored");
+        for shelf in [&a, &b] {
+            assert_eq!(
+                shelf.titles().await,
+                ["Felix Holt", "Middlemarch, 1871", "Romola", "Silas Marner"]
+            );
+        }
+    }
+}
+
+/// Leaving and joining again is no way back for a removed device: it comes as a new one, whose
+/// rows stand beside the library's and whose unsent edits and deletions of those are not made.
+#[tokio::test]
+async fn a_removed_device_that_leaves_and_joins_again_duplicates_its_rows() {
+    let server = TestServer::new();
+    let (a, b) = removed_with_edits(&server, "leave-join").await;
+    let code = b.store.kept().unwrap().credentials.recovery_code();
+    b.library.leave(&b.store).await.unwrap();
+    b.join(&server, &code).await.unwrap();
+    for shelf in [&b, &a, &b] {
+        shelf.sync(&server).await.unwrap();
+    }
+    assert_eq!(server.devices(), 3);
+    for shelf in [&a, &b] {
+        assert_eq!(
+            shelf.titles().await,
+            [
+                "Adam Bede",
+                "Felix Holt",
+                "Middlemarch",
+                "Middlemarch, 1871",
+                "Romola",
+                "Romola",
+                "Silas Marner"
+            ]
+        );
+    }
+}
+
 /// A library that syncs is neither created nor joined again, and nothing is asked.
 #[tokio::test]
 async fn a_library_that_syncs_is_not_created_or_joined_again() {
@@ -1398,6 +1847,8 @@ async fn a_newer_app_schema_blocks_create_and_join_before_storage_or_registratio
     for result in [d.create(&server).await, d.join(&server, &code).await] {
         assert!(matches!(result, Err(MembershipError::Schema(_))));
     }
+    let prepared = d.library.prepare_create(SERVER, &d.store).await;
+    assert!(matches!(prepared, Err(MembershipError::Schema(_))));
     assert_eq!(server.requests(), requests);
     assert_eq!(d.store.writes.load(Ordering::SeqCst), 0);
     assert!(d.store.kept().is_none());
@@ -1506,6 +1957,112 @@ async fn a_create_on_a_server_that_needs_an_entitlement() {
     let created = create(Some("renewed-2026")).await.unwrap();
     assert_eq!(library_of(&created), first);
     assert_eq!(server.libraries(), [first]);
+}
+
+/// A server whose tokens are each for one library: the application learns the id its create will
+/// use before the server is asked anything, and gets a token for it.
+#[tokio::test]
+async fn a_prepared_create_uses_the_id_its_entitlement_was_issued_for() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared", &["Middlemarch"]).await;
+    let prepared = shelf
+        .library
+        .prepare_create(SERVER, &shelf.store)
+        .await
+        .unwrap();
+    assert_eq!(server.requests(), 0);
+    let stored = shelf.store.kept().unwrap();
+    assert_eq!(library_of(&stored), prepared);
+    assert_eq!(
+        (stored.purpose, stored.registration),
+        (Purpose::Create, Registration::Pending)
+    );
+    assert_eq!(shelf.installed().await, Installed::Absent);
+
+    let token = format!("for {prepared:?}");
+    server.require_entitlement(&token);
+    let created = shelf
+        .library
+        .create(&server, SERVER, &shelf.store, Some(&token), || {
+            server.time()
+        })
+        .await
+        .unwrap();
+    assert_eq!(library_of(&created), prepared);
+    assert_eq!(server.libraries(), [prepared]);
+    shelf.sync(&server).await.unwrap();
+}
+
+/// Getting a token can take the user days, and the application may stop meanwhile, or lose the
+/// server's answer: preparing again gives the id the first call chose, before the create and after.
+#[tokio::test]
+async fn preparing_a_create_again_after_a_stop_or_a_lost_answer_gives_the_same_id() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared-again", &["Middlemarch"]).await;
+    let store = IdentityFile::new(&shelf.dir);
+    let prepared = shelf.library.prepare_create(SERVER, &store).await.unwrap();
+    let Shelf { dir, library, .. } = shelf;
+    drop((library, store));
+
+    let mut config = Config::new(options(&dir.join("library.db")), registry());
+    config.state_dir = Some(dir.clone());
+    let library = Library::open(config, (), &()).await.unwrap().library;
+    let store = IdentityFile::new(&dir);
+    let again = async || library.prepare_create(SERVER, &store).await.unwrap();
+    let create = async |token| {
+        library
+            .create(&server, SERVER, &store, token, || server.time())
+            .await
+    };
+    assert_eq!(again().await, prepared);
+
+    let token = format!("for {prepared:?}");
+    server.require_entitlement(&token);
+    let refused = create(None).await;
+    assert!(
+        matches!(refused, Err(MembershipError::EntitlementNeeded)),
+        "{refused:?}"
+    );
+    assert_eq!(again().await, prepared);
+    server.reset_after(Endpoint::Create, 1);
+    let lost = create(Some(&token)).await;
+    assert!(matches!(lost, Err(MembershipError::Client(_))), "{lost:?}");
+    assert_eq!(server.libraries(), [prepared]);
+    assert_eq!(again().await, prepared);
+    assert_eq!(library_of(&create(Some(&token)).await.unwrap()), prepared);
+    assert_eq!((server.libraries().len(), server.devices()), (1, 1));
+}
+
+/// Preparing is refused where the create would be, and changes nothing stored.
+#[tokio::test]
+async fn a_create_is_not_prepared_where_it_would_be_refused() {
+    let server = TestServer::new();
+    let shelf = shelf("prepared-refused", &["Middlemarch"]).await;
+    let prepare = || shelf.library.prepare_create(SERVER, &shelf.store);
+    {
+        let _lock = SyncLock::take(&shelf.dir).unwrap();
+        let busy = prepare().await;
+        assert!(matches!(busy, Err(MembershipError::Busy)), "{busy:?}");
+        assert!(shelf.store.kept().is_none());
+    }
+    let created = shelf.create(&server).await.unwrap();
+    let writes = shelf.store.writes.load(Ordering::SeqCst);
+    let syncs = prepare().await;
+    assert!(
+        matches!(syncs, Err(MembershipError::AlreadySyncs)),
+        "{syncs:?}"
+    );
+
+    // As a leave whose store kept what it was told to remove.
+    let mut conn = shelf.conn().await;
+    shelf.library.replica().uninstall(&mut conn).await.unwrap();
+    let left = prepare().await;
+    assert!(matches!(left, Err(MembershipError::LeftOver)), "{left:?}");
+    assert_eq!(shelf.store.writes.load(Ordering::SeqCst), writes);
+    assert_eq!(
+        library_of(&shelf.store.kept().unwrap()),
+        library_of(&created)
+    );
 }
 
 /// Leaving removes the identity, then the kernel's tables, and keeps every row; leaving a
@@ -1756,6 +2313,54 @@ async fn an_identity_lookup_failure_on_the_current_schedule_still_backs_off() {
     }
 }
 
+/// An application that starts anew for each check, as a background job does, knows from the
+/// schedule that the library was found not entitled.
+#[tokio::test]
+async fn an_envelope_refused_for_want_of_a_subscription_is_not_sent_again_after_a_restart() {
+    use fongo_sync_app::{IfDue, SchedulePolicy, Scheduler};
+
+    let server = TestServer::new();
+    let mut a = shelf("lapsed-restart", &["Middlemarch"]).await;
+    let id = library_of(&a.create(&server).await.unwrap());
+    server.offer_files(true);
+    server.require_entitlement("renewal");
+    server.lapse();
+    let start = i64::try_from(server.time()).unwrap() * 1000;
+    let interval = i64::try_from(SchedulePolicy::default().interval.as_millis()).unwrap();
+    for check in 0..4 {
+        let mut config = Config::new(options(&a.dir.join("library.db")), registry());
+        config.state_dir = Some(a.dir.clone());
+        a.library = Library::open(config, (), &()).await.unwrap().library;
+        let scheduler =
+            Scheduler::new(&a.dir, id, "1").with_clock(move || start + check * interval);
+        let renewed = check == 3;
+        if renewed {
+            let credentials = a.store.kept().unwrap().credentials;
+            fongo_sync_client::present_entitlement(&server, &credentials, "renewal", || {
+                server.time()
+            })
+            .await
+            .unwrap();
+        }
+        let checked = a
+            .library
+            .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+            .await;
+        match checked {
+            Ok(IfDue::Ran(synced)) if renewed => assert!(synced.sent() > 0),
+            Err(SyncError::Client(e)) if !renewed => {
+                assert_eq!(e.standing(), Some(Standing::NotEntitled));
+            }
+            other => panic!("check {check}: {other:?}"),
+        }
+        assert_eq!(
+            server.count(Endpoint::Append),
+            if renewed { 2 } else { 1 },
+            "check {check}"
+        );
+    }
+}
+
 /// A leave can temporarily remove the identity before putting it back.
 /// The other opener must report a busy sync to the scheduler.
 #[tokio::test]
@@ -1769,6 +2374,96 @@ async fn a_stored_sync_checks_the_lock_before_reporting_a_missing_identity() {
         .await;
     assert!(matches!(result, Err(SyncError::Busy)), "{result:?}");
     assert_eq!(server.requests(), 0);
+}
+
+/// A due sync that never began, as another process holds the sync lock or the database cannot be
+/// opened, is due again in a few seconds: an application that wakes at `next_at` does not spin.
+/// It is no failure, nothing of it is saved, and the sync runs at that time once it can.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_due_sync_that_could_not_begin_is_due_again_in_a_few_seconds() {
+    use fongo_sync_app::{Due, IfDue, SCHEDULE_FILE, Scheduler};
+    use std::sync::atomic::AtomicI64;
+
+    for locked in [true, false] {
+        let server = TestServer::new();
+        let a = shelf("not-begun", &["Middlemarch"]).await;
+        let id = library_of(&a.create(&server).await.unwrap());
+        let start = server.time() as i64 * 1000;
+        let clock = Arc::new(AtomicI64::new(start));
+        let read = clock.clone();
+        let scheduler =
+            Scheduler::new(&a.dir, id, "1").with_clock(move || read.load(Ordering::SeqCst));
+        let mut conn = a.conn().await;
+        let requests = server.requests();
+        let database = a.dir.join("library.db");
+        let aside = a.dir.join("aside.db");
+        let lock = locked.then(|| SyncLock::take(&a.dir).unwrap());
+        if !locked {
+            std::fs::rename(&database, &aside).unwrap();
+            std::fs::create_dir(&database).unwrap();
+        }
+        let if_due = async || {
+            a.library
+                .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+                .await
+        };
+
+        let error = if_due().await.unwrap_err();
+        assert_eq!(matches!(error, SyncError::Busy), locked, "{error:?}");
+        assert_eq!(
+            matches!(error, SyncError::Database(_)),
+            !locked,
+            "{error:?}"
+        );
+        let next = scheduler
+            .schedule(&mut conn, a.library.replica())
+            .await
+            .unwrap()
+            .unwrap();
+        let at = next.next_at.unwrap();
+        assert!(at > start && at <= start + 10_000, "{}", at - start);
+        assert_eq!((next.why, next.backoff), (Some(Due::Open), None));
+        assert!(!a.dir.join(SCHEDULE_FILE).exists());
+
+        drop(lock);
+        if !locked {
+            std::fs::remove_dir(&database).unwrap();
+            std::fs::rename(&aside, &database).unwrap();
+        }
+        assert_eq!(server.requests(), requests);
+        clock.store(at, Ordering::SeqCst);
+        let ran = if_due().await.unwrap();
+        assert!(matches!(ran, IfDue::Ran(_)), "{ran:?}");
+        // Nor does the wait outlive the sync that ran.
+        scheduler.notified();
+        assert!(matches!(if_due().await.unwrap(), IfDue::Ran(_)));
+    }
+}
+
+/// A clock set back during that wait does not lengthen it.
+#[tokio::test]
+async fn a_clock_set_back_does_not_put_off_a_sync_that_could_not_begin() {
+    use fongo_sync_app::{IfDue, Scheduler};
+    use std::sync::atomic::AtomicI64;
+
+    let server = TestServer::new();
+    let a = shelf("not-begun-clock", &["Middlemarch"]).await;
+    let id = library_of(&a.create(&server).await.unwrap());
+    let start = server.time() as i64 * 1000;
+    let clock = Arc::new(AtomicI64::new(start));
+    let read = clock.clone();
+    let scheduler = Scheduler::new(&a.dir, id, "1").with_clock(move || read.load(Ordering::SeqCst));
+    let lock = SyncLock::take(&a.dir).unwrap();
+    let if_due = async || {
+        a.library
+            .sync_stored_if_due(&scheduler, &server, &a.store, || server.time(), &mut ())
+            .await
+    };
+    assert!(matches!(if_due().await, Err(SyncError::Busy)));
+    drop(lock);
+    clock.store(start - 86_400_000, Ordering::SeqCst);
+    assert!(matches!(if_due().await.unwrap(), IfDue::Ran(_)));
 }
 
 /// The install keeps to the limit on envelopes the server states, and records it.
@@ -2456,4 +3151,137 @@ async fn scheduled_sync_rejects_a_rejoin_of_the_same_library() {
         .await
         .unwrap();
     assert!(matches!(retry, IfDue::Ran(_)));
+}
+
+/// The server, where each answer that holds the envelope at 2 gives it other bytes. Past `left`
+/// requests it answers none, so that a sync that would go on for ever fails.
+struct NeverAlike {
+    server: TestServer,
+    served: AtomicUsize,
+    left: AtomicUsize,
+}
+
+impl Transport for NeverAlike {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        use fongo_sync_client::protocol::api::BatchPage;
+
+        let read = Endpoint::of(&request) == Endpoint::Read;
+        let left = self
+            .left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if left.is_err() {
+            return Err(TransportError::new("asked too often"));
+        }
+        let mut response = self.server.send(request).await?;
+        if read && let Ok(mut page) = BatchPage::decode(&response.body) {
+            if let Some(batch) = page.batches.iter_mut().find(|b| b.seq == 2) {
+                let served = self.served.fetch_add(1, Ordering::SeqCst);
+                let at = batch.envelope.len() - 1 - served % 64;
+                batch.envelope[at] ^= 1;
+            }
+            response.body = page.encode();
+        }
+        Ok(response)
+    }
+}
+
+/// A sync that meets an envelope whose bytes differ at every read ends, with the default round
+/// limit too, and fails, so that the schedule says so and backs off instead of coming due at once
+/// for ever. The third such sync gives the envelope up, tells of it, and reads on.
+#[tokio::test]
+async fn a_sync_of_an_envelope_never_served_alike_ends_and_backs_off_until_it_is_given_up() {
+    use fongo_sync_app::{Due, IfDue, Scheduler, Status};
+    use std::sync::atomic::AtomicI64;
+
+    for limited in [false, true] {
+        let server = TestServer::new();
+        let a = shelf("never-alike-a", &["Middlemarch"]).await;
+        let code = a.create(&server).await.unwrap().credentials.recovery_code();
+        a.sync(&server).await.unwrap();
+        for title in ["Romola", "Silas Marner"] {
+            let mut conn = a.conn().await;
+            sqlx::query("INSERT INTO books (title) VALUES (?)")
+                .bind(title)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            a.sync(&server).await.unwrap();
+        }
+        assert_eq!(server.log_len(), 3);
+        let mut b = shelf("never-alike-b", &["Adam Bede"]).await;
+        let id = library_of(&b.join(&server, &code).await.unwrap());
+        if limited {
+            b.library = b.library.with_round_limit(1);
+        }
+        let altering = NeverAlike {
+            server: server.clone(),
+            served: AtomicUsize::new(0),
+            left: AtomicUsize::new(100),
+        };
+        let clock = Arc::new(AtomicI64::new(
+            i64::try_from(server.time()).unwrap() * 1_000,
+        ));
+        let scheduler = Scheduler::new(&b.dir, id, "1").with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock.load(Ordering::SeqCst)
+        });
+        let sync = async || {
+            b.library
+                .sync_stored_if_due(&scheduler, &altering, &b.store, || server.time(), &mut ())
+                .await
+        };
+        for failures in 1..=2 {
+            let failed = sync().await;
+            assert!(
+                matches!(
+                    failed,
+                    Err(SyncError::Client(ClientError::MalformedResponse(_)))
+                ),
+                "{failed:?}"
+            );
+            assert_eq!(b.titles().await, ["Adam Bede", "Middlemarch"]);
+            // What was written here went up all the same.
+            assert_eq!(server.log_len(), 4);
+            let status = scheduler.health().borrow().status;
+            assert!(
+                matches!(status, Status::Failing(backoff) if backoff.failures == failures),
+                "{status:?}"
+            );
+            let asked = server.requests();
+            let IfDue::NotDue {
+                next_at: Some(next_at),
+                why: Due::Retry,
+            } = sync().await.unwrap()
+            else {
+                panic!("due at once");
+            };
+            assert_eq!(server.requests(), asked);
+            assert!(next_at > clock.load(Ordering::SeqCst));
+            clock.store(next_at, Ordering::SeqCst);
+        }
+        let IfDue::Ran(synced) = sync().await.unwrap() else {
+            panic!("not due");
+        };
+        assert!(!synced.needs_another_round());
+        assert_eq!(synced.last().unwrap().refused_total, 1);
+        assert_eq!(
+            b.titles().await,
+            ["Adam Bede", "Middlemarch", "Silas Marner"]
+        );
+        let told: Vec<_> = b
+            .library
+            .notices()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|notice| notice.told)
+            .collect();
+        assert!(
+            matches!(told[..], [Told::Refused { seq: 2, .. }]),
+            "{told:?}"
+        );
+        assert_eq!(scheduler.health().borrow().status, Status::Idle);
+        assert!(matches!(sync().await.unwrap(), IfDue::NotDue { .. }));
+        assert!(altering.left.load(Ordering::SeqCst) > 60, "asked too often");
+    }
 }

@@ -15,9 +15,9 @@ use fongo_sync_client::{
     sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::store::MemStore;
-use support::{Server, is_append, now, scratch};
+use support::{Server, is_append, is_read, now, scratch};
 use tokio::sync::oneshot;
 
 const SCHEMA: &[&str] = &[
@@ -82,7 +82,7 @@ impl Dev {
             .await
             .unwrap();
         for sql in SCHEMA {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(*sql).execute(&mut conn).await.unwrap();
         }
         let replica = Replica::new(registry());
         replica.install(&mut conn).await.unwrap();
@@ -99,7 +99,10 @@ impl Dev {
     }
 
     async fn run(&mut self, sql: &str) {
-        sqlx::query(sql).execute(&mut self.conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
     }
 
     async fn sync(&mut self, server: &Server) -> Result<SyncReport, Error> {
@@ -245,7 +248,7 @@ impl Dev {
     }
 
     async fn column(&mut self, sql: &str) -> Vec<String> {
-        let mut values: Vec<String> = sqlx::query_scalar(sql)
+        let mut values: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap();
@@ -298,6 +301,7 @@ impl Dev {
             "fongo_client_downloads",
             "fongo_client_named",
             "fongo_client_conflicts",
+            "fongo_client_refused",
             "fongo_client_moved",
         ] {
             let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
@@ -527,6 +531,7 @@ async fn a_row_in_every_table(dev: &mut Dev) {
         "INSERT INTO fongo_client_conflicts
             (library, batch, collection, gid, field, local, remote, remote_won)
          VALUES (?1, 1, 'books', zeroblob(16), 'title', x'00', x'00', 1)",
+        "INSERT INTO fongo_client_refused (library, seq, reason) VALUES (?1, 97, 1)",
     ] {
         sqlx::query(sql)
             .bind(&library.0[..])
@@ -537,8 +542,8 @@ async fn a_row_in_every_table(dev: &mut Dev) {
 }
 
 /// A move that fails at any of its writes leaves every client table and the outbox as they were;
-/// one that succeeds keeps nothing of the old library but its downloads, from their start, and its
-/// conflicts, records the new one from position 0, to be walked into the queues, and records that
+/// one that succeeds keeps nothing of the old library but its downloads, from their start, its
+/// conflicts and its refusals, records the new one from position 0, to be walked into the queues, and records that
 /// the database moved from the old one to it, as from a library it had left for the old one, and
 /// no longer from the new one, to which it moves back.
 #[tokio::test]
@@ -567,6 +572,7 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
     for (table, write) in [
         ("fongo_outbox", "INSERT"),
         ("fongo_client_conflicts", "UPDATE"),
+        ("fongo_client_refused", "UPDATE"),
         ("fongo_client_downloads", "INSERT"),
         ("fongo_client_state", "DELETE"),
         ("fongo_client_appended", "DELETE"),
@@ -641,11 +647,13 @@ async fn a_move_failing_at_any_step_leaves_the_database_as_it_was() {
         .await,
         [format!("{new} 11 9 7 1 0 0 NULL 0")]
     );
-    assert_eq!(
-        a.column("SELECT hex(library) FROM fongo_client_conflicts")
-            .await,
-        [new]
-    );
+    for table in ["fongo_client_conflicts", "fongo_client_refused"] {
+        assert_eq!(
+            a.column(&format!("SELECT hex(library) FROM {table}")).await,
+            std::slice::from_ref(&new),
+            "{table}"
+        );
+    }
     for table in [
         "fongo_client_appended",
         "fongo_client_passed",
@@ -804,6 +812,47 @@ async fn a_sync_of_the_old_library_while_the_database_moves_writes_nothing_more(
 #[tokio::test]
 async fn a_sync_of_the_new_library_while_the_database_moves_into_it_writes_nothing_more() {
     synced_while_moving(true).await;
+}
+
+/// A sync of a library the database moved into, whose answer comes once the database has moved on
+/// and back again, writes nothing into the record made anew.
+#[tokio::test]
+async fn a_sync_of_a_library_the_database_left_and_came_back_to_writes_nothing_more() {
+    let path = scratch("moved-away-and-back").join("x.db");
+    let path = path.to_str().unwrap();
+    let server = Server::new();
+    let one = create_library(&server, now).await.unwrap();
+    let two = create_library(&server, now).await.unwrap();
+    let three = create_library(&server, now).await.unwrap();
+    let mut x = Dev::at(path, one.clone()).await;
+    let mut y = Dev::at(path, one).await;
+    x.book("Middlemarch", 1).await;
+    x.sync(&server).await.unwrap();
+    y.move_to(two.clone()).await;
+    x.credentials = two.clone();
+    x.sync(&server).await.unwrap();
+    let joined = join_library(&server, &two.recovery_code(), now)
+        .await
+        .unwrap();
+    let mut b = Dev::new(joined).await;
+    b.book("Emma", 2).await;
+    b.sync(&server).await.unwrap();
+
+    let hold = server.hold_if(is_read, true);
+    let mut old = Box::pin(x.sync(&server));
+    tokio::select! {
+        _ = &mut old => panic!("the read was never held"),
+        () = hold.reached() => {}
+    }
+    y.move_to(three).await;
+    y.move_to(two.clone()).await;
+    hold.release();
+    let ended = old.await;
+    assert!(matches!(ended, Err(Error::ResolvedMeanwhile)), "{ended:?}");
+    assert_eq!(cursor(&mut y.conn, two.library_id()).await.unwrap(), 0);
+    y.sync(&server).await.unwrap();
+    b.sync(&server).await.unwrap();
+    assert_eq!(b.rows().await, y.rows().await);
 }
 
 /// Keeps the conflicts a sync finds, as `sync` does when told to.

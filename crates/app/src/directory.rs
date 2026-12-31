@@ -315,7 +315,7 @@ impl DirectoryStore {
             root.check()?;
             let result = work(&root.dir);
             root.check()?;
-            result.map_err(StoreError::new)
+            result.map_err(store_error)
         })
         .await
         .map_err(StoreError::new)?
@@ -518,6 +518,14 @@ impl DirectoryStore {
     }
 }
 
+// The next file would find no room either, whichever operation met it.
+fn store_error(error: io::Error) -> StoreError {
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => StoreError::full(error),
+        _ => StoreError::new(error),
+    }
+}
+
 fn part(file: &FileRef, token: &PartialToken) -> String {
     format!("{}.{}.part", name(file), token.to_hex())
 }
@@ -623,17 +631,49 @@ impl PartialFile for DirectoryPartial {
         self.file
             .seek(SeekFrom::Start(at))
             .await
-            .map_err(StoreError::new)?;
-        self.file.write_all(bytes).await.map_err(StoreError::new)?;
-        self.file.flush().await.map_err(StoreError::new)
+            .map_err(store_error)?;
+        self.file.write_all(bytes).await.map_err(store_error)?;
+        self.file.flush().await.map_err(store_error)
     }
 
     async fn truncate(&mut self, len: u64) -> Result<(), StoreError> {
-        self.file.set_len(len).await.map_err(StoreError::new)
+        self.file.set_len(len).await.map_err(store_error)
     }
 
     async fn sync(&mut self) -> Result<(), StoreError> {
-        self.file.sync_all().await.map_err(StoreError::new)?;
+        self.file.sync_all().await.map_err(store_error)?;
         self.store.run(File::sync_all).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From a write, and from work on the directory; any other failure is a file's own.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_full_disk_or_quota_is_answered_as_a_store_with_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DirectoryStore::new(dir.path()).await.unwrap();
+        let full = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .await
+            .unwrap();
+        let mut partial = DirectoryPartial {
+            file: full,
+            store: store.clone(),
+        };
+        let error = partial.write_at(0, b"cover").await.unwrap_err();
+        assert!(error.is_full(), "{error:?}");
+        for (kind, full) in [
+            (ErrorKind::StorageFull, true),
+            (ErrorKind::QuotaExceeded, true),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let answer = store.run(move |_| Err::<(), _>(kind.into())).await;
+            assert_eq!(answer.unwrap_err().is_full(), full, "{kind:?}");
+        }
     }
 }

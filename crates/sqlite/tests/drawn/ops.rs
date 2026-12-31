@@ -7,7 +7,7 @@ use fongo_sync_sqlite::COLLECT_ROWS;
 use fongo_sync_sqlite::core::Value;
 use proptest::prelude::*;
 use proptest::sample::select;
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use std::collections::BTreeSet;
 
 use super::render::q;
@@ -214,7 +214,7 @@ pub fn possible(spec: &Spec) -> Vec<WriteKind> {
 /// Reads rows, failing on any error.
 pub async fn read(conn: &mut SqliteConnection, sql: &str) -> Result<Vec<Vec<Value>>, String> {
     use sqlx::{Row as _, ValueRef};
-    let found = sqlx::query(sql)
+    let found = sqlx::query(AssertSqlSafe(sql))
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| format!("{sql}: {e}"))?;

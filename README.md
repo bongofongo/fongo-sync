@@ -7,6 +7,18 @@ on each other through NOT NULL columns, what an application's own trigger writes
 applies a change, and stale references left by older builds with foreign keys off. The kernel knows
 nothing about any particular application.
 
+For an app, start with:
+
+- [Use it in your app](#use-it-in-your-app), once [two devices](#try-two-devices-locally) sync here.
+- [Automatic sync](#automatic-sync): when a sync is due, and what the scheduler leaves to the app.
+- [Files](#files), and [what the app does for them](#file-lifecycle).
+- [Merge rules](#merge-rules): which edit wins, and what a deletion does.
+- [Limits](#limits): what happens to a row too large to send.
+
+[docs/security.md](docs/security.md) says what the design prevents, what a device detects and what
+is left unprotected, against the server operator, a network observer, a member device, a lost device
+and someone with the device's disk. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 ## Try two devices locally
 
 From the repository root, run
@@ -106,7 +118,7 @@ is too new, sync preparation, rescan, purge, attachment saves and offline collec
 `Problem::Hook` and leave pending edits for the newer app.
 
 The same check runs inside the client transactions for `Apply::collect`,
-`Apply::apply` and `Apply::caught_up`. If another process upgrades while
+`Apply::apply`, `Apply::refused` and `Apply::caught_up`. If another process upgrades while
 the app waits for a download, a failed check returns
 `SyncError::Client` with `Error::Application`. The rejected batch and its
 cursor update roll back together, so a compatible app can download the
@@ -166,6 +178,209 @@ file-based identity. The example passes the recovery code in memory and
 uses `TestServer` directly. It needs no server setup or network connection
 to run once built. The directories are removed when the example returns.
 
+## Use it in your app
+
+The code here is from [a complete example](crates/app/examples/readme.rs), which two devices run
+over HTTP with `cargo run --locked -p fongo-sync-app --example readme`. Take the crates by path,
+or with `git` and a `rev` you choose. [Requirements](#requirements) says why sqlx is 0.9.
+
+```toml
+[dependencies]
+fongo-sync-app = { path = "../fongo-sync/crates/app" }
+fongo-sync-client = { path = "../fongo-sync/crates/client" }
+fongo-sync-http = { path = "../fongo-sync/crates/http" }
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+```
+
+Declare the synced tables and open the database through the library. `Schema` is the app's own:
+its `Migrations` create the tables and record a version, and its `Hooks::check_schema` refuses a
+newer one. `dir` is a private directory for this library alone.
+
+```rust
+let database = SqliteConnectOptions::new()
+    .filename(dir.join("books.db"))
+    .create_if_missing(true);
+let books = Collection::minted("books", "books", "id")
+    .field_reporting_conflicts("title")
+    .file("cover");
+let mut config = Config::new(database, Registry::new(vec![books])?);
+config.state_dir = Some(dir.to_owned());
+let opened = Library::open(config, Schema, &Schema).await?;
+```
+
+`opened.library` works without a server, and `opened.problem` says why sync cannot go on, if it
+cannot. The first device creates a library on `server`, an address such as
+`https://sync.example.org`, and shows the user `made.credentials.recovery_code()`, the only way
+back in if every device is lost. The next device joins with that `code`. Whoever holds it holds
+the library. `now` returns Unix seconds. A server may ask for a token to create a library. It
+goes where `None` is, and `Library::prepare_create` gives the library id to get it for.
+
+```rust
+let identity = IdentityFile::new(dir);
+let http = HttpTransport::new(Origin::parse(server)?)?;
+let made = match code {
+    None => library.create(&http, server, &identity, None, now).await?,
+    Some(code) => library.join(&http, server, &identity, code, now).await?,
+};
+let library_id = made.credentials.library_id();
+let scheduler = Scheduler::new(dir, library_id, env!("CARGO_PKG_VERSION"));
+scheduler.anew(library_id).await;
+```
+
+On later launches `identity.load()` gives the credentials and the server's address. Make the
+scheduler without `anew` then, which forgets a retry delay it saved.
+
+Write with ordinary SQL: triggers record each change in the write's own transaction. The library
+does not see the statement, so the app checks the schema itself. `BEGIN IMMEDIATE` takes the write
+lock before the check, so that another process cannot migrate the database between the two.
+
+```rust
+let mut db = library.connect().await?;
+let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+if library.hooks().pending(&mut tx).await? {
+    return Err("reopen the library to migrate it".into());
+}
+let written = write(&mut tx).await?;
+tx.commit().await?;
+```
+
+To sync when the user asks, an app without a scheduler calls `Library::sync_stored` alone. With
+one, `begin` marks a sync as running and notes which writes came before it. The sync reads the
+identity, sends and receives, and passes on a switch to another library that an interrupted move
+left. `end_with_collection` records the result, which sets the next automatic sync or retry.
+
+```rust
+let mut db = library.connect().await?;
+let begun = scheduler.begin(&mut db, library.replica()).await;
+let mut run = begun.ok_or("a sync is running")?;
+let result = library
+    .sync_stored_with_switch(http, identity, now, &mut (), |id| run.switched_to(id))
+    .await;
+run.end_with_collection(&result, &mut db, library.replica())
+    .await;
+```
+
+A sync moves rows, not the files they name. `Library::import_attachment` saves a file and the
+row that names it. `store` is a `DirectoryStore` on Unix or the app's own `FileStore`
+([Files](#files)). After a sync, move the bytes both ways:
+
+```rust
+let device = identity.load().await?.ok_or("not in a library")?;
+let credentials = &device.credentials;
+library
+    .upload(http, credentials, store, now, usize::MAX)
+    .await?;
+let received = library
+    .download(http, credentials, store, now, usize::MAX)
+    .await?;
+```
+
+### Automatic sync
+
+The scheduler decides when a sync is due and starts no task of its own, so the app asks it every
+few seconds. Here `move_files` is the code above and answers `received.parked > 0`.
+
+```rust
+type Pause = (Status, FileState);
+
+/// What pauses automatic sync, to show the user, or `None` while it goes on. `off` is what the
+/// last ask answered, and `shown` what the user was shown last.
+fn pause(off: bool, health: &Health, shown: Option<Pause>) -> Option<Pause> {
+    // A sync the user asked for runs over a pause, and says how it stands once it ends.
+    if health.status == Status::Syncing && shown.is_some() {
+        return shown;
+    }
+    let paused = off || !health.automatic || matches!(health.status, Status::Stopped(_));
+    paused.then_some((health.status, health.file))
+}
+```
+
+```rust
+let mut files_at = 0;
+let mut shown = None;
+loop {
+    let checked = library
+        .sync_stored_if_due(scheduler, http, identity, now, &mut ())
+        .await;
+    let off = matches!(checked, Ok(IfDue::Off));
+    match checked {
+        Ok(IfDue::Ran(_)) => files_at = 0,
+        Ok(_) => {}
+        Err(error) => eprintln!("sync failed: {error}"),
+    }
+    let health = scheduler.health().borrow().clone();
+    let state = pause(off, &health, shown);
+    if state != shown {
+        match state {
+            Some((status, file)) => eprintln!("automatic sync is paused: {status:?}, {file:?}"),
+            None => eprintln!("automatic sync is on again"),
+        }
+        shown = state;
+    }
+    if !off && now() >= files_at {
+        let moved = move_files(library, joined, store).await;
+        if let Err(error) = &moved {
+            eprintln!("files failed: {error}");
+        }
+        files_at = now() + if matches!(moved, Ok(true)) { 15 } else { 600 };
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+}
+```
+
+The loop goes on after `IfDue::Off` and after a stop, since either can end: the user turns
+automatic sync on again, a renewal is paid, a schedule file that could not be read is replaced. It
+shows the user what paused automatic sync, as edits stay on this device until it is put right.
+`FileState::Unreadable` there means that the setting may be lost: the app offers a sync, or asks
+for the setting and saves it with `Scheduler::set_automatic`. Neither replaces a file that an I/O
+error or its permissions keep from being read: the pause lasts until it can be read again. End the
+loop when the app closes the library or leaves it.
+
+By default a sync is due at the first ask, then 30 seconds after the last local write
+(`SchedulePolicy::settle`) but at most 5 minutes after the first one while writes go on
+(`max_wait`), and otherwise 15 minutes after the last sync (`interval`). After a failure the wait
+is 30 seconds, doubled with each further one up to 30 minutes, and waited out after a restart too.
+A sync that failed after it had an envelope accepted, or applied some of what it read, as over a
+link that drops each one, starts that count again; while an envelope waits that was sent in vain,
+only one that had an envelope accepted does. `Scheduler::with_policy` takes other times.
+
+So an edit made on another device can take up to 15 minutes from when that device sent it to
+show on one that is not writing. The app crate has no push channel. An app that learns of a
+change by its own means calls `Scheduler::notified`, and the next ask syncs unless automatic sync
+is off, stopped or waiting to retry.
+
+The scheduler syncs rows and never moves files. The app calls `upload` and `download` itself, and
+`download` again 15 seconds after a run that reports files `parked`, as
+[what the app does for files](#file-lifecycle) says.
+
+## Requirements
+
+Every crate but `fongo-sync-core` and `fongo-sync-protocol` needs Rust 1.94, sqlx 0.9.1 and
+`libsqlite3-sys` 0.39.1, which bundles SQLite 3.54.1. Earlier revisions used sqlx 0.8.6 and SQLite
+3.46.0, in which a database file opened with a crafted `-wal` file beside it can return stale bytes
+of the process's memory (RUSTSEC-2026-0459, CVE-2026-119375). An application moves with them:
+
+- Only one `libsqlite3-sys` can be linked into a program, and the kernel works on the application's
+  own sqlx connections, so the application's sqlx must be 0.9 too. One that uses `libsqlite3-sys`
+  itself asks for `=0.39.1`.
+- An application that patched `libsqlite3-sys` with a vendored build for the advisory removes the
+  patch: a patch of 0.30.1 no longer applies, and one of 0.39.1 would replace the release tested
+  here.
+- sqlx 0.9 takes SQL built at run time only inside `sqlx::AssertSqlSafe`, which says it holds no
+  data from outside. Bind such data; a literal needs nothing.
+- A database written under SQLite 3.46.0 needs no conversion.
+- The database may use any `PRAGMA journal_mode` but `OFF`, in which SQLite cannot undo a write that
+  fails: every kernel call that writes then fails with an error naming the mode before it writes
+  anything, and what waits is synced once the application sets another. Prefer `WAL` or `DELETE`:
+  with `MEMORY` a crash during a commit, the application's or the kernel's, can damage the file.
+- An application that links a system's SQLite instead of the bundled one takes the fix from there:
+  it is in SQLite 3.54.0 and later.
+- In sqlx 0.9.1, a `begin` inside a transaction that fails, or is dropped before it answers, rolls
+  back the outer transaction, and the outer `commit` still returns `Ok`. The kernel does not begin
+  that way inside an application's transaction. Do not put a timeout around a nested `begin`, in
+  a hook of a sync either, and give up on the outer transaction when one fails.
+
 ## Workspace crates
 
 | crate | holds |
@@ -174,9 +389,9 @@ to run once built. The directories are removed when the example returns.
 | `fongo-sync-sqlite` | the storage adapter: change capture by trigger, the core's facts kept in SQLite, and every row written as the core plans it. |
 | `fongo-sync-protocol` | the wire protocol: batch encoding, keys, encrypted and signed batches, request signatures, recovery codes, the format of stored files and server messages. Builds for `wasm32-unknown-unknown`. |
 | `fongo-sync-client` | a device's side: creating and joining a library, and one sync round against a server, over a transport the application implements with its own HTTP client or takes from `fongo-sync-http`. |
-| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps, and `Library::sync`, which syncs it round after round, one sync of it at a time across processes, trying again while the database is busy; `Library::create`, `join` and `leave`, which store the device's credentials, through the application's `CredentialStore`, before the server is asked, so that a lost answer is repeated without registering anything twice; `IdentityFile`, such a store in one file of the state directory, written whole and readable only by its owner, with the secrets in the system's keychain where it takes them (the `system-keychain` feature; without it, no D-Bus or Security framework crate is built) and in the file where it does not; `Library::notices`, what syncs told (conflicts, rows held back, copies of a database syncing as one device) and what the application tells, kept in the library's database in the transaction that found each, so that a round that fails later loses none, until there are too many of a kind, with what was shown marked seen; `Library::purge`, which clears the fields naming files of deleted rows in paced steps and notes the files they named as candidates to retire; `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does; and `Scheduler`, when a library syncs on its own (at open, once local writes settle, on an interval, after a notification, backing off after failures, stopped by a refusal that stands), with the stream of its sync's health. |
-| `fongo-sync-http` | `HttpTransport`, the client's transport over HTTP (reqwest and rustls) for an application without an HTTP client of its own: only a server's root, `https://` but on this computer or a private network, no redirects or retries, every answer bounded, and nothing of a request's target, headers or body in an error or a log line. |
-| `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; several replicas of the application's own schema synced through it, with a check that they converge; and seeded schedules of writes, syncs, delivery faults and devices going away mid-sync, played against those replicas or the application's own, with a check that they settle. |
+| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps, and `Library::sync`, which syncs it round after round, one sync of it at a time across processes, trying again while the database is busy; `Library::create`, `join` and `leave`, which store the device's credentials, through the application's `CredentialStore`, before the server is asked, so that a lost answer is repeated without registering anything twice; `Library::prepare_create`, which says what library id a create will use, for a server whose entitlements are each for one library; `Library::list_devices` and `Library::remove_device`, which list the library's devices and remove one, as the identity stored; `IdentityFile`, such a store in one file of the state directory, written whole and readable only by its owner, with the secrets in the system's keychain where it takes them (the `system-keychain` feature; without it, no D-Bus or Security framework crate is built) and in the file where it does not; `Library::notices`, what syncs told (conflicts, rows held back, copies of a database syncing as one device) and what the application tells, kept in the library's database in the transaction that found each, so that a round that fails later loses none, until there are too many of a kind, with what was shown marked seen; `Library::purge`, which clears the fields naming files of deleted rows in paced steps and notes the files they named as candidates to retire; `Library::import_attachment`, which saves a file's bytes durably before the application's transaction writes the reference to it, with `Library::upload` and `download`, which move files' bytes on database connections of their own beside sync, and `DirectoryStore`, a store for those files in a private local directory (it and `import_attachment` are for Unix only); `Library::start_link` and `poll_link`, which link a library to a subscription the user confirms on a `HostedSite`, whose endpoints a `SiteApi` names, and create a new library with a token the site gives, and `Library::renew_by_link`, which renews it with a fresh one; `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does; and `Scheduler`, when a library syncs on its own (at open, once local writes settle, on an interval, after a notification, backing off after failures, stopped by a refusal that stands), with the stream of its sync's health. |
+| `fongo-sync-http` | `HttpTransport`, the client's transport over HTTP (reqwest and rustls) for an application without an HTTP client of its own: only a server's root, `https://` but on this computer or a private network, no redirects, no request sent again once any of it was written, every answer bounded, and nothing of a request's target, headers or body in an error or a log line. |
+| `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; several replicas of the application's own schema synced through it, with a check that they converge; and seeded schedules of writes, syncs, delivery faults and devices going away mid-sync, played against those replicas or the application's own, with a check that they settle. For someone building a server: `conformance::check`, a suite that holds any server a transport reaches to the written contract. |
 
 An application declares its synced tables in a `Registry`, calls `Replica::install` when it opens
 its database, `Replica::collect` to turn local writes into changes, and `Replica::apply` to merge
@@ -187,14 +402,23 @@ for long; `Replica::install_step` installs and takes the first step. The steps e
 placing of ordinary collects among the same writes would; in every case the tests try, also as
 one collect of everything, but where an alias is stamped or a reference names another member of
 the group it joins. A step takes about the rows asked for, more where rows depend on later ones:
-a new row written again after the rows naming it is collected with all of them. The rows found
+a new row written again after the rows naming it is collected with all of them. An import that
+inserts parents with their children and then writes every parent again is therefore one step,
+however many rows it has. Its steps stay small if it writes each parent for the last time before it
+goes on to the next one's children, or if what it inserted is collected before the parents are
+written again. The rows found
 in a collection's tables when it is first installed in steps are recorded by that install and
 adopted by the steps after it, in batches, as a whole install at that moment would adopt them;
 what the application writes meanwhile is collected after them as its edits. The kernel's tables
-are of layout 7: a build of layout 3 or 4 refuses to install over them and one of layout 5 or 6
-refuses every call on them, and this one upgrades layouts 3, 4, 5 and 6 in place at its next
-install or suspend. Every call reads the layout first: this build refuses tables of a later
-layout in every call, and layouts 3 to 6 in every call but `install`, `install_step`,
+are of layout 9: a build of layout 3 or 4 refuses to install over them and one of layout 5 to 8
+refuses every call on them, and this one upgrades layouts 3 to 8 in place at its next
+install or suspend. That upgrade also indexes every change waiting to be sent, once, inside the
+install's write transaction, which takes about two seconds for a million of them on a slow laptop.
+The index costs writes from then on: in a simulation of 200,000 changes waiting, collecting them
+wrote 14 % more pages, acknowledging them all took 1.8 s where it took 0.4 s, and the file was about
+30 % larger while they waited; without it, an apply that deletes a row written here read the whole
+outbox, 3.9 s each time. Every call reads the layout first: this build refuses tables of a later
+layout in every call, and layouts 3 to 8 in every call but `install`, `install_step`,
 `resume`, `suspend`, `uninstall` and `Replica::suspended`; with no kernel tables, a call that
 needs them fails with `Error::NotInstalled`, and with some of them missing every call but
 `uninstall` fails with `Error::Corrupt`. `Replica::installed_state` says which of these the
@@ -259,10 +483,34 @@ database whose capture is suspended, an install answers `Error::Suspended` first
 changes nothing and succeeds, as for any registry; a resume refuses it. That is a program of an older version
 of the application opening a database a newer one used: had it run, it would neither capture nor
 show that field, and edits made to it meanwhile would be lost. The newer program opens the
-database as it was left. A registry that leaves out a whole collection is not refused: the
+database as it was left. So it is with a registry that lacks a whole collection whose rows name
+rows of a collection it has, by a field declared as a reference or through a foreign key with an
+`ON DELETE` or `ON UPDATE` action: what that program did to the rows named would reach the others
+unseen, and take their unsent edits with it. It is refused with the same error, naming the
+reference, whether it opens the database or was running when the newer program installed, as long
+as the collection's table is there. A trigger of the application's that writes one collection's rows
+as another's change is not looked for.
+
+An application that no longer has such a collection leaves it out of its registry and drops its
+table in a migration. Only `Replica::suspend` lets that registry by, so that the migration can run;
+the `resume` after it is refused while the table is there, and `Library::open` then keeps nothing of
+the migration and answers `OpenError::CannotResume`. The table is known by the name an install or a
+suspend recorded, so the migration may keep a copy under another name, but not make another table of
+the same name at once. What was collected of the dropped collection is still sent. An edit to it
+that no sync or collect had taken goes with its table, unsent: this version cannot collect it, so an
+application whose other devices still need it lets its earlier version sync first. Edits to the
+collections left that waited are sent after the migration, with what it made of them: none are
+collected before it, for which `Opened::collect_before` gives `Problem::NewerApplication`.
+
+A registry that leaves out any other collection is not refused: the
 changes it receives for that collection are kept for a registry that has it, and a later install
 of such a registry finds the collection's capture lost, refuses with `Error::Suspended`, and
-`Replica::resume` sends what was written meanwhile. A database whose kernel tables an older
+`Replica::resume` sends what was written meanwhile. An older program that goes on running once a
+newer one has installed leaves the edits made to such a collection for the newer one to collect,
+and its rows held back for that one to write and report; it does not count them among its own
+(`Replica::uncollected_rows`, `Applied::held`), but reports nothing settled while they wait
+(`Replica::nothing_pending`). Collected later, such an edit can be dated after
+others written later, as a row that waits is. A database whose kernel tables an older
 layout laid recorded only the fields of the registry it was last installed under, and is held
 to those.
 
@@ -308,10 +556,36 @@ so a reassignment on another replica still takes effect.
 Older builds could leave the id in the row and its stored image. If the id has already been
 reused, the kernel cannot tell whether the application meant to name the new row.
 
+A `reference` whose target is deleted reads as NULL on every device, unless another device made a
+row of the same identity that is not deleted: the two are one, so the reference then names that row,
+on the device that deleted the target too. The deletion alone says so, and the
+NULL that `ON DELETE SET NULL`, or a trigger that does the same, leaves in the rows that named the
+target is not sent. So a row that another device moved to a new target around the same time keeps
+the move, whichever was made first. Clearing a reference while its target is still there is an edit
+and is sent, also just before you delete the target. If you also wrote the row in any other way
+since the last collect, the NULL is sent with that and competes with a move by clock. So is one
+left by a `REPLACE` that removed the target for a conflict with recursive triggers off, as SQLite
+then runs no delete trigger, and one left by a deletion during which a trigger of yours skipped
+another. So is one left by a deletion during which an `AFTER DELETE` trigger of yours, made after
+the kernel's and so run before it, puts a row back at the target's id, or calls `RAISE(FAIL, ...)`,
+which leaves the target gone and the kernel's trigger never run.
+A `BEFORE DELETE` trigger of yours that clears the references itself runs while the target
+is there: its NULLs count as the deletion's only where it runs after the kernel's trigger, that is
+where you made it before the install that laid the kernel's, since SQLite runs the newest trigger
+first; otherwise they are sent. A bounded
+step takes every row a deletion cleared together with the deletion.
+
 If another row in a registered table still points to a row sync needs to
 delete, the deletion waits with `HeldReason::StillReferenced`. This keeps
 SQLite from cascading a delete through a row whose update failed. A row
-that points only to itself can still be deleted.
+that points only to itself can still be deleted. A row points to another by a
+declared reference, or by a foreign key on plain fields whose `ON DELETE` action
+would remove the row or change one of its fields. Only the latter can name a row
+synced by its natural key. It also points to one that such foreign keys lead to through
+tables outside the registry: the delete waits until your app takes the row out of there.
+Until then every apply starts over with each write tried first, and makes and undoes the
+delete's cascade, all under the write lock: N such deletes that reach M rows cost about N × M
+work an apply. A trigger in such a chain, in place of a foreign key, is not seen.
 
 For example, one device adds a child with a required, non-owning reference
 while another deletes the parent offline. The child cannot accept NULL
@@ -320,15 +594,60 @@ parent also reports its deletion as `StillReferenced`. On that device,
 assign the child to a live parent and sync both devices. The child keeps
 its sync ID and the old parent can then be removed.
 
+A synced column that follows another row's value, by a foreign key with `ON UPDATE CASCADE`,
+`SET NULL` or `SET DEFAULT`, holds after an apply what was sent for it, not what SQLite carried
+into it as that value was written. So where one device renames a shelf's code and another puts a
+label on the old one, the rename waits on the other device with `HeldReason::StillReferenced`, as
+does one whose labels' own changes have not come yet, and the label waits where the code is gone.
+Nothing that waits so is sent as an edit: where the code changes together with the shelf's name,
+an edit of the name meanwhile sends the code received, not the one the row still shows. The same
+holds for a row that waits for any other reason. The rename goes in once the labels name another
+code, or none, or a shelf has the old one again. It is the same where a table that is not synced
+stands between the two. A rename waits too where it would take a row known by the code, of a table
+with a column that is not synced, to where another record is to show other values: that column's
+value would be the other's. While a rename waits, each apply, and each step of collecting, tries it
+again and reads every row that follows it under the write lock, with no bound on how many: where
+the changes of very many followers come over many applies, that work grows as their square.
+
 Keep foreign keys on for tables that rely on `ON DELETE CASCADE`. With cascades off,
 deleting an owner and moving its child to a new primary key can leave the new record with
 no owner to send. If its owner column refuses NULL, both replicas report the child in
 `Applied::held`. Assign it a different, existing owner on the replica that still has the row
 and sync again. Reusing the deleted owner's local id alone does not repair the reference.
 
+Rows that name each other go in with one of the references NULL at first. Where a `CHECK` or a
+trigger refuses that NULL in one of them, the others are tried so instead; rows none of which
+can go in first wait, with the refusal's code as the reason where SQLite gave one.
+
+Rows that swap values a unique index holds apart, or pass them round, are written the same way:
+one of them holds NULL in an indexed column while the others are written. The index need not be
+declared to the registry. If it is over synced columns and is not an identity's, a column that
+refuses NULL is given a value of the kernel's own instead (`fongo:` and a number in a text column,
+a whole number from 2^52 up in a numeric one). No apply leaves either in a row of the swap: if a
+`CHECK` or a trigger refuses it, or a row's final values, that swap is undone and its rows wait as
+they were. A swap or reorder that cannot finish on a device, because one of its rows is refused
+there, is undone from the first row that let go of its value to the last that did: every row
+written between them is left as it was and reported held, at each sync until the refusal clears.
+So one row blocked on this device holds back the whole reorder it is part of and the rows that
+wait for one of those, and nothing else. But the application's triggers run for these writes too,
+and what one copies elsewhere stays there once the swap is made. A trigger that keeps a history of
+such a column should pass over the kernel's values, in `NEW` and, on the write after, in `OLD`: `WHEN NEW.code NOT LIKE 'fongo:%'`
+for one that copies `NEW.code`. It may see a NULL that no device wrote as well.
+
+A partial index is treated as if it covered every row. Rows that swap
+values in an index on an expression or on a column that is not synced wait, with
+`SQLITE_CONSTRAINT_UNIQUE`. So do rows that swap values of a column which a foreign
+key of any table names with `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`: SQLite would change
+the rows that name them for each value held on the way. Where the column so named is a computed
+one, this goes for every synced column of its table. Where such a column is an identity's, or a
+reference that would have to be NULL for a while, the rows wait with `HeldReason::ConstraintCycle`.
+Values are compared exactly, so under an index with
+a collation such as `NOCASE` rows also wait where one takes a value that another's equals only by
+the collation.
+
 Even with foreign keys on, a move can wait if every possible first step would
 break a constraint. Suppose a book must have a shelf and each shelf must have a
-unique, non-NULL name. One device moves the book to a new shelf, deletes the
+unique, non-NULL name, its identity. One device moves the book to a new shelf, deletes the
 old shelf and gives the new shelf the old name before syncing. The receiver
 cannot create the new shelf while the old one holds the name, move the book
 before the new shelf exists, or delete the old shelf without losing the book.
@@ -337,8 +656,8 @@ in `Applied::held` with `reason: Some(HeldReason::ConstraintCycle)`. On the
 device that made the move, give the new shelf an unused name and sync both
 devices. Once the move has reached them, the name can be changed back.
 
-The same reason covers rows waiting on a cycle and swaps of required unique
-values. For a swap, sync the intermediate value to every affected device
+The same reason covers rows waiting on a cycle and swaps of required values
+of an identity. For a swap, sync the intermediate value to every affected device
 before restoring the desired value. A single sync after all the edits can
 leave the other devices waiting again. After a sync, use
 `synced.last().and_then(|report| notice.held_in(report))` with a notice
@@ -363,13 +682,24 @@ identity column declared with no type, as a blob, or as `ANY` in a `STRICT` tabl
 SQLite 3.54.1 keeps -9223372036854775808 and its real as distinct types, so two replicas
 holding one each report the other's row as held. SQLite 3.55.0 stores both as integers
 and the rows merge); a local dependent naming a
-table or column that does not exist; a local default whose SQL does not prepare; and a
+table or column that does not exist; a local default whose SQL does not prepare; a database
+whose text encoding (`PRAGMA encoding`) is not UTF-8; and a
 connection that binds to a statement (`SQLITE_LIMIT_VARIABLE_NUMBER`) fewer variables than the
 kernel's widest statement binds, 11, or than writing a row of a collection binds: one per field,
 plus one per local default given as a value and one for a minted key, or, for a natural key, the
 more of those defaults and its columns. A connection that lowers the limit after the install
 holds the rows it cannot write, each reported in `Applied::held` with
-`HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. The
+`HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. One
+that lowers `SQLITE_LIMIT_LENGTH` below a text or blob another device sent keeps that value aside,
+with the other values of the same write to a set, writes the rest of its row, and has every apply
+report the row as held with `SQLITE_TOOBIG`, until an apply on a connection that stores it takes it
+in. An edit of another field of such a set waits meanwhile, reported in `too_large`, as sending it
+would clear the value everywhere. So does a row written on such a connection that the kernel's own
+record of it, somewhat longer than the row, does not fit. A natural row given another key meanwhile,
+or a minted one removed and made again at its id, waits too, its removal with it, and takes the
+value along once it can. A minted row given another id, a row removed and made again at another key,
+and one given another key while capture is suspended do not wait: the removal takes the value with
+it everywhere. A resend does not carry a value kept so. The
 triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again.
@@ -448,10 +778,16 @@ report after opening its library.
 let mut conn = library.connect().await?;
 let capture = library.replica().replace_capture(&mut conn).await?;
 if !capture.stale_collections.is_empty() {
-    eprintln!("Reinstall capture before writing to {:?}", capture.stale_collections);
+    eprintln!(
+        "Reinstall capture before writing to {:?}",
+        capture.stale_collections
+    );
 }
 if !capture.recursive_triggers && !capture.unsupported_indexes.is_empty() {
-    eprintln!("REPLACE can miss deletions through {:?}", capture.unsupported_indexes);
+    eprintln!(
+        "REPLACE can miss deletions through {:?}",
+        capture.unsupported_indexes
+    );
 }
 ```
 
@@ -474,14 +810,16 @@ can run the edit and check capture in one write transaction. Another
 connection cannot change the indexes between those operations.
 
 ```rust
-let report = library.edit_with_replacements(library_id, now, Some(&scheduler), async |db| {
-    sqlx::query("UPDATE OR REPLACE books SET year = ? WHERE id = ?")
-        .bind(year)
-        .bind(book_id)
-        .execute(db)
-        .await?;
-    Ok(())
-}).await?;
+let report = library
+    .edit_with_replacements(library_id, now, Some(&scheduler), async |db| {
+        sqlx::query("UPDATE OR REPLACE books SET year = ? WHERE id = ?")
+            .bind(year)
+            .bind(book_id)
+            .execute(db)
+            .await?;
+        Ok(())
+    })
+    .await?;
 ```
 
 Use the supplied connection and let the library commit. An import can create
@@ -566,21 +904,28 @@ reads, once in a process, how the SQLite linked writes a few hundred reals that 
 apart, and under one that writes them otherwise an install refuses a registry keying a
 collection by a column of `REAL` affinity (declared `REAL`, `FLOAT` or `DOUBLE`, say), and every
 call refuses where it meets a real in a natural key, all with `Error::RealKeys` and before
-changing anything; the bundled SQLite of this workspace is such a release, so its own tests of
-real keys check the refusal. No key is read back through SQLite's JSON for its reals.
+changing anything. This workspace bundles SQLite 3.54.1, under which its tests of real keys run
+whole; they check the refusal too, on connections made to write fifteen digits. An application
+that links a system's SQLite instead may meet it. No key is read back through SQLite's JSON for
+its reals.
 
 To test another release, unpack its amalgamation (`sqlite3.c` and `sqlite3.h`) in a directory
-and run `make test-sqlite SQLITE_SRC=<dir>` for the adapter and client suites.
+and run `make test-sqlite SQLITE_SRC=<dir>` for the adapter and client suites. Under a release
+that writes fifteen digits, the tests of real keys check only the refusal. The source of
+`libsqlite3-sys` 0.30.1, which earlier builds used, holds one, SQLite 3.46.0, in its `sqlite3`
+directory.
 Run `make test-sqlite-app SQLITE_SRC=<dir>` for the app suite, including
 transaction guards during migrations and attachment saves. The HTTP
 recovery tests need loopback access.
 
-With a release that writes reals as 3.54.1 does, `make test-sqlite-pair SQLITE_SRC=<dir>`
+With a release that writes fifteen digits, `make test-sqlite-pair SQLITE_SRC=<dir>`
 also passes the same database files back and forth between that release and the
 bundled one. On the second round trip, each device edits two rows whose keys
-the bundled SQLite rounds to the same text. The test checks that both devices
+the older SQLite rounds to the same text. The test checks that both devices
 recover the edits and a deletion on returning to the newer SQLite without
-reinstalling the sync tables. All three targets check the linked SQLite's source ID against the
+reinstalling the sync tables. The target asks each release how it writes reals, so
+it also works where the bundled one is the older, and refuses two that write alike. All three
+targets check the linked SQLite's source ID against the
 requested header, even on a host with a system SQLite that prints the same keys.
 
 For a longer comparison of real keys, run
@@ -604,6 +949,10 @@ matched byte for byte over the boundary cases, the finite results from
 400 million random draws and all 4,278,190,080 finite single-precision
 bit patterns converted to double precision. The random draws sample the
 much larger double-precision range.
+
+A database an earlier build wrote under SQLite 3.46.0 opens under 3.54.1 with nothing done to it
+first: `crates/client/tests/old_build.rs` opens one that revision `bd41f69` wrote. What follows is
+about reals in its natural keys alone.
 
 A database kept under a release writing fifteen digits, by an earlier build or by the capture
 triggers while this one refused, holds records and marks under that text, and two rows it writes
@@ -685,13 +1034,31 @@ row that comes back to its key after one is sent as a new record. A collection c
   refused when it is made, since a value a row gave up would come back as its record's greatest
   and join the row to whichever row took the value next.
 - fields that change together, which merge as one write.
-- fields that report conflicts, so an application can combine concurrent edits to text. Through
-  `fongo-sync-client`, of two concurrent edits only the device whose envelope lands later in the
-  log is told; the other takes the winning value without a report. The remote value reported is
+- fields that report conflicts (`Collection::field_reporting_conflicts`), so an application can
+  combine concurrent edits to text. Two devices that each make the same record while apart, by
+  its natural key or an identity, have edited its fields concurrently: the conflict then has no
+  base, and none is reported where both gave the field the same value. So have a row found at a
+  first install, or in a field declared since, and the library's record it turns out to be: the
+  device it was found on is told of its text that lost. Two records found to be one later, as when
+  a book's ISBN is typed, show one value of each field: the devices that wrote the other, or the
+  one shown, are told of both. So is a device whose row, held back as too large, takes the place
+  of a value that came meanwhile, once the row is sent. What a collect or an install finds so, the
+  next apply reports. An application that calls the kernel itself, without `fongo-sync-client`,
+  must call `Replica::release_bases` once it has read the log past what it sent: until then every
+  later remote edit to a value written or found here is reported as a conflict, though it was made
+  knowing it, and the kernel keeps a row in `fongo_bases` for each such value. Through `fongo-sync-client`, of two concurrent edits only the
+  device whose envelope lands later in the log is told; the other takes the winning value without a
+  report, even where its own edit lost. The notice `fongo-sync-app` stores (`Told::Conflict`) names
+  the row and the field and says which side won, and holds neither value. One sync reports the
+  values, once, in `SyncReport::applied.conflicts`. The remote value reported is
   the latest made elsewhere, whatever it is: a remote edit that sets the field back to the base
   is reported with the base as its remote value, and so is a write that leaves the field as it
   was, such as an upgrade recording a redrawn set again. A three-way merge then gives the local
   value back, so an application must not treat a remote value equal to the base as an error.
+  A conflict whose field is `$deleted` is of another kind: a deletion took work done elsewhere at
+  once; see [Merge rules](#merge-rules). It arrives also where no field is declared with
+  `field_reporting_conflicts`, so an application branches on `field == "$deleted"` first, before it
+  takes `field` for the name of a column.
 - columns it fills when inserting a row, and tables outside the registry whose rows follow a
   merged row.
 - fields that name files (`Collection::file`), holding a `FileRef` from `fongo-sync-protocol` or
@@ -858,7 +1225,8 @@ already one record, or one key given twice, succeed and record nothing; so do tw
 collect it makes first finds to be one by an identity, and then the row kept is the one that
 collect keeps, which may be `fold`'s.
 
-The merge rules are a function of the set of changes seen, with no condition on clocks, and so
+<a id="merge-rules"></a>The merge rules are a function of the set of changes seen, with no condition
+on clocks, and so
 are `model::view` and a replica whose registry had a collection when that collection's changes
 arrived. A field merged by clock takes the change with the later clock and, of two at exactly one
 clock, the greater value; a field merged by greatest value takes the greater value and, of two
@@ -867,6 +1235,30 @@ later versions keep it. Values have one total order: NULL, then numbers, then te
 references, each by bytes. Numbers compare exactly as numbers, an integer just below a real of
 equal value, and two values are equal only when identical, so the integer 1 and the real 1.0 stay
 different values.
+
+Deleting a row beats any edit of it made elsewhere, even a later one. An edit writes only the
+fields it changed, never the mark that says the row is deleted, so the row goes from the device
+that edited it too, and so do the rows added under it meanwhile, as the deletion of a row takes the
+rows it owns. `Applied::conflicts` says so, in every collection: each row that lost such work is
+reported as a conflict over the field `$deleted`, whose `remote_won` is true on the device whose
+work the deletion took, and false on the device that deleted the row, when the work reaches it.
+`Replica::merged` still reads what the row held, by the conflict's `gid`. The device whose deletion
+stands is told whenever such work reaches it. The other is told where it can be sure the deletion
+was made without knowing the work: the work was not yet sent, or is dated after the deletion. A
+deletion dated after work already sent may have been made knowing it, and there only
+`Applied::touched` lists the row, with `deleted` set. A row that stays and only lost a reference to
+a deleted row is not reported. Neither is an edit that a later one from elsewhere had replaced in an
+earlier apply, in a field that reports no conflicts, where the row held nothing else of that
+device's. Neither is what the kernel recorded for nobody: the values rows held when an install or an
+upgrade found them, and sets an upgrade drew anew. Of rows found, one no other device had made is
+reported where the deletion of its owner took it. Some edits that cannot be told apart from these
+are not reported either: a write to a field dated by a stamp that leaves the stamp as it was; on the
+device that deleted, a write to a field its registry does not declare, and the first write to a
+field without a value by a device whose clock is behind that of the row's latest write. Making the
+row again is not an edit. In a natural collection an insert at the same key, dated after the
+deletion, brings the record back. In a minted one it makes a new record. Where an identity or
+`declare_same` made several entities one record, the record stays while any of them lives, so a
+deletion made before its device had heard of one of them leaves that one shown.
 
 A field declared with `Collection::field_stamped` is dated by a stamp the application writes beside
 it: another field of its collection, merged by greatest value, holding milliseconds since the Unix
@@ -971,31 +1363,77 @@ has yet to arrive.
 
 To refuse a row and let sync retry it, use `RAISE(ABORT, ...)` in a `BEFORE`
 trigger before making any writes. A trigger that calls `RAISE(FAIL, ...)` can
-leave part of the failed statement in the database. If SQLite counts changes
-during a failed write, the replica rolls back its operation and returns the
-SQLite error. This includes changes made by the trigger itself, even when
-SQLite may already have undone them. A foreign-key violation always undoes
-the statement, so that row can wait for a later apply. The caller can retry
-a failed operation after correcting the trigger.
+leave part of the failed statement in the database. If a trigger fails a write
+after SQLite counted changes, the replica rolls back its operation and returns
+the SQLite error. This includes changes made by the trigger itself, even when
+SQLite may already have undone them. The error's message names the table and the
+row's sync ID, which `Replica::key_for_gid` finds the row by. For rows that a merge
+moves from the row it gives up to the one it keeps, it names their table and the row
+given up. The caller can retry a failed operation after correcting the trigger. Where the write
+was one of those by which rows swap unique values, only those rows wait. A write
+that a table's own constraint refuses is always undone, and its row waits for a later apply. That includes a delete that
+`ON DELETE RESTRICT`, or `ON DELETE SET NULL` on a `NOT NULL` column, refuses
+after another table's cascade ran, and one that would leave a deferred foreign
+key violated for COMMIT to fail on, unless the caller's transaction had already
+violated one. An operation that meets such a refusal is undone and run a second
+time, with a savepoint around each application write.
+
+An FTS5 index kept over a synced table by the triggers SQLite's documentation gives
+follows what sync writes, merges and deletes. Its triggers fail for a row the index lacks:
+an external-content index made over a table that already has rows, or whose table a
+migration rebuilt or wrote to without the triggers, can answer a delete with
+`SQLITE_CORRUPT_VTAB`, and each sync then ends with that error until the index is made whole.
+End every migration that creates such an index or changes its table with
+`INSERT INTO titles(titles) VALUES('rebuild')`, `titles` being the index. The same statement
+repairs one already stale, and the next sync goes on from where the last stopped.
 
 `RAISE(ROLLBACK, ...)` or a constraint with `ON CONFLICT ROLLBACK` can end
 the entire transaction, including any work the caller did before invoking
 the replica. In that case the replica stops and returns the SQLite error.
 Discard the interrupted transaction and retry from its start.
 
-What a trigger writes to a synced table as part of the application's write is captured and
-sent with that write, once. What it writes while the kernel applies a change or removes a
-row found to be one with another is not captured and is never sent: it stays on that replica, which then shows
-something the others do not. A trigger on a synced table may therefore write to synced tables
-only what the kernel writes there itself when it applies the same change. The case that arises is
-a trigger that, when a row is deleted, sets to NULL the references to it that the registry
-declares with `reference`: the kernel clears such a reference before it removes the row, on
-delivery of the deletion alone and in any order with the other replica's own clearing, and it
-moves references to a row it removes as one with another before removing it, so the trigger then
-finds nothing left to write. For the same reason anything else such a trigger does for the rows
-it matches, such as stamping a column that is not synced, happens only on the replica where the
-application made the deletion. A trigger that deletes rows of a synced table or sets a synced
-field in answer to a change is not supported.
+What a trigger writes to a synced table as part of the application's write is captured and sent
+with that write, once. What it writes in a row while the kernel applies a change or removes a
+row found to be one with another is not captured and is never sent: it stays on that replica,
+which then shows something the others do not, until the kernel next writes the row. A later edit
+of the row sends the fields the user changed and none the trigger did, and what was received for
+those shows again. An edit of one field of a set that changes together sends the whole set, with
+what was received for the fields the trigger set. An edit of a field dated by a stamp the trigger
+set is dated by that stamp, or by the time of the edit if later. A row the user gives another natural key is
+another record, sent as the row then stands. A synced column with an `ON UPDATE` action is given
+what was received for it in the same apply, whether the action or a trigger wrote it, or the
+write that set that off waits as `HeldReason::StillReferenced`. A row a trigger deletes so comes
+back when its record, or that of a row naming it, next changes. Where a trigger would overwrite,
+delete or replace a local edit that is held back, not yet collected, or a value `Resume::Baseline`
+kept as this replica's own, the kernel's write waits for that edit, or until the value is given
+up, reported in `Applied::held` as `SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
+blob or not UTF-8, or makes one of a record other replicas may write with text that is not,
+until the trigger no longer does. A write whose own row a trigger would take away at once, or
+put back once deleted, is not made either, and is reported as `NoRowsChanged`. A row a trigger
+makes so, of a record known by a natural key or by an identity the row has, is recorded and sent
+as the oldest write, older than any row found at a first install: it shows where no replica has
+written the record, and never replaces what one has. So a stamp in it dates nothing and is sent
+as 0, and what it holds of a field merged by greatest value is not sent, nor kept in the row,
+unless the field is in the row's key or its column is `NOT NULL`: the row needs it, so it is sent,
+and wins where it is the greatest. An
+edit of a field such a stamp dates that leaves the stamp alone is dated by the time of the edit,
+which the stamp is then given. While such a row waits, being too long to send or naming a row that
+waits, the kernel keeps what the trigger put in it: what the user changes in it meanwhile, also
+while capture is suspended or lost, is sent as the user's edit, and only the rest as the oldest
+write. Any other row a trigger makes stays unsent,
+and is sent whole once the user edits it; where that edit gives it an identity another replica's
+record has, what it holds replaces what that one held. Finding what a trigger wrote takes the
+apply up to three runs, each write of the last made twice, but only where a write set off a
+trigger or action that may write a synced column. A trigger on a synced table may therefore
+write to synced tables only what the kernel writes there itself when it applies the same change.
+The case that arises is a trigger that, when a row is deleted, sets to NULL the references to it
+that the registry declares with `reference`: the kernel clears such a reference before it
+removes the row, on delivery of the deletion alone and in any order with the other replica's own
+clearing, and it moves references to a row it removes as one with another before removing it, so
+the trigger then finds nothing left to write. For the same reason anything else such a trigger
+does for the rows it matches, such as stamping a column that is not synced, happens only on the
+replica where the application made the deletion. A trigger that deletes rows of a synced table
+or sets a synced field in answer to a change is not supported.
 
 Each call that writes, made with no transaction open, takes SQLite's write lock with its first
 statement and so waits for another connection's write in the busy handler; made inside the
@@ -1048,20 +1486,26 @@ knows it, otherwise on `fallback` where it knows that; a body whose code and fal
 neither of, or that it cannot read, is a refusal it does not know, never a malformed answer.
 
 `fongo-sync-client` drives a `Replica` against such a server: `sync` reads what devices appended
-after its cursor, refuses envelopes it cannot trust, waits at one from a signer the device list
-does not hold yet, stops at one a later version of the protocol may have written and reports it,
-so that the application can ask for an update and nothing is skipped, applies the rest, then seals
-and appends the outbox. It knows the library's recovery key, whose envelopes it refuses, from the
-library's secret, never from the device list's flag, which only the server vouches for. `step_past` lets an application give up one such envelope that no build
+after its cursor, refuses envelopes it cannot trust once a second read of each gave the same bytes,
+so that an answer damaged on its way loses nothing, or once three syncs each read one three times
+and never the same, the first two of which stop before it and fail, waits at one from a signer the
+device list does not hold yet, stops at one a later version of the protocol may have written and
+reports it, so that the application can ask for an update and nothing is skipped, applies the rest,
+then seals and appends the outbox. It knows the library's recovery key, whose envelopes it refuses, from the
+library's secret, never from the device list's flag, which only the server vouches for. It keeps the
+devices' public keys in its tables and asks for the list again only for a signer it does not know,
+also after a restart. `step_past` lets an application give up one such envelope that no build
 will read, on the user's say. A sync refuses, before reading or writing anything, a database whose
 capture is suspended or whose kernel tables are missing or of another layout. Each sync also
 checks that the server still holds the log it read and wrote: it reads the envelope at its cursor
-again and compares it with a digest it kept, looks for each envelope it appended at the place the
-server named, and takes an append answered at a position it has read for reuse once the envelope
-read back there is another. Reading the envelope at the cursor costs its bytes in every sync, up to
-the server's largest envelope, and one page read more where the new envelopes fill whole pages; a
-pull stopped at a later version's envelope reads two envelopes where it read one, which is a page
-more only where the server's pages hold one; a suspect answer to an append costs one read. A log
+again and compares it with a digest it kept, or sends the digest to a server that states it compares
+it itself (`read_have`), looks for each envelope it appended at the place the server named, and
+takes an append answered at a position it has read for reuse once the envelope read back there is
+another. Reading the envelope at the cursor costs its bytes in every sync, up to the server's
+largest envelope, and one page read more where the new envelopes fill whole pages; a pull stopped at
+a later version's envelope reads two envelopes where it read one, which is a page more only where
+the server's pages hold one. A server that states `read_have` spares all of that: a sync with
+nothing new then reads a page of three bytes. A suspect answer to an append costs one read. A log
 rolled back, restored from a backup, rewritten at the cursor or missing an acknowledged envelope
 fails one of these; the sync stores a `LogFault` naming the cause and stops, and every sync after
 it, on any connection, fails with it before reaching the server, applying, sealing and settling
@@ -1075,7 +1519,14 @@ device, of its version or an older one later upgraded to it, shows its rows, but
 device holds back for a clash and values it kept as its own on resuming; applying a change twice
 changes nothing. Near the library's storage limit the server refuses part of it, and each sync
 fails with that refusal, losing nothing, until it has room. The device can instead be rebuilt from
-the server, or left stopped. A row whose pending write holds a change that alone
+the server, once its syncs and transfers are stopped, or left stopped. A sync still running then
+fails and writes nothing into the rebuilt database. After a rebuild, sync again once requests in
+flight have ended: an append that lands later may name a file, sent without its claim, that another
+device has retired. A sync of this device that reads the log as far as that append claims the file.
+Without that claim before the server's wait, which began at the retirement, is over, the server
+deletes the file.
+
+<a id="limits"></a>A row whose pending write holds a change that alone
 seals to an envelope larger than the server's largest, such as a very long text value, is held
 back whole by every collect: none of that row's write is put in the outbox, so other devices see
 none of it, rows naming a new row held so wait with it, keeping what the application wrote to
@@ -1115,30 +1566,41 @@ Before any sync has recorded a limit, a collect knows only the replica's own, no
 a first install over rows already in the tables, or any collect made before the first sync,
 collects a long value into the outbox. Such a change, one an earlier build adopted during a
 registry upgrade, one collected before the server lowered its limit, and one put in the outbox
-again by `resend_all` after the server lowered it (a value
+again by `resend_all` after the server lowered it, or by a move to a library on a server that
+takes shorter envelopes (a value
 of this device's or one it received, sent while the limit was higher), stops the device from
 sending: every sync fails with `ChangeTooLarge`, naming the
 collection, field, entity and local row, and goes on applying what it receives. It cannot be
 taken back to wait in its row, because collecting made it this replica's own: merged into what
 the replica holds and shows, and named by rows collected after it, so the replica would hold a
-change nobody else is sent, which a resend would send again. Only uninstalling the kernel from the
-database and installing again, which takes the rows as found rather than as edits, clears it. To
-avoid it, an application reads the limit the server states before it first installs
+change nobody else is sent, which a resend would send again. It gives way once a later write of
+its field replaces it, made here or on a device that can send, so the application asks the user
+to shorten the value. In a minted collection it also gives way once its row is deleted, so a long
+value of a row deleted long ago stops nothing; in a natural one, once the deleted row is made
+again with a value that fits. The value of a `Max` field gives way to a greater one that fits, a
+shorter one that sorts after it, say, and in a minted collection to its row's deletion; a smaller
+value or NULL written in its place is put back to the long one, and nothing says so. Two do not
+give way: a natural key that is itself too long, and a value of a row gone with its owner where the
+device that deleted the owner had never received the row. (One that had received it deletes the row
+too, and the value gives way to that.) Only uninstalling the kernel from the database and
+installing again, which takes the rows as found rather than as edits, clears those; a long key
+still in its row is shortened first. To avoid it at a first
+install, an application reads the limit the server states before it first installs
 (`fongo_sync_client::max_envelope`, which needs no sign-in) and gives it to the replica it first
 installs with (`Replica::with_max_envelope`). That install records the limit in the database
 where none is recorded yet, so the application's later opens, with replicas given no limit,
 hold the row back too until the first sync records the server's.
-The client also keeps a fingerprint of the log it has read, a hash
-chained over every envelope in order, which two devices can compare at one position to find a
-server showing them different logs; nothing in this stage compares them by itself or acts on a
-difference, and a rollback to a point at or after everything a device read and wrote, a rewrite
-behind its cursor, or a server withholding the newest envelopes, is not detected. Credentials
-stay with the application; the client stores only its cursor, the digest of the envelope there
-and the fingerprint, the envelope it is sending, where its recent envelopes landed and where its
-pull stopped, a fault it found, the conflicts no sync has returned yet, and, for files, what is
-to upload and download, files appended without their claims, contents to retire, and the
-contents its state refers to with when it last asked the server about each, in tables of its
-own, which record their own layout.
+The client also keeps a fingerprint of the log it has read, a hash chained over every envelope in
+order, which two devices can compare at one position to find a server showing them different logs
+(it differs too, on one log, once one of them has refused an envelope that never came twice alike);
+nothing in this stage compares them by itself or acts on a difference, and a rollback to a point at
+or after everything a device read and wrote, a rewrite behind its cursor, or a server withholding
+the newest envelopes, is not detected. Credentials stay with the application; the client stores only
+its cursor, the digest of the envelope there and the fingerprint, the envelope it is sending, where
+its recent envelopes landed and where its pull stopped, a fault it found, the conflicts no sync has
+returned yet, and, for files, what is to upload and download, files appended without their claims,
+contents to retire, and the contents its state refers to with when it last asked the server about
+each, in tables of its own, which record their own layout.
 A device makes its credentials and stores them before creating or joining a library, so that a
 create or join whose response is lost can be repeated with the same result; each registers the
 device's wrap key and a membership proof, which shows the library's other devices that whoever
@@ -1148,12 +1610,17 @@ credentials with a flag of its own saying the creation is pending, obtains a tok
 library id, and passes it to `create_library_with_entitlement`, which never stores or reports it;
 a repeat after a lost response succeeds whatever the token, and the flag is cleared once it does,
 as a create made with stored credentials outside a pending creation could quietly make a deleted
-library again. `Error::standing` says what a refusal means for the device: removed, not a member,
+library again. `fongo-sync-app` keeps all that: `Library::prepare_create` stores the credentials
+and answers the library id to get a token for, the same one when asked again after a restart or a
+lost response, and `Library::create` with that token makes the library.
+`Error::standing` says what a refusal means for the device: removed, not a member,
 no such library, lapsed, deleted, not entitled, full, over its file allowance or at the device limit, each with
 what to tell the user and do. A library that is not entitled is read-only: its syncs still
 receive, and the device's own edits wait in its outbox until a renewed entitlement lets the next
 sync send them. Where the server offers files, `library_status` reads whether the library is
-entitled and `present_entitlement` hands the server a renewed token.
+entitled and `present_entitlement` hands the server a renewed token; there `Library::sync` asks for
+the status rather than send a refused envelope again while this `Library` is open, and
+`sync_stored_if_due` after a restart too, so a check on a lapsed library costs a few small requests.
 A device moves to another library, as when the server deleted this one, with `move_to_library`,
 after creating or joining that library and before switching to its credentials, ideally in the
 transaction that records the switch: it keeps its replica, entity ids, node and clock, puts
@@ -1165,9 +1632,24 @@ device never retires a file there, its state holding changes from outside that l
 `list_devices` lists the library's devices, and `remove_device` removes one, such as a lost phone,
 or this device as it leaves: the server refuses every request of the removed device, closes its
 notification channel, which `channel_closed` says not to open again, and stops waiting for it
-before deleting files, which a lost device left in the library would hold back for good. The
+before deleting files, which a lost device left in the library would hold back for good. A device
+that leaves goes with `remove_this_device`. The files it uploaded that nothing it sent names it
+remembers in its own database but does not retire, since that record cannot rule out that the log of
+a server restored from a backup comes to name one of them: they stay on the server, taking room,
+until the server has a grace period after which it deletes files no device ever claimed. In
+`fongo-sync-app` they are `Library::list_devices` and `Library::remove_device`, which ask as the
+identity stored. The
 removed device keeps what it had not sent, and sends it if it rejoins with its stored
-credentials; the application tells the user that until then it will not arrive. Removal is all
+credentials; the application tells the user that until then it will not arrive. To rejoin, the
+application asks for the recovery code, checks that `Credentials::for_recovery_code` reads it as one
+of the stored credentials' library, calls `join_library_with` with the stored credentials, never
+with those just made, and then `Scheduler::resume` for `Stop::DeviceRemoved`. The server restores
+the device's own key, which needs a free place among the library's devices, and the next sync sends
+the edits made meanwhile. That call touches no database, so the notices and the queues of files are
+kept; a file those edits name may have been deleted from the server while the device was removed. On
+a device that was not removed it changes nothing. `Library::leave` followed by `Library::join` is no
+substitute: it makes a new device, whose rows duplicate the library's and whose unsent deletions are
+lost. Removal is all
 the protection there is, and the server provides it: the removed device still holds the library
 secret, so it can add itself back, read what it obtains, and sign envelopes the others still
 apply wherever the server places them. It protects the library only from someone who can neither
@@ -1181,7 +1663,10 @@ the recovery code (`join_library`) or from another device (`Credentials::for_new
 `add_device`), and the key it was restored under is removed once no database uses it. Under that
 key the server takes it and the database it was taken from for one device, and the settled
 position one of them reports can stand for changes only the other holds, so a file only the other
-refers to can be deleted. The protocol carries no way to tell them apart. A sync that receives a
+refers to can be deleted. The protocol carries no way to tell them apart. Stop its syncs and
+transfers before restoring a backup into the live file: a sync still running then deletes no edit
+made since from the outbox and moves the cursor past nothing the restored database has not read. A
+sync that receives a
 change this database's node wrote and this database did not reports it in `applied.shared`, as a
 `SharedNode` that is `here`: the sign of such a copy, though not every copy shows it.
 Each sync reports how far this device's clock is from the server's, `SyncReport::clock_offset`,
@@ -1218,6 +1703,7 @@ free long enough for a writer waiting in SQLite's busy handler to take it. `Appl
 each step of collecting in the client's transaction, as `Apply::apply` runs each apply, and is told
 what the step wrote; `Apply::between`, called in each gap between transactions, lets an
 application send its own writers through, and `Apply::pace` sets the bounds.
+An upload or a download leaves the lock free in the same way, at the default pace, between files.
 Syncs may also run at once on several connections to one database: each seals and records what
 it sends in one transaction, so no two seal the same changes, and none erases what another
 recorded as being sent or where another's pull stopped. One that comes to send while another's
@@ -1227,13 +1713,17 @@ appends the same bytes again.
 
 Not yet here: a server to run. `fongo-sync-http` carries the client's requests over HTTP, and
 `fongo-sync-testkit` serves the protocol, in memory or on a loopback port, for tests only.
+[docs/self-hosting.md](docs/self-hosting.md) says what a server has to do and store, for someone
+who wants to build one, and where the contract is still unclear; `fongo_sync_testkit::conformance`
+checks a server against it, as far as its answers can show.
 
 When several windows or a background service use the same database, give each opener the
 same `Config::state_dir`. Clones of a `Library` already share a turn. Independent opens use
 the sync lock in that directory. `Library::sync_stored` takes the lock before reading the
 device identity and holds it through any unfinished move and the last sync round. If another
 opener holds the lock, the call returns `SyncError::Busy` without reading the identity or
-contacting the server. The scheduler counts this as no attempt.
+contacting the server. The scheduler counts this as no attempt: it neither backs off nor saves
+anything, and the next automatic sync is due a few seconds later.
 
 The scheduler and identity store reserve temporary names of the form
 `.schedule.json.<pid>.<counter>` and `.identity.<pid>.<counter>` in the state
@@ -1248,6 +1738,16 @@ confirms it is missing. With a locked keychain, `IdentityFile` can restore
 a missing reference file without reading the secrets. Restoration can itself
 fail if the storage problem persists.
 
+Without a keychain, `IdentityFile` keeps the device's secrets in its file,
+behind the file's permissions alone. A create, join or move that stores them
+there leaves an unread `Told::SecretsInFile` notice, also where the app gave
+no keychain and nothing failed. An app that chose the file marks the notice
+seen, and it stays seen until the device leaves the library. In an app that
+gave a keychain, the notice means that the keychain refused the secrets, was
+not there or did not answer in time. Tell the user, and call
+`IdentityFile::move_to_keychain` at each start. The notice stays once the
+secrets have moved. `IdentityFile::secrets_in_file` says where they are now.
+
 If a build without a keychain saves the same identity in the file, the
 previous keychain item stays tracked. After removal or replacement, a
 build with access to that keychain can use `IdentityFile::keychain_items_left`
@@ -1257,8 +1757,8 @@ before replacing or removing its identity file. The same applies when a
 filesystem error prevents reading that file. Fix the I/O problem and retry.
 Explicit removal still works for files that can be read but cannot be decoded.
 
-Before `Library::create` or `Library::join` stores an attempt or contacts
-the server, it calls `Hooks::check_schema` in a read transaction. A refusal
+Before `Library::prepare_create`, `Library::create` or `Library::join` stores
+an attempt or contacts the server, it calls `Hooks::check_schema` in a read transaction. A refusal
 returns `MembershipError::Schema` and preserves any previous attempt. For
 a hosted create, the app also checks before starting a link and before
 requesting an entitlement. If the schema changes while approval is pending,
@@ -1430,6 +1930,9 @@ the settings and write count saved by the service. This leaves pending notificat
 and the schedule file untouched. `Scheduler::sync_if_due` applies the saved changes
 to the running scheduler and its health stream. If the scheduler cannot read the
 automatic sync setting, it pauses automatic runs and reports `FileState::Unreadable`.
+The next save, as after a sync the user asks for, replaces the damaged file and ends the
+pause. It records the setting the scheduler last knew or can still read in the file, and
+otherwise on, as with no file: a pause is never saved as the user's choice.
 If an I/O error prevents reading the file, the scheduler also refuses to
 replace it. A preference save or forget returns the read error kind.
 When access returns, the scheduler checks the file before retrying a
@@ -1785,8 +2288,11 @@ warnings as errors. It needs
 [cargo-nextest](https://nexte.st), which runs every test in a process of its own with all test
 binaries at once, [cargo-deny](https://embarkstudios.github.io/cargo-deny/), and
 [Lean](#verification) through `elan`. `make advisories` checks `Cargo.lock` against the
-advisory database; it is run by hand, since that database changes without this repository
-changing.
+advisory database; it is not part of `make check`, since that database changes without this
+repository changing. `make msrv` checks each crate with the oldest Rust its manifest declares,
+1.94 or, for `fongo-sync-core` and `fongo-sync-protocol`, which build without sqlx, 1.88, and
+needs those toolchains installed. Before a release, `make release-check` runs `make check`, both
+of these and the speed suite.
 
 ## Files
 
@@ -1880,6 +2386,12 @@ up to four such lists of retirement candidates. Claims attached to an
 outgoing batch still use the server’s limit for that batch.
 The client ignores IDs outside the list it asked about when deciding which
 local copies may go and which files a claim should queue for upload.
+A device that knows of no file in the library reports the position it settled at, which the
+server waits for before it deletes a retired file, only each time the log has grown by 100
+envelopes, or with the first sync about a week after it first left a report out. One that was put
+back to an earlier build for a while may not know of a file that build
+read of, if the build kept no record of the file and none of its syncs since got through sending:
+the server then keeps a retired file until that report, and deletes none early.
 
 The look makes sure the server holds every such content the store holds, whoever
 named it, so that a file another device named and could not upload, because it named it without
@@ -1887,7 +2399,12 @@ its bytes or was removed first, is not lost while this device holds it: the clie
 server about each content the state refers to the run after an operation names it anew and then
 once a day, in lists of at most `max_query_ids`, and queues for upload those the server lacks
 that the store holds, leaving a file queued already to its own wait and refusal, and forgetting
-one queued so once the store no longer holds it or the state no longer refers to it. Those lists
+one queued so once the store no longer holds it or the state no longer refers to it. A content
+that neither the server nor the store holds, as after the server lost a file every device had let
+go of, is reported once a look a day or more after the first still finds it so: the upload counts
+it once in `parked`, and `file_status` says it waits to be uploaded and is not on the server, until
+a look finds it on the server or in the store, when it goes up, or the state no longer refers to
+it. Only a device that still holds the file can bring it back. Those lists
 are the only questions an upload asks about which contents the server holds. A reply that the server holds
 a file clears only the upload the client saw when it asked. An upload queued or renewed
 meanwhile waits for the next run. One only the look queued whose content is due
@@ -1925,18 +2442,20 @@ use fongo_sync_client::FileStore;
 // First setup on a known volume. Save id in device-local settings.
 let store = DirectoryStore::new(&attachment_dir).await?;
 let id = store.ensure_id().await?;
-let (file, book_id) = library.import_attachment(
-    &store,
-    std::io::Cursor::new(cover_bytes),
-    async |conn, cover| {
-        let row = sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
-            .bind("Romola")
-            .bind(cover.encode())
-            .execute(conn)
-            .await?;
-        Ok(row.last_insert_rowid())
-    },
-).await?;
+let (file, book_id) = library
+    .import_attachment(
+        &store,
+        std::io::Cursor::new(cover_bytes),
+        async |conn, cover| {
+            let row = sqlx::query("INSERT INTO books (title, cover) VALUES (?, ?)")
+                .bind("Romola")
+                .bind(cover.encode())
+                .execute(conn)
+                .await?;
+            Ok(row.last_insert_rowid())
+        },
+    )
+    .await?;
 let reader = store.open(&file).await?;
 ```
 
@@ -2054,10 +2573,16 @@ this store or your own `FileStore`. Pass a clock returning Unix seconds.
 Each call opens its own connection and can run alongside row sync.
 
 ```rust
-let sent = library.upload(&transport, &credentials, &store, &now, 8).await?;
-let received = library.download(&transport, &credentials, &store, &now, 8).await?;
+let sent = library
+    .upload(&transport, &credentials, &store, &now, 8)
+    .await?;
+let received = library
+    .download(&transport, &credentials, &store, &now, 8)
+    .await?;
 // When the reader selects an attachment, request it ahead of the queue.
-let status = library.fetch(&transport, &credentials, &store, &now, file).await?;
+let status = library
+    .fetch(&transport, &credentials, &store, &now, file)
+    .await?;
 ```
 
 The last argument to `upload` and `download` limits files per call.
@@ -2069,6 +2594,14 @@ download on the sender too. After upload, `file_status` may show
 and clears the entry without requesting its chunks. The three methods return
 `SyncError::Off` before network access if the database lacks sync state for
 the supplied library.
+
+The counts `parked` and `waiting` are of one run: the files it set aside, and
+those due as it ended. A file set aside by an earlier run is in neither until
+its retry is due, so a later run can report 0 for both while a file is still
+missing. `Library::queued_downloads_page` lists every download still queued,
+and `queued_uploads_page` every upload. A run that dies while it moves a file
+leaves its hold on it, and other runs wait up to ten minutes for the hold to
+end before one takes the file.
 
 At the start of an app transfer, removal check, eviction or download cleanup,
 the library checks the installed registry, client layout, membership and
@@ -2086,7 +2619,9 @@ ask which copies can be removed now. Both methods leave the files in place.
 
 ```rust
 let pending = library.queued_uploads(credentials.library_id()).await?;
-let allowed = library.may_drop(&transport, &credentials, &now, &[file.hash]).await?;
+let allowed = library
+    .may_drop(&transport, &credentials, &now, &[file.hash])
+    .await?;
 ```
 
 Keep all contents in `pending`, including parked uploads. An empty queue alone
@@ -2101,7 +2636,9 @@ includes parked uploads and requires no network access.
 ```rust
 let mut after = None;
 loop {
-    let page = library.queued_uploads_page(credentials.library_id(), after, 100).await?;
+    let page = library
+        .queued_uploads_page(credentials.library_id(), after, 100)
+        .await?;
     let Some(&last) = page.last() else { break };
     // Display or process this page before reading the next one.
     after = Some(last);
@@ -2117,7 +2654,9 @@ successive pages inside a single transaction.
 For a Unix `DirectoryStore`, request removal of one local copy directly.
 
 ```rust
-let removed = library.evict(&transport, &credentials, &store, &now, file).await?;
+let removed = library
+    .evict(&transport, &credentials, &store, &now, file)
+    .await?;
 ```
 
 Use the private store for this database and library. `evict` runs its own
@@ -2158,13 +2697,16 @@ For a custom store, `fongo_sync_client::queued_partials` lists every
 the query until deletion finishes. The recovery page alone skips files with
 live leases or no recorded progress that the queue can still need.
 
-The application manages the file lifecycle as follows.
+<a id="file-lifecycle"></a>The application manages the file lifecycle as follows.
 
 1. puts a file's bytes into the store before it writes a reference to it into a row (a reference
    written first waits as not held, and only delays the upload);
-2. calls `upload` after each sync, or on a timer, on a connection of its own;
-3. calls `download` on a timer and after a sync that reports automatic files, and `fetch` when
-   the reader wants a file fetched on demand, or an automatic one before its turn;
+2. calls `upload` after each sync, or on a timer, on a connection of its own, and after a run that
+   counts files `parked` tells the user of those `file_status` says wait to be uploaded and are not
+   on the server: neither the server nor this device holds them;
+3. calls `download` on a timer and after a sync that reports automatic files, again 15 seconds
+   after a run whose report counts files `parked`, which their sender may be uploading still, and
+   `fetch` when the reader wants a file fetched on demand, or an automatic one before its turn;
 4. deletes a local copy only where `may_drop` says it may, which is the one way it can lose a
    file for every device; to make room it may let go of on-demand files the state still names
    where `may_drop` says so, and `fetch` them again later. One race remains: a change naming the
@@ -2209,6 +2751,11 @@ is the exception: what became of the file is decided by then and stands, whateve
 answers, and a partial file it does not drop is left behind, as a crash can leave one. Every run
 that passes a file away still pays two short write transactions for it, to take and let go of
 its hold.
+
+A store with no room to write to answers `StoreError::full`, as `DirectoryStore` does on a full
+disk or past a quota. That ends the run with `Error::Store`, so that no more is fetched for the
+store to refuse, and leaves every file due, with its progress; the next run goes on once there is
+room.
 
 `may_drop` says yes only when no upload of the content is queued, no automatic field names it,
 nothing of the device's own that could name it is unsent, being sent or appended without its
@@ -2258,7 +2805,9 @@ Use a positive page size and advance even if a file still needs more chunks.
 ```rust
 let mut after = None;
 loop {
-    let page = library.recover_downloads(library_id, &store, &now, after, 8).await?;
+    let page = library
+        .recover_downloads(library_id, &store, &now, after, 8)
+        .await?;
     let Some(&(last, _)) = page.last() else { break };
     after = Some(last);
 }
@@ -2291,7 +2840,9 @@ the file store or contacting the server.
 ```rust
 let mut after = None;
 loop {
-    let page = library.queued_downloads_page(library_id, after, 100).await?;
+    let page = library
+        .queued_downloads_page(library_id, after, 100)
+        .await?;
     let Some(&(last, _)) = page.last() else { break };
     // Each pair holds a file reference and its FileStatus::ToDownload.
     after = Some(last);
@@ -2434,7 +2985,11 @@ result cannot remove the replacement's queue entry or release its lease.
 The client records each transfer failure and schedules its retry in one
 transaction. For failures with exponential backoff, the first wait is one
 hour. Each further failure doubles the wait up to a day, or a week for a
-damaged download. Overlapping runs use the attempt count at the time the
+damaged download. A file that is not on the server yet is asked for again
+after 15 seconds, 1, 4 and 16 minutes first, since the row naming it arrives
+before its sender has uploaded it: nine requests on the first day for a file
+that never comes, and soon one a day. Those short waits do not lengthen the
+wait after another kind of failure. Overlapping runs use the attempt count at the time the
 failure is recorded, even if another run has retried the file since the
 queue was read.
 

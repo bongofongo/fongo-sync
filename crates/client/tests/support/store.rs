@@ -96,6 +96,8 @@ pub struct Inner {
     pub read_limit: Option<usize>,
     /// Return a count exceeding the supplied buffer for this file.
     pub overreport: Option<FileRef>,
+    /// Every write to a partial file finds no room.
+    pub full: bool,
     /// Flips the first byte of every write.
     pub write_wrong: bool,
     /// Bytes read through readers, for counting.
@@ -108,6 +110,10 @@ pub struct MemStore(pub Arc<Mutex<Inner>>);
 
 fn failed() -> StoreError {
     StoreError::new("the store failed")
+}
+
+fn full() -> StoreError {
+    StoreError::full("the store has no room")
 }
 
 fn not_now() -> StoreError {
@@ -333,6 +339,9 @@ impl PartialFile for Partial {
     async fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
         self.store.stop_at(Step::Write).await;
         self.store.op(&self.key.0)?;
+        if self.store.with(|s| s.full) {
+            return Err(full());
+        }
         self.note_write();
         let wrong = self.store.with(|s| s.write_wrong);
         self.live(|l| {

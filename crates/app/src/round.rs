@@ -1,14 +1,19 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{self, Applied, Collected, Error as KernelError, Replica};
-use fongo_sync_client::{Apply, Credentials, Error as ClientError, Pace, SyncReport, Transport};
+use fongo_sync_client::{
+    Apply, Credentials, Error as ClientError, Pace, Refused, Standing, SyncReport, Transport,
+};
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
+use crate::lapsed::Asking;
 use crate::library::{Hooks, Library, Problem, Step, kernel_present, stop_waiting};
 use crate::notices::{self, NoticesError};
 use crate::schedule::{Ended, Stop, SyncFailure};
@@ -190,6 +195,7 @@ impl SyncLock {
 struct Paced<'a, A, H> {
     apply: &'a mut A,
     hooks: &'a H,
+    library: LibraryId,
     pace: Pace,
     at: i64,
 }
@@ -252,6 +258,22 @@ impl<A: Apply, H: Hooks> Apply for Paced<'_, A, H> {
                 .map_err(noticed)?;
         }
         Ok(applied)
+    }
+
+    async fn refused(
+        &mut self,
+        conn: &mut SqliteConnection,
+        refused: &[Refused],
+    ) -> Result<(), ClientError> {
+        self.hooks
+            .check_schema(conn)
+            .await
+            .map_err(ClientError::Application)?;
+        self.apply.refused(conn, refused).await?;
+        notices::keep(conn, &notices::of_refused(refused, self.library), self.at)
+            .await
+            .map_err(noticed)?;
+        Ok(())
     }
 
     fn between(
@@ -321,6 +343,16 @@ impl<H: Hooks> Library<H> {
     /// After the client finishes, saving the report gets its own busy retries
     /// under the same policy. These retry only the local transaction. A failure
     /// here returns [`SyncError::Report`] without replaying the network round.
+    ///
+    /// Once the server refused what this device has to send as the library is not entitled
+    /// ([`Standing::NotEntitled`]), later syncs still receive what others sent, but ask for the
+    /// library's status in place of sending the refused envelope again, and fail the same way
+    /// until the server says that the library is entitled. While the server cannot say for now, as
+    /// when it limits requests, fails or does not answer, they fail as the question did. A server
+    /// that offers no status is sent the envelope each time. This `Library` and its clones
+    /// remember the refusal while open; after a restart only [`Self::sync_stored_if_due`] knows of
+    /// it, from the schedule, where the last sync before it failed so, and any other sync sends
+    /// the envelope once more.
     pub async fn sync<T: Transport, A: Apply>(
         &self,
         transport: &T,
@@ -339,6 +371,28 @@ impl<H: Hooks> Library<H> {
 
     /// The caller holds the turn and the sync lock for all rounds.
     pub(crate) async fn rounds_held<T: Transport, A: Apply>(
+        &self,
+        transport: &T,
+        credentials: &Credentials,
+        now: &(impl Fn() -> u64 + Sync),
+        apply: &mut A,
+    ) -> Result<Synced, SyncError> {
+        let asking = Asking {
+            transport,
+            credentials,
+            now,
+            refused: &self.unentitled,
+        };
+        let result = self.rounds_with(&asking, credentials, now, apply).await;
+        if let Err(SyncError::Client(e)) = &result
+            && e.standing() == Some(Standing::NotEntitled)
+        {
+            self.unentitled.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn rounds_with<T: Transport, A: Apply>(
         &self,
         transport: &T,
         credentials: &Credentials,
@@ -457,6 +511,7 @@ impl<H: Hooks> Library<H> {
         let mut paced = Paced {
             apply,
             hooks: self.hooks(),
+            library: credentials.library_id(),
             pace,
             at,
         };
@@ -574,12 +629,14 @@ mod tests {
         let mut paced = Paced {
             apply: &mut (),
             hooks: &Refuse,
+            library: LibraryId([1; 16]),
             pace: Pace::default(),
             at: 0,
         };
         for result in [
             paced.collect(&mut conn, &replica, 1).await.map(drop),
             paced.apply(&mut conn, &replica, &[]).await.map(drop),
+            paced.refused(&mut conn, &[]).await,
             paced.caught_up(&mut conn, &replica).await.map(drop),
         ] {
             assert!(

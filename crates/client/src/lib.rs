@@ -8,9 +8,10 @@
 //! so that the application can ask for an update; a build that reads it continues from there.
 //! [`step_past`] gives up one such envelope, for one that no build will read.
 //!
-//! The crate picks no HTTP client and no async runtime. An application implements [`Transport`]
-//! over whatever HTTP client it uses; every request and response is plain bytes and headers, and
-//! every future this crate returns is `Send`.
+//! The crate picks no HTTP client. An application implements [`Transport`] over whatever HTTP
+//! client it uses; every request and response is plain bytes and headers, and every future this
+//! crate returns is `Send`. Storage goes through sqlx, which the workspace builds with its
+//! `runtime-tokio` feature.
 //!
 //! Secrets live in [`Credentials`], which the application keeps wherever it keeps secrets and
 //! passes in on each call. This crate never writes them to disk or to the database, and never
@@ -20,7 +21,7 @@
 //! it appended landed in the log and digests of them, where its pull stopped at an envelope it
 //! cannot read, a [`LogFault`] found in the log, the conflicts no sync has returned yet, what it
 //! must claim and may retire of files, its queues of files to upload and download, the libraries it
-//! moved from, and the layout of those tables. A build refuses tables of a later layout with
+//! moved from, the public keys of the library's devices, and the layout of those tables. A build refuses tables of a later layout with
 //! [`Error::NewerClientTables`].
 //!
 //! # Files
@@ -55,7 +56,8 @@
 //!
 //! A store that cannot serve a file now, as when the folder holding it is away, answers
 //! [`StoreError::not_now`] for it: a transfer run leaves that file due as it was, with its
-//! progress, sets nothing aside and starts no backoff, and takes the next file in its place.
+//! progress, sets nothing aside and starts no backoff, and takes the next file in its place. One
+//! with no room to write to answers [`StoreError::full`], which ends the run in the same way.
 //!
 //! Whether a file is fetched as it appears or only on request is a property of its field in the
 //! registry ([`fongo_sync_sqlite::Fetch`]). A file fetched on demand and never asked for has no
@@ -93,23 +95,32 @@
 //!
 //! # A log that is not the one read before
 //!
-//! The server's log only grows, and the bytes at a position never change, so a device keeps what
-//! it read of it: each sync first reads again the envelope at its cursor and compares it with the
-//! digest it kept, checks that each envelope it appended is where the server placed it, and reads
-//! back the envelope at a position the server answers an append with when that position is one it
-//! has already read. A server restored from a backup, or one that rewrote envelopes at the cursor
-//! or dropped ones it acknowledged, fails one of these, and the sync stops with
-//! [`Error::LogFault`] before applying, sealing or settling anything more, as does every sync after
-//! it until the application resolves the fault, with [`resend_all`] or by rebuilding the device.
+//! The server's log only grows, and the bytes at a position never change, so a device keeps what it
+//! read of it: each sync first reads again the envelope at its cursor and compares it with the
+//! digest it kept, or has a server that offers it make the comparison, checks that each envelope it
+//! appended is where the server placed it, and reads back the envelope at a position the server
+//! answers an append with when that position is one it has already read. A server restored from a
+//! backup, or one that rewrote envelopes at the cursor or dropped ones it acknowledged, fails one
+//! of these, and the sync stops with [`Error::LogFault`] before applying, sealing or settling
+//! anything more, as does every sync after it until the application resolves the fault, with
+//! [`resend_all`] or by rebuilding the device.
 //!
 //! Reading the envelope at the cursor costs that envelope's bytes in every sync, up to the largest
-//! envelope the server accepts, as no route serves a digest in place of the bytes. It takes the
-//! first place in the first page, so a sync whose new envelopes fill whole pages reads one page
-//! more: with pages of `p` envelopes and `n` new ones, `n` at least 1, it reads `(n + 1) / p`
-//! pages rounded up in place of `n / p`; a pull stopped at a later version's envelope reads two
-//! envelopes where it read one, which is a page more only where the server's pages hold one. An
-//! append answered at a position the device has read costs one
-//! read of that envelope.
+//! envelope the server accepts, unless the server states
+//! [`Capabilities::read_have`](protocol::api::Capabilities::read_have). It takes the first place in
+//! the first page, so a sync whose new envelopes fill whole pages reads one page more: with pages
+//! of `p` envelopes and `n` new ones, `n` at least 1, it reads `(n + 1) / p` pages rounded up in
+//! place of `n / p`; a pull stopped at a later version's envelope reads two envelopes where it read
+//! one, which is a page more only where the server's pages hold one. An append answered at a
+//! position the device has read costs one read of that envelope.
+//!
+//! A server that states `read_have` is sent the digest in place of being asked for the envelope. It
+//! answers with what follows where the envelope it holds there has that digest, so that a sync
+//! with nothing new reads a page of three bytes. Any other answer, unless it brings that envelope,
+//! has the device ask again, in one request more, as it asks any server, and compare the envelope
+//! itself: no fault rests on an answer to the digest, which one instance of a server may not know
+//! while another states `read_have`. The device takes the server's word for a match: see
+//! [`LogFault`] for what that leaves unfound.
 //!
 //! After tables of layout 2 are upgraded, the next syncs read the log from its start to the cursor,
 //! every page a sync reads, 1,000, to make a fingerprint: a cursor at `c` with pages of `p`
@@ -154,8 +165,10 @@
 //! [`list_devices`] lists the library's devices, and [`remove_device`] removes one, this device
 //! included, such as a lost phone. The server then refuses every request the removed device makes,
 //! closes its notification channel ([`channel_closed`]), and no longer waits for it before
-//! deleting retired files; a lost device that is not removed holds that back for good. The removed
-//! device keeps its database and what it had not sent, which reaches the others if it rejoins with
+//! deleting retired files; a lost device that is not removed holds that back for good. A device that
+//! leaves calls [`remove_this_device`]. What it uploaded and nothing it sent names it remembers but
+//! does not retire, so those files stay on the server until the server has a grace period for them.
+//! The removed device keeps its database and what it had not sent, which reaches the others if it rejoins with
 //! [`join_library_with`] and its stored credentials, restoring its key into a free slot.
 //!
 //! That is all removal does, and it rests on the server. The removed device still holds the
@@ -193,6 +206,7 @@ mod library;
 mod moving;
 mod notify;
 mod queue;
+mod refused;
 mod rpc;
 mod standing;
 mod state;
@@ -206,7 +220,9 @@ pub use clock::{Ahead, clock_offset};
 pub use credentials::{
     CREDENTIALS_FORMAT, CREDENTIALS_FORMAT_WITHOUT_WRAP, Credentials, CredentialsError,
 };
-pub use devices::{DeviceInfo, DeviceList, Removal, list_devices, remove_device};
+pub use devices::{
+    DeviceInfo, DeviceList, Removal, list_devices, remove_device, remove_this_device,
+};
 pub use download::{
     download, fetch, finish_download, may_drop, queue_missing_downloads, queued_partials,
 };

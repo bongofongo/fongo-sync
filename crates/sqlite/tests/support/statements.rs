@@ -19,6 +19,8 @@ struct State {
     count: AtomicU64,
     /// The statement to interrupt, counting from one; zero for none.
     stop_at: AtomicU64,
+    /// What to do as that statement starts, before it is interrupted.
+    then: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// The text of every statement started, and how many times it was.
     texts: Mutex<BTreeMap<String, u64>>,
 }
@@ -46,6 +48,9 @@ unsafe extern "C" fn traced(
     }
     let n = state.count.fetch_add(1, Ordering::Relaxed) + 1;
     if n == state.stop_at.load(Ordering::Relaxed) {
+        if let Some(then) = state.then.lock().unwrap().as_mut() {
+            then();
+        }
         // SAFETY: the handle is open; interrupting only sets a flag the running statement reads.
         unsafe { ffi::sqlite3_interrupt(state.db) };
     }
@@ -61,6 +66,7 @@ impl Statements {
             db,
             count: AtomicU64::new(0),
             stop_at: AtomicU64::new(0),
+            then: Mutex::new(None),
             texts: Mutex::new(BTreeMap::new()),
         });
         let ctx = Arc::into_raw(state.clone()) as *mut c_void;
@@ -123,5 +129,11 @@ impl Statements {
     pub fn stop_at(&self, n: u64) {
         self.reset();
         self.state.stop_at.store(n, Ordering::Relaxed);
+    }
+
+    /// [`Statements::stop_at`], doing `then` as the statement starts.
+    pub fn stop_with(&self, n: u64, then: impl FnMut() + Send + 'static) {
+        *self.state.then.lock().unwrap() = Some(Box::new(then));
+        self.stop_at(n);
     }
 }

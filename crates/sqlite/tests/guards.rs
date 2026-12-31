@@ -13,8 +13,9 @@ use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume};
 use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::Counted;
+use support::visits::Visits;
 use support::world::World;
 
 const SCHEMA: &[&str] = &[
@@ -39,7 +40,7 @@ fn registry() -> Registry {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 async fn database(world: &World, n: u64) -> SqliteConnection {
@@ -487,8 +488,12 @@ enum Laid {
     OlderFour,
     /// Kernel tables of layout 5, laid down as the upgrade tests lay them.
     OlderFive,
-    /// Kernel tables of layout 6, which are this layout's.
+    /// Kernel tables of layout 6, laid down as the upgrade tests lay them.
     OlderSix,
+    /// Kernel tables of layout 7, laid down as the upgrade tests lay them.
+    OlderSeven,
+    /// Kernel tables of layout 8, laid down as the upgrade tests lay them.
+    OlderEight,
     /// Kernel tables of layout 2, which this build does not upgrade.
     Unknown,
     /// Kernel tables that record no layout.
@@ -575,6 +580,12 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
     if let Laid::Older | Laid::OlderFour | Laid::OlderFive = state {
         support::unnumbered_marks(&mut c).await;
     }
+    if let Laid::OlderSix | Laid::OlderSeven = state {
+        support::uncleared_marks(&mut c).await;
+    }
+    if let Laid::OlderEight = state {
+        support::unindexed_outbox(&mut c).await;
+    }
     let sql: &[&str] = match state {
         Laid::Installed | Laid::Absent | Laid::ClientOnly => &[],
         Laid::NoMeta => &["DROP TABLE fongo_meta"],
@@ -589,8 +600,8 @@ async fn laid(state: Laid) -> (SqliteConnection, Replica) {
             replica.suspend(&mut c).await.unwrap();
             &["UPDATE books SET title = 'Romola!' WHERE id = 2"]
         }
-        Laid::Newer => &["UPDATE fongo_meta SET value = 8 WHERE key = 'layout'"],
-        Laid::OlderFive => &[],
+        Laid::Newer => &["UPDATE fongo_meta SET value = 10 WHERE key = 'layout'"],
+        Laid::OlderFive | Laid::OlderSeven | Laid::OlderEight => &[],
         Laid::OlderSix => &["UPDATE fongo_meta SET value = 6 WHERE key = 'layout'"],
         Laid::Older => &[
             "DROP TABLE fongo_found",
@@ -644,11 +655,13 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Laid::Installed => "Current",
             Laid::Suspended | Laid::OddFlag => "Suspended(Recorded)",
             Laid::TriggersLost => "Suspended(CaptureLost([\"books\", \"notes\"]))",
-            Laid::Newer => "Newer(8)",
+            Laid::Newer => "Newer(10)",
             Laid::Older => "Older(3)",
             Laid::OlderFour => "Older(4)",
             Laid::OlderFive => "Older(5)",
             Laid::OlderSix => "Older(6)",
+            Laid::OlderSeven => "Older(7)",
+            Laid::OlderEight => "Older(8)",
             Laid::Unknown => "Unknown(Some(2))",
             Laid::Unrecorded => "Unknown(None)",
             Laid::Absent | Laid::ClientOnly => "Absent",
@@ -677,23 +690,40 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Uninstall => ok(false),
             _ => ("Err(Corrupt(".into(), true),
         },
-        Laid::Newer => refused("NewerLayout { found: 8, known: 7 }"),
-        Laid::Older | Laid::OlderFour | Laid::OlderFive | Laid::OlderSix => match call {
-            // A suspend upgrades the layout, as an install does.
-            Install | InstallStep | Resume | Uninstall | Suspend => ok(false),
-            Suspended => ("Ok(false)".into(), true),
-            _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 7 }"),
-            _ if matches!(state, Laid::OlderFour) => refused("OlderLayout { found: 4, known: 7 }"),
-            _ if matches!(state, Laid::OlderFive) => refused("OlderLayout { found: 5, known: 7 }"),
-            _ => refused("OlderLayout { found: 6, known: 7 }"),
-        },
+        Laid::Newer => refused("NewerLayout { found: 10, known: 9 }"),
+        Laid::Older
+        | Laid::OlderFour
+        | Laid::OlderFive
+        | Laid::OlderSix
+        | Laid::OlderSeven
+        | Laid::OlderEight => {
+            match call {
+                // A suspend upgrades the layout, as an install does.
+                Install | InstallStep | Resume | Uninstall | Suspend => ok(false),
+                Suspended => ("Ok(false)".into(), true),
+                _ if matches!(state, Laid::Older) => refused("OlderLayout { found: 3, known: 9 }"),
+                _ if matches!(state, Laid::OlderFour) => {
+                    refused("OlderLayout { found: 4, known: 9 }")
+                }
+                _ if matches!(state, Laid::OlderFive) => {
+                    refused("OlderLayout { found: 5, known: 9 }")
+                }
+                _ if matches!(state, Laid::OlderSix) => {
+                    refused("OlderLayout { found: 6, known: 9 }")
+                }
+                _ if matches!(state, Laid::OlderSeven) => {
+                    refused("OlderLayout { found: 7, known: 9 }")
+                }
+                _ => refused("OlderLayout { found: 8, known: 9 }"),
+            }
+        }
         Laid::Unknown => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: Some(2), known: 7 }"),
+            _ => refused("UnknownLayout { found: Some(2), known: 9 }"),
         },
         Laid::Unrecorded => match call {
             Uninstall => ok(false),
-            _ => refused("UnknownLayout { found: None, known: 7 }"),
+            _ => refused("UnknownLayout { found: None, known: 9 }"),
         },
         Laid::Absent | Laid::ClientOnly => match call {
             Install | InstallStep | Resume => ok(false),
@@ -719,6 +749,8 @@ async fn every_call_in_every_state() {
         Laid::OlderFour,
         Laid::OlderFive,
         Laid::OlderSix,
+        Laid::OlderSeven,
+        Laid::OlderEight,
         Laid::Unknown,
         Laid::Unrecorded,
         Laid::Absent,
@@ -749,7 +781,7 @@ async fn every_call_in_every_state() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Layouts 3 to 6 are upgraded by an install, and only then do the other calls work on them.
+/// Layouts 3 to 8 are upgraded by an install, and only then do the other calls work on them.
 #[tokio::test]
 async fn an_older_layout_works_once_installed() {
     for state in [
@@ -757,6 +789,8 @@ async fn an_older_layout_works_once_installed() {
         Laid::OlderFour,
         Laid::OlderFive,
         Laid::OlderSix,
+        Laid::OlderSeven,
+        Laid::OlderEight,
     ] {
         for &c in CALLS {
             let (mut conn, replica) = laid(state).await;
@@ -1017,11 +1051,11 @@ fn pinned(inspection: &fongo_sync_sqlite::Inspection, field: &str) -> bool {
 }
 
 /// Capture dropped without a suspend being recorded, as a build that recorded none left it, at
-/// this layout or at layouts 6, 5, 4 and 3: an install is refused, and a resume compares the
+/// this layout or at layouts 8, 7, 6, 5, 4 and 3: an install is refused, and a resume compares the
 /// tables as after a suspend, sending or keeping what was written meanwhile as asked.
 #[tokio::test]
 async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
-    for layout in [7, 6, 5, 4, 3] {
+    for layout in [9, 8, 7, 6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let world = World::new(10);
             let mut c = database(&world, 0).await;
@@ -1033,11 +1067,18 @@ async fn capture_lost_without_a_record_is_resumed_as_a_suspension() {
             drop_triggers(&mut c, "fongo%").await;
             run(&mut c, "UPDATE books SET title = 'Romola'").await;
             if layout == 6 {
+                support::uncleared_marks(&mut c).await;
                 run(
                     &mut c,
                     "UPDATE fongo_meta SET value = 6 WHERE key = 'layout'",
                 )
                 .await;
+            }
+            if layout == 7 {
+                support::uncleared_marks(&mut c).await;
+            }
+            if layout == 8 {
+                support::unindexed_outbox(&mut c).await;
             }
             if layout < 6 {
                 support::unnumbered_marks(&mut c).await;
@@ -1154,8 +1195,287 @@ async fn a_table_rebuilt_without_a_suspend_is_resumed() {
     assert!(sends(&sent(&replica, &mut c).await, "MIDDLEMARCH"));
 }
 
+/// Boxes, and things that name one until it goes.
+const BOXED: &[&str] = &[
+    "CREATE TABLE boxes (id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE things (
+        id INTEGER PRIMARY KEY,
+        name TEXT,
+        box_id INTEGER REFERENCES boxes(id) ON DELETE SET NULL)",
+];
+
+fn boxed() -> Replica {
+    Replica::new(
+        Registry::new(vec![
+            Collection::minted("boxes", "boxes", "id").field("name"),
+            Collection::minted("things", "things", "id")
+                .field("name")
+                .reference("box_id", "boxes"),
+        ])
+        .unwrap(),
+    )
+}
+
+/// Every statement of SQLite's own way of rebuilding `boxes`, with a write to a table that refers
+/// to it while there is none.
+const BOXES_REBUILT: &[&str] = &[
+    "PRAGMA foreign_keys = OFF",
+    "CREATE TABLE boxes_new (id INTEGER PRIMARY KEY, name TEXT, colour TEXT)",
+    "INSERT INTO boxes_new (id, name) SELECT id, upper(name) FROM boxes",
+    "DROP TABLE boxes",
+    "UPDATE things SET name = 'mug', box_id = NULL WHERE id = 1",
+    "ALTER TABLE boxes_new RENAME TO boxes",
+    "PRAGMA foreign_keys = ON",
+];
+
+/// The capture triggers of a table that refers to the one rebuilt stay where they are, and name
+/// no table but their own and the kernel's: SQLite resolves every trigger as it renames a table,
+/// and those of a table written while another it refers to is gone.
+#[tokio::test]
+async fn a_table_others_refer_to_is_rebuilt_without_a_suspend_and_resumed() {
+    let world = World::new(12);
+    let mut c = world.connect(0).await;
+    for sql in BOXED {
+        run(&mut c, sql).await;
+    }
+    let replica = boxed();
+    replica.install(&mut c).await.unwrap();
+    run(&mut c, "INSERT INTO boxes VALUES (1, 'old')").await;
+    run(
+        &mut c,
+        "INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 1)",
+    )
+    .await;
+    replica.collect(&mut c).await.unwrap();
+    sent(&replica, &mut c).await;
+    let refused = {
+        let mut refused = Vec::new();
+        for sql in BOXES_REBUILT {
+            if let Err(e) = sqlx::query(*sql).execute(&mut c).await {
+                refused.push(format!("{sql}: {e}"));
+            }
+        }
+        refused
+    };
+    assert!(refused.is_empty(), "{refused:#?}");
+    let installed = replica.install(&mut c).await;
+    assert!(matches!(installed, Err(Error::Suspended)), "{installed:?}");
+    replica.resume(&mut c, Resume::Send).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    let mut out: Vec<String> = sent(&replica, &mut c)
+        .await
+        .iter()
+        .map(|c| format!("{} {} {:?}", c.collection, c.field, c.value))
+        .collect();
+    out.sort();
+    assert_eq!(
+        out,
+        [
+            "boxes name Text(\"OLD\")",
+            "things box_id Null",
+            "things name Text(\"mug\")"
+        ]
+    );
+}
+
+const LAID: &str = "SELECT group_concat(sql, x'0a') FROM (SELECT sql FROM sqlite_master
+                     WHERE type = 'trigger' ORDER BY name)";
+
+/// Lays the triggers of the first build of this layout over those of this one: its update trigger
+/// looked in the table a reference names, and none ran before a removal.
+async fn lay_triggers_naming_boxes(c: &mut SqliteConnection) {
+    let count = |n: i64| {
+        format!(
+            "INSERT INTO fongo_meta (key, value) VALUES ('written', {n})
+             ON CONFLICT (key) DO UPDATE SET value = value + {n}"
+        )
+    };
+    let quiet = "COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
+    let written = "(SELECT value FROM fongo_meta WHERE key = 'written')";
+    for sql in [
+        "DROP TRIGGER \"fongo_boxes$leaving_ad\"".to_string(),
+        "DROP TRIGGER fongo_boxes_ad".into(),
+        "DROP TRIGGER fongo_things_au".into(),
+        format!(
+            "CREATE TRIGGER fongo_boxes_ad AFTER DELETE ON boxes WHEN {quiet} BEGIN {};
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq)
+             VALUES ('boxes', json_array(OLD.id), 5, 2, {written})
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = 2; END",
+            count(1)
+        ),
+        format!(
+            "CREATE TRIGGER fongo_things_au AFTER UPDATE OF id, name, box_id, rowid, oid, _rowid_
+             ON things WHEN {quiet} AND OLD.id = NEW.id BEGIN {};
+             INSERT INTO fongo_dirty (collection, key, at, seq, cleared)
+             VALUES ('things', json_array(NEW.id), 5, {written},
+                CASE WHEN NEW.box_id IS NULL AND OLD.box_id IS NOT NULL AND NEW.name IS OLD.name
+                      AND NOT EXISTS (SELECT 1 FROM boxes WHERE id = OLD.box_id)
+                     THEN {written} END)
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                cleared = CASE WHEN cleared = seq THEN excluded.cleared END; END",
+            count(2)
+        ),
+    ] {
+        run(c, &sql).await;
+    }
+}
+
+/// Lays the triggers of the second build of this layout over those of this one: they took every
+/// reference cleared since a removal began for one the removal cleared.
+async fn lay_triggers_taking_every_clearing(c: &mut SqliteConnection) {
+    let quiet = "COALESCE((SELECT value FROM fongo_meta WHERE key = 'applying'), 0) <> 1";
+    let written = "(SELECT value FROM fongo_meta WHERE key = 'written')";
+    let count = "INSERT INTO fongo_meta (key, value) VALUES ('written', 2)
+                 ON CONFLICT (key) DO UPDATE SET value = value + 2";
+    let began = "(SELECT -cleared FROM fongo_dirty WHERE collection = 'boxes'
+                     AND key = json_array(OLD.id) AND cleared + seq < 0)";
+    let marked = "EXISTS (SELECT 1 FROM fongo_dirty WHERE collection = 'boxes'
+                     AND key = '[' || OLD.box_id || ']' AND";
+    for sql in [
+        "DROP TRIGGER fongo_boxes_ad".to_string(),
+        "DROP TRIGGER fongo_things_au".into(),
+        format!(
+            "CREATE TRIGGER fongo_boxes_ad AFTER DELETE ON boxes WHEN {quiet} BEGIN {count};
+             UPDATE fongo_dirty SET cleared = seq
+              WHERE seq > {began} AND cleared + seq >= 0 AND cleared < -{began};
+             INSERT INTO fongo_dirty (collection, key, at, gone, seq, cleared)
+             VALUES ('boxes', json_array(OLD.id), 5, 2, {written}, {written})
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                gone = 2, cleared = excluded.cleared; END"
+        ),
+        format!(
+            "CREATE TRIGGER fongo_things_au AFTER UPDATE OF id, name, box_id, rowid, oid, _rowid_
+             ON things WHEN {quiet} AND OLD.id = NEW.id BEGIN {count};
+             INSERT INTO fongo_dirty (collection, key, at, seq, cleared)
+             VALUES ('things', json_array(NEW.id), 5, {written},
+                CASE WHEN NEW.box_id IS NULL AND OLD.box_id IS NOT NULL AND NEW.name IS OLD.name
+                      AND {marked} (cleared + seq < 0 OR gone = 2 AND cleared = seq))
+                     THEN iif({marked} cleared + seq < 0), -{written}, {written}) END)
+             ON CONFLICT (collection, key) DO UPDATE SET at = excluded.at, seq = excluded.seq,
+                cleared = CASE WHEN cleared = seq THEN excluded.cleared
+                               WHEN cleared < 0 AND cleared + seq >= 0
+                                    AND excluded.cleared IS NOT NULL THEN cleared END; END"
+        ),
+    ] {
+        run(c, &sql).await;
+    }
+}
+
+/// Tables of this layout may hold the triggers of a build whose update trigger looked in the
+/// table a reference names. The next install lays this build's, after which that table can be
+/// rebuilt, and what the earlier ones marked is collected as they meant it.
+#[tokio::test]
+async fn triggers_that_name_the_table_referred_to_are_laid_again_by_an_install() {
+    let world = World::new(12);
+    let mut c = world.connect(0).await;
+    for sql in BOXED {
+        run(&mut c, sql).await;
+    }
+    let replica = boxed();
+    replica.install(&mut c).await.unwrap();
+    let ours: String = sqlx::query_scalar(LAID).fetch_one(&mut c).await.unwrap();
+    run(&mut c, "INSERT INTO boxes VALUES (1, 'old'), (2, 'new')").await;
+    run(
+        &mut c,
+        "INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 2)",
+    )
+    .await;
+    replica.collect(&mut c).await.unwrap();
+    sent(&replica, &mut c).await;
+    lay_triggers_naming_boxes(&mut c).await;
+    run(&mut c, "DELETE FROM boxes WHERE id = 1").await;
+    replica.install(&mut c).await.unwrap();
+    let now: String = sqlx::query_scalar(LAID).fetch_one(&mut c).await.unwrap();
+    assert_eq!(now, ours);
+    replica.collect(&mut c).await.unwrap();
+    let out = sent(&replica, &mut c).await;
+    assert_eq!(out.len(), 1, "{out:#?}");
+    for sql in BOXES_REBUILT {
+        run(&mut c, sql).await;
+    }
+    replica.resume(&mut c, Resume::Send).await.unwrap();
+}
+
+/// An earlier build of this layout may have marked rows before this one opens the database, or open
+/// it after this one marked them. Either way the next install lays its own triggers, and a cup
+/// taken out of a box whose deletion was skipped is sent, though the box is deleted by the other
+/// build's triggers than those the cup was marked by; a jug that went with its box is not.
+#[tokio::test]
+async fn marks_of_one_build_of_the_layout_lose_nothing_under_the_triggers_of_another() {
+    for (first_build, older_marks) in [(true, true), (true, false), (false, true), (false, false)] {
+        let world = World::new(12);
+        let mut c = world.connect(0).await;
+        for sql in BOXED {
+            run(&mut c, sql).await;
+        }
+        run(&mut c, "CREATE TABLE spared (id INTEGER)").await;
+        // SQLite runs the trigger made last first, so the kernel's before this one.
+        run(
+            &mut c,
+            "CREATE TRIGGER spare BEFORE DELETE ON boxes
+             WHEN OLD.id IN (SELECT id FROM spared) BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .await;
+        let replica = boxed();
+        replica.install(&mut c).await.unwrap();
+        let ours: String = sqlx::query_scalar(LAID).fetch_one(&mut c).await.unwrap();
+        run(&mut c, "INSERT INTO boxes VALUES (1, 'old'), (2, 'new')").await;
+        run(
+            &mut c,
+            "INSERT INTO things VALUES (1, 'cup', 1), (2, 'jug', 2)",
+        )
+        .await;
+        replica.collect(&mut c).await.unwrap();
+        sent(&replica, &mut c).await;
+        for older in [older_marks, !older_marks] {
+            if !older {
+                replica.install(&mut c).await.unwrap();
+                let now: String = sqlx::query_scalar(LAID).fetch_one(&mut c).await.unwrap();
+                assert_eq!(now, ours);
+            } else if first_build {
+                lay_triggers_naming_boxes(&mut c).await;
+            } else {
+                lay_triggers_taking_every_clearing(&mut c).await;
+            }
+            if older == older_marks {
+                run(&mut c, "INSERT INTO spared VALUES (1)").await;
+                run(&mut c, "DELETE FROM boxes WHERE id = 1").await;
+                run(&mut c, "UPDATE things SET box_id = NULL WHERE id = 1").await;
+                run(&mut c, "DELETE FROM spared").await;
+                if !older || !first_build {
+                    let pending: i64 =
+                        sqlx::query_scalar("SELECT count(*) FROM fongo_dirty WHERE cleared < 0")
+                            .fetch_one(&mut c)
+                            .await
+                            .unwrap();
+                    assert_eq!(pending, 2);
+                }
+            }
+        }
+        run(&mut c, "DELETE FROM boxes").await;
+        replica.collect(&mut c).await.unwrap();
+        let mut out: Vec<String> = sent(&replica, &mut c)
+            .await
+            .iter()
+            .map(|c| format!("{} {} {:?}", c.collection, c.field, c.value))
+            .collect();
+        out.sort();
+        assert_eq!(
+            out,
+            [
+                "boxes $deleted Int(1)",
+                "boxes $deleted Int(1)",
+                "things box_id Null"
+            ],
+            "first build {first_build}, older marks {older_marks}"
+        );
+    }
+}
+
 /// Capture is intact where it was never laid: a first install in steps part of the way through,
-/// and a collection the registry gains or loses.
+/// and a collection the registry gains or loses. The one lost names no other: a registry lacking
+/// one whose rows name its own is refused.
 #[tokio::test]
 async fn capture_never_laid_is_not_taken_for_lost() {
     let world = World::new(13);
@@ -1187,6 +1507,27 @@ async fn capture_never_laid_is_not_taken_for_lost() {
     assert!(!both.suspended(&mut c).await.unwrap());
     both.install(&mut c).await.unwrap();
     both.collect(&mut c).await.unwrap();
+    let refused = books.install(&mut c).await;
+    assert!(
+        matches!(&refused, Err(Error::NewerRegistry { collection, .. }) if collection == "notes"),
+        "{refused:?}"
+    );
+    assert!(!books.suspended(&mut c).await.unwrap());
+
+    let mut c = database(&world, 1).await;
+    run(
+        &mut c,
+        "CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .await;
+    run(&mut c, "INSERT INTO books (title) VALUES ('Romola')").await;
+    run(&mut c, "INSERT INTO tags (name) VALUES ('novel')").await;
+    let mut tagged = books.registry().collections().to_vec();
+    tagged.push(Collection::minted("tags", "tags", "id").field("name"));
+    let tagged = Replica::new(Registry::new(tagged).unwrap());
+    books.install(&mut c).await.unwrap();
+    assert!(!tagged.suspended(&mut c).await.unwrap());
+    tagged.install(&mut c).await.unwrap();
     books.install(&mut c).await.unwrap();
     assert!(!books.suspended(&mut c).await.unwrap());
     books.collect(&mut c).await.unwrap();
@@ -1914,13 +2255,13 @@ const ADD_YEAR: &[&str] = &[
 ];
 
 /// An application update brings both a kernel of a later layout and a migration of its own, so
-/// the first call on its database, at layout 6, 5, 4 or 3, is a suspend. It suspends, the migration
-/// runs, and the resume keeps everything: a write captured before and not collected is sent,
+/// the first call on its database, at layout 8, 7, 6, 5, 4 or 3, is a suspend. It suspends, the
+/// migration runs, and the resume keeps everything: a write captured before and not collected is sent,
 /// what came from elsewhere stays, a write made while suspended is sent or kept as asked, and
 /// capture works after.
 #[tokio::test]
 async fn an_older_layout_suspends_for_a_migration_and_resumes() {
-    for layout in [6, 5, 4, 3] {
+    for layout in [8, 7, 6, 5, 4, 3] {
         for how in [Resume::Send, Resume::Baseline] {
             let at = format!("layout {layout}, {how:?}");
             let world = World::new(12);
@@ -1944,11 +2285,16 @@ async fn an_older_layout_suspends_for_a_migration_and_resumes() {
             )
             .await;
             if layout == 6 {
+                support::uncleared_marks(&mut c).await;
                 run(
                     &mut c,
                     "UPDATE fongo_meta SET value = 6 WHERE key = 'layout'",
                 )
                 .await;
+            } else if layout == 7 {
+                support::uncleared_marks(&mut c).await;
+            } else if layout == 8 {
+                support::unindexed_outbox(&mut c).await;
             } else {
                 support::unnumbered_marks(&mut c).await;
             }
@@ -2331,4 +2677,68 @@ async fn missing_replace_capture_requires_resume() {
         replica.resume(&mut c, Resume::Send).await.unwrap();
         assert!(!replica.suspended(&mut c).await.unwrap());
     }
+}
+
+/// The number `sql` answers.
+async fn number(conn: &mut SqliteConnection, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(conn).await.unwrap()
+}
+
+/// Opening again a database nothing has changed since, and collecting or applying nothing in it,
+/// changes no page: another connection's caches stay good, and the write-ahead log does not grow.
+/// Each reads the kernel's settings at once, not once for each thing recorded of each collection.
+#[tokio::test]
+async fn a_call_that_finds_nothing_to_do_writes_nothing() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("guards-unchanged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for journal in ["delete", "wal"] {
+        let path = dir.join(format!("{journal}.db"));
+        let (mut a, mut b) = two_connections(&path, journal).await;
+        let replica = Replica::new(registry());
+        replica.install(&mut a).await.unwrap();
+        for sql in [
+            "INSERT INTO books (title, isbn) VALUES ('Middlemarch', '1')",
+            "INSERT INTO notes (book_id, body) VALUES (1, 'x')",
+        ] {
+            run(&mut a, sql).await;
+        }
+        replica.collect(&mut a).await.unwrap();
+        assert!(sends(&sent(&replica, &mut a).await, "Middlemarch"));
+        if journal == "wal" {
+            run(&mut a, "PRAGMA wal_checkpoint(TRUNCATE)").await;
+        }
+        for w in [
+            Writer::Install,
+            Writer::InstallStep,
+            Writer::Collect,
+            Writer::CollectStep,
+            Writer::Apply,
+        ] {
+            let before = number(&mut b, "PRAGMA data_version").await;
+            let changes = number(&mut a, "SELECT total_changes()").await;
+            let visits = Visits::watch(&mut a).await;
+            write(w, &replica, &mut a).await.unwrap();
+            let tally = visits.take();
+            let changed = number(&mut a, "SELECT total_changes()").await - changes;
+            let after = number(&mut b, "PRAGMA data_version").await;
+            let log = std::fs::metadata(dir.join("wal.db-wal")).map_or(0, |m| m.len());
+            let settings: Vec<(u64, String)> = tally
+                .0
+                .iter()
+                .filter(|(text, _)| text.contains("fongo_meta") && !text.starts_with("CREATE"))
+                .map(|(text, cost)| {
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    (cost.statements, text)
+                })
+                .collect();
+            let ran: u64 = settings.iter().map(|(n, _)| n).sum();
+            assert!(
+                before == after && log == 0 && changed == 0 && ran <= 4,
+                "{journal} {w:?}: data_version {before} to {after}, {log} bytes of log, {changed} \
+                 rows written, and {ran} statements on the settings:\n{settings:#?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

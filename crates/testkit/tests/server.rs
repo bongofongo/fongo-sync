@@ -3,11 +3,12 @@ use std::net::TcpStream;
 
 use fongo_sync_client::protocol::api::{
     BATCHES_CLAIMING_PATH, BATCHES_PATH, BLOB_CHUNK_PATH, BLOB_COMPLETE_PATH, BLOB_PATH,
-    BLOB_WHOLE_PATH, BLOBS_CLAIM_PATH, BLOBS_QUERY_PATH, BLOBS_RETIRE_PATH, BlobIds, Capabilities,
-    CreateLibrary, DEVICES_PATH, Devices, ENTITLEMENT_PATH, ErrorBody, ErrorCode, LIBRARIES_PATH,
-    NOTIFICATIONS_PATH, REMOVE_DEVICE_PATH, RetireBlobs, SETTLED_PATH, STATUS_PATH, devices_path,
+    BLOB_WHOLE_PATH, BLOBS_CLAIM_PATH, BLOBS_QUERY_PATH, BLOBS_RETIRE_PATH, BatchPage, BlobIds,
+    Capabilities, CreateLibrary, DEVICES_PATH, Devices, ENTITLEMENT_PATH, ErrorBody, ErrorCode,
+    LIBRARIES_PATH, NOTIFICATIONS_PATH, REMOVE_DEVICE_PATH, ReadBatches, RetireBlobs, SETTLED_PATH,
+    STATUS_PATH, devices_path,
 };
-use fongo_sync_client::protocol::{BlobId, LibraryId, SigningKey, sign_request};
+use fongo_sync_client::protocol::{BlobId, ContentHash, LibraryId, SigningKey, sign_request};
 use fongo_sync_client::sqlite::core::Value;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{
@@ -509,6 +510,55 @@ fn signed_to(
         headers: auth.headers().into(),
         body,
     }
+}
+
+/// A server that offers it compares the envelope a reader names with the one it stores: where they
+/// are the same it leaves it out and says so, and otherwise answers as a read from one before does.
+/// One that does not offer it refuses the read, as a server from before it does.
+#[tokio::test]
+async fn a_read_that_names_the_envelope_it_holds_is_answered_without_it_where_offered() {
+    let server = TestServer::new();
+    let mut devices = devices(&server, 1).await;
+    for title in ["Middlemarch", "Romola", "Silas Marner"] {
+        devices[0]
+            .execute(&format!("INSERT INTO books (title) VALUES ('{title}')"))
+            .await
+            .unwrap();
+        devices[0].sync(&server).await.unwrap();
+    }
+    let credentials = &devices[0].credentials;
+    let log = server.log(credentials.library_id());
+    let mut nonce = 0;
+    let mut read = |after: u64, have: Option<&[u8]>| {
+        nonce += 1;
+        let read = ReadBatches {
+            after,
+            limit: Some(1),
+            have: have.map(|envelope| ContentHash::of(envelope).0),
+        };
+        let path = format!("{BATCHES_PATH}?{}", read.to_query());
+        let request = signed_to(&server, credentials, Method::Get, &path, vec![], nonce);
+        server.send(request)
+    };
+    let refusal = read(3, Some(&log[2])).await.unwrap();
+    assert_eq!(refusal.status, ErrorCode::MalformedRequest.status());
+
+    server.offer_read_have(true);
+    // Nothing new: a page of three bytes in place of the envelope.
+    assert_eq!(read(3, Some(&log[2])).await.unwrap().body, [1, 2, 0]);
+    let next = BatchPage::decode(&read(1, Some(&log[0])).await.unwrap().body).unwrap();
+    assert!(next.matched && next.more);
+    assert_eq!(next.batches[0].seq, 2);
+    assert_eq!(next.batches[0].envelope, log[1]);
+    // Another envelope there, or none.
+    for after in [3, 4] {
+        let plain = read(after - 1, None).await.unwrap().body;
+        assert_eq!(read(after, Some(&log[0])).await.unwrap().body, plain);
+    }
+    // A read without `have`, as every client before it sends, is as it was.
+    let plain = BatchPage::decode(&read(2, None).await.unwrap().body).unwrap();
+    assert!(!plain.matched);
+    assert_eq!(plain.batches[0].envelope, log[2]);
 }
 
 /// A retirement through a position past the log's head is malformed, which is answered before

@@ -1,0 +1,402 @@
+//! Writes the fixture in `FIXTURE_DIR`: the database of a device this revision's own crates wrote,
+//! and what its server held. See the README beside the fixture for how to run this.
+
+#[allow(dead_code)]
+#[path = "../../client/tests/support/store.rs"]
+mod store;
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use fongo_sync_client::sqlite::core::Strategy;
+use fongo_sync_client::sqlite::{Collection, Fetch, LocalDefault, Registry, Replica};
+use fongo_sync_client::{
+    Credentials, Error, Request, Response, Transport, TransportError, download, list_devices,
+    note_files, upload,
+};
+use fongo_sync_testkit::{Device, Endpoint, TestServer, join, new_library};
+use serde_json::json;
+use sqlx::ConnectOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode};
+use store::MemStore;
+
+/// The application's own schema, after bookmole's: records with ids of their own, children that
+/// hang from them, records keyed by their fields, files, and tables the registry does not sync.
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE books (
+        id INTEGER PRIMARY KEY,
+        title TEXT NOT NULL,
+        isbn_13 TEXT UNIQUE,
+        series TEXT,
+        series_index REAL,
+        last_modified INTEGER NOT NULL DEFAULT 0,
+        reader_cover BLOB)",
+    "CREATE TABLE highlights (
+        id INTEGER PRIMARY KEY,
+        book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        text TEXT NOT NULL,
+        page INTEGER)",
+    "CREATE TABLE notes (
+        id INTEGER PRIMARY KEY,
+        book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+        highlight_id INTEGER REFERENCES highlights(id) ON DELETE SET NULL,
+        file_path TEXT NOT NULL UNIQUE,
+        last_modified INTEGER NOT NULL)",
+    "CREATE TABLE note_bodies (
+        note_id INTEGER NOT NULL PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+        body TEXT NOT NULL)",
+    "CREATE TABLE book_tags (
+        book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        tag TEXT NOT NULL,
+        source TEXT NOT NULL,
+        PRIMARY KEY (book_id, tag, source))",
+    "CREATE TABLE book_lists (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+    "CREATE TABLE store_files (
+        id INTEGER PRIMARY KEY,
+        book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+        format TEXT NOT NULL,
+        content BLOB)",
+    "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)",
+    "CREATE TABLE cover_backfill (
+        book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+        tried_at INTEGER)",
+];
+
+/// What the application's next version adds, which the other device already has.
+const LATER: &[&str] = &[
+    "ALTER TABLE books ADD COLUMN publisher TEXT",
+    "CREATE TABLE flashcards (
+        id INTEGER PRIMARY KEY,
+        book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        word TEXT NOT NULL)",
+];
+
+fn registry(later: bool) -> Registry {
+    let mut books = Collection::minted("books", "books", "id")
+        .field("title")
+        .field("isbn_13")
+        .field("series")
+        .field("series_index")
+        .field_with("last_modified", Strategy::Max)
+        .file_fetched("reader_cover", Fetch::Automatic)
+        .identity(&["isbn_13"])
+        .together(&["series", "series_index"])
+        .local_dependent("cover_backfill", "book_id");
+    if later {
+        books = books.field("publisher");
+    }
+    let mut collections = vec![
+        books,
+        Collection::minted("highlights", "highlights", "id")
+            .owner("book_id", "books")
+            .field("text")
+            .field("page"),
+        Collection::minted("notes", "notes", "id")
+            .reference("book_id", "books")
+            .reference("highlight_id", "highlights")
+            .field("file_path")
+            .identity(&["file_path"])
+            .local_default("last_modified", LocalDefault::Sql("unixepoch()".into())),
+        Collection::natural("note_bodies", "note_bodies", &["note_id"])
+            .owner("note_id", "notes")
+            .field_reporting_conflicts("body"),
+        Collection::natural("book_tags", "book_tags", &["book_id", "tag", "source"])
+            .owner("book_id", "books")
+            .field("tag")
+            .field("source"),
+        Collection::minted("book_lists", "book_lists", "id").field("name"),
+        Collection::minted("store_files", "store_files", "id")
+            .reference("book_id", "books")
+            .field("format")
+            .file_fetched("content", Fetch::OnDemand),
+    ];
+    if later {
+        collections.push(
+            Collection::minted("flashcards", "flashcards", "id")
+                .owner("book_id", "books")
+                .field("word"),
+        );
+    }
+    Registry::new(collections).unwrap()
+}
+
+async fn device(path: &Path, credentials: Credentials, later: bool) -> Device {
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true)
+        .connect()
+        .await
+        .unwrap();
+    for sql in SCHEMA.iter().chain(if later { LATER } else { &[] }) {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    Device::install(conn, Replica::new(registry(later)), credentials)
+        .await
+        .unwrap()
+}
+
+async fn run(d: &mut Device, statements: &[&str]) {
+    for sql in statements {
+        d.execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+async fn put(d: &mut Device, store: &MemStore, sql: &str, bytes: &str) {
+    let file = store.put(bytes.as_bytes());
+    sqlx::query(sql)
+        .bind(file.encode())
+        .execute(&mut d.conn)
+        .await
+        .unwrap();
+}
+
+/// Every row of every table of the application's, each column as SQLite quotes it.
+async fn rows(conn: &mut SqliteConnection) -> Vec<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table'
+            AND name NOT LIKE 'fongo_%' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    let mut out = Vec::new();
+    for table in tables {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT 'quote(' || name || ')' FROM pragma_table_info(?)")
+                .bind(&table)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        let sql = format!(
+            "SELECT '{table} ' || {} FROM {table} ORDER BY 1",
+            columns.join(" || ' ' || ")
+        );
+        let found: Vec<String> = sqlx::query_scalar(&sql)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        out.extend(found);
+    }
+    out
+}
+
+/// Keeps the last answer to a request for the device list, as the server wrote it.
+struct Listed(TestServer, Mutex<Vec<u8>>);
+
+impl Transport for Listed {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let listing = Endpoint::of(&request) == Endpoint::Devices;
+        let response = self.0.send(request).await?;
+        if listing {
+            *self.1.lock().unwrap() = response.body.clone();
+        }
+        Ok(response)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn send_files(d: &mut Device, store: &MemStore, server: &TestServer) {
+    let sent = upload(
+        &mut d.conn,
+        &d.replica,
+        server,
+        &d.credentials,
+        store,
+        || server.time(),
+        9,
+    )
+    .await
+    .unwrap();
+    println!("upload {sent:?}");
+}
+
+#[tokio::test]
+async fn write_fixture() {
+    let out = PathBuf::from(std::env::var("FIXTURE_DIR").expect("FIXTURE_DIR"));
+    let work = std::env::temp_dir().join(format!("fixture-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let server = TestServer::new();
+    server.offer_files(true);
+    let made = new_library(&server).await.unwrap();
+    let joined = join(&server, &made).await.unwrap();
+    let mut a = device(&work.join("a.db"), made, false).await;
+    let mut b = device(&work.join("b.db"), joined, true).await;
+    let (a_store, b_store) = (MemStore::new(), MemStore::new());
+
+    // A library made on one device, its cover uploaded, taken up by the other.
+    run(&mut a, &[
+        "INSERT INTO settings VALUES ('theme', 'dark')",
+        "INSERT INTO books (title, isbn_13, series, series_index, last_modified) VALUES
+            ('Middlemarch', '9780141439549', NULL, NULL, 100),
+            ('Adam Bede', '9780140436648', NULL, NULL, 100),
+            ('Phineas Finn', NULL, 'Palliser', 2.0, 100)",
+        "INSERT INTO cover_backfill VALUES (1, 5), (2, 5)",
+        "INSERT INTO highlights (book_id, text, page) VALUES
+            (1, 'the growing good of the world', 838), (2, 'our deeds determine us', 315),
+            (1, 'a roar on the other side of silence', 194)",
+        "INSERT INTO notes (book_id, highlight_id, file_path, last_modified) VALUES
+            (1, 1, 'middlemarch.md', 100), (2, NULL, 'adam-bede.md', 100)",
+        "INSERT INTO note_bodies VALUES (1, 'Read slowly.'), (2, 'Hetty.')",
+        "INSERT INTO book_tags VALUES (1, 'classic', 'user'), (2, 'classic', 'user'), (3, 'politics', 'user')",
+    ]).await;
+    put(
+        &mut a,
+        &a_store,
+        "UPDATE books SET reader_cover = ? WHERE id = 1",
+        "Middlemarch's cover",
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    send_files(&mut a, &a_store, &server).await;
+    b.sync(&server).await.unwrap();
+
+    // Edits both ways, a row deleted by each, and one book made on both and found to be one.
+    run(&mut b, &[
+        "UPDATE books SET title = 'Middlemarch: A Study of Provincial Life', last_modified = 200 WHERE isbn_13 = '9780141439549'",
+        "DELETE FROM highlights WHERE page = 194",
+        "INSERT INTO books (title, isbn_13, last_modified) VALUES ('Silas Marner', '9780141439754', 210)",
+        "INSERT INTO book_tags SELECT id, 'short', 'user' FROM books WHERE title = 'Silas Marner'",
+    ]).await;
+    run(&mut a, &[
+        "DELETE FROM books WHERE title = 'Adam Bede'",
+        "INSERT INTO books (title, isbn_13, last_modified) VALUES ('Silas Marner', '9780141439754', 205)",
+        "INSERT INTO highlights (book_id, text, page) SELECT id, 'the spinning-wheels hummed busily', 5 FROM books WHERE title = 'Silas Marner'",
+    ]).await;
+    for _ in 0..2 {
+        b.sync(&server).await.unwrap();
+        a.sync(&server).await.unwrap();
+    }
+
+    // What the next version of the application writes, which A's registry does not declare; a list
+    // of one name made on each device, which only one of them can show; and a cover and a book file.
+    run(&mut b, &[
+        "UPDATE books SET publisher = 'Penguin' WHERE title = 'Silas Marner'",
+        "INSERT INTO flashcards (book_id, word) SELECT id, 'weaver' FROM books WHERE title = 'Silas Marner'",
+        "INSERT INTO book_lists (name) VALUES ('To read')",
+    ]).await;
+    put(
+        &mut b,
+        &b_store,
+        "UPDATE books SET reader_cover = ? WHERE title = 'Silas Marner'",
+        "Silas Marner's cover",
+    )
+    .await;
+    put(&mut b, &b_store, "INSERT INTO store_files (book_id, format, content) SELECT id, 'epub', ? FROM books WHERE title = 'Silas Marner'", "Silas Marner's text").await;
+    b.sync(&server).await.unwrap();
+    send_files(&mut b, &b_store, &server).await;
+    run(
+        &mut a,
+        &["INSERT INTO book_lists (name) VALUES ('To read')"],
+    )
+    .await;
+    a.sync(&server).await.unwrap();
+    // A's download of the cover stops at its first chunk.
+    server.drop_at(Endpoint::ChunkDown, 1);
+    let cut = download(
+        &mut a.conn,
+        &a.replica,
+        &server,
+        &a.credentials,
+        &a_store,
+        || server.time(),
+        9,
+    )
+    .await;
+    println!("download {cut:?}");
+
+    // Both edit one note's text. A's sync receives B's, sends its own and never learns that it
+    // arrived, so it ends without returning the conflict; its new cover is not uploaded either.
+    run(
+        &mut b,
+        &["UPDATE note_bodies SET body = 'Read slowly, twice.' WHERE body = 'Read slowly.'"],
+    )
+    .await;
+    b.sync(&server).await.unwrap();
+    run(
+        &mut a,
+        &["UPDATE note_bodies SET body = 'Read slowly, in spring.' WHERE body = 'Read slowly.'"],
+    )
+    .await;
+    put(
+        &mut a,
+        &a_store,
+        "UPDATE books SET reader_cover = ? WHERE title = 'Phineas Finn'",
+        "Phineas Finn's cover",
+    )
+    .await;
+    server.reset_after(Endpoint::ClaimingAppend, 1);
+    let lost = a.sync(&server).await;
+    assert!(matches!(lost, Err(Error::Transport(_))), "{lost:?}");
+    let sent = server.log_len();
+
+    // Edits collected and not sent, then edits not collected, of every kind.
+    run(&mut a, &[
+        "UPDATE books SET series_index = 2.5, last_modified = 300 WHERE title = 'Phineas Finn'",
+        "INSERT INTO highlights (book_id, text, page) SELECT id, 'the greatest benefit', 12 FROM books WHERE title = 'Phineas Finn'",
+    ]).await;
+    let collected = a.replica.collect_reported(&mut a.conn).await.unwrap();
+    println!("{collected:?}");
+    note_files(
+        &mut a.conn,
+        a.credentials.library_id(),
+        &collected.files,
+        server.time(),
+    )
+    .await
+    .unwrap();
+    run(&mut a, &[
+        "INSERT INTO books (title, last_modified) VALUES ('Romola', 310)",
+        "INSERT INTO notes (book_id, file_path, last_modified) SELECT id, 'romola.md', 310 FROM books WHERE title = 'Romola'",
+        "INSERT INTO note_bodies SELECT id, 'Florence.' FROM notes WHERE file_path = 'romola.md'",
+        "UPDATE highlights SET page = 6 WHERE page = 5",
+        "DELETE FROM book_tags WHERE tag = 'politics'",
+    ]).await;
+    let shown = rows(&mut a.conn).await;
+    let inspection = a.replica.inspect(&mut a.conn).await.unwrap();
+    println!(
+        "held {:?}\nuncollected {:?}\naliases {:?}",
+        inspection.held, inspection.uncollected, inspection.aliases
+    );
+
+    // B goes on without A.
+    run(&mut b, &["UPDATE books SET title = 'Phineas Finn, the Irish Member', last_modified = 400 WHERE title = 'Phineas Finn'"]).await;
+    b.sync(&server).await.unwrap();
+
+    let listed = Listed(server.clone(), Mutex::default());
+    list_devices(&listed, &a.credentials, || server.time())
+        .await
+        .unwrap();
+    let devices: serde_json::Value = serde_json::from_slice(&listed.1.lock().unwrap()).unwrap();
+    let library = a.credentials.library_id();
+    let record = json!({
+        "library": hex(&library.0),
+        "credentials": hex(&a.credentials.to_bytes()),
+        "devices": devices,
+        "log": server.log(library).iter().map(|e| hex(e)).collect::<Vec<_>>(),
+        "log_when_closed": sent,
+        "server_files": ["Middlemarch's cover", "Silas Marner's cover", "Silas Marner's text"],
+        "device_files": ["Middlemarch's cover", "Phineas Finn's cover"],
+        "rows": shown,
+    });
+    std::fs::write(
+        out.join("server.json"),
+        serde_json::to_string_pretty(&record).unwrap() + "\n",
+    )
+    .unwrap();
+
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&mut a.conn)
+        .await
+        .unwrap();
+    sqlx::Connection::close(a.conn).await.unwrap();
+    assert!(!work.join("a.db-wal").exists());
+    std::fs::copy(work.join("a.db"), out.join("device.db")).unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+}

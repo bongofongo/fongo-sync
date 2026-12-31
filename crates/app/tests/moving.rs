@@ -11,15 +11,16 @@ use fongo_sync_app::{
     BoxError, Config, CredentialStore, Identity, IdentityFile, Keychain, KeychainError, Library,
     MembershipError, MemoryKeychain, NEXT_IDENTITY_FILE, Purpose, Registration, Remake, SyncError,
 };
-use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::{Devices, ErrorBody, ErrorCode};
+use fongo_sync_client::protocol::{Envelope, LibraryId};
+use fongo_sync_client::sqlite::core::{Gid, Strategy};
 use fongo_sync_client::sqlite::{Collection, Registry};
 use fongo_sync_client::{
     Credentials, Error as ClientError, Request, Response, Transport, TransportError,
 };
 use fongo_sync_testkit::{Endpoint, TestServer};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use zeroize::Zeroizing;
 
 const SCHEMA: [&str; 2] = [
@@ -374,12 +375,18 @@ impl<S: CredentialStore> Shelf<S> {
 
     async fn exec(&self, sql: &str) {
         let mut conn = self.conn().await;
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
 
     async fn rows(&self, sql: &str) -> Vec<String> {
         let mut conn = self.conn().await;
-        sqlx::query_scalar(sql).fetch_all(&mut conn).await.unwrap()
+        sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_all(&mut conn)
+            .await
+            .unwrap()
     }
 
     async fn titles(&self) -> Vec<String> {
@@ -506,6 +513,26 @@ impl<S: CredentialStore> Shelf<S> {
 
     fn next_file(&self) -> PathBuf {
         self.dir.join(NEXT_IDENTITY_FILE)
+    }
+
+    /// A copy of the database, beside it.
+    async fn back_up(&self) -> PathBuf {
+        let copy = self.dir.join("backup.db");
+        self.exec(&format!("VACUUM INTO '{}'", copy.display()))
+            .await;
+        copy
+    }
+
+    /// Puts the copy `saved` in the database's place and stores `identity`, as a restore of both
+    /// while the library stays open would, without the devices' keys that copy kept: what the next
+    /// sync knows of them is then what the open library kept in memory.
+    async fn put_back(&self, saved: &Path, identity: &Identity) {
+        for beside in ["library.db-wal", "library.db-shm"] {
+            let _ = std::fs::remove_file(self.dir.join(beside));
+        }
+        std::fs::copy(saved, self.dir.join("library.db")).unwrap();
+        self.exec("DELETE FROM fongo_client_listed").await;
+        self.store.store(identity).await.unwrap();
     }
 }
 
@@ -784,7 +811,8 @@ async fn a_limited_stored_sync_is_due_again_and_resumes_after_restart() {
     drop(scheduler);
 
     // The in-memory notification is gone. An opening sync still resumes
-    // from the saved cursor, including the one-page verification read.
+    // from the saved cursor, including the one-page verification read and
+    // a second read of the last envelope, which does not open.
     let reopened = Scheduler::new(&b.dir, id, "1");
     let next = reopened
         .schedule(&mut conn, b.library.replica())
@@ -801,7 +829,7 @@ async fn a_limited_stored_sync_is_due_again_and_resumes_after_restart() {
         matches!(outcome, IfDue::Ran(ref synced) if !synced.needs_another_round()),
         "{outcome:?}"
     );
-    assert_eq!(server.count(Endpoint::Read) - reads, 2);
+    assert_eq!(server.count(Endpoint::Read) - reads, 3);
     let requests = server.requests();
     let outcome = limited
         .sync_stored_if_due(&reopened, &server, &b.store, || server.time(), &mut ())
@@ -984,6 +1012,55 @@ async fn a_move_that_stopped_after_it_committed_is_finished() {
     for d in [&a, &b] {
         assert_eq!(d.titles().await, ["Felix Holt", "Middlemarch"]);
     }
+}
+
+/// The identity stored is still the old library's, which the server may go on serving: the devices
+/// asked about there are not those of the library the database is on, so neither call asks the
+/// server, and both name the library to finish the move to, as a sync does.
+#[tokio::test]
+async fn devices_are_neither_listed_nor_removed_in_a_library_the_database_moved_from() {
+    let server = Server::default();
+    server.offer_removal(true);
+    let (a, b) = pair(&server, "devices-moved").await;
+    let device = b.identity().await.credentials.device_id();
+    *a.store.stop.lock().unwrap() = Some(Stop::Moved);
+    let forced = Remake {
+        force: true,
+        ..asked(a.on().await)
+    };
+    let stopped = a.remake_as(&server, forced).await;
+    *a.store.stop.lock().unwrap() = None;
+    assert!(
+        matches!(stopped, Err(MembershipError::Store(_))),
+        "{stopped:?}"
+    );
+    let to = a.next().await.credentials.library_id();
+    assert_eq!(a.moved_away(&server).await, to);
+
+    let requests = server.requests();
+    let listed = a
+        .library
+        .list_devices(&server, &a.store, || server.time())
+        .await;
+    let removed = a
+        .library
+        .remove_device(&server, &a.store, device, || server.time())
+        .await;
+    let named = |got: &MembershipError| matches!(got, MembershipError::Client(ClientError::MovedAway { to: now }) if *now == to);
+    assert!(
+        listed.as_ref().is_err_and(named) && removed.as_ref().is_err_and(named),
+        "{listed:?}\n{removed:?}"
+    );
+    assert_eq!(server.requests(), requests);
+    b.sync(&server).await.unwrap();
+
+    a.finish(to).await.unwrap();
+    let listed = a
+        .library
+        .list_devices(&server, &a.store, || server.time())
+        .await
+        .unwrap();
+    assert_eq!(listed.devices.len(), 1, "{listed:?}");
 }
 
 #[tokio::test]
@@ -2522,4 +2599,667 @@ async fn a_move_before_admission_cannot_retarget_a_stored_job() {
         .await
         .unwrap();
     assert!(matches!(retry, IfDue::Ran(synced) if synced.sent() > 0));
+}
+
+/// How many device lists the server is asked for while `d`, as its application would, syncs as
+/// the identity it stores and receives something.
+async fn lists_to_receive(d: &Shelf, server: &Server) -> usize {
+    let asked = server.count(Endpoint::Devices);
+    let synced = d
+        .library
+        .sync_stored(server, &d.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(synced.received() > 0, "{synced:?}");
+    server.count(Endpoint::Devices) - asked
+}
+
+/// `a` writes `title` and sends it.
+async fn send(a: &Shelf, server: &Server, title: &str) {
+    a.add(title).await;
+    a.sync(server).await.unwrap();
+}
+
+/// The identity is read from its store for every sync, and what the last one learned of the
+/// library's devices is kept beside it: only an envelope of a device not met before costs a
+/// device list, whichever clone syncs and whatever asked it to.
+#[tokio::test]
+async fn a_stored_sync_asks_for_the_device_list_only_for_a_device_not_met_before() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists").await;
+    send(&a, &server, "Romola").await;
+    // The sync that made them a pair, though not as the stored identity, left it in the database.
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+
+    send(&a, &server, "Adam Bede").await;
+    let asked = server.count(Endpoint::Devices);
+    let scheduler = Scheduler::new(&b.dir, b.on().await, "1");
+    let ran = b
+        .library
+        .with_round_limit(1)
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&ran, IfDue::Ran(synced) if synced.received() > 0),
+        "{ran:?}"
+    );
+    assert_eq!(server.count(Endpoint::Devices) - asked, 0);
+
+    let c = shelf("lists-c", &[]).await;
+    c.join(&server, &a.identity().await.credentials.recovery_code())
+        .await;
+    c.sync(&server).await.unwrap();
+    send(&c, &server, "Silas Marner").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    send(&c, &server, "Theophrastus Such").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+    assert_eq!(
+        b.titles().await,
+        [
+            "Adam Bede",
+            "Felix Holt",
+            "Middlemarch",
+            "Romola",
+            "Silas Marner",
+            "Theophrastus Such"
+        ]
+    );
+}
+
+/// The devices of the library are kept in the database too, so that the first sync that receives
+/// something after a restart asks for no list either, where no device is new.
+#[tokio::test]
+async fn a_stored_sync_after_a_restart_asks_for_no_device_list() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-restart").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let b = b.reopen().await;
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+
+    // The scheduler's syncs go by it as well.
+    let b = b.reopen().await;
+    send(&a, &server, "Adam Bede").await;
+    let asked = server.count(Endpoint::Devices);
+    let scheduler = fongo_sync_app::Scheduler::new(&b.dir, b.on().await, "1");
+    let ran = b
+        .library
+        .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&ran, fongo_sync_app::IfDue::Ran(synced) if synced.received() > 0),
+        "{ran:?}"
+    );
+    assert_eq!(server.count(Endpoint::Devices) - asked, 0);
+
+    let c = shelf("lists-restart-c", &[]).await;
+    c.join(&server, &a.identity().await.credentials.recovery_code())
+        .await;
+    c.sync(&server).await.unwrap();
+    send(&c, &server, "Silas Marner").await;
+    let b = b.reopen().await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+}
+
+/// What was learned of one library's devices is not carried into the library a device moves to,
+/// whether the application asked for the move or a sync finished it.
+#[tokio::test]
+async fn a_stored_sync_asks_for_the_device_list_afresh_after_a_move() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-move").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    delete(&server, &a).await;
+    let code = a.remake(&server).await;
+    b.follow(&server, &code).await;
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    send(&a, &server, "Adam Bede").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+
+    delete(&server, &b).await;
+    b.stopped_at(&server, Stop::Moved).await;
+    let to = b.next().await.credentials;
+    a.follow(&server, &to.recovery_code()).await;
+    send(&a, &server, "Silas Marner").await;
+    // This sync finishes the move, then receives from the library moved to.
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    assert_eq!(b.on().await, to.library_id());
+    send(&a, &server, "Theophrastus Such").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+}
+
+/// A device that left and joined again is another device, which learns the library's devices
+/// itself.
+#[tokio::test]
+async fn a_stored_sync_asks_for_the_device_list_afresh_after_a_rejoin() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-rejoin").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let left = b.identity().await.credentials;
+    b.library.leave(&b.store).await.unwrap();
+    b.join(&server, &left.recovery_code()).await;
+    assert_ne!(b.identity().await.credentials.device_id(), left.device_id());
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+}
+
+/// Another process may leave and join again while this one has the library open. The next sync
+/// here goes as the device stored now, and with nothing learned as the one before.
+#[tokio::test]
+async fn a_stored_sync_goes_as_the_identity_another_process_stored() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-elsewhere").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let left = b.identity().await.credentials;
+
+    let elsewhere = open(&b.dir).await;
+    let store = Stopping::new(&b.dir, &b.keys);
+    elsewhere.leave(&store).await.unwrap();
+    elsewhere
+        .join(&server, SERVER, &store, &left.recovery_code(), || {
+            server.time()
+        })
+        .await
+        .unwrap();
+    let stored = store.load().await.unwrap().unwrap().credentials;
+    assert_ne!(stored.device_id(), left.device_id());
+
+    let sent = server.log(left.library_id()).len();
+    b.add("Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+    let log = server.log(left.library_id());
+    assert!(log.len() > sent);
+    for envelope in &log[sent..] {
+        assert_eq!(
+            Envelope::decode(envelope).unwrap().device,
+            stored.device_id()
+        );
+    }
+    send(&a, &server, "Adam Bede").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 0);
+}
+
+/// A scheduled sync that finds the library gone, or the schedule and the stored identity on two
+/// libraries, keeps none of what the last sync went as, as one asked for keeps none: were the same
+/// identity stored again, the next sync asks for the device list afresh. One that only finds
+/// automatic sync turned off keeps it, as the device is still on the library.
+#[tokio::test]
+async fn a_scheduled_sync_that_finds_the_library_left_forgets_what_it_synced_as() {
+    use fongo_sync_app::{IfDue, Scheduler};
+
+    for (case, lists) in [("turned-off", 0), ("uninstalled", 1), ("changed", 1)] {
+        let server = Server::default();
+        let (a, b) = pair(&server, &format!("lists-{case}")).await;
+        send(&a, &server, "Romola").await;
+        lists_to_receive(&b, &server).await;
+        let (identity, id) = (b.identity().await, b.on().await);
+        let saved = b.back_up().await;
+
+        let mut scheduled = id;
+        if case == "changed" {
+            scheduled.0[0] ^= 1;
+        }
+        let scheduler = Scheduler::new(scratch(&format!("lists-{case}-schedule")), scheduled, "1");
+        match case {
+            "turned-off" => scheduler.set_automatic(false).await.unwrap(),
+            "uninstalled" => {
+                let elsewhere = open(&b.dir).await;
+                elsewhere.leave(&b.store).await.unwrap();
+            }
+            _ => {}
+        }
+        let outcome = b
+            .library
+            .sync_stored_if_due(&scheduler, &server, &b.store, || server.time(), &mut ())
+            .await;
+        match &outcome {
+            Ok(IfDue::Off) => assert_ne!(case, "changed"),
+            Err(SyncError::Identity(e)) if matches!(**e, MembershipError::LibraryChanged) => {
+                assert_eq!(case, "changed");
+            }
+            _ => panic!("{case}: {outcome:?}"),
+        }
+
+        b.put_back(&saved, &identity).await;
+        send(&a, &server, "Felix Holt").await;
+        assert_eq!(lists_to_receive(&b, &server).await, lists, "{case}");
+    }
+}
+
+/// A sync that finishes a move to a library on another server syncs nothing more, and keeps
+/// nothing of the library left either.
+#[tokio::test]
+async fn a_stored_sync_that_finishes_a_move_to_another_server_forgets_the_library_left() {
+    let server = Server::default();
+    let (a, b) = pair(&server, "lists-server").await;
+    send(&a, &server, "Romola").await;
+    lists_to_receive(&b, &server).await;
+    let (identity, id) = (b.identity().await, b.on().await);
+    let saved = b.back_up().await;
+
+    delete(&server, &b).await;
+    b.stopped_at(&server, Stop::Moved).await;
+    let mut next = b.next().await;
+    next.server = "https://elsewhere.example.org".into();
+    b.store.store_next(&next).await.unwrap();
+    let synced = b
+        .library
+        .sync_stored(&server, &b.store, || server.time(), &mut ())
+        .await
+        .unwrap();
+    assert_eq!(synced.moved_to, Some(next.credentials.library_id()));
+
+    server.serve(id);
+    b.put_back(&saved, &identity).await;
+    send(&a, &server, "Felix Holt").await;
+    assert_eq!(lists_to_receive(&b, &server).await, 1);
+}
+
+/// Moves `d` by force to a library made on `to`, which still leaves the one it synced with served.
+async fn forced(d: &Shelf, to: &Server) -> Result<Identity, MembershipError> {
+    let asked = Remake {
+        force: true,
+        ..asked(d.on().await)
+    };
+    d.remake_as(to, asked).await
+}
+
+/// Syncs, which fails for the one title of `d`'s too long for `server`, naming its row.
+async fn too_long(d: &Shelf, server: &Server) {
+    let got = d.sync(server).await;
+    let Err(SyncError::Client(ClientError::ChangeTooLarge {
+        collection,
+        field,
+        key,
+        max: 4096,
+        ..
+    })) = &got
+    else {
+        panic!("{got:?}");
+    };
+    let long = d
+        .rows("SELECT '[' || id || ']' FROM books WHERE length(title) > 4096")
+        .await;
+    assert_eq!((collection.as_str(), field.as_str()), ("books", "title"));
+    assert_eq!(key.as_slice(), long);
+}
+
+/// A library moved to a server that takes shorter envelopes than the one it left: the value the
+/// old server took and the new one does not stops the sending, named by each sync, until it is
+/// shortened on one of the devices that hold it; then every device sends again. So too where the
+/// move is finished by a sync after it stopped.
+#[tokio::test]
+async fn a_value_too_long_for_the_server_moved_to_stops_sending_only_until_it_is_shortened() {
+    for stopped in [false, true] {
+        let (wide, narrow) = (Server::default(), Server::default());
+        narrow.max_batch_bytes(4096);
+        let a = shelf("narrow-a", &[&"M".repeat(10_000), "Romola"]).await;
+        let b = shelf("narrow-b", &[]).await;
+        let code = a.create(&wide).await.credentials.recovery_code();
+        b.join(&wide, &code).await;
+        converge(&[&a, &b], &wide).await;
+        assert_eq!(b.titles().await.len(), 2);
+
+        if stopped {
+            *a.store.stop.lock().unwrap() = Some(Stop::Moved);
+            assert!(matches!(
+                forced(&a, &narrow).await,
+                Err(MembershipError::Store(_))
+            ));
+            *a.store.stop.lock().unwrap() = None;
+            let got = a
+                .library
+                .sync_stored(&narrow, &a.store, || narrow.time(), &mut ())
+                .await;
+            assert!(
+                matches!(
+                    &got,
+                    Err(SyncError::Client(ClientError::ChangeTooLarge { .. }))
+                ),
+                "{got:?}"
+            );
+        } else {
+            forced(&a, &narrow).await.unwrap();
+        }
+        let code = a.identity().await.credentials.recovery_code();
+        b.follow(&narrow, &code).await;
+        a.add("Felix Holt").await;
+        b.add("Adam Bede").await;
+        for _ in 0..2 {
+            too_long(&a, &narrow).await;
+            too_long(&b, &narrow).await;
+        }
+
+        // b held the long title too, and is given the short one by a.
+        a.exec("UPDATE books SET title = 'Middlemarch' WHERE id = 1")
+            .await;
+        converge(&[&a, &b], &narrow).await;
+        let c = shelf("narrow-c", &[]).await;
+        c.join(&narrow, &code).await;
+        c.sync(&narrow).await.unwrap();
+        for d in [&a, &b, &c] {
+            assert_eq!(
+                d.titles().await,
+                ["Adam Bede", "Felix Holt", "Middlemarch", "Romola"],
+                "stopped: {stopped}"
+            );
+        }
+    }
+}
+
+/// The kernel keeps the values of a row deleted long ago and a move sends them again, though no
+/// device will show them: one too long for the server moved to stops nothing.
+#[tokio::test]
+async fn a_value_too_long_for_the_server_moved_to_stops_nothing_once_its_row_is_deleted() {
+    let (wide, narrow) = (Server::default(), Server::default());
+    narrow.max_batch_bytes(4096);
+    let a = shelf("deleted-a", &[&"M".repeat(10_000), "Romola"]).await;
+    a.create(&wide).await;
+    a.sync(&wide).await.unwrap();
+    a.exec("DELETE FROM books WHERE id = 1").await;
+    a.sync(&wide).await.unwrap();
+
+    forced(&a, &narrow).await.unwrap();
+    a.sync(&narrow).await.unwrap();
+    let b = shelf("deleted-b", &[]).await;
+    let code = a.identity().await.credentials.recovery_code();
+    b.join(&narrow, &code).await;
+    b.sync(&narrow).await.unwrap();
+    assert_eq!(b.titles().await, ["Romola"]);
+}
+
+/// A device whose tables can hold each kind of value that, too long for a server, stops the
+/// sending: a plain field, a natural key, a `Max` field and a field of an owned row.
+async fn varied(name: &str) -> Shelf {
+    let registry = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("title")
+            .field_with("best", Strategy::Max),
+        Collection::minted("notes", "notes", "id")
+            .owner("book_id", "books")
+            .field("body"),
+        Collection::natural("settings", "settings", &["key"])
+            .field("key")
+            .field("value"),
+    ])
+    .unwrap();
+    let dir = scratch(name);
+    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+    for sql in SCHEMA.iter().chain(&[
+        "ALTER TABLE books ADD COLUMN best TEXT",
+        "CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT)",
+    ]) {
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
+    }
+    conn.close().await.unwrap();
+    let mut config = Config::new(options(&dir.join("library.db")), registry);
+    config.state_dir = Some(dir.clone());
+    let keys = Arc::new(Keys::default());
+    Shelf {
+        library: Library::open(config, (), &()).await.unwrap().library,
+        store: Stopping::new(&dir, &keys),
+        dir,
+        keys,
+    }
+}
+
+/// Such a device that wrote `sql` and synced it, to a server that takes long envelopes.
+async fn varied_with(name: &str, sql: &str) -> Shelf {
+    let (a, wide) = (varied(name).await, Server::default());
+    a.exec(sql).await;
+    a.create(&wide).await;
+    a.sync(&wide).await.unwrap();
+    a
+}
+
+/// Moves `a` to a server that takes envelopes of 4096 bytes, then makes a small edit there.
+async fn narrowed(a: &Shelf) -> Server {
+    let narrow = Server::default();
+    narrow.max_batch_bytes(4096);
+    forced(a, &narrow).await.unwrap();
+    a.exec("INSERT INTO settings VALUES ('theme', 'dark')")
+        .await;
+    narrow
+}
+
+/// What a sync of `a` tells is too long to send: the collection, the field, and the row by its
+/// key and, where an error tells it, its gid.
+async fn told_too_long(
+    a: &Shelf,
+    server: &Server,
+) -> Vec<(String, String, Option<String>, Option<Gid>)> {
+    let credentials = a.identity().await.credentials;
+    let got = a
+        .library
+        .sync(server, &credentials, || server.time(), &mut ())
+        .await;
+    match got {
+        Ok(synced) => synced
+            .last()
+            .unwrap()
+            .applied
+            .too_large
+            .iter()
+            .cloned()
+            .map(|too| (too.collection, too.field, Some(too.key), None))
+            .collect(),
+        Err(SyncError::Client(ClientError::ChangeTooLarge {
+            collection,
+            field,
+            gid,
+            key,
+            ..
+        })) => vec![(collection, field, key, Some(gid))],
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// The theme a device that joins `a`'s library now is given.
+async fn theme_elsewhere(a: &Shelf, server: &Server) -> Vec<String> {
+    let b = varied("elsewhere").await;
+    let code = a.identity().await.credentials.recovery_code();
+    b.join(server, &code).await;
+    b.sync(server).await.unwrap();
+    b.rows("SELECT value FROM settings WHERE key = 'theme'")
+        .await
+}
+
+/// Leaves and joins again, as a new device that takes the rows as it finds them.
+async fn rejoin(a: &Shelf, server: &Server) {
+    let code = a.identity().await.credentials.recovery_code();
+    a.library.leave(&a.store).await.unwrap();
+    a.join(server, &code).await;
+}
+
+/// Asks that a value the device still shows, too long for the server moved to, is named by the
+/// sync and holds back nothing else: a small edit made after it reaches another device.
+///
+/// Today the sync names it and stops there: `ChangeTooLarge` for `books.title`, row `[1]`, each
+/// time, and the other device is given nothing. Shortening the value lets everything through
+/// ([`a_value_too_long_for_the_server_moved_to_stops_sending_only_until_it_is_shortened`]). Whether
+/// to refuse the move, to send the rest or to keep a notice is the owner's to choose.
+#[tokio::test]
+#[ignore = "owner question 9: a value still shown and too long to send stops all behind it"]
+async fn a_shown_value_too_long_for_the_server_moved_to_holds_back_nothing_else() {
+    let long = "M".repeat(10_000);
+    let a = varied_with(
+        "stuck-shown",
+        &format!("INSERT INTO books (title) VALUES ('{long}')"),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+
+    let told = told_too_long(&a, &narrow).await;
+    assert_eq!(told.len(), 1);
+    let (collection, field, key, _) = &told[0];
+    assert_eq!((collection.as_str(), field.as_str()), ("books", "title"));
+    assert_eq!(key.as_deref(), Some("[1]"));
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// Asks the same where the value is a natural key.
+///
+/// Today: `ChangeTooLarge` for `settings.key`, whose key is the long one itself, on each sync, and
+/// the other device is given nothing. Giving the row a shorter key makes another entity of it and
+/// leaves the long key waiting, after which the error names no local row. The choice is the
+/// owner's.
+#[tokio::test]
+#[ignore = "owner question 9: a natural key too long to send stops all behind it"]
+async fn a_natural_key_too_long_for_the_server_moved_to_holds_back_nothing_else() {
+    let long = "K".repeat(10_000);
+    let a = varied_with(
+        "stuck-key",
+        &format!("INSERT INTO settings VALUES ('{long}', 'on')"),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+
+    let told = told_too_long(&a, &narrow).await;
+    assert_eq!(told.len(), 1);
+    let (collection, field, key, _) = &told[0];
+    assert_eq!((collection.as_str(), field.as_str()), ("settings", "key"));
+    assert!(*key == Some(format!("[\"{long}\"]")));
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// The way out where a natural key is too long: the application shortens it, leaves and joins
+/// again, which takes the rows as found, and what waited is sent. The rows of a minted collection
+/// the server already took are doubled by it, as by any join, so this is no remedy to advise
+/// lightly.
+#[tokio::test]
+async fn a_natural_key_too_long_for_the_server_moved_to_is_cleared_by_joining_again_without_it() {
+    let long = "K".repeat(10_000);
+    let a = varied_with(
+        "cleared-key",
+        &format!("INSERT INTO settings VALUES ('{long}', 'on')"),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+    assert_eq!(told_too_long(&a, &narrow).await.len(), 1);
+
+    a.exec("UPDATE settings SET key = 'short' WHERE key LIKE 'K%'")
+        .await;
+    rejoin(&a, &narrow).await;
+    assert!(told_too_long(&a, &narrow).await.is_empty());
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// Asks the same where the value is that of a `Max` field.
+///
+/// Today: `ChangeTooLarge` for `books.best`, row `[1]`, on each sync, and the other device is given
+/// nothing. A smaller value, or NULL, written in its place is put back to the long one and
+/// changes nothing. The choice is the owner's.
+#[tokio::test]
+#[ignore = "owner question 9: a Max field's value too long to send stops all behind it"]
+async fn a_greatest_value_too_long_for_the_server_moved_to_holds_back_nothing_else() {
+    let long = "M".repeat(10_000);
+    let a = varied_with(
+        "stuck-greatest",
+        &format!("INSERT INTO books (best) VALUES ('{long}')"),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+
+    let told = told_too_long(&a, &narrow).await;
+    assert_eq!(told.len(), 1);
+    let (collection, field, key, _) = &told[0];
+    assert_eq!((collection.as_str(), field.as_str()), ("books", "best"));
+    assert_eq!(key.as_deref(), Some("[1]"));
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// The ways out where the value of a `Max` field is too long: a shorter value that is greater, or
+/// the row's deletion, takes its place, and what waited is sent.
+#[tokio::test]
+async fn a_greatest_value_too_long_for_the_server_moved_to_gives_way_to_a_greater_or_a_deletion() {
+    for way_out in ["UPDATE books SET best = 'N'", "DELETE FROM books"] {
+        let long = "M".repeat(10_000);
+        let a = varied_with(
+            "cleared-greatest",
+            &format!("INSERT INTO books (best) VALUES ('{long}')"),
+        )
+        .await;
+        let narrow = narrowed(&a).await;
+        assert_eq!(told_too_long(&a, &narrow).await.len(), 1);
+
+        a.exec(way_out).await;
+        assert!(told_too_long(&a, &narrow).await.is_empty(), "{way_out}");
+        assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"], "{way_out}");
+    }
+}
+
+/// A device moved to a server its long note is too long for, whose book another device that was
+/// never given the note then deleted: the note is gone with its owner and is not itself deleted.
+/// Also the server and the note's gid.
+async fn orphaned(name: &str) -> (Shelf, Server, Gid) {
+    let long = "N".repeat(10_000);
+    let a = varied_with(
+        name,
+        &format!(
+            "INSERT INTO books (title) VALUES ('Romola'); \
+             INSERT INTO notes (body, book_id) VALUES ('{long}', 1)"
+        ),
+    )
+    .await;
+    let narrow = narrowed(&a).await;
+    let mut conn = a.conn().await;
+    let replica = a.library.replica();
+    let note = replica.gid_of(&mut conn, "notes", 1).await.unwrap();
+    drop(conn);
+    // The book goes out before the note stops the sending.
+    assert_eq!(told_too_long(&a, &narrow).await.len(), 1);
+
+    let b = varied(&format!("{name}-b")).await;
+    let code = a.identity().await.credentials.recovery_code();
+    b.join(&narrow, &code).await;
+    b.sync(&narrow).await.unwrap();
+    assert_eq!(b.titles().await, ["Romola"]);
+    b.exec("DELETE FROM books").await;
+    b.sync(&narrow).await.unwrap();
+    (a, narrow, note.unwrap())
+}
+
+/// Asks the same where the value is of a row that went with its owner, which another device
+/// deleted.
+///
+/// Today: `ChangeTooLarge` for `notes.body` on each sync, with the note's gid but no key, as no
+/// row is left to name or to shorten, and the other device is given nothing. Where the device that
+/// deletes the owner holds the row too, the row is deleted with it and gives way. The choice is
+/// the owner's.
+#[tokio::test]
+#[ignore = "owner question 9: a value too long to send of a row gone with its owner stops all behind it"]
+async fn a_value_too_long_for_the_server_moved_to_holds_back_nothing_else_once_its_owner_is_gone() {
+    let (a, narrow, note) = orphaned("stuck-orphan").await;
+
+    let told = told_too_long(&a, &narrow).await;
+    assert!(a.notes().await.is_empty());
+    assert_eq!(told.len(), 1);
+    let (collection, field, _, gid) = &told[0];
+    assert_eq!((collection.as_str(), field.as_str()), ("notes", "body"));
+    assert_eq!(*gid, Some(note));
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
+}
+
+/// The way out where the value is of a row that went with its owner: leaving and joining again,
+/// which takes the rows as found, that one no longer among them.
+#[tokio::test]
+async fn a_value_too_long_whose_owner_is_gone_is_cleared_by_joining_again() {
+    let (a, narrow, _) = orphaned("cleared-orphan").await;
+    assert_eq!(told_too_long(&a, &narrow).await.len(), 1);
+    assert!(a.notes().await.is_empty());
+
+    rejoin(&a, &narrow).await;
+    assert!(told_too_long(&a, &narrow).await.is_empty());
+    assert_eq!(theme_elsewhere(&a, &narrow).await, ["dark"]);
 }

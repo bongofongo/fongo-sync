@@ -31,7 +31,7 @@ use fongo_sync_client::sqlite::core::Change;
 use fongo_sync_client::sqlite::{COLLECT_ROWS, Collection, Registry, Replica};
 use fongo_sync_client::{Credentials, Pace, create_library, join_library, sync};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, Connection, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
 use support::{Peer, SCHEMA, Server, now, registry, scratch};
 use visits::{Cost, Tally, Visits};
 
@@ -70,11 +70,14 @@ impl Table {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 async fn count(conn: &mut SqliteConnection, sql: &str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(conn).await.unwrap()
+    sqlx::query_scalar(AssertSqlSafe(sql))
+        .fetch_one(conn)
+        .await
+        .unwrap()
 }
 
 /// A database in memory with the tables of the test library, and the replica's capture on them
@@ -378,6 +381,45 @@ async fn single_write(table: &mut Table, baseline: bool) {
         cost,
         took,
     });
+}
+
+/// The work of a sync that sends `books` books again, each made after one deleted since, whose title
+/// the server no longer takes, and the envelopes it appends.
+async fn send_past_long_titles(books: u32) -> (Tally, usize) {
+    let server = server();
+    let (made, _) = library(&server).await;
+    let id = made.library_id();
+    let mut a = Peer::new(made).await;
+    a.run(&format!(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 2 * {books})
+         INSERT INTO books (title, year)
+         SELECT iif(x % 2, hex(zeroblob(2500)), 'Romola'), 1863 FROM n"
+    ))
+    .await;
+    a.sync(&server).await.unwrap();
+    a.run("DELETE FROM books WHERE title <> 'Romola'").await;
+    a.sync(&server).await.unwrap();
+    server.with(|s| s.caps.max_batch_bytes = Some(4096));
+    a.replica.resend(&mut a.conn).await.unwrap();
+    let before = server.log(id).len();
+    let visits = Visits::watch(&mut a.conn).await;
+    a.sync(&server).await.unwrap();
+    (visits.take(), server.log(id).len() - before)
+}
+
+/// Values too long for the server give way together, though changes that are sent lie between
+/// them: the work of sending past them grows with their number and not its square, and what lies
+/// between them does not go out in an envelope for each.
+#[tokio::test]
+async fn sending_past_values_that_give_way_takes_work_in_proportion() {
+    let (few, _) = send_past_long_titles(200).await;
+    let (many, appended) = send_past_long_titles(400).await;
+    let (steps, more) = (few.total().steps, many.total().steps);
+    assert!(
+        more < 3 * steps && appended < 100,
+        "{steps} steps for 200, {more} for 400 in {appended} envelopes:\n{}",
+        many.busiest(6)
+    );
 }
 
 /// The memory SQLite holds in this process, in bytes.

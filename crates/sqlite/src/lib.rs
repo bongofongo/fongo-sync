@@ -10,7 +10,7 @@
 //! as it arrived. The conversion is not an edit: it is not sent back.
 //!
 //! Each call works on the connection's own SQLite handle, taken with sqlx's
-//! `SqliteConnection::lock_handle` straight after a `ping`. sqlx 0.8 lends the handle by sending
+//! `SqliteConnection::lock_handle` straight after a `ping`. sqlx 0.9 lends the handle by sending
 //! the connection's worker thread an unlock command. When one `lock_handle` follows another with
 //! no other command between them, it can find the lock free before the worker has taken it back,
 //! and its unlock command is then left in the worker's queue; enough of those deadlock the
@@ -29,7 +29,7 @@
 //!
 //! - Tables of a later layout than this build's are refused by every call
 //!   ([`Error::NewerLayout`]).
-//! - Tables of layouts 3, 4, 5 and 6 are upgraded by `install`, `install_step`, `resume` and
+//! - Tables of layouts 3 to 8 are upgraded by `install`, `install_step`, `resume` and
 //!   `suspend`, removed by `uninstall`, and read by `suspended`; every other call refuses them
 //!   ([`Error::OlderLayout`]). [`Replica::installed`] reports an incompatible registry first.
 //! - Tables of any other layout, or that record none, are removed by `uninstall` and refused by
@@ -64,6 +64,9 @@
 //! inside the caller's transaction, it works in a savepoint of it and cannot take the lock
 //! itself: the caller begins that transaction with `BEGIN IMMEDIATE`, since a deferred one that
 //! has read fails with `SQLITE_BUSY` at its first write if another connection wrote meanwhile.
+//! With `PRAGMA journal_mode=OFF`, in which SQLite cannot undo a write that fails, every such call
+//! fails before it writes anything ([`Error::Sqlite`] with `SQLITE_ABORT`), leaving the caller's
+//! transaction as it was.
 //! Every read runs in a savepoint, so it answers from one state of the database; in
 //! rollback-journal mode, another connection's commit waits for it while it lasts.
 //!
@@ -73,7 +76,7 @@
 //! `fongo-sync-app`, for tables, indexes and triggers; a registry naming such a table is refused. What the kernel does to
 //! objects so named: `install`, `install_step`, `resume`, `suspend` and `uninstall` drop the
 //! capture triggers, those named `fongo_<collection>_ai`, `_au` or `_ad`, or
-//! `fongo_<collection>$moved_au`, whose body marks rows in
+//! `fongo_<collection>$moved_au` or `$leaving_ad`, whose body marks rows in
 //! `fongo_dirty`; `uninstall` drops the tables any layout of the kernel made (from
 //! `fongo_alias` to `fongo_shadow`, a fixed list) and those whose names begin exactly
 //! `fongo_client_`; a first install drops the latter. Every call reads the kernel's objects
@@ -165,13 +168,18 @@ mod collect;
 mod db;
 mod error;
 mod files;
+mod follow;
 mod image;
 mod key_text;
+mod long;
+mod lost;
 mod marks;
+mod overwritten;
 mod reconcile;
 mod registry;
 mod rekey;
 mod replica;
+mod shown;
 mod store;
 mod tables;
 

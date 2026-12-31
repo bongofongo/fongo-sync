@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use thiserror::Error;
 
@@ -309,10 +310,16 @@ pub struct LibraryStatus {
 /// An opaque token the server's policy reads; a server without one ignores it. A stale token, one
 /// the policy reads but no longer acts on, leaves the status as it was and is answered with it; one
 /// the server cannot verify is refused with
-/// [`ErrorCode::NotEntitled`](super::ErrorCode::NotEntitled).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// [`ErrorCode::NotEntitled`](super::ErrorCode::NotEntitled). `Debug` hides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entitlement {
     pub entitlement: String,
+}
+
+impl fmt::Debug for Entitlement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Entitlement(..)")
+    }
 }
 
 /// Removes a device, which may be the sender. From then on the server refuses the removed
@@ -353,6 +360,17 @@ mod tests {
     const SEALED: u64 = SEALED_CHUNK_LEN as u64;
 
     #[test]
+    fn an_entitlements_debug_output_hides_the_token() {
+        let entitlement = Entitlement {
+            entitlement: "token-secret".into(),
+        };
+        for text in [format!("{entitlement:?}"), format!("{entitlement:#?}")] {
+            assert!(!text.contains("token-secret"), "{text}");
+            assert!(text.contains("Entitlement"), "{text}");
+        }
+    }
+
+    #[test]
     fn layouts_are_valid_shapes() {
         for size in [0, 1, 7, 9, 4_194_304, 4_194_305, 10_000_000] {
             let layout = FileRef {
@@ -380,6 +398,11 @@ mod tests {
             (39, 1),
             (40 + 9, 1),
             (SEALED + 1, 1),
+            // Padded lengths of files that need another chunk.
+            (2 * (SEALED - 40) + 40, 1),
+            (3 * (SEALED - 40) + 80, 2),
+            // The full chunks' bytes are a multiple of 2^64.
+            (50, (1 << 61) + 1),
             (SEALED + 40, 2),
             (SEALED - 1 + 40 + 4, 2),
             (u64::MAX, u64::MAX),
@@ -571,6 +594,17 @@ mod tests {
                 prop_assert_eq!(body.encode(), bytes);
             }
         }
+    }
+
+    #[test]
+    fn a_claiming_append_of_many_ids_round_trips() {
+        let body = ClaimingAppend {
+            ids: (0..1000u32)
+                .map(|n| BlobId(Sha256::digest(n.to_be_bytes()).into()))
+                .collect(),
+            envelope: envelope(),
+        };
+        assert_eq!(ClaimingAppend::decode(&body.encode()), Ok(body));
     }
 
     #[test]

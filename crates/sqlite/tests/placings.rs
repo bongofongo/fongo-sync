@@ -596,8 +596,8 @@ async fn outcome(case: &Case, how: How) -> String {
     let mut a = connect(case.seed, 0, wall.clone(), drift.clone()).await;
     let mut b = connect(case.seed, 1, wall.clone(), drift.clone()).await;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut a).await.unwrap();
-        sqlx::query(sql).execute(&mut b).await.unwrap();
+        sqlx::query(*sql).execute(&mut a).await.unwrap();
+        sqlx::query(*sql).execute(&mut b).await.unwrap();
     }
     if !case.fk {
         for conn in [&mut a, &mut b] {

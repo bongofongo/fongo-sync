@@ -6,7 +6,7 @@
 
 use fongo_sync_sqlite::core::Strategy;
 use fongo_sync_sqlite::{Collection, LocalDefault, Registry};
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 
 pub const SCHEMA: &[&str] = &[
     "PRAGMA foreign_keys = ON",
@@ -176,7 +176,7 @@ pub fn registry() -> Registry {
 }
 
 pub async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql)
+    sqlx::query(AssertSqlSafe(sql))
         .execute(conn)
         .await
         .unwrap_or_else(|error| panic!("failed to run {sql}: {error}"));

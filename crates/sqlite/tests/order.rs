@@ -301,7 +301,7 @@ async fn marks_of_an_older_layout_are_numbered_in_the_order_they_were_collected_
     assert_eq!(
         peer.int("SELECT value FROM fongo_meta WHERE key = 'layout'")
             .await,
-        7
+        9
     );
     let numbered = peer
         .lines("SELECT key || ':' || seq FROM fongo_dirty ORDER BY seq, collection, key")
@@ -384,6 +384,63 @@ async fn dump(conn: &mut SqliteConnection) -> Vec<String> {
     out
 }
 
+/// The install or the suspend that upgrades layout 8, stopped at any statement, leaves the
+/// database as it was; once done, what waits to be sent is indexed and as it was, and what was
+/// marked is still to be collected, or is collected by the install. A few statements, such as one
+/// that begins a savepoint, end before they would see that they are to stop: the upgrade is then
+/// whole.
+#[tokio::test]
+async fn an_upgrade_from_layout_eight_stopped_anywhere_changes_nothing() {
+    for suspends in [false, true] {
+        let (mut n, mut stopped) = (0, 0);
+        let mut all = 0;
+        // At 0 nothing is stopped, which counts the statements there are.
+        while n <= all {
+            let world = World::new(9);
+            let mut peer = Peer::in_world(&world, 0, SCHEMA, registry(false)).await;
+            peer.run("INSERT INTO t (id, k, v) VALUES (1, 0, 'a'), (2, 1, 'c')")
+                .await;
+            peer.replica.collect(&mut peer.conn).await.unwrap();
+            peer.run("UPDATE t SET v = 'b' WHERE id = 1").await;
+            support::unindexed_outbox(&mut peer.conn).await;
+            let waiting = "SELECT seq || field || clock FROM fongo_outbox ORDER BY seq";
+            let waited = peer.lines(waiting).await;
+            assert!(!waited.is_empty());
+            let before = dump(&mut peer.conn).await;
+            let statements = Statements::watch(&mut peer.conn).await;
+            statements.stop_at(n);
+            let upgraded = if suspends {
+                peer.replica.suspend(&mut peer.conn).await
+            } else {
+                peer.replica.install(&mut peer.conn).await
+            };
+            let ran = statements.count();
+            statements.stop_at(0);
+            if n == 0 {
+                upgraded.as_ref().unwrap();
+                all = ran;
+            }
+            n += 1;
+            if upgraded.is_err() {
+                assert_eq!(dump(&mut peer.conn).await, before, "stopped at {}", n - 1);
+                stopped += 1;
+                continue;
+            }
+            assert_eq!(ran, all, "not stopped at {}", n - 1);
+            let layout = "SELECT value FROM fongo_meta WHERE key = 'layout'";
+            assert_eq!(peer.int(layout).await, 9);
+            let index = "SELECT count(*) FROM sqlite_master WHERE name = 'fongo_outbox_gid'";
+            assert_eq!(peer.int(index).await, 1);
+            assert_eq!(peer.lines("PRAGMA integrity_check").await, ["ok"]);
+            assert_eq!(peer.lines(waiting).await[..waited.len()], waited);
+            let marked = peer.int("SELECT count(*) FROM fongo_dirty").await;
+            assert_eq!(marked, i64::from(suspends));
+        }
+        eprintln!("{all} statements, {stopped} of them stopping the upgrade");
+        assert!(stopped > 20 && stopped * 10 > all * 8, "{stopped} of {all}");
+    }
+}
+
 /// The install that upgrades layout 5, stopped at any statement, leaves the database as it was;
 /// once done, it has collected the marks it found, and numbers the next write past them.
 #[tokio::test]
@@ -406,7 +463,7 @@ async fn an_upgrade_from_layout_five_stopped_anywhere_changes_nothing() {
             continue;
         }
         let layout = "SELECT value FROM fongo_meta WHERE key = 'layout'";
-        assert_eq!(peer.int(layout).await, 7);
+        assert_eq!(peer.int(layout).await, 9);
         assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
         let written = "SELECT value FROM fongo_meta WHERE key = 'written'";
         let numbered = peer.int(written).await;

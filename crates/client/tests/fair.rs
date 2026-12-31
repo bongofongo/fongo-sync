@@ -6,8 +6,8 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use fongo_sync_client::sqlite::core::Change;
@@ -90,9 +90,6 @@ struct Waits {
     writes: usize,
     failed: usize,
     worst: Duration,
-    /// When each statement that succeeded returned.
-    #[allow(dead_code)]
-    done: Vec<Instant>,
 }
 
 impl Waits {
@@ -100,14 +97,6 @@ impl Waits {
         self.writes += 1;
         self.failed += usize::from(!ok);
         self.worst = self.worst.max(waited);
-        if ok {
-            self.done.push(Instant::now());
-        }
-    }
-
-    /// Statements that succeeded between `from` and `to`.
-    fn within(&self, from: Instant, to: Instant) -> usize {
-        self.done.iter().filter(|&&t| from < t && t < to).count()
     }
 }
 
@@ -158,30 +147,22 @@ fn writer(
     })
 }
 
-/// Applies as an application might: some work of its own per change, inside the transaction,
-/// and the application's write gate held from one gap to the next, so its own writers go first
-/// in each gap.
+/// Applies with the application's write gate held from one gap to the next, so its own writers go
+/// first in each gap.
 struct Gated {
     pace: Pace,
-    work: Duration,
     gate: Option<Arc<Mutex<()>>>,
     held: Option<OwnedMutexGuard<()>>,
-    applies: Vec<(usize, Duration)>,
-    betweens: usize,
-    /// When the first apply began and the last one ended.
-    span: Option<(Instant, Instant)>,
+    applies: Vec<Duration>,
 }
 
 impl Gated {
-    fn new(pace: Pace, work: Duration, gate: Option<Arc<Mutex<()>>>) -> Gated {
+    fn new(pace: Pace, gate: Option<Arc<Mutex<()>>>) -> Gated {
         Gated {
             pace,
-            work,
             gate,
             held: None,
             applies: Vec::new(),
-            betweens: 0,
-            span: None,
         }
     }
 
@@ -202,15 +183,11 @@ impl Apply for Gated {
     ) -> Result<Applied, Error> {
         let began = Instant::now();
         let applied = replica.apply(conn, changes).await?;
-        std::thread::sleep(self.work * changes.len() as u32);
-        self.applies.push((changes.len(), began.elapsed()));
-        let first = self.span.map_or(began, |(first, _)| first);
-        self.span = Some((first, Instant::now()));
+        self.applies.push(began.elapsed());
         Ok(applied)
     }
 
     async fn between(&mut self, _: &mut SqliteConnection) -> Result<(), Error> {
-        self.betweens += 1;
         if let Some(gate) = &self.gate {
             self.held = None;
             self.held = Some(gate.clone().lock_owned().await);
@@ -223,67 +200,151 @@ impl Apply for Gated {
     }
 }
 
-/// A device joins a library of 6,000 changes, in envelopes of 1,000, and its application does
-/// 100 µs of work per change inside each apply. Applied in one transaction, as when nothing bounds
-/// it, that holds the write lock for about 0.85 s with only a gap of well under a millisecond
-/// before `caught_up`. Paced at one envelope per apply and a pause of 200 ms before every
-/// transaction after the first, the sync leaves six gaps.
+/// A writer on a connection of its own that writes one row each time it is called. With a gate, it
+/// holds it for the statement.
+struct OnCall {
+    call: mpsc::Sender<()>,
+    wrote: mpsc::Receiver<Result<(), sqlx::Error>>,
+}
+
+impl OnCall {
+    fn new(path: PathBuf, busy: Duration, gate: Option<Arc<Mutex<()>>>) -> OnCall {
+        let (call, called) = mpsc::channel();
+        let (write, wrote) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .busy_timeout(busy);
+            let mut conn = runtime.block_on(options.connect()).unwrap();
+            while called.recv().is_ok() {
+                let gated = gate.as_ref().map(|gate| gate.blocking_lock());
+                let insert = sqlx::query("INSERT INTO w (at) VALUES (1)");
+                let done = runtime.block_on(insert.execute(&mut conn));
+                drop(gated);
+                if write.send(done.map(|_| ())).is_err() {
+                    break;
+                }
+            }
+        });
+        OnCall { call, wrote }
+    }
+}
+
+/// Calls two writers inside each apply, while the sync holds the write lock and the gate, and in
+/// the gap after it waits for each of them, one after the other, before letting the sync go on.
+struct Stepped {
+    pace: Pace,
+    gate: Arc<Mutex<()>>,
+    held: Option<OwnedMutexGuard<()>>,
+    gated: OnCall,
+    alone: OnCall,
+    /// How many changes each apply was given.
+    applies: Vec<usize>,
+    applied: Instant,
+    /// From the end of each apply to the hook in the gap after it.
+    rests: Vec<Duration>,
+}
+
+impl Apply for Stepped {
+    async fn apply(
+        &mut self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+        changes: &[Change],
+    ) -> Result<Applied, Error> {
+        let applied = replica.apply(conn, changes).await?;
+        self.gated.call.send(()).unwrap();
+        self.alone.call.send(()).unwrap();
+        self.applies.push(changes.len());
+        self.applied = Instant::now();
+        Ok(applied)
+    }
+
+    async fn between(&mut self, _: &mut SqliteConnection) -> Result<(), Error> {
+        self.rests.push(self.applied.elapsed());
+        let gap = self.rests.len();
+        let alone = self.alone.wrote.recv().unwrap();
+        self.held = None;
+        let gated = self.gated.wrote.recv().unwrap();
+        self.held = Some(self.gate.clone().lock_owned().await);
+        assert!(
+            alone.is_ok() && gated.is_ok(),
+            "a write was refused in gap {gap}: on its own {alone:?}; gated {gated:?}"
+        );
+        Ok(())
+    }
+
+    fn pace(&self) -> Pace {
+        self.pace
+    }
+}
+
+/// A device joins a library of 6,000 changes, in envelopes of 1,000, paced at one envelope per
+/// apply and a pause of 200 ms before every transaction after the first, so the sync leaves six
+/// gaps: one after each apply, the last before `caught_up`.
 ///
-/// Meanwhile two writers each write a row every 20 ms: one through the application's gate, which
-/// the hook opens in each gap, and one on a connection of its own that only SQLite's busy handler
-/// coordinates, which sleeps at most 100 ms between tries. What is checked does not depend on how
-/// fast the machine is: each apply stays within the bound, the hook runs in every gap, no write
-/// fails, and each writer finishes writes between the first apply and the last, at least one in
-/// every other gap between them.
-/// The only times checked are the writers' busy timeouts, 2 s, several times what they wait.
+/// Two writers each start a write inside every apply: one waits on the application's gate, which
+/// the hook opens in each gap, and one, on a connection of its own, in SQLite's busy handler,
+/// which sleeps at most 100 ms between tries. Each apply stays within the bound, the hook runs in
+/// every gap, the pause comes before it, and both writes succeed in the gap after the apply they
+/// started in.
+///
+/// None of this depends on how fast the machine or its disk is. The writers never wait on each
+/// other: the one on its own has finished before the gate opens, and starts no other write before
+/// the next apply. So only the sync can refuse either. The gated writer has no busy timeout: a
+/// sync that held a lock across the gap would refuse it at its first try, however short the hold.
+/// The other's has only to outlast one apply and its commit, as the sync waits in the hook until
+/// it has written. The pause is checked only for being long enough. Writers that instead write
+/// all the time keep the lock from each other, and from the sync, wherever a commit's fsync takes
+/// longer than the time between their writes; what that costs is for [`measure`].
 #[tokio::test]
 async fn a_large_sync_leaves_room_for_a_gated_writer_and_for_one_on_its_own() {
     let dir = scratch("fair");
     let (server, joined) = library(&dir, 1_000, 1_000).await;
     let (mut b, path) = joining(&dir, joined).await;
-    let busy = Duration::from_secs(2);
-    let every = Duration::from_millis(20);
-    let stop = Arc::new(AtomicBool::new(false));
-    let gate = Arc::new(Mutex::new(()));
     let pace = Pace {
         apply: 1_000,
         hold: Duration::ZERO,
         pause: Duration::from_millis(200),
         ..Pace::default()
     };
-    let mut gated = Gated::new(pace, Duration::from_micros(100), Some(gate.clone()));
-    let writers = [
-        writer(path.clone(), busy, every, stop.clone(), Some(gate), false),
-        writer(path.clone(), busy, every, stop.clone(), None, false),
-    ];
-    std::thread::sleep(Duration::from_millis(100));
-    gated.hold().await;
+    let gate = Arc::new(Mutex::new(()));
+    let mut stepped = Stepped {
+        pace,
+        held: Some(gate.clone().lock_owned().await),
+        gated: OnCall::new(path.clone(), Duration::ZERO, Some(gate.clone())),
+        alone: OnCall::new(path, Duration::from_secs(30), None),
+        gate,
+        applies: Vec::new(),
+        applied: Instant::now(),
+        rests: Vec::new(),
+    };
     let report = sync_with(
         &mut b.conn,
         &b.replica,
         &server,
         &b.credentials,
         now,
-        &mut gated,
+        &mut stepped,
     )
-    .await;
-    gated.held = None;
-    std::thread::sleep(Duration::from_millis(100));
-    stop.store(true, Ordering::Relaxed);
-    let [inside, outside] = writers.map(|w| w.join().unwrap());
-    assert_eq!(report.unwrap().received, 6_000);
-    let sizes: Vec<usize> = gated.applies.iter().map(|&(n, _)| n).collect();
-    assert_eq!(sizes, [1_000; 6]);
-    assert_eq!(gated.betweens, 6);
-    let at = format!(
-        "applies {:?}; gated {inside:?}; on its own {outside:?}",
-        gated.applies
+    .await
+    .unwrap();
+    assert_eq!(report.received, 6_000);
+    assert_eq!(stepped.applies, [1_000; 6]);
+    assert_eq!(stepped.rests.len(), 6);
+    assert!(
+        stepped.rests.iter().all(|&rest| rest >= pace.pause),
+        "a gap without its pause: {:?}",
+        stepped.rests
     );
-    assert_eq!((inside.failed, outside.failed), (0, 0), "{at}");
-    let (first, last) = gated.span.unwrap();
-    for waits in [&inside, &outside] {
-        assert!(waits.within(first, last) >= 3, "{at}");
-    }
+    let written: i64 = sqlx::query_scalar("SELECT count(*) FROM w")
+        .fetch_one(&mut b.conn)
+        .await
+        .unwrap();
+    assert_eq!(written, 12);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -380,7 +441,7 @@ async fn measure() {
     let stop_file = dir.join("stop");
     let gated_only = env("FAIR_GATED", 0) == 1;
     let gate = gated_only.then(|| Arc::new(Mutex::new(())));
-    let mut gated = Gated::new(pace, Duration::ZERO, gate.clone());
+    let mut gated = Gated::new(pace, gate.clone());
     let mut threads = Vec::new();
     let mut child = None;
     if gated_only {
@@ -450,7 +511,7 @@ async fn measure() {
         }
     }
     let report = report.unwrap();
-    let longest = gated.applies.iter().map(|a| a.1).max().unwrap_or_default();
+    let longest = gated.applies.iter().max().copied().unwrap_or_default();
     eprintln!(
         "RESULT {journal} received {} in {:.2} s, {} applies, longest {:.0} ms; {}",
         report.received,

@@ -201,9 +201,14 @@ mod tests {
         assert!(keys.verify_member_proof(&key(3), None, &without));
         assert!(!keys.verify_member_proof(&key(3), Some(&WrapKey([0; 32])), &without));
 
-        let mut flipped = proof;
-        flipped.0[31] ^= 1;
-        assert!(!keys.verify_member_proof(&key(3), Some(&wrap), &flipped));
+        for i in 0..32 {
+            let mut flipped = proof;
+            flipped.0[i] ^= 1;
+            assert!(
+                !keys.verify_member_proof(&key(3), Some(&wrap), &flipped),
+                "byte {i}"
+            );
+        }
     }
 
     #[test]

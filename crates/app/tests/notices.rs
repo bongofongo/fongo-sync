@@ -1,18 +1,23 @@
 //! What syncs and the application tell, kept as notices in the library's database, on testkit's
 //! server.
 
+#[path = "../../client/tests/support/held.rs"]
+mod held;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use fongo_sync_app::{
     Config, Library, NOTICES_KEPT_PER_KIND, Notice, NoticesError, SyncError, Synced, Told, Unseen,
 };
-use fongo_sync_client::Credentials;
 use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Collection, Registry, Replica};
+use fongo_sync_client::{Credentials, Refusal};
 use fongo_sync_testkit::{Endpoint, TestServer, join, new_library};
+use held::Held;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
 fn registry() -> Registry {
     Registry::new(vec![
@@ -55,13 +60,19 @@ impl Shelf {
 
     async fn exec(&self, sql: &str) {
         let mut conn = self.conn().await;
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
     }
 
     async fn count(&self, sql: &str) -> i64 {
         let mut conn = self.conn().await;
-        let n = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+        let n = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
         n
     }
@@ -155,6 +166,67 @@ async fn an_applys_conflicts_outlive_a_round_that_fails_after_it() {
     server.refuse_appends(None);
     a.sync(&server).await.unwrap();
     assert_eq!(a.notices().await, notices);
+}
+
+/// Work a deletion elsewhere took is one notice, which names the row whose values can still be read.
+#[tokio::test]
+async fn an_edit_lost_to_a_deletion_is_told_once() {
+    let (server, a, b) = two_shelves("lost", 2).await;
+    a.exec("UPDATE books SET title = 'Silas Marner' WHERE id = 1")
+        .await;
+    b.exec("DELETE FROM books").await;
+    b.sync(&server).await.unwrap();
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    let [notice] = &notices[..] else {
+        panic!("{notices:?}")
+    };
+    assert!(
+        matches!(&notice.told, Told::Conflict { collection, key: None, field, remote_won: true }
+            if collection == "books" && field == "$deleted"),
+        "{notice:?}"
+    );
+    let mut db = a.conn().await;
+    let gid = notice.conflict_gid(&mut db).await.unwrap().unwrap();
+    let held = a.library.replica().merged(&mut db, "books", gid).await;
+    assert!(format!("{:?}", held.unwrap()["title"]).contains("Silas Marner"));
+    a.sync(&server).await.unwrap();
+    assert_eq!(a.notices().await, notices);
+}
+
+/// A conflict's entity is looked up in the transaction that reads its row. The lookup dropped as
+/// it begins, as by a timeout, leaves that transaction open with what was written in it: a begin of
+/// sqlx 0.9's dropped there would end it.
+#[tokio::test]
+async fn a_lookup_dropped_in_the_applications_transaction_leaves_it_whole() {
+    let (server, a, b) = two_shelves("dropped-lookup", 1).await;
+    b.exec("UPDATE books SET title = 'Remote'").await;
+    b.sync(&server).await.unwrap();
+    a.exec("UPDATE books SET title = 'Local'").await;
+    a.sync(&server).await.unwrap();
+    let notices = a.notices().await;
+    assert_eq!(conflicts(&notices), 1);
+    let mut db = a.conn().await;
+    let held = Held::new(&mut db, Duration::from_secs(10)).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE books SET title = 'Mine'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    {
+        let mut lookup = std::pin::pin!(notices[0].conflict_gid(&mut tx));
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(held.poll(lookup.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(waits);
+    }
+    let title = "SELECT title FROM books";
+    let written: String = sqlx::query_scalar(title).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(written, "Mine", "the lookup ended the transaction");
+    tx.rollback().await.unwrap();
+    let left: String = sqlx::query_scalar(title).fetch_one(&mut db).await.unwrap();
+    assert_ne!(left, "Mine");
 }
 
 #[tokio::test]
@@ -538,6 +610,68 @@ async fn a_round_cannot_claim_success_with_a_stale_report() {
     .await;
     b.sync(&server).await.unwrap();
     assert_eq!(b.count("SELECT count(*) FROM books").await, 1);
+}
+
+/// An envelope damaged on the server is never read again, so what is told of it is kept with the
+/// cursor past it: it outlives a round whose send is refused and a report that could not be saved,
+/// is there after a restart, and once seen is not told again.
+#[tokio::test]
+async fn a_damaged_envelope_is_told_once_whatever_the_round_and_the_restart_after_it_do() {
+    let (server, a, b) = two_shelves("refused", 1).await;
+    let mut damaged = server.envelopes()[0].clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    server.append_raw(&damaged);
+    let told = Told::Refused {
+        seq: 2,
+        device: Some(a.credentials.device_id()),
+        why: Refusal::BadSignature,
+    };
+    b.exec("INSERT INTO books (title) VALUES ('Romola')").await;
+    server.refuse_appends(Some(ErrorCode::NotEntitled));
+    assert!(b.sync(&server).await.is_err());
+    let reopened = open(b.dir.clone(), b.credentials.clone()).await;
+    let [notice] = &reopened.notices().await[..] else {
+        panic!("{:?}", reopened.notices().await);
+    };
+    assert_eq!((&notice.told, notice.seen), (&told, false));
+    assert_eq!(reopened.unseen().await, 1);
+
+    reopened.library.mark_seen(&[notice.shown()]).await.unwrap();
+    server.refuse_appends(None);
+    // The round that succeeds reports the refusal, but has nothing new to tell.
+    let synced = reopened.sync(&server).await.unwrap();
+    assert_eq!(synced.last().unwrap().refused_total, 1);
+    reopened.sync(&server).await.unwrap();
+    let after = reopened.notices().await;
+    assert_eq!(after.len(), 1);
+    assert_eq!((after[0].shown(), after[0].seen), (notice.shown(), true));
+
+    // Another is told though the round's report is lost after the client gave it.
+    server.append_raw(b"\x01junk");
+    reopened
+        .exec(
+            "CREATE TRIGGER reject_report BEFORE UPDATE ON fongo_app_meta
+             WHEN NEW.key = 'found' BEGIN SELECT RAISE(ABORT, 'report failed'); END",
+        )
+        .await;
+    let failed = reopened.sync(&server).await;
+    assert!(matches!(failed, Err(SyncError::Report(_))), "{failed:?}");
+    let unread = reopened.library.unseen_notices_page(None, 9).await.unwrap();
+    assert!(
+        matches!(
+            &unread[..],
+            [Notice {
+                told: Told::Refused {
+                    seq: 4,
+                    device: None,
+                    why: Refusal::Malformed
+                },
+                ..
+            }]
+        ),
+        "{unread:?}"
+    );
 }
 
 /// A copy of this database syncing as this device is told.
@@ -1663,7 +1797,10 @@ async fn device_with_schema(
     let dir = scratch(name);
     let db = options(&dir.join("library.db"));
     let mut conn = db.connect().await.unwrap();
-    sqlx::raw_sql(schema).execute(&mut conn).await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(schema))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     Replica::new(registry.clone())
         .install(&mut conn)
         .await

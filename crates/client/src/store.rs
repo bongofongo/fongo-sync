@@ -148,17 +148,25 @@ impl fmt::Debug for PartialToken {
 }
 
 /// A failure of the application's store, carried as [`crate::Error::Store`]; or, made with
-/// [`StoreError::not_now`], the store's answer that it cannot serve a file now.
+/// [`StoreError::not_now`], the store's answer that it cannot serve a file now, or with
+/// [`StoreError::full`], that it has no room.
 pub struct StoreError {
     error: Box<dyn std::error::Error + Send + Sync>,
-    not_now: bool,
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Failed,
+    NotNow,
+    Full,
 }
 
 impl StoreError {
     pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
         StoreError {
             error: error.into(),
-            not_now: false,
+            kind: Kind::Failed,
         }
     }
 
@@ -175,13 +183,29 @@ impl StoreError {
     pub fn not_now(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
         StoreError {
             error: error.into(),
-            not_now: true,
+            kind: Kind::NotNow,
         }
     }
 
     /// Whether this is [`StoreError::not_now`]'s answer.
     pub fn is_not_now(&self) -> bool {
-        self.not_now
+        self.kind == Kind::NotNow
+    }
+
+    /// The store has no room to write to, as on a full disk or past a quota. The next file would
+    /// be fetched only to be refused as this one was, so a transfer run ends with this error, and
+    /// leaves the file due with no try counted and no refusal, keeping its progress and partial
+    /// file. A later run goes on from there.
+    pub fn full(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
+        StoreError {
+            error: error.into(),
+            kind: Kind::Full,
+        }
+    }
+
+    /// Whether this is [`StoreError::full`]'s answer, for an application to tell its user of.
+    pub fn is_full(&self) -> bool {
+        self.kind == Kind::Full
     }
 
     pub fn into_inner(self) -> Box<dyn std::error::Error + Send + Sync> {
@@ -193,7 +217,7 @@ impl fmt::Debug for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreError")
             .field("error", &self.error)
-            .field("not_now", &self.not_now)
+            .field("kind", &self.kind)
             .finish()
     }
 }

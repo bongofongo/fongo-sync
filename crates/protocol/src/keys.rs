@@ -351,6 +351,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wrap_secrets_debug_output_shows_only_its_public_key() {
+        let secret = WrapSecret::from_bytes(&[0x5a; 32]);
+        let text = format!("{secret:?}");
+        assert!(text.contains(&secret.wrap_key().to_hex()), "{text}");
+        assert!(!text.contains("5a5a") && !text.contains("90, 90"), "{text}");
+    }
+
+    /// Two draws that differ show only that some byte is random.
+    #[cfg(feature = "rand")]
+    #[test]
+    fn every_byte_of_a_generated_key_or_nonce_is_random() {
+        fn varies<const N: usize>(what: &str, draw: impl Fn() -> [u8; N]) {
+            let draws: Vec<_> = (0..20).map(|_| draw()).collect();
+            for i in 0..N {
+                assert!(
+                    draws.iter().any(|d| d[i] != draws[0][i]),
+                    "byte {i} of {what} is always {}",
+                    draws[0][i]
+                );
+            }
+        }
+        varies("a library id", || LibraryKeys::generate().unwrap().id.0);
+        varies("a library secret", || {
+            *LibraryKeys::generate().unwrap().secret()
+        });
+        varies("a wrap secret", || {
+            *WrapSecret::generate().unwrap().as_bytes()
+        });
+        varies("a signing key", || {
+            generate_signing_key().unwrap().to_bytes()
+        });
+        varies("a batch nonce", || random_nonce().unwrap());
+        varies("a request nonce", || random_request_nonce().unwrap());
+    }
+
     #[cfg(feature = "rand")]
     #[test]
     fn generated_keys_and_nonces_are_fresh() {

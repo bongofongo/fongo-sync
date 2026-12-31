@@ -30,8 +30,9 @@ use fongo_sync_client::sqlite::{Collection, Registry, Replica};
 use fongo_sync_client::{
     Credentials, Error, Method, Request, Response, SyncReport, Transport, TransportError, sync,
 };
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 
 pub const NOW: u64 = 1_700_000_000;
 
@@ -77,6 +78,10 @@ pub struct State {
     pub answered: Vec<usize>,
     /// An append of bytes the log already holds stores them again, as the protocol allows.
     pub store_again: bool,
+    /// Answers a read with `have`, where the capabilities offer it, as if it had none.
+    pub ignores_have: bool,
+    /// Numbers of envelopes whose bytes the server lost, as [`Server::lose_body`] has it.
+    pub lost: HashSet<(LibraryId, u64)>,
     /// Loses the response to each request it returns true for, once handled.
     lose_if: Option<Lose>,
     /// Fails each request it returns true for before it reaches the server.
@@ -274,6 +279,7 @@ impl Server {
                     blob_wait_days: None,
                     blob_incomplete_days: None,
                     device_removal: false,
+                    read_have: false,
                 },
                 now: NOW,
                 libraries: HashMap::new(),
@@ -281,6 +287,8 @@ impl Server {
                 requests: Vec::new(),
                 answered: Vec::new(),
                 store_again: false,
+                ignores_have: false,
+                lost: HashSet::new(),
                 lose_if: None,
                 fail_if: None,
                 rate_limit_if: None,
@@ -438,6 +446,13 @@ impl Server {
     /// what was stored there would serve it.
     pub fn replace(&self, library: LibraryId, seq: u64, envelope: Vec<u8>) {
         self.with(|s| s.libraries.get_mut(&library).unwrap().log[seq as usize - 1] = envelope);
+    }
+
+    /// Loses the bytes stored at `seq`, though the log still numbers and recognises the envelope: a
+    /// page ends before it, one that would begin with it fails, and an append of the same bytes
+    /// stores them again.
+    pub fn lose_body(&self, library: LibraryId, seq: u64) {
+        self.with(|s| s.lost.insert((library, seq)));
     }
 
     /// Keeps the first `len` envelopes of a library's log and drops the rest, as a server restored
@@ -1117,6 +1132,7 @@ impl State {
         };
         let at = if new { seq } else { library.log.len() as u64 };
         library.files.claim(ids, at, now);
+        self.lost.remove(&(id, seq));
         Ok((seq, new))
     }
 
@@ -1505,27 +1521,48 @@ impl State {
                 if self.member(request, id)?.recovery {
                     return Err(ErrorCode::Forbidden);
                 }
-                let read = ReadBatches::parse_query(query.unwrap_or(""))
-                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                let parse = if self.caps.read_have {
+                    ReadBatches::parse_query_with_have
+                } else {
+                    ReadBatches::parse_query
+                };
+                let mut read =
+                    parse(query.unwrap_or("")).map_err(|_| ErrorCode::MalformedRequest)?;
+                if self.ignores_have {
+                    read.have = None;
+                }
                 let limit = read
                     .limit
                     .unwrap_or(u32::MAX)
                     .min(self.caps.max_page_batches.unwrap_or(u32::MAX))
                     as usize;
                 let log = &self.libraries[&id].log;
-                let after = (read.after as usize).min(log.len());
+                let mut after = (read.after as usize).min(log.len());
+                let mut matched = false;
+                if let Some(have) = read.have {
+                    let held = log.get(read.after as usize - 1);
+                    matched = held.is_some_and(|e| <[u8; 32]>::from(Sha256::digest(e)) == have);
+                    if !matched {
+                        after = (read.after as usize - 1).min(log.len());
+                    }
+                }
                 let batches: Vec<StoredBatch> = log[after..]
                     .iter()
                     .take(limit)
                     .enumerate()
+                    .take_while(|(i, _)| !self.lost.contains(&(id, (after + i + 1) as u64)))
                     .map(|(i, envelope)| StoredBatch {
                         seq: (after + i + 1) as u64,
                         envelope: envelope.clone(),
                     })
                     .collect();
+                if batches.is_empty() && after < log.len() {
+                    return Err(ErrorCode::Internal);
+                }
                 let page = BatchPage {
                     more: after + batches.len() < log.len(),
                     batches,
+                    matched,
                 };
                 let body = match self.tamper.as_mut() {
                     Some(tamper) => tamper(page),
@@ -1605,7 +1642,10 @@ impl Peer {
     ) -> Peer {
         let mut conn = options.foreign_keys(true).connect().await.unwrap();
         for sql in SCHEMA.iter().chain(rows) {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(*sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
         replica.install(&mut conn).await.unwrap();
         Peer {
@@ -1637,14 +1677,17 @@ impl Peer {
         let _ = std::fs::remove_file(path);
         let path = path.to_str().unwrap();
         assert!(!path.contains('\''));
-        sqlx::query(&format!("VACUUM INTO '{path}'"))
+        sqlx::query(AssertSqlSafe(format!("VACUUM INTO '{path}'")))
             .execute(&mut self.conn)
             .await
             .unwrap();
     }
 
     pub async fn run(&mut self, sql: &str) {
-        sqlx::query(sql).execute(&mut self.conn).await.unwrap();
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
     }
 
     pub async fn sync(&mut self, server: &Server) -> Result<SyncReport, Error> {
@@ -1665,7 +1708,7 @@ impl Peer {
     }
 
     pub async fn lines(&mut self, sql: &str) -> Vec<String> {
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(AssertSqlSafe(sql))
             .fetch_all(&mut self.conn)
             .await
             .unwrap()
@@ -1742,6 +1785,26 @@ pub fn is_append(request: &Request) -> bool {
 /// Whether `request` reads the log.
 pub fn is_read(request: &Request) -> bool {
     request.method == Method::Get && request.target.contains("/batches")
+}
+
+/// Puts the client's tables back to layout 8, as a build of that layout would have left them: it
+/// packed into `blobs_seen` what `none_named` and `unreported_since` say. Tests that go further
+/// back begin here.
+pub async fn as_layout_eight(conn: &mut SqliteConnection) {
+    for sql in [
+        "UPDATE fongo_client_state SET blobs_seen =
+            (coalesce(unreported_since, 0) << 2) | 2 | coalesce(blobs_seen, 0)
+          WHERE none_named = 1",
+        "ALTER TABLE fongo_client_state DROP COLUMN none_named",
+        "ALTER TABLE fongo_client_state DROP COLUMN unreported_since",
+        "DROP TABLE fongo_client_listed",
+        "DROP TABLE IF EXISTS fongo_client_unsent",
+        "ALTER TABLE fongo_client_state DROP COLUMN exact_at",
+        "ALTER TABLE fongo_client_state DROP COLUMN devices_rev",
+        "UPDATE fongo_client_meta SET layout = 8",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
 }
 
 /// A directory of its own for one call's files, even where tests running at once in one process

@@ -14,14 +14,21 @@
 //!
 //! In the other direction, every value the application wrote must be sent, and once everything
 //! is exchanged, held in the merged state at the clock it was sent with or a later one
-//! ([`Writes::kept`]).
+//! ([`Writes::kept`]). One value in a table is no write of the application's and need not be sent,
+//! though it may be: the NULL in a reference that does not own its row, where the row it named at
+//! the last kernel step has been deleted since, and had left its table when the reference was last
+//! changed. That is what `ON DELETE SET NULL` does. A reference cleared while its target is still
+//! there must be sent, also where the target is deleted next, and so must one whose target is
+//! there again without having been deleted, as after a `REPLACE` at its key. With foreign keys
+//! off, a reference left standing while its target is deleted and another row made at that id
+//! names the new row, and is taken for a write of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use fongo_sync_sqlite::core::model;
 use fongo_sync_sqlite::core::{ALIAS, Change, DELETED, Gid, Hlc, Value};
 use fongo_sync_sqlite::{Key, Kind, Replica};
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 
 use super::{key_columns, quoted, rows, text};
 
@@ -30,7 +37,7 @@ use super::{key_columns, quoted, rows, text};
 pub async fn attempt(conn: &mut SqliteConnection, sql: &str) {
     use sqlx::error::ErrorKind;
 
-    if let Err(error) = sqlx::query(sql).execute(conn).await {
+    if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(conn).await {
         assert!(
             matches!(
                 error.as_database_error().map(|db| db.kind()),
@@ -183,11 +190,11 @@ fn gone_for_good(merge: &model::Merge, m: &model::Entity) -> bool {
 
 /// Triggers that log each row made at a key and each field set, whoever does it: a field set
 /// back to the value it had, such as a reference to a row at a reused local id, leaves no trace
-/// in the table.
+/// in the table. `orphaned` says of a reference set to NULL that the row it named was gone.
 async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
     for sql in [
         "CREATE TABLE IF NOT EXISTS witness_made (collection TEXT, key TEXT, moved INTEGER)",
-        "CREATE TABLE IF NOT EXISTS witness_set (collection TEXT, key TEXT, field TEXT)",
+        "CREATE TABLE IF NOT EXISTS witness_set (collection TEXT, key TEXT, field TEXT, orphaned INTEGER)",
         "CREATE TABLE IF NOT EXISTS witness_left (collection TEXT, key TEXT)",
     ] {
         sqlx::query(sql).execute(&mut *conn).await.unwrap();
@@ -223,8 +230,26 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
             .iter()
             .map(|f| {
                 let column = quoted(&f.name);
+                let target = match &f.kind {
+                    Kind::Ref {
+                        collection,
+                        owned: false,
+                    } => replica
+                        .registry()
+                        .collections()
+                        .iter()
+                        .find(|t| t.name == *collection),
+                    _ => None,
+                };
+                let orphaned = target.map_or("0".to_string(), |t| {
+                    format!(
+                        "NEW.{column} IS NULL AND NOT EXISTS (SELECT 1 FROM {} WHERE {} = OLD.{column})",
+                        quoted(&t.table),
+                        quoted(&key_columns(t)[0])
+                    )
+                });
                 format!(
-                    "INSERT INTO witness_set SELECT '{}', {new}, '{}'
+                    "INSERT INTO witness_set SELECT '{}', {new}, '{}', {orphaned}
                       WHERE OLD.{column} IS NOT NEW.{column};",
                     c.name, f.name
                 )
@@ -269,7 +294,10 @@ async fn witness(conn: &mut SqliteConnection, replica: &Replica) {
                 quoted(&c.table)
             ),
         ] {
-            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+            sqlx::query(AssertSqlSafe(sql.as_str()))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
     }
 }
@@ -318,6 +346,18 @@ impl Writes {
                 .or_default()
                 .insert(text(&row[2]));
         }
+        // References last changed by being set to NULL once the row they named was gone.
+        let orphaned: BTreeSet<(String, String, String)> = rows(
+            conn,
+            "SELECT collection, key, field FROM witness_set AS s WHERE orphaned
+                AND NOT EXISTS (SELECT 1 FROM witness_set AS t WHERE t.rowid > s.rowid
+                    AND (t.collection, t.key, t.field) = (s.collection, s.key, s.field))",
+            &[],
+        )
+        .await
+        .iter()
+        .map(|row| (text(&row[0]), text(&row[1]), text(&row[2])))
+        .collect();
         // Rows made since the last step: the kernel has not yet given them an entity, so what
         // it maps their keys to is not what a reference to them names.
         let fresh: BTreeSet<&(String, String)> = current
@@ -343,17 +383,50 @@ impl Writes {
             if new_row {
                 self.made.insert(at.clone());
             }
+            let mut renames = BTreeSet::new();
             for f in &c.fields {
                 let value = values.get(&f.name).cloned().unwrap_or(Value::Null);
                 let held = |row: &BTreeMap<String, Value>| {
                     row.get(&f.name).cloned().unwrap_or(Value::Null)
                 };
+                // Whether the row it goes on naming is another, made at the id of one deleted: with
+                // foreign keys off nothing cleared the reference, and it names the new row.
+                let renamed = match (&f.kind, &value) {
+                    (Kind::Ref { collection: t, .. }, Value::Int(local)) => {
+                        let target = (t.clone(), format!("[{local}]"));
+                        self.after.contains_key(&target) && remade.contains(&target)
+                    }
+                    _ => false,
+                };
                 let changed = match old {
-                    Some(old) if !new_row => held(old) != value,
+                    Some(old) if !new_row => held(old) != value || renamed,
                     _ => value != Value::Null,
                 };
+                if renamed {
+                    renames.insert(f.name.clone());
+                }
                 if changed {
                     let cell = (at.0.clone(), at.1.clone(), f.name.clone());
+                    // Nobody wrote the NULL of a reference that only went with its target.
+                    if let (
+                        Value::Null,
+                        Some(Value::Int(local)),
+                        Kind::Ref {
+                            collection: t,
+                            owned: false,
+                        },
+                    ) = (&value, old.map(held), &f.kind)
+                        && orphaned.contains(&cell)
+                    {
+                        let named = (t.clone(), format!("[{local}]"));
+                        if self.after.contains_key(&named)
+                            && (!current.contains_key(&named) || remade.contains(&named))
+                        {
+                            self.owed.remove(&cell);
+                            self.named.remove(&cell);
+                            continue;
+                        }
+                    }
                     // With foreign keys off a write can name a row deleted before this
                     // collect. The receiver must get NULL for an edit away from a live
                     // target. On a new row or an already NULL field there is no edit.
@@ -385,7 +458,7 @@ impl Writes {
                     self.owed.insert(cell, value);
                 }
             }
-            let mut touched = BTreeSet::new();
+            let mut touched = renames;
             for f in &c.fields {
                 // A field the registry has just declared holds what it held before: no write.
                 if old.is_none_or(|old| {
@@ -549,14 +622,16 @@ impl Writes {
             .await
             {
                 if !kept.contains(&(text(&row[1]), text(&row[2]))) {
-                    sqlx::query(&format!("DELETE FROM {table} WHERE rowid = ?1"))
-                        .bind(match row[0] {
-                            Value::Int(id) => id,
-                            _ => unreachable!(),
-                        })
-                        .execute(&mut *conn)
-                        .await
-                        .unwrap();
+                    sqlx::query(AssertSqlSafe(format!(
+                        "DELETE FROM {table} WHERE rowid = ?1"
+                    )))
+                    .bind(match row[0] {
+                        Value::Int(id) => id,
+                        _ => unreachable!(),
+                    })
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
                 }
             }
         }

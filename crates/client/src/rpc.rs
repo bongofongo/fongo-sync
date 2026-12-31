@@ -76,6 +76,13 @@ impl<T: Transport, N: Fn() -> u64 + Sync> Rpc<'_, T, N> {
             .map_or(ErrorCode::Unknown, |body| body.acted_on());
         Err(match code {
             ErrorCode::StaleRequest => Error::ClockSkew,
+            // A gateway before the server states its own rate limit by the status alone.
+            ErrorCode::Unknown if response.status == ErrorCode::RateLimited.status() => {
+                Error::Server {
+                    status: response.status,
+                    code: ErrorCode::RateLimited,
+                }
+            }
             code => Error::Server {
                 status: response.status,
                 code,

@@ -79,9 +79,8 @@ pub(crate) fn examining(db: &Db, through: Option<&Place>) -> Result<()> {
     };
     db.exec(
         "INSERT INTO main.fongo_meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = CASE
-            WHEN typeof(value) = 'integer' AND value >= excluded.value THEN value
-            ELSE excluded.value END",
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value
+            WHERE NOT (typeof(value) = 'integer' AND value >= excluded.value)",
         &[Value::Text(EXAMINED.into()), Value::Int(to)],
     )?;
     Ok(())
@@ -125,7 +124,8 @@ impl Replica {
     /// A row a collect held back is left out until the application writes it again, whatever
     /// the mark: a row that cannot be sent as written ([`crate::Unsendable`]) or whose change is
     /// too large to send ([`crate::TooLarge`]), a row waiting behind one of those or on a row it
-    /// names, a row held beside its twin, and a found row a first install could not adopt yet.
+    /// names, a row held beside its twin, a found row a first install could not adopt yet, and a
+    /// row of a collection the registry collecting lacks, left to one that has it.
     /// Writing the row again counts as a new write. Rows a first install found are not writes
     /// until a collect takes them, and a mark of another node (an uninstall since it was taken),
     /// or past the count ([`Mark`]), counts every write since the install. A mark taken as a

@@ -1,8 +1,11 @@
+use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use fongo_sync_client::Credentials;
 use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::sqlite::{
     COLLECT_ROWS, Collected, Error as KernelError, FileChanges, Registry, Replica, Resume,
@@ -41,8 +44,9 @@ pub const OPEN_STEP_ROWS: usize = 1;
 /// many rows as waited when it began.
 const PASSES: usize = 8;
 
-/// What a [`Library`] is opened with.
-#[derive(Debug, Clone)]
+/// What a [`Library`] is opened with. Of `database`, `Debug` shows only the file: the options'
+/// own output shows every pragma, SQLCipher's `key` among them.
+#[derive(Clone)]
 pub struct Config {
     /// How to connect to the application's database: its file, and the settings every connection
     /// of the application's uses, such as `foreign_keys` and a busy timeout. Each piece of work
@@ -65,6 +69,19 @@ pub struct Config {
     /// [`Library`] and its clones share a turn. Separate opens can run concurrently even in
     /// one process.
     pub state_dir: Option<PathBuf>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("database", &self.database.get_filename())
+            .field("registry", &self.registry)
+            .field("collect_rows", &self.collect_rows)
+            .field("pacer", &self.pacer)
+            .field("rounds", &self.rounds)
+            .field("state_dir", &self.state_dir)
+            .finish()
+    }
 }
 
 impl Config {
@@ -95,7 +112,7 @@ pub trait Hooks: Send + Sync + 'static {
     /// Called under the write lock before [`Self::before`], before each purge
     /// step, before an imported attachment's save callback and before
     /// the client's [`fongo_sync_client::Apply`] callbacks
-    /// for collection, apply and caught-up work. Attachment transfers, recovery,
+    /// for collection, apply, refused envelopes and caught-up work. Attachment transfers, recovery,
     /// removal checks and download cleanup check in a read transaction
     /// before starting. Create and join also
     /// check in a read transaction before registration, including before
@@ -347,7 +364,9 @@ pub struct Opened<H: Hooks = ()> {
     pub more: bool,
     /// What the collecting before the migrations could not do. The rows it left, their writes
     /// captured, are sent when capture resumes after the migrations, as edits, with what the
-    /// migrations made of them.
+    /// migrations made of them. [`Problem::NewerApplication`] here, where [`Self::problem`] is
+    /// none, is of a collection this version lacks whose rows name those of one it has: nothing is
+    /// collected while its table is there, and the migrations dropped it.
     pub collect_before: Option<Problem>,
 }
 
@@ -366,7 +385,8 @@ pub struct Settled {
 /// One database of the application's, synced or not yet, with its registry, pacer and hooks.
 /// Holds no connection between calls, and nothing once per process: any number can be open at
 /// once, each opened when first used. A clone shares the pacer and the hooks.
-#[derive(Debug)]
+///
+/// `Debug` shows the database's file alone, as that of [`Config`] does.
 pub struct Library<H: Hooks = ()> {
     database: SqliteConnectOptions,
     replica: Arc<Replica>,
@@ -384,10 +404,30 @@ pub struct Library<H: Hooks = ()> {
     pub(crate) transfers: Arc<tokio::sync::RwLock<()>>,
     /// The turn shared by this opening and its clones.
     pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
+    /// The credentials the last stored sync went as, which remember the library's devices.
+    synced_as: Arc<std::sync::Mutex<Option<Credentials>>>,
+    /// The last sync was refused as the library is not entitled.
+    pub(crate) unentitled: Arc<AtomicBool>,
     /// The link to a hosted site under way, and what a status shows of it.
     pub(crate) link: Arc<tokio::sync::Mutex<Option<PendingLink>>>,
     pub(crate) shown: Arc<std::sync::Mutex<Option<Shown>>>,
     pub(crate) abandoning: Arc<Abandoning>,
+}
+
+impl<H: Hooks + fmt::Debug> fmt::Debug for Library<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Library")
+            .field("database", &self.database.get_filename())
+            .field("replica", &self.replica)
+            .field("pacer", &self.pacer)
+            .field("hooks", &self.hooks)
+            .field("collect_rows", &self.collect_rows)
+            .field("rounds", &self.rounds)
+            .field("state_dir", &self.state_dir)
+            .field("link", &self.link)
+            .field("shown", &self.shown)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<H: Hooks> Clone for Library<H> {
@@ -405,6 +445,8 @@ impl<H: Hooks> Clone for Library<H> {
             notice_turn: self.notice_turn.clone(),
             transfers: self.transfers.clone(),
             turn: self.turn.clone(),
+            synced_as: self.synced_as.clone(),
+            unentitled: self.unentitled.clone(),
             link: self.link.clone(),
             shown: self.shown.clone(),
             abandoning: self.abandoning.clone(),
@@ -430,11 +472,50 @@ async fn kernel_state(conn: &mut SqliteConnection, replica: &Replica) -> Result<
     }
 }
 
+/// [`kernel_state`] before the migrations, which may drop the table of a collection this version
+/// of the application no longer has. A registry refused for lacking a whole collection, which is
+/// looked at after all else, is let by to them: what suspends capture writes to no table of the
+/// application's, and the check after them refuses it, keeping nothing, if the table is there.
+async fn state_to_migrate(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+) -> Result<Kernel, Problem> {
+    let has = |name: &str| {
+        replica
+            .registry()
+            .collections()
+            .iter()
+            .any(|c| c.name == name)
+    };
+    match kernel_state(conn, replica).await {
+        Err(Problem::NewerApplication { collection, .. }) if !has(&collection) => {
+            match installed(conn).await {
+                Err(KernelError::OlderLayout { .. }) => Ok(Kernel::Older),
+                other => other
+                    .map(|there| {
+                        if there {
+                            Kernel::Current
+                        } else {
+                            Kernel::Absent
+                        }
+                    })
+                    .map_err(Problem::of_kernel),
+            }
+        }
+        state => state,
+    }
+}
+
 /// Check both layouts under the offline step's write lock. A migration can
 /// upgrade an older kernel during suspension without first collecting any
 /// rows, so checking only when there are files to queue would be too late.
 async fn offline_state(conn: &mut SqliteConnection, replica: &Replica) -> Result<Kernel, Problem> {
     let kernel = kernel_state(conn, replica).await?;
+    client_fits(conn, kernel).await
+}
+
+/// `kernel`, once the client's layout is one this build knows.
+async fn client_fits(conn: &mut SqliteConnection, kernel: Kernel) -> Result<Kernel, Problem> {
     if !matches!(kernel, Kernel::Absent) {
         fongo_sync_client::check_client_layout(conn)
             .await
@@ -632,6 +713,8 @@ impl<H: Hooks> Library<H> {
     ///   every device runs them for itself. A failure to suspend
     ///   ([`OpenError::CannotPause`]), migrate ([`OpenError::Migrations`])
     ///   or resume ([`OpenError::CannotResume`]) rolls back this transaction.
+    ///   Where the registry lacks a collection whose rows name another's, the migrations must
+    ///   drop its table, or the resume is refused.
     ///   Earlier steps keep their committed edits and hook writes, even
     ///   if the open is cancelled. After an interruption, reopen to check
     ///   which migrations remain. Problems collecting edits appear in
@@ -674,6 +757,8 @@ impl<H: Hooks> Library<H> {
             notice_turn: Arc::default(),
             transfers: Arc::default(),
             turn: Arc::default(),
+            synced_as: Arc::default(),
+            unentitled: Arc::default(),
             link: Arc::default(),
             shown: Arc::default(),
             abandoning: Arc::default(),
@@ -922,7 +1007,8 @@ impl<H: Hooks> Library<H> {
         tx: &mut SqliteConnection,
         opened: &mut Opened<H>,
     ) -> Result<(), Problem> {
-        let kernel = offline_state(tx, &self.replica).await?;
+        let kernel = state_to_migrate(tx, &self.replica).await?;
+        let kernel = client_fits(tx, kernel).await?;
         if self
             .replica
             .suspended(tx)
@@ -934,7 +1020,7 @@ impl<H: Hooks> Library<H> {
         // A schema refusal must stop the migration even when collection
         // can fail and be retried, or an older layout skips it entirely.
         self.hooks.check_schema(tx).await.map_err(Problem::Hook)?;
-        if matches!(kernel_state(tx, &self.replica).await?, Kernel::Current)
+        if matches!(state_to_migrate(tx, &self.replica).await?, Kernel::Current)
             && let Err(problem) = self.nested(tx, Step::CollectAll, Kernel::Current).await
         {
             // A migration must not replace a pending file edit after a failed queue write.
@@ -1481,6 +1567,29 @@ impl<H: Hooks> Library<H> {
             .busy_timeout(self.rounds.busy_timeout.min(limit))
             .connect()
             .await
+    }
+
+    /// `stored`, just read from the store, or the credentials the last stored sync went as where
+    /// they are the same, byte for byte. Those remember the devices the server listed, which
+    /// credentials read back do not, so that a sync need not ask for the list again. The store
+    /// decides which they are, as another process may have replaced what it holds.
+    pub(crate) fn remembered(&self, stored: Credentials) -> Credentials {
+        let mut last = self.last_synced_as();
+        match &*last {
+            Some(last) if *last.to_bytes() == *stored.to_bytes() => last.clone(),
+            _ => last.insert(stored).clone(),
+        }
+    }
+
+    /// Drops the credentials the last stored sync went as, and their secrets with them.
+    pub(crate) fn forget_synced_as(&self) {
+        *self.last_synced_as() = None;
+    }
+
+    fn last_synced_as(&self) -> std::sync::MutexGuard<'_, Option<Credentials>> {
+        self.synced_as
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn rounds_policy(&self) -> Rounds {

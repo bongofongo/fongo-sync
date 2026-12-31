@@ -1,8 +1,10 @@
 //! Reals in natural keys. The kernel keys a row by the text SQLite 3.54.1 writes for its key's
 //! values, made and read without the SQLite linked; the capture triggers write it with the SQLite
-//! linked. Where that writes a real otherwise, as the SQLite this workspace bundles does (15
-//! significant digits), a store keyed by reals is refused, and these tests check the refusal;
-//! under a SQLite that writes reals as 3.54.1 does (`make test-sqlite`), they check the rest.
+//! linked. The SQLite this workspace bundles, 3.54.1, writes that text, and these tests run whole
+//! under it. Where the SQLite linked writes a real otherwise, as SQLite 3.46 does (15 significant
+//! digits), a store keyed by reals is refused: `the_refusals_hold_under_fifteen_digits` checks
+//! that with connections made to write reals so, and `make test-sqlite` with such a release, under
+//! which every test here checks only the refusal.
 
 mod support;
 
@@ -11,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fongo_sync_sqlite::core::{Change, Gid, Value};
 use fongo_sync_sqlite::{Collection, Error, Registry, Replica, Resume, Unsent};
-use sqlx::SqliteConnection;
+use sqlx::{AssertSqlSafe, SqliteConnection};
 use support::settings;
-use support::world::World;
+use support::world::{World, pass_under_fifteen_digits};
 
 const POINTS: &str = "CREATE TABLE p (x REAL NOT NULL PRIMARY KEY, label TEXT)";
 
@@ -40,14 +42,17 @@ async fn alike(conn: &mut SqliteConnection) -> bool {
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql)
+    sqlx::query(AssertSqlSafe(sql))
         .execute(conn)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 async fn lines(conn: &mut SqliteConnection, sql: &str) -> Vec<String> {
-    sqlx::query_scalar(sql).fetch_all(conn).await.unwrap()
+    sqlx::query_scalar(AssertSqlSafe(sql))
+        .fetch_all(conn)
+        .await
+        .unwrap()
 }
 
 async fn kernel_objects(conn: &mut SqliteConnection) -> Vec<String> {
@@ -169,6 +174,41 @@ async fn a_key_column_of_real_affinity_installs_only_under_a_sqlite_writing_real
             refused_for(result, "p");
             assert_eq!(kernel_objects(&mut conn).await, Vec::<String>::new());
         }
+    }
+}
+
+/// Under a SQLite that writes a real with fifteen digits, an install, a collect, an apply and
+/// their steps refuse where they meet one in a key, and change nothing.
+#[test]
+fn the_refusals_hold_under_fifteen_digits() {
+    pass_under_fifteen_digits(&[
+        "connections_made_to_write_fifteen_digits_do",
+        "a_key_column_of_real_affinity_installs_only_under_a_sqlite_writing_reals_as_the_kernel",
+        "a_real_met_in_a_key_of_another_affinity_is_refused_under_a_sqlite_writing_reals_otherwise",
+        "a_change_keyed_by_a_real_is_applied_only_under_a_sqlite_writing_reals_as_the_kernel",
+        "steps_meeting_a_real_in_a_key_are_refused_under_a_sqlite_writing_reals_otherwise",
+    ]);
+}
+
+/// The tests above take the way of a refusal only where a connection writes fifteen digits.
+#[tokio::test]
+async fn connections_made_to_write_fifteen_digits_do() {
+    let mut conn = World::new(3).connect(0).await;
+    let asked = std::env::var_os("FONGO_FIFTEEN_DIGITS").is_some();
+    let written = lines(
+        &mut conn,
+        "SELECT json_array(0.1 + 0.2, 1, 'a\"', NULL, 2.0)",
+    )
+    .await;
+    if asked {
+        assert_eq!(written, [r#"[0.3,1,"a\"",null,2.0]"#]);
+    } else {
+        let whole = if alike(&mut conn).await {
+            "0.30000000000000004"
+        } else {
+            "0.3"
+        };
+        assert_eq!(written, [format!(r#"[{whole},1,"a\"",null,2.0]"#)]);
     }
 }
 
@@ -440,6 +480,57 @@ async fn records_and_marks_held_under_fifteen_digits_move_to_the_rows_they_stand
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
+/// A mark another SQLite wrote under fifteen digits stays unread while a program whose registry
+/// lacks its collection collects, for the program that has it.
+#[tokio::test]
+async fn a_mark_held_under_fifteen_digits_outlives_a_collect_by_a_registry_lacking_its_collection()
+{
+    let world = World::new(5);
+    let mut u = Device::new(&world, 0).await;
+    if !alike(&mut u.conn).await {
+        return;
+    }
+    let other = Replica::new(
+        Registry::new(vec![Collection::minted("o", "o", "id").field("name")]).unwrap(),
+    );
+    let both = Registry::new(vec![
+        points().collections()[0].clone(),
+        other.registry().collections()[0].clone(),
+    ])
+    .unwrap();
+    u.replica = Replica::new(both);
+    run(
+        &mut u.conn,
+        "CREATE TABLE o (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .await;
+    u.replica.install(&mut u.conn).await.unwrap();
+    run(&mut u.conn, "INSERT INTO p VALUES (0.1 + 0.2, 'a')").await;
+    u.push().await;
+    run(&mut u.conn, "UPDATE p SET label = 'a2'").await;
+    run(
+        &mut u.conn,
+        &format!("UPDATE fongo_dirty SET key = {}", fifteen("key")),
+    )
+    .await;
+    assert_eq!(
+        lines(&mut u.conn, "SELECT key FROM fongo_dirty").await,
+        ["[0.3]"]
+    );
+    run(&mut u.conn, "INSERT INTO o (name) VALUES ('n')").await;
+    other.collect(&mut u.conn).await.unwrap();
+    other.collect(&mut u.conn).await.unwrap();
+    let sent = u.push().await;
+    assert!(
+        sent.iter().any(|c| c.value == Value::Text("a2".into())),
+        "{sent:?}"
+    );
+    assert_eq!(
+        lines(&mut u.conn, "SELECT key FROM fongo_dirty").await,
+        Vec::<String>::new()
+    );
+}
+
 /// A build before this one, under a SQLite writing fifteen digits, collected the mark of a row's
 /// removal as the mark of another row those digits write alike, and the removal went unsent. The
 /// next install under a SQLite writing reals as the kernel sends it.
@@ -539,8 +630,8 @@ async fn a_record_an_earlier_build_gave_another_rows_image_moves_to_its_own_row(
     assert!(u.recorded_as_rows().await && v.recorded_as_rows().await);
 }
 
-/// A store this build has installed, or upgraded from layout 6, is of layout 7, which every call
-/// of a build of layout 6 refuses, changing nothing, as every call of this one refuses a layout
+/// A store this build has installed, or upgraded from layout 6, is of layout 9, which every call
+/// of a build of layout 6, 7 or 8 refuses, changing nothing, as every call of this one refuses a layout
 /// after its own: no build before this one keeps a store under fifteen digits once this one has
 /// moved its keys off them.
 #[tokio::test]
@@ -552,7 +643,7 @@ async fn a_build_before_this_one_refuses_every_call_on_a_store_this_one_installe
     }
     let (mut u, mut v) = (Device::new(&world, 0).await, Device::new(&world, 1).await);
     let layout = "SELECT CAST(value AS TEXT) FROM fongo_meta WHERE key = 'layout'";
-    assert_eq!(lines(&mut u.conn, layout).await, ["7"]);
+    assert_eq!(lines(&mut u.conn, layout).await, ["9"]);
     run(&mut v.conn, "INSERT INTO p VALUES (0.1 + 0.2, 'pt')").await;
     let sent = v.push().await;
     u.take(&sent).await;
@@ -562,11 +653,11 @@ async fn a_build_before_this_one_refuses_every_call_on_a_store_this_one_installe
         ["[0.3]"]
     );
     u.replica.install(&mut u.conn).await.unwrap();
-    assert_eq!(lines(&mut u.conn, layout).await, ["7"]);
+    assert_eq!(lines(&mut u.conn, layout).await, ["9"]);
     run(
         &mut u.conn,
         "INSERT INTO p VALUES (0.3, 'three');
-         UPDATE fongo_meta SET value = 8 WHERE key = 'layout'",
+         UPDATE fongo_meta SET value = 10 WHERE key = 'layout'",
     )
     .await;
     let held = "SELECT 'id ' || key FROM fongo_ids UNION ALL SELECT 'mark ' || key FROM fongo_dirty
@@ -583,12 +674,12 @@ async fn a_build_before_this_one_refuses_every_call_on_a_store_this_one_installe
         format!("{:?}", r.inspect(c).await),
     ];
     for answer in answers {
-        assert_eq!(answer, "Err(NewerLayout { found: 8, known: 7 })");
+        assert_eq!(answer, "Err(NewerLayout { found: 10, known: 9 })");
     }
     assert_eq!(lines(&mut u.conn, held).await, before);
     run(
         &mut u.conn,
-        "UPDATE fongo_meta SET value = 7 WHERE key = 'layout'",
+        "UPDATE fongo_meta SET value = 9 WHERE key = 'layout'",
     )
     .await;
     settle(&mut u, &mut v).await;
@@ -1550,7 +1641,7 @@ async fn rows_an_earlier_build_found_under_fifteen_digits_are_adopted_as_themsel
             "SELECT CAST(value AS TEXT) FROM fongo_meta WHERE key = 'layout'"
         )
         .await,
-        ["7"]
+        ["9"]
     );
     while more {
         more = replica.install_step(&mut conn, 1).await.unwrap().more;

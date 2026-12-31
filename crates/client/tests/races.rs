@@ -9,7 +9,10 @@ mod support;
 #[path = "races/restart.rs"]
 mod restart;
 
+use std::ffi::c_int;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use fongo_sync_client::protocol::{BlobId, FILE_CHUNK_LEN, FileRef};
 use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica};
@@ -17,8 +20,9 @@ use fongo_sync_client::{
     Credentials, Error, FileStatus, Method, PartialToken, SyncReport, TransferReport,
     create_library, download, fetch, file_status, join_library, note_files, sync, upload,
 };
+use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::blobs::DAY;
 use support::store::{MemStore, Step};
 use support::{Server, now};
@@ -1638,6 +1642,132 @@ async fn transfers_beside_a_sync_never_find_the_database_locked() {
         }
     }
     assert!(errors.is_empty(), "{} failures: {errors:#?}", errors.len());
+}
+
+/// Has each write of `conn` to the client's `queue` take 100 ms, holding the write lock.
+async fn slow_writes(conn: &mut SqliteConnection, queue: &str) {
+    unsafe extern "C" fn slow(
+        _: *mut ffi::sqlite3_context,
+        _: c_int,
+        _: *mut *mut ffi::sqlite3_value,
+    ) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    {
+        let mut handle = conn.lock_handle().await.unwrap();
+        // SAFETY: the handle is open and locked for this call; the function reads nothing.
+        let status = unsafe {
+            ffi::sqlite3_create_function_v2(
+                handle.as_raw_handle().as_ptr(),
+                c"slow".as_ptr(),
+                0,
+                ffi::SQLITE_UTF8,
+                std::ptr::null_mut(),
+                Some(slow),
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(status, ffi::SQLITE_OK);
+    }
+    for on in ["UPDATE", "DELETE"] {
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TEMP TRIGGER slow_{on} AFTER {on} ON main.{queue} BEGIN SELECT slow(); END"
+        )))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+}
+
+/// Runs `transfer` while `other` writes a row every 160 ms, which is longer than a transfer
+/// leaves the lock free at once; how many rows it wrote before the transfer ended.
+async fn writes_beside(
+    other: &mut SqliteConnection,
+    transfer: impl Future<Output = Result<TransferReport, Error>>,
+) -> (TransferReport, usize) {
+    let ended = AtomicBool::new(false);
+    let mut written = 0;
+    let transfer = async {
+        let report = transfer.await;
+        ended.store(true, Ordering::Relaxed);
+        report.unwrap()
+    };
+    let writer = async {
+        loop {
+            sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+                .execute(&mut *other)
+                .await
+                .unwrap();
+            if ended.load(Ordering::Relaxed) {
+                break;
+            }
+            written += 1;
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        }
+    };
+    let (report, ()) = tokio::join!(transfer, writer);
+    (report, written)
+}
+
+/// A transfer of many files writes to its queue several times a file with next to nothing between
+/// where the files are small. SQLite's busy handler sleeps up to 100 ms between tries, so it
+/// would find the lock free only by chance until the transfer ended, or its timeout did. A
+/// transfer leaves room for it, as a sync does, once it has held the lock for 250 ms: here after
+/// each file of the download, which writes three times a file, and every other one of the upload.
+#[tokio::test]
+async fn a_transfer_of_many_files_leaves_room_for_another_writer() {
+    const FILES: usize = 12;
+    let server = Server::new();
+    server.set_blobs(true);
+    let made = create_library(&server, now).await.unwrap();
+    let joined = join_library(&server, &made.recovery_code(), now)
+        .await
+        .unwrap();
+    let dir = support::scratch("leaves-room");
+    let mut a = Dev::at(dir.join("a.db").to_str().unwrap(), made).await;
+    let mut b = Dev::at(dir.join("b.db").to_str().unwrap(), joined).await;
+    for i in 0..FILES {
+        let file = a.store.put(&bytes(i as u8, 300 + i));
+        sqlx::query("INSERT INTO books (title, cover) VALUES ('Middlemarch', ?)")
+            .bind(file.encode())
+            .execute(&mut a.conn)
+            .await
+            .unwrap();
+    }
+    a.sync(&server).await.unwrap();
+    slow_writes(&mut a.conn, "fongo_client_uploads").await;
+    let ran = upload(
+        &mut a.conn,
+        &a.replica,
+        &server,
+        &a.credentials,
+        &a.store,
+        || server.time(),
+        100,
+    );
+    let (report, beside_upload) = writes_beside(&mut a.other, ran).await;
+    assert_eq!(report.done, FILES);
+
+    b.sync(&server).await.unwrap();
+    slow_writes(&mut b.conn, "fongo_client_downloads").await;
+    let ran = download(
+        &mut b.conn,
+        &b.replica,
+        &server,
+        &b.credentials,
+        &b.store,
+        || server.time(),
+        100,
+    );
+    let (report, beside_download) = writes_beside(&mut b.other, ran).await;
+    assert_eq!(report.done, FILES);
+    assert!(
+        beside_upload >= FILES / 4 && beside_download >= FILES / 2,
+        "the other writer got in {beside_upload} times beside the upload of {FILES} files and \
+         {beside_download} beside the download"
+    );
 }
 
 /// A three-chunk run that stalls past its lease after its first chunk while another run takes the

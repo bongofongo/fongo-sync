@@ -238,6 +238,36 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_request_or_envelope_is_answered_with_its_own_code() {
+        for (error, code) in [
+            (RequestError::Malformed("x"), ErrorCode::Unauthenticated),
+            (RequestError::WrongDevice, ErrorCode::BadSignature),
+            (RequestError::BadSignature, ErrorCode::BadSignature),
+            (RequestError::Stale, ErrorCode::StaleRequest),
+        ] {
+            assert_eq!(ErrorCode::from(error.clone()), code, "{error:?}");
+        }
+        let truncated = crate::DecodeError::Truncated;
+        for (error, code) in [
+            (EnvelopeError::WrongLibrary, ErrorCode::EnvelopeWrongLibrary),
+            (EnvelopeError::WrongDevice, ErrorCode::EnvelopeWrongDevice),
+            (EnvelopeError::UnknownDevice, ErrorCode::EnvelopeWrongDevice),
+            (EnvelopeError::BadSignature, ErrorCode::EnvelopeBadSignature),
+            (EnvelopeError::Decrypt, ErrorCode::MalformedEnvelope),
+            (
+                EnvelopeError::Decode(truncated.clone()),
+                ErrorCode::MalformedEnvelope,
+            ),
+            (
+                EnvelopeError::Batch(truncated),
+                ErrorCode::MalformedEnvelope,
+            ),
+        ] {
+            assert_eq!(ErrorCode::from(error.clone()), code, "{error:?}");
+        }
+    }
+
+    #[test]
     fn an_unknown_code_degrades_instead_of_failing() {
         let body: ErrorBody =
             serde_json::from_value(json!({"code": "from_the_future", "message": "x"})).unwrap();

@@ -13,7 +13,7 @@ use fongo_sync_app::{
 use fongo_sync_client::sqlite::core::Value;
 use fongo_sync_client::sqlite::{Collected, Collection, Registry, Replica};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
 mod support;
 
@@ -60,7 +60,7 @@ async fn database(name: &str, synced: Option<Registry>) -> (PathBuf, SqliteConne
     let path = scratch(name);
     let mut conn = options(&path).connect().await.unwrap();
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        sqlx::query(*sql).execute(&mut conn).await.unwrap();
     }
     if let Some(registry) = synced {
         Replica::new(registry).install(&mut conn).await.unwrap();
@@ -78,7 +78,7 @@ async fn open<H: Hooks>(
 }
 
 async fn exec(conn: &mut SqliteConnection, sql: &str) {
-    sqlx::query(sql).execute(conn).await.unwrap();
+    sqlx::query(AssertSqlSafe(sql)).execute(conn).await.unwrap();
 }
 
 async fn exists(conn: &mut SqliteConnection, kind: &str, name: &str) -> bool {
@@ -205,6 +205,26 @@ async fn migrations_run_with_capture_suspended_and_what_they_write_is_the_baseli
     );
 }
 
+/// The connect options may set SQLCipher's `key`, which their own debug output shows.
+#[tokio::test]
+async fn debug_output_shows_the_databases_file_and_not_its_key() {
+    let (path, conn) = database("debug", None).await;
+    conn.close().await.unwrap();
+    let config = Config::new(
+        options(&path).pragma("key", "'database-secret'"),
+        registry(vec![books()]),
+    );
+    let of_config = [format!("{config:?}"), format!("{config:#?}")];
+    let opened = Library::open(config, (), &()).await.unwrap();
+    let of_library = [format!("{opened:?}"), format!("{:#?}", opened.library)];
+    for text in of_config.iter().chain(&of_library) {
+        assert!(!text.contains("database-secret"), "{text}");
+        for shown in ["library.db", "books", "collect_rows"] {
+            assert!(text.contains(shown), "no {shown} in {text}");
+        }
+    }
+}
+
 /// The lock the migrations ran under is gone once the open returns, and the library holds no
 /// connection.
 #[tokio::test]
@@ -265,6 +285,40 @@ async fn an_open_that_cannot_suspend_capture_migrates_nothing() {
         .execute(&mut other)
         .await
         .unwrap();
+}
+
+/// Without a journal SQLite undoes nothing, so an open that has migrations to run and edits to
+/// collect stops before either writes, and says why; one with a journal does both.
+#[tokio::test]
+async fn an_open_without_a_journal_migrates_nothing_and_names_the_journal_mode() {
+    let (path, mut conn, _) = collected_middlemarch("no-journal").await;
+    exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+    let migrations = Upper::default();
+    let without = options(&path).journal_mode(SqliteJournalMode::Off);
+    let config = Config::new(without, registry(vec![books()]));
+    let refused = Library::open(config, (), &migrations).await.unwrap_err();
+    assert!(matches!(refused, OpenError::CannotPause(_)), "{refused:?}");
+    let mut why = String::new();
+    let mut error: Option<&dyn std::error::Error> = Some(&refused);
+    while let Some(e) = error {
+        why.push_str(&format!("{e}; "));
+        error = e.source();
+    }
+    assert!(why.contains("journal_mode=OFF"), "{why}");
+    assert_eq!(migrations.ran.load(Ordering::Relaxed), 0);
+    assert!(!exists(&mut conn, "table", "shelves").await);
+    assert!(capture_installed(&mut conn).await);
+    let marks: i64 = sqlx::query_scalar("SELECT count(*) FROM fongo_dirty")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(marks, 1);
+
+    let opened = open(&path, registry(vec![books()]), (), &migrations)
+        .await
+        .unwrap();
+    assert!(opened.migrated && opened.problem.is_none() && opened.collect_before.is_none());
+    assert_eq!(titles(&mut conn).await, ["MIDDLEMARCH", "ROMOLA"]);
 }
 
 #[tokio::test]
@@ -1950,7 +2004,7 @@ impl Migrations for Misbehaves {
             .await?;
         let mut first = None;
         for sql in self.statements {
-            if let Err(e) = sqlx::query(sql).execute(&mut *conn).await {
+            if let Err(e) = sqlx::query(*sql).execute(&mut *conn).await {
                 first.get_or_insert(e);
             }
             if !self.go_on
@@ -2373,5 +2427,233 @@ async fn rows_written_during_the_steps_are_collected_before_the_lock_while_they_
     assert!(
         sent.iter()
             .all(|t| *t != text("MIDDLEMARCH") && *t != text("FELIX HOLT"))
+    );
+}
+
+/// Drops the shelves an earlier version of the application synced, as far as `drops` says; pending
+/// until the authors are there.
+#[derive(Clone, Copy, Debug)]
+struct WithoutShelves {
+    drops: Drops,
+    keys_off: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drops {
+    /// The table is left as it is, as by an application that forgot it, or a program older than
+    /// the shelves with a migration of its own.
+    Nothing,
+    Table,
+    /// The table's rows are kept in another first, one no collection has.
+    TableCopied,
+}
+
+impl Migrations for WithoutShelves {
+    async fn pending(&self, conn: &mut SqliteConnection) -> Result<bool, BoxError> {
+        Ok(!exists(conn, "table", "authors").await)
+    }
+
+    async fn run(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+        let sqls: &[&'static str] = match self.drops {
+            Drops::Nothing => &[],
+            Drops::Table => &["DROP TABLE shelves"],
+            Drops::TableCopied => &[
+                "CREATE TABLE shelves_archive AS SELECT * FROM shelves",
+                "DROP TABLE shelves",
+            ],
+        };
+        for sql in sqls {
+            sqlx::query(*sql).execute(&mut *conn).await?;
+        }
+        sqlx::query("CREATE TABLE authors (id INTEGER PRIMARY KEY)")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    fn foreign_keys_off(&self) -> bool {
+        self.keys_off
+    }
+}
+
+/// Shelves whose rows name books.
+fn shelves() -> Collection {
+    Collection::minted("shelves", "shelves", "id")
+        .field("name")
+        .reference("book_id", "books")
+}
+
+/// A library that syncs books and the shelves naming them, with a book and a shelf sent, and since
+/// then an edit to the book collected, and one to each and another book not collected.
+async fn with_shelves(name: &str) -> (PathBuf, SqliteConnection) {
+    let (path, mut conn) = database(name, None).await;
+    exec(
+        &mut conn,
+        "CREATE TABLE shelves (id INTEGER PRIMARY KEY, name TEXT,
+            book_id INTEGER REFERENCES books(id) ON DELETE CASCADE)",
+    )
+    .await;
+    let earlier = Replica::new(registry(vec![books(), shelves()]));
+    earlier.install(&mut conn).await.unwrap();
+    for sql in [
+        "INSERT INTO books (title) VALUES ('Romola')",
+        "INSERT INTO shelves (name, book_id) VALUES ('novels', 1)",
+    ] {
+        exec(&mut conn, sql).await;
+    }
+    earlier.collect(&mut conn).await.unwrap();
+    let through = earlier.outbox(&mut conn, u32::MAX).await.unwrap().through;
+    earlier.acknowledge(&mut conn, through).await.unwrap();
+    exec(&mut conn, "UPDATE books SET publisher = 'Smith, Elder'").await;
+    exec(&mut conn, "UPDATE shelves SET name = 'collected'").await;
+    earlier.collect(&mut conn).await.unwrap();
+    for sql in [
+        "UPDATE books SET title = 'Romola, a study'",
+        "UPDATE shelves SET name = 'not collected'",
+        "INSERT INTO books (title) VALUES ('Felix Holt')",
+    ] {
+        exec(&mut conn, sql).await;
+    }
+    (path, conn)
+}
+
+/// A version of the application that no longer has a collection whose rows named another's, and
+/// whose migration drops its table, opens and syncs: every edit to the collection left is sent,
+/// and those of the dropped one that were collected before. What was not goes with the table.
+#[tokio::test]
+async fn an_update_that_drops_a_collection_naming_another_migrates_and_syncs() {
+    for drops in [Drops::Table, Drops::TableCopied] {
+        for (keys_off, earlier) in [(false, false), (true, false), (false, true)] {
+            let migrations = WithoutShelves { drops, keys_off };
+            let case = format!("{migrations:?}, earlier build: {earlier}");
+            let (path, mut conn) = with_shelves("drops-shelves").await;
+            if earlier {
+                exec(&mut conn, "DROP INDEX fongo_outbox_gid").await;
+                exec(
+                    &mut conn,
+                    "UPDATE fongo_meta SET value = 8 WHERE key = 'layout'",
+                )
+                .await;
+                exec(&mut conn, "DELETE FROM fongo_meta WHERE key LIKE 'table:%'").await;
+            }
+            let opened = open(&path, registry(vec![books()]), (), &migrations)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(opened.synced && opened.migrated, "{case}");
+            assert!(opened.problem.is_none(), "{case}: {:?}", opened.problem);
+            assert_eq!(
+                matches!(&opened.collect_before, Some(Problem::NewerApplication { collection, .. })
+                    if collection == "shelves"),
+                !earlier,
+                "{case}: {:?}",
+                opened.collect_before
+            );
+            assert!(!exists(&mut conn, "table", "shelves").await, "{case}");
+            opened.library.settle().await.unwrap();
+
+            // Opened again, with nothing to migrate, it syncs both ways.
+            let opened = open(&path, registry(vec![books()]), (), &migrations)
+                .await
+                .unwrap();
+            assert!(!opened.migrated, "{case}");
+            assert!(opened.problem.is_none(), "{case}: {:?}", opened.problem);
+            exec(
+                &mut conn,
+                "UPDATE books SET publisher = 'Blackwood' WHERE id = 2",
+            )
+            .await;
+            opened.library.settle().await.unwrap();
+            let replica = opened.library.replica();
+            assert_eq!(
+                sent(&mut conn, replica, "books", "title").await,
+                [text("Romola, a study"), text("Felix Holt")],
+                "{case}"
+            );
+            assert_eq!(
+                sent(&mut conn, replica, "books", "publisher").await,
+                [text("Smith, Elder"), text("Blackwood")],
+                "{case}"
+            );
+            assert_eq!(
+                sent(&mut conn, replica, "shelves", "name").await,
+                [text("collected")],
+                "{case}"
+            );
+
+            let (_, mut other) =
+                database("drops-shelves-other", Some(registry(vec![books()]))).await;
+            exec(&mut other, "INSERT INTO books (title) VALUES ('Adam Bede')").await;
+            let theirs = Replica::new(registry(vec![books()]));
+            theirs.collect(&mut other).await.unwrap();
+            let incoming = theirs.outbox(&mut other, u32::MAX).await.unwrap().changes;
+            replica.apply(&mut conn, &incoming).await.unwrap();
+            assert_eq!(
+                titles(&mut conn).await,
+                ["Romola, a study", "Felix Holt", "Adam Bede"],
+                "{case}"
+            );
+        }
+    }
+}
+
+/// While the table of a collection it lacks is there, a program without it is refused, whether its
+/// migrations run or it has none, and leaves the database as it was for the newer one.
+#[tokio::test]
+async fn an_older_program_that_drops_nothing_is_refused_and_changes_nothing() {
+    async fn dump(conn: &mut SqliteConnection) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT group_concat(name || coalesce(sql, ''), char(10)) FROM sqlite_master",
+            "SELECT group_concat(key || quote(value), char(10)) FROM fongo_meta",
+            "SELECT group_concat(collection || key || seq, char(10)) FROM fongo_dirty",
+            "SELECT count(*) FROM fongo_outbox",
+            "SELECT group_concat(title || coalesce(publisher, ''), char(10)) FROM books",
+            "SELECT group_concat(name || book_id, char(10)) FROM shelves",
+        ] {
+            let value: Option<String> =
+                sqlx::query_scalar(AssertSqlSafe(format!("SELECT CAST(({sql}) AS TEXT)")))
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+            out.push(value.unwrap_or_default());
+        }
+        out
+    }
+    let lacks_shelves = |problem: &Problem| {
+        matches!(problem, Problem::NewerApplication { collection, field }
+            if (collection.as_str(), field.as_str()) == ("shelves", "book_id"))
+    };
+
+    let (path, mut conn) = with_shelves("keeps-shelves").await;
+    let before = dump(&mut conn).await;
+    let opened = open(&path, registry(vec![books()]), (), &()).await.unwrap();
+    assert!(
+        opened.problem.as_ref().is_some_and(lacks_shelves),
+        "{:?}",
+        opened.problem
+    );
+    assert_eq!(dump(&mut conn).await, before);
+
+    let migrations = WithoutShelves {
+        drops: Drops::Nothing,
+        keys_off: false,
+    };
+    let refused = open(&path, registry(vec![books()]), (), &migrations)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, OpenError::CannotResume(problem) if lacks_shelves(problem)),
+        "{refused:?}"
+    );
+    assert_eq!(dump(&mut conn).await, before);
+
+    let opened = open(&path, registry(vec![books(), shelves()]), (), &())
+        .await
+        .unwrap();
+    assert!(opened.problem.is_none(), "{:?}", opened.problem);
+    opened.library.settle().await.unwrap();
+    assert_eq!(
+        sent(&mut conn, opened.library.replica(), "shelves", "name").await,
+        [text("collected"), text("not collected")]
     );
 }

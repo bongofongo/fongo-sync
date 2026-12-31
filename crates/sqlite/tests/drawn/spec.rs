@@ -24,7 +24,7 @@ pub const NOT_NULL_REFERENCES_THAT_DO_NOT_OWN: bool = false;
 
 /// Natural keys go through JSON text: a blob cannot (`blob_natural_keys_arrive_on_another_replica`),
 /// and a key holding a real is refused under a SQLite that writes reals otherwise than the kernel
-/// keys rows by, as the bundled one does (`real_keys.rs`).
+/// keys rows by, as SQLite 3.46 does (`real_keys.rs` tests such keys).
 pub const NATURAL_KEYS_REAL_OR_BLOB: bool = false;
 
 /// A local id stored as text or a real is not the integer the kernel and the harness look up.

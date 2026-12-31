@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use fongo_sync_protocol::api::{
     BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities, CompleteBlob, CompleteBlobs, ErrorCode,
@@ -26,10 +28,11 @@ use crate::begin::writing;
 use crate::credentials::Credentials;
 use crate::error::Error;
 use crate::files::{self, id_limit};
-use crate::queue::{self, FileRefusal, Leased, Queue, Queued, Retry, UploadEnd};
+use crate::queue::{self, FileRefusal, Leased, Queue, Queued, Retry};
 use crate::rpc::{Body, Rpc, json};
 use crate::state;
 use crate::store::{FileReader, FileStore};
+use crate::sync::{Pace, pause};
 use crate::transport::{Method, Transport};
 
 /// Seconds in a day: the longest wait of a parked upload, and the wait of one too large.
@@ -54,7 +57,10 @@ pub struct TransferReport {
     pub done: usize,
     /// Stored bytes sent or received, chunks' nonces and tags included.
     pub bytes: u64,
-    /// Files set aside with a refusal of their own, to try again later.
+    /// Files set aside with a refusal of their own, to try again later. An upload counts among
+    /// them, once, each file the state names that it found neither on the server nor in the store
+    /// for a day or more: [`crate::file_status`] says which, as [`crate::FileStatus::ToUpload`]
+    /// with [`FileRefusal::NotOnServer`].
     pub parked: usize,
     /// Files the store could not serve now ([`crate::StoreError::not_now`]), left due as they
     /// were.
@@ -85,15 +91,33 @@ pub(crate) fn not_now(error: &Error) -> bool {
 }
 
 /// Whether a failure is the file's own, to set it aside and go on with the next: the store
-/// failed on it, or the server answered it in a way this build does not expect. A transport
-/// failure, a clock too far off, a removed device, a library the server no longer serves, a server
-/// over a temporary limit or a database failure ends the run.
+/// failed on it, or the server answered it in a way this build does not expect. A store with no
+/// room, a transport failure, a clock too far off, a removed device, a library the server no longer serves, a server
+/// over a temporary limit or a database failure ends the run, and so does a [`server_failure`]
+/// until it has met the same file in several runs.
 pub(crate) fn file_failure(error: &Error) -> bool {
     match error {
-        Error::Store(_) | Error::MalformedResponse(_) => true,
+        Error::Store(e) => !e.is_full(),
+        Error::MalformedResponse(_) => true,
         Error::Server { code, .. } => !ends_the_run(*code),
         _ => false,
     }
+}
+
+/// Whether the server, or a gateway before it, failed rather than answered what it was asked: most
+/// likely it would fail at the next request too. A gateway also says so with a status of 408, where
+/// its time for the request ran out, or 425, where it would not pass the request on yet.
+pub(crate) fn server_failure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Server {
+            status: 500..,
+            code: ErrorCode::Internal | ErrorCode::Unknown,
+        } | Error::Server {
+            status: 408 | 425,
+            code: ErrorCode::Unknown,
+        }
+    )
 }
 
 /// Whether a refusal is the run's rather than one request's.
@@ -108,13 +132,17 @@ fn ends_the_run(code: ErrorCode) -> bool {
 }
 
 /// A request's answer: its body, or the code the server refused it with. Any other failure is
-/// the run's.
+/// the run's, or one with no code to act on, kept with its status for [`server_failure`].
 pub(crate) type Answer = Result<Vec<u8>, ErrorCode>;
 
 fn answer(result: Result<Vec<u8>, Error>) -> Result<Answer, Error> {
     match result {
         Ok(body) => Ok(Ok(body)),
-        Err(Error::Server { code, .. }) if !ends_the_run(code) => Ok(Err(code)),
+        Err(Error::Server { code, .. })
+            if !ends_the_run(code) && !matches!(code, ErrorCode::Internal | ErrorCode::Unknown) =>
+        {
+            Ok(Err(code))
+        }
         Err(error) => Err(error),
     }
 }
@@ -156,10 +184,48 @@ pub(crate) async fn write<F, R>(conn: &mut SqliteConnection, f: F) -> Result<R, 
 where
     F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
 {
+    write_held(&Held::default(), conn, f).await
+}
+
+/// [`write`], counting in `held` how long it holds the lock.
+pub(crate) async fn write_held<F, R>(
+    held: &Held,
+    conn: &mut SqliteConnection,
+    f: F,
+) -> Result<R, Error>
+where
+    F: AsyncFnOnce(&mut SqliteConnection) -> Result<R, Error>,
+{
     let mut tx = writing(conn).await?;
+    let began = Instant::now();
     let out = f(&mut tx).await?;
     tx.commit().await?;
+    held.since(began);
     Ok(out)
+}
+
+/// How long a run has held the write lock, in nanoseconds, since it last left it free. Small files
+/// leave next to nothing between a run's writes, so a writer waiting in SQLite's busy handler,
+/// which sleeps up to 100 ms between tries, would find the lock free only by chance until the run
+/// ended or its timeout did. So a run leaves the lock free as a sync does by default ([`Pace`]).
+#[derive(Default)]
+pub(crate) struct Held(AtomicU64);
+
+impl Held {
+    /// Counts a write that began at `began` and has ended.
+    fn since(&self, began: Instant) {
+        let held = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.0.fetch_add(held, Ordering::Relaxed);
+    }
+
+    /// Before the next file: leaves the lock free for a while once the run has held it for long.
+    pub(crate) async fn turn(&self) {
+        let pace = Pace::default();
+        if Duration::from_nanos(self.0.load(Ordering::Relaxed)) >= pace.hold {
+            pause(pace.pause).await;
+            self.0.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What a run needs of its caller.
@@ -171,6 +237,7 @@ pub(crate) struct Run<'a, T, N> {
     pub(crate) caps: Capabilities,
     /// This run's mark on the rows it works on.
     pub(crate) token: [u8; 16],
+    pub(crate) held: Held,
 }
 
 impl<T: Transport, N: Fn() -> u64 + Sync> Run<'_, T, N> {
@@ -283,6 +350,7 @@ async fn contact<'a, T: Transport, N: Fn() -> u64 + Sync>(
         library,
         caps,
         token,
+        held: Held::default(),
     })
 }
 
@@ -461,6 +529,13 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// store no longer holds its file or the state no longer refers to it, as it was not this device
 /// that named it.
 ///
+/// One the server lacks and the store does not hold either is lost unless another device holds it,
+/// as after the server lost a file every device had let go of. Found so again a day or more after
+/// it was first, by when the device that named it has likely uploaded it, it is counted once in
+/// [`TransferReport::parked`], and [`crate::file_status`] says so of it until it is found on the
+/// server or in the store or the state stops naming it. A file with a download waiting is left to
+/// that, which says the same.
+///
 /// Those lists are all it asks the server about which contents it holds, so that what it asks never
 /// depends on what the store holds or what waits in the queue. A positive reply clears only the upload
 /// seen when asking. A new or renewed upload for that content waits for the next run.
@@ -486,6 +561,11 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// temporary limit ([`Error::is_temporary`]) or a database error. `now` gives the current unix
 /// time in seconds.
 ///
+/// It fails too, with every file still due, where the server fails: a status of 500 or more with
+/// [`ErrorCode::Internal`] or no code this build knows, as a gateway answers for a server that is
+/// down, or a status of 408 or 425 with no code this build knows. The third run in which that meets
+/// the same file sets it aside with the backoff and goes on with the next.
+///
 /// Run it on a connection of its own, beside [`crate::sync`]; a run dropped at any point is
 /// taken up again by a later one, once its hold on the file it was sending has run out.
 ///
@@ -494,6 +574,9 @@ async fn rescan<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
 /// the server and been acted on. Treat it as any other transport failure.
 ///
 /// Requires a connection with no open transaction. See [`crate::check_connection`].
+///
+/// An application of `fongo-sync-app` calls `Library::upload` instead, which opens that connection
+/// and keeps a leave or a move of the library from running meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload<T: Transport, S: FileStore>(
     conn: &mut SqliteConnection,
@@ -554,7 +637,11 @@ pub async fn upload<T: Transport, S: FileStore>(
             if answer.is_none() && row.heal && due_to_look(&run, conn, &row.file).await? {
                 continue;
             }
-            match queue::lease(conn, library, &row.file, token, run.now()).await? {
+            run.held.turn().await;
+            let began = Instant::now();
+            let leased = queue::lease(conn, library, &row.file, token, run.now()).await?;
+            run.held.since(began);
+            match leased {
                 Leased::Mine => taken += 1,
                 Leased::Held => {
                     taken += 1;
@@ -565,6 +652,19 @@ pub async fn upload<T: Transport, S: FileStore>(
             let outcome = match upload_one(&run, conn, store, row, &mut report).await {
                 Ok(outcome) => outcome,
                 Err(error) if not_now(&error) => Outcome::Away,
+                Err(error)
+                    if server_failure(&error)
+                        && queue::server_failed(
+                            conn,
+                            Queue::Uploads,
+                            library,
+                            &row.file,
+                            token,
+                        )
+                        .await? =>
+                {
+                    return Err(error);
+                }
                 Err(error) if file_failure(&error) => Outcome::Park(None, Retry::Backoff),
                 Err(error) => {
                     // A run that ends lets the file go at once; one dropped holds it until
@@ -584,17 +684,21 @@ pub async fn upload<T: Transport, S: FileStore>(
                     report.done += 1;
                     uploaded(&run, conn, row).await?;
                 }
-                // Queued for a content this device held when it looked; the next look queues it
-                // again where it holds it then.
+                // Queued for a content this device held when it looked, or whose copy is not what
+                // it names; the next look queues it again where it holds it then.
                 Outcome::Park(Some(FileRefusal::NotHeld), _) if row.heal => {
-                    write(conn, async |tx: &mut SqliteConnection| {
-                        queue::finish_upload(tx, library, row, token, UploadEnd::Missing).await
+                    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
+                        // The look that found it named no more left the upload to end here.
+                        if replica.refers(tx, &[row.file.hash]).await? == [false] {
+                            return queue::finish_upload(tx, library, row, token).await;
+                        }
+                        queue::upload_absent(tx, library, row, run.now(), token).await
                     })
                     .await?;
                 }
                 Outcome::Park(refusal, retry) => {
                     report.parked += 1;
-                    write(conn, async |tx: &mut SqliteConnection| {
+                    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
                         queue::park(
                             tx,
                             Queue::Uploads,
@@ -611,7 +715,7 @@ pub async fn upload<T: Transport, S: FileStore>(
                 }
                 Outcome::Stop(refusal) => {
                     report.stopped = Some(refusal);
-                    write(conn, async |tx: &mut SqliteConnection| {
+                    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
                         queue::note(tx, library, row, refusal, token).await
                     })
                     .await?;
@@ -624,21 +728,41 @@ pub async fn upload<T: Transport, S: FileStore>(
         }
         read = (max_files - taken).clamp(id_limit(&run.caps).min(READ_ON), READ_ON);
     }
-    report.waiting = queue::count_due(conn, Queue::Uploads, library, run.now()).await?;
+    let (waiting, lost) = queue::uploads_left(conn, library, run.now()).await?;
+    report.waiting = waiting;
+    if lost {
+        // Last, with nothing left that could fail or be cut short and take the report with it: what
+        // a run found and did not come to report, the next one does.
+        report.parked += write(conn, async |tx: &mut SqliteConnection| {
+            let files = queue::lost(tx, library).await?;
+            let hashes: Vec<ContentHash> = files.iter().map(|f| f.hash).collect();
+            let mut told = 0;
+            for (file, referred) in files.iter().zip(replica.refers(tx, &hashes).await?) {
+                if !referred {
+                    queue::forget_absent(tx, library, file).await?;
+                } else if queue::tell_lost(tx, library, file).await? {
+                    told += 1;
+                }
+            }
+            Ok(told)
+        })
+        .await?;
+    }
     Ok(report)
 }
 
 /// Makes sure the server holds what this device holds of the contents its state refers to, whoever
 /// named them, and answers, for each content it asked about, whether the server holds it complete,
-/// and how many uploads it dropped as done. Takes up to [`NAMED_LISTS`] lists of the contents due,
-/// in the order they came due: one named anew comes due as it is named, one asked about a day after
-/// it was asked, and one kept with a time past the clock, as it ran ahead then, at once, after
-/// those due already; one of those the lists leave out is kept as come due a day before the clock,
-/// so that it keeps its place before those that come due later. It forgets those the state no
-/// longer refers to; asks the server about the
-/// rest; queues for upload, as only this look does, those it lacks that no upload covers and that
-/// the store holds or cannot answer for now or at all, unless the state stopped referring to them
-/// meanwhile; and drops uploads the server holds complete if still queued at the same version
+/// and how many uploads it dropped as done. Records each content held neither by the server nor by
+/// the store ([`queue::add_absent`]), for the run's end to report. Takes up to [`NAMED_LISTS`]
+/// lists of the contents due, in the order they came due: one named anew comes due as it is named,
+/// one asked about a day after it was asked, and one kept with a time past the clock, as it ran
+/// ahead then, at once, after those due already; one of those the lists leave out is kept as come
+/// due a day before the clock, so that it keeps its place before those that come due later. It
+/// keeps those the state no longer refers to as candidates to retire instead; asks the server about
+/// the rest; queues for upload, as only this look does, those it lacks that no upload covers and
+/// that the store holds or cannot answer for now or at all, unless the state stopped referring to
+/// them meanwhile; and drops uploads the server holds complete if still queued at the same version
 /// and free of another run's lease.
 ///
 /// What it asks the server follows the state alone, never what the store holds nor what is queued,
@@ -656,10 +780,17 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let clock = run.now();
     let limit = id_limit(&run.caps).saturating_mul(NAMED_LISTS);
     // Two bounded reads of the index, so the look never reads every content due.
-    let rows: Vec<(Vec<u8>, i64, i64, Option<i64>)> = sqlx::query_as(
+    // A content, when it was asked about, its row in the upload queue and that row's refusal, and
+    // whether a download of it waits.
+    type Named = (Vec<u8>, i64, i64, Option<i64>, Option<i64>, bool);
+    let rows: Vec<Named> = sqlx::query_as(
         "SELECT hash, size, checked_at,
                 (SELECT u.added FROM main.fongo_client_uploads u
-                         WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size)
+                         WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size),
+                (SELECT u.refusal FROM main.fongo_client_uploads u
+                         WHERE u.library = ?1 AND u.hash = n.hash AND u.size = n.size),
+                EXISTS (SELECT 1 FROM main.fongo_client_downloads d
+                         WHERE d.library = ?1 AND d.hash = n.hash AND d.size = n.size)
            FROM (SELECT * FROM (SELECT hash, size, checked_at FROM main.fongo_client_named
                                  WHERE library = ?1 AND checked_at <= ?2
                                  ORDER BY checked_at, hash, size LIMIT ?4)
@@ -679,8 +810,18 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         return Ok((HashMap::new(), 0));
     }
     let mut named = Vec::with_capacity(rows.len());
-    for (hash, size, checked_at, queued) in rows {
-        named.push((queue::file_of(hash, size)?, checked_at, queued));
+    let (mut recorded, mut coming) = (HashSet::new(), HashSet::new());
+    for (hash, size, checked_at, queued, refusal, download) in rows {
+        let file = queue::file_of(hash, size)?;
+        // No upload covers one a look before this found nowhere: only the record of that is there.
+        let absent = refusal.is_some() && refusal == FileRefusal::NotOnServer.code();
+        if absent {
+            recorded.insert(file);
+        }
+        if download {
+            coming.insert(file);
+        }
+        named.push((file, checked_at, queued.filter(|_| !absent)));
     }
     // Past the lists, only those kept with a time past the clock: placed after every content due,
     // they would wait for good while the look is behind.
@@ -702,16 +843,29 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
     let ids: Vec<BlobId> = looked.iter().map(|(f, ..)| run.id(f)).collect();
     let complete = run.complete(&ids).await?;
     let (mut missing, mut held) = (Vec::new(), Vec::new());
+    // Those held neither there nor here, and those whose record as such is to go.
+    let (mut nowhere, mut back) = (Vec::new(), Vec::new());
     for (&(file, _, queued), id) in looked.iter().zip(&ids) {
         if complete.contains(id) {
             if let Some(added) = queued {
                 held.push((file, added));
             }
+            if recorded.contains(&file) {
+                back.push(file);
+            }
+            continue;
+        }
+        if queued.is_some() {
             continue;
         }
         // One the store cannot answer for is left to the upload, which tries it again.
-        if queued.is_none() && !matches!(store.open(&file).await, Ok(None)) {
+        if !matches!(store.open(&file).await, Ok(None)) {
             missing.push(file);
+        } else if !coming.contains(&file) {
+            nowhere.push(file);
+        } else if recorded.contains(&file) {
+            // The download that waits for it says so instead.
+            back.push(file);
         }
     }
     let (replica, now) = (run.replica, run.now());
@@ -719,6 +873,9 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         let hashes: Vec<ContentHash> = gone.iter().map(|f| f.hash).collect();
         for (file, referred) in gone.iter().zip(replica.refers(tx, &hashes).await?) {
             if !referred {
+                // Given up in an operation nothing reported, or by a value that lost to another. The
+                // log may name it still where the first is not sent yet, so it stays known.
+                files::add_candidates(tx, library, &[file.hash], now).await?;
                 sqlx::query(
                     "DELETE FROM main.fongo_client_named WHERE library = ? AND hash = ? AND size = ?",
                 )
@@ -727,6 +884,7 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
                 .bind(queue::size_of(file)?)
                 .execute(&mut *tx)
                 .await?;
+                queue::forget_absent(tx, library, file).await?;
             }
         }
         let hashes: Vec<ContentHash> = missing.iter().map(|f| f.hash).collect();
@@ -737,6 +895,15 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
             .filter_map(|(file, referred)| referred.then_some(*file))
             .collect();
         queue::add_heals(tx, library, &missing, now).await?;
+        let hashes: Vec<ContentHash> = nowhere.iter().map(|f| f.hash).collect();
+        for (file, referred) in nowhere.iter().zip(replica.refers(tx, &hashes).await?) {
+            if referred {
+                queue::add_absent(tx, library, file, now).await?;
+            }
+        }
+        for file in &back {
+            queue::forget_absent(tx, library, file).await?;
+        }
         let mut done = Vec::new();
         for &(file, added) in &held {
             if queue::complete(tx, library, &file, added, now).await? {
@@ -765,17 +932,22 @@ async fn heal<T: Transport, N: Fn() -> u64 + Sync, S: FileStore>(
         }
         // Left due where an operation named it anew since the read, which moves its time, unless
         // one dropped it and named it anew in the very second it was named before, or a day to
-        // the second after it was last asked about.
-        for (file, checked_at, _) in &looked {
+        // the second after it was last asked about. Left due too where the server lacks it and the
+        // upload that covered it at the read is gone, as from a database rebuilt since, which names
+        // it anew: nothing else would queue it for a day.
+        for ((file, checked_at, queued), id) in looked.iter().zip(&ids) {
             sqlx::query(
-                "UPDATE main.fongo_client_named SET checked_at = ?
-                  WHERE library = ? AND hash = ? AND size = ? AND checked_at = ?",
+                "UPDATE main.fongo_client_named SET checked_at = ?1
+                  WHERE library = ?2 AND hash = ?3 AND size = ?4 AND checked_at = ?5
+                    AND (?6 OR EXISTS (SELECT 1 FROM main.fongo_client_uploads
+                                        WHERE library = ?2 AND hash = ?3 AND size = ?4))",
             )
             .bind(queue::at(now))
             .bind(&library.0[..])
             .bind(&file.hash.0[..])
             .bind(queue::size_of(file)?)
             .bind(checked_at)
+            .bind(queued.is_none() || complete.contains(id))
             .execute(&mut *tx)
             .await?;
         }
@@ -819,8 +991,8 @@ async fn uploaded<T: Transport, N: Fn() -> u64 + Sync>(
     row: &Queued,
 ) -> Result<(), Error> {
     let (library, replica, now, token) = (run.library, run.replica, run.now(), &run.token);
-    write(conn, async |tx: &mut SqliteConnection| {
-        queue::finish_upload(tx, library, row, token, UploadEnd::Complete).await?;
+    write_held(&run.held, conn, async |tx: &mut SqliteConnection| {
+        queue::finish_upload(tx, library, row, token).await?;
         if replica.refers(tx, &[row.file.hash]).await? == [false] {
             files::add_candidates(tx, library, &[row.file.hash], now).await?;
         }

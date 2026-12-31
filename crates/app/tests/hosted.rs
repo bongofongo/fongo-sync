@@ -493,11 +493,12 @@ impl Keychain for Keys {
     }
 }
 
-/// An [`IdentityFile`] whose writes, or switch to the identity a move stored, can be made to
-/// fail.
+/// An [`IdentityFile`] whose writes, those of a move's identity with its link alone, or switch to
+/// the identity a move stored, can be made to fail.
 struct Store {
     file: IdentityFile,
     fail: AtomicBool,
+    stop_link: AtomicBool,
     stop_switch: AtomicBool,
     next_unavailable: AtomicBool,
 }
@@ -539,6 +540,9 @@ impl CredentialStore for Store {
 
     async fn store_next(&self, identity: &Identity) -> Result<(), BoxError> {
         self.failing()?;
+        if identity.link.is_some() && self.stop_link.load(Ordering::SeqCst) {
+            return Err("stopped before the link was stored".into());
+        }
         self.file.store_next(identity).await
     }
 
@@ -591,6 +595,7 @@ fn store_in(dir: &Path, keys: Option<&Arc<Keys>>) -> Store {
             None => file,
         },
         fail: AtomicBool::new(false),
+        stop_link: AtomicBool::new(false),
         stop_switch: AtomicBool::new(false),
         next_unavailable: AtomicBool::new(false),
     }
@@ -1535,6 +1540,8 @@ async fn nothing_replaces_a_link_under_way() {
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     let got = d.create_with_token(&h).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
+    let got = d.library.prepare_create(SERVER, &d.store).await;
+    assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     let got = d.join(&h, &code).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     assert_eq!(d.on().await, stored);
@@ -1545,6 +1552,8 @@ async fn nothing_replaces_a_link_under_way() {
     let got = d.start(&h).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     let got = d.create_with_token(&h).await;
+    assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
+    let got = d.library.prepare_create(SERVER, &d.store).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
     let got = d.join(&h, &code).await;
     assert!(matches!(got, Err(MembershipError::LinkUnderWay)), "{got:?}");
@@ -1675,6 +1684,72 @@ async fn a_linked_library_is_made_anew_through_its_site_and_followed_by_linking_
     h.server.lapse();
     assert!(e.renew(&h).await.unwrap().entitled);
     assert!(d.renew(&h).await.unwrap().entitled);
+}
+
+/// A linked library made anew with a token, or following one made anew, that stops once the
+/// database moved and before the new identity has the site's link: the sync that finishes the
+/// move links it to the same site, to be confirmed there again, as one that never stopped.
+#[tokio::test]
+async fn a_move_finished_by_a_sync_keeps_the_site_it_was_linked_to() {
+    for following in [false, true] {
+        let h = Hosting::new();
+        let d = device("finished-link").await;
+        let made = d.linked(&h).await;
+        let e = device_with("finished-link-other", "Romola", true).await;
+        e.join(&h, &made.credentials.recovery_code()).await.unwrap();
+        converge(&[&d, &e], &h).await;
+        let old = d.on().await;
+        h.server.delete(old);
+
+        d.store.stop_link.store(true, Ordering::SeqCst);
+        let token = h.site.mint();
+        let remake = async |device: &Device| {
+            let asked = Remake {
+                seen: old,
+                entitlement: Some(&token),
+                force: false,
+            };
+            device
+                .library
+                .remake(&*h.server, &*h.server, SERVER, &device.store, asked, || {
+                    h.time()
+                })
+                .await
+        };
+        let stopped = if following {
+            let code = remake(&e).await.unwrap().credentials.recovery_code();
+            d.library
+                .follow(&*h.server, SERVER, &d.store, old, &code, || h.time())
+                .await
+        } else {
+            remake(&d).await
+        };
+        assert!(
+            matches!(stopped, Err(MembershipError::Store(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(d.on().await, old);
+        let d = d.reopen().await;
+
+        let synced = d
+            .library
+            .sync_stored(&*h.server, &d.store, || h.time(), &mut ())
+            .await
+            .unwrap();
+        let new = d.on().await;
+        assert_ne!(new, old);
+        assert_eq!(synced.moved_to, Some(new));
+        let link = d.identity().await.link;
+        assert_eq!(
+            link.map(|l| (l.site, l.grant.is_some(), l.revoked)),
+            Some((SITE.to_owned(), false, false)),
+            "following: {following}"
+        );
+        assert_eq!(d.stage().await, Some(LinkStage::Unfinished));
+        assert!(!d.next_file().exists());
+        h.server.delete(new);
+        d.remake_link(&h, new).await.unwrap();
+    }
 }
 
 /// A remake through the site needs a link, and asks first whether the server still serves the

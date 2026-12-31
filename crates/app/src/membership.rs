@@ -4,10 +4,11 @@
 
 use std::future::Future;
 
-use fongo_sync_client::protocol::LibraryId;
+use fongo_sync_client::protocol::{DeviceId, LibraryId};
 use fongo_sync_client::sqlite::{Error as KernelError, Installed};
 use fongo_sync_client::{
-    Credentials, Error as ClientError, Registered, Standing, Transport, WrapListing,
+    Credentials, DeviceList, Error as ClientError, Registered, Removal, Standing, Transport,
+    WrapListing,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -222,7 +223,8 @@ pub enum MembershipError {
     /// server.
     #[error("the device's credentials were not stored as given")]
     NotStored,
-    /// The server creates a library only with an entitlement, and none was given.
+    /// The server creates a library only with an entitlement, and none was given
+    /// ([`Library::prepare_create`]).
     #[error("this server needs a subscription to create a library")]
     EntitlementNeeded,
     /// The server could not confirm the entitlement given: call again with the same one or
@@ -256,10 +258,11 @@ pub enum MembershipError {
     /// the next leave, create, join or move removes again.
     #[error("the device's credentials could not be removed")]
     NotRemoved,
-    /// A move was asked of a library that does not sync.
+    /// A move, the devices or a device's removal was asked of a library that does not sync.
     #[error("sync is off for this library")]
     Off,
-    /// A move was asked, and the store holds no identity of the library this one syncs with.
+    /// A move, the devices or a device's removal was asked, and the store holds no identity of the
+    /// library this one syncs with.
     #[error("the device's credentials for this library are not stored")]
     NoIdentity,
     /// The remote library changed or a queued sync observed a new local replica.
@@ -354,6 +357,37 @@ pub(crate) enum Ask<'a> {
 }
 
 impl<H: Hooks> Library<H> {
+    /// The id of the library that [`Library::create`] for `server` makes, chosen now where none
+    /// was, for a server whose entitlements are each issued for one library: get the token for
+    /// this id, then call `create` with it.
+    ///
+    /// The credentials of the library to create are stored first, as `create` stores them, and
+    /// `create` uses them, so calling again answers the same id: after a restart, however long
+    /// the token took, and after a create refused for want of an entitlement or whose answer was
+    /// lost. Another id is chosen once those credentials are gone: after a
+    /// [`Library::leave`], which also gives up a create prepared, a create or join for another
+    /// server or library, or a refusal for good ([`MembershipError::Refused`],
+    /// [`MembershipError::RemovedBeforeRegistering`]).
+    ///
+    /// Asks the server nothing. Fails where `create` would before it asks, and takes the turn and
+    /// the sync lock as it does, not while the application gets the token.
+    pub async fn prepare_create<S: CredentialStore>(
+        &self,
+        server: &str,
+        store: &S,
+    ) -> Result<LibraryId, MembershipError> {
+        if self.link_under_way() {
+            return Err(MembershipError::LinkUnderWay);
+        }
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        let identity = self
+            .attempt(&mut conn, server, store, Purpose::Create, None, false)
+            .await?;
+        Ok(identity.credentials.library_id())
+    }
+
     /// Creates a library on the server `transport` reaches, called `server` in the store, with
     /// this one's rows, and stores this device's [`Identity`] in `store`; show the user its
     /// [`Credentials::recovery_code`], the only way back in if every device is lost.
@@ -367,7 +401,8 @@ impl<H: Hooks> Library<H> {
     /// leave, a call that would repeat it (a create for the same server, or a join of the same
     /// library there) registers in its library again, as after a failed install, rather than
     /// refuse it. Where the server creates libraries only with an entitlement, `entitlement` is
-    /// the token its operator issued, sent with this request alone and never stored.
+    /// the token its operator issued, sent with this request alone and never stored; where the
+    /// token is for one library, [`Library::prepare_create`] says which.
     ///
     /// Once the server has registered the device, change capture is installed with the smallest
     /// first step, which records the rows here; later steps adopt them, each a transaction of its
@@ -406,7 +441,10 @@ impl<H: Hooks> Library<H> {
     /// same library and server stored while sync is still off is repeated with the same
     /// credentials, and capture is installed in steps once the server has registered the device.
     ///
-    /// Offer a rejoin with a removed device's stored credentials only behind the recovery code or
+    /// This is not how a removed device comes back, whose library still syncs
+    /// ([`MembershipError::AlreadySyncs`]): it registers its stored [`Identity::credentials`] again
+    /// with [`fongo_sync_client::join_library_with`], keeping its identity and what it had not
+    /// sent, and then [`crate::Scheduler::resume`]s. Offer that only behind the recovery code or
     /// the operating system's own lock: see `fongo-sync-client` on removal.
     pub async fn join<T: Transport, S: CredentialStore>(
         &self,
@@ -432,6 +470,49 @@ impl<H: Hooks> Library<H> {
     /// If removal itself fails while the kernel is installed, the library tries
     /// to restore the loaded identity only if a fresh read confirms it is gone.
     ///
+    /// What was not sent is lost to the library for good, edits and deletions alike: the rows here
+    /// stay as they are, no other device learns of them, and joining again does not send them as
+    /// the changes they were. Queued uploads are dropped, so a file whose bytes only this device
+    /// holds never reaches the others. A file a row here names that this device let go of
+    /// ([`Library::may_drop`]) or never fetched stays on the server, out of this device's reach;
+    /// where this was the last device, only the recovery code still reads it, so have the user save
+    /// that first ([`Credentials::recovery_code`]).
+    ///
+    /// Nothing here checks for any of this, or says that it was given up. An application can check
+    /// first, in this order. These checks cover what the library can tell, in one process, at that
+    /// moment: a write made after or between them, by any process, is not covered.
+    ///
+    /// - The log is read: the last [`Library::sync`] succeeded, its
+    ///   [`Synced::needs_another_round`](crate::Synced::needs_another_round) is false, and its
+    ///   [`Synced::last`](crate::Synced::last) report has neither
+    ///   [`blocked`](fongo_sync_client::SyncReport::blocked) nor
+    ///   [`newer`](fongo_sync_client::SyncReport::newer). An envelope this device refused is
+    ///   passed over all the same: [`refused`](fongo_sync_client::SyncReport::refused) lists those
+    ///   of each round, and [`FilesReport::skipped`](fongo_sync_client::FilesReport::skipped) of
+    ///   the last report's `files` is true where this device has skipped one, or cannot tell.
+    /// - The files sent are claimed, where the library has any: that report's
+    ///   [`files`](fongo_sync_client::SyncReport::files) has `offered` true, and `refused` and
+    ///   `failed` `None`. A sync succeeds without its claims, and the server may then delete files
+    ///   the log names.
+    /// - The changes captured here are sent:
+    ///   [`Replica::nothing_pending`](fongo_sync_client::sqlite::Replica::nothing_pending) of
+    ///   [`Library::replica`] is true. It does not count values kept as this device's own, such as
+    ///   what a migration wrote ([`Resume::Baseline`](fongo_sync_client::sqlite::Resume::Baseline)),
+    ///   which are not sent, nor rows received that still wait to be written here
+    ///   ([`Applied::waiting`](fongo_sync_client::sqlite::Applied::waiting)).
+    /// - Every file is held here: page through
+    ///   [`Replica::files`](fongo_sync_client::sqlite::Replica::files), ask
+    ///   [`FileStore::open`](fongo_sync_client::FileStore::open) for each, and
+    ///   [`Library::fetch`] those the store does not have.
+    /// - The files held are uploaded: a [`Library::upload`] run returned a
+    ///   [`TransferReport`](fongo_sync_client::TransferReport) with `offered` true, `stopped`
+    ///   `None`, and `parked`, `away` and `waiting` 0, and [`Library::queued_uploads`] is then
+    ///   empty. That list alone leaves out contents no run has looked at yet: one run looks at
+    ///   4,000 at most, and does not say whether more remain, so run it again where the library
+    ///   names more. It also leaves out files recorded as
+    ///   [`NotOnServer`](fongo_sync_client::FileRefusal::NotOnServer), held neither by the server
+    ///   nor here, which [`Library::file_status`] tells.
+    ///
     /// Next removes change capture and the kernel and client tables, then any
     /// identity saved for a move, then the notices ([`Library::notices`]) and the
     /// last round's findings. If interrupted, call `leave` again to finish. Leaving
@@ -449,7 +530,7 @@ impl<H: Hooks> Library<H> {
     /// A later create or join makes this device a new one, which adopts the rows here as a join
     /// does: joining the same library again duplicates, on every device, each row that has no
     /// identity of its own. No server is told, and the server goes on listing the device until
-    /// one removes it ([`fongo_sync_client::remove_device`]). Forget the device's schedule too
+    /// one removes it ([`Library::remove_device`]). Forget the device's schedule too
     /// ([`crate::Scheduler::forget`]). Takes the turn and the sync lock as [`Library::sync`]
     /// does.
     pub async fn leave<S: CredentialStore>(&self, store: &S) -> Result<(), MembershipError> {
@@ -510,6 +591,7 @@ impl<H: Hooks> Library<H> {
             }
         }
         result?;
+        self.forget_synced_as();
         drop_next(store).await?;
         let _notices = self.notice_turn.lock().await;
         notices::forget(&mut conn)
@@ -517,6 +599,107 @@ impl<H: Hooks> Library<H> {
             .map_err(MembershipError::Database)?;
         let _ = self.refresh_unseen(&mut conn).await;
         Ok(())
+    }
+
+    /// Lists the devices of the library this one syncs with, removed ones included, asking as the
+    /// device's identity in `store`, whose server `transport` reaches: what a settings page shows,
+    /// and the ids [`Library::remove_device`] takes. A device has no name here; an application
+    /// that shows names keeps them in its synced data by [`DeviceInfo::id`], and
+    /// [`DeviceInfo::member`] says what to make of a device it does not know. It changes nothing.
+    ///
+    /// Once this device was removed it is refused, as its syncs are
+    /// ([`Standing::DeviceRemoved`] of the [`MembershipError::Client`]); see
+    /// [`fongo_sync_client::list_devices`]. [`MembershipError::Off`] where the library does not
+    /// sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as a sync
+    /// fails then, until [`Library::sync_stored`] or [`Library::finish_move`] finishes it. Takes
+    /// the turn and the sync lock as [`Library::sync`] does while it reads the credentials, so that
+    /// they are of the library the device is on, and gives both back before it asks the server:
+    /// [`MembershipError::Busy`] where another process syncs as it starts.
+    ///
+    /// [`DeviceInfo::id`]: fongo_sync_client::DeviceInfo::id
+    /// [`DeviceInfo::member`]: fongo_sync_client::DeviceInfo::member
+    pub async fn list_devices<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<DeviceList, MembershipError> {
+        // The turn and the lock keep the store and the database to one library while both are
+        // read. The list itself touches neither, so a server slow to answer holds up no sync.
+        let identity = {
+            let _turn = self.turn.lock().await;
+            let _lock = self.membership_lock()?;
+            self.syncing_as(store).await?
+        };
+        fongo_sync_client::list_devices(transport, &identity.credentials, now)
+            .await
+            .map_err(MembershipError::Client)
+    }
+
+    /// The identity stored, of the library this one syncs with. Its caller holds the sync lock.
+    /// Where a move committed and stopped before its switch, the store holds the identity of the
+    /// library the database left: this fails as a sync with those credentials does, and leaves the
+    /// move to be finished by the caller, whose device ids, transport and schedule are of the old
+    /// library.
+    async fn syncing_as<S: CredentialStore>(&self, store: &S) -> Result<Identity, MembershipError> {
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        if !self.installed(&mut conn).await? {
+            return Err(MembershipError::Off);
+        }
+        let identity = store
+            .load()
+            .await
+            .map_err(MembershipError::Store)?
+            .ok_or(MembershipError::NoIdentity)?;
+        // Asking for no files only checks, as every transfer does, that the database did not move.
+        let library = identity.credentials.library_id();
+        fongo_sync_client::recoverable_downloads(&mut conn, library, 0, None, 0)
+            .await
+            .map_err(MembershipError::Client)?;
+        Ok(identity)
+    }
+
+    /// Removes `device`, such as a lost phone, from the library this one syncs with, as the
+    /// device's identity in `store`, whose server `transport` reaches. The ids are those
+    /// [`Library::list_devices`] gives. From then on the server refuses the removed
+    /// device: its next sync fails so, which stops its schedule
+    /// ([`Stop::DeviceRemoved`](crate::Stop::DeviceRemoved)), and what it had not sent does not
+    /// arrive. [`fongo_sync_client::remove_device`] says what else to tell the user, what a removal
+    /// does not protect from, and how each [`Removal`] and refusal ([`MembershipError::Client`])
+    /// reads. Call again after a lost answer: removing a removed device changes nothing.
+    ///
+    /// A device may remove itself, and then keeps its rows, its identity and its record of the
+    /// library; to go for good it removes itself first and then leaves ([`Library::leave`]), since
+    /// a leave drops the credentials it asks with. The files it uploaded that nothing it sent names
+    /// stay on the server, whether it removes itself or only leaves, until the server has a grace
+    /// period for them ([`fongo_sync_client::remove_this_device`]). [`MembershipError::Off`] where
+    /// the library does not sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as for
+    /// [`Library::list_devices`]: a device of the library left is not removed from there. Takes
+    /// the turn and the sync lock as [`Library::sync`] does.
+    pub async fn remove_device<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        store: &S,
+        device: DeviceId,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Removal, MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let credentials = self.syncing_as(store).await?.credentials;
+        if device == credentials.device_id() {
+            let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+            fongo_sync_client::remove_this_device(
+                &mut conn,
+                self.replica(),
+                transport,
+                &credentials,
+                now,
+            )
+            .await
+        } else {
+            fongo_sync_client::remove_device(transport, &credentials, device, now).await
+        }
+        .map_err(MembershipError::Client)
     }
 
     async fn check_leave_layouts(
@@ -592,18 +775,16 @@ impl<H: Hooks> Library<H> {
             .await
     }
 
-    /// [`Library::register`] under the turn and the sync lock the caller holds; `linking` for a
-    /// link's own create, which a grant stored does not refuse.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn register_held<T: Transport, S: CredentialStore>(
+    /// Stores the credentials of a create or join, which are those of the attempt already stored
+    /// where it is the same one, before the server is asked anything. Under the turn and the sync
+    /// lock the caller holds; `linking` as [`Library::register_held`].
+    async fn attempt<S: CredentialStore>(
         &self,
         conn: &mut SqliteConnection,
-        transport: &T,
         server: &str,
         store: &S,
-        ask: Ask<'_>,
+        purpose: Purpose,
         fresh: Option<Credentials>,
-        now: &(impl Fn() -> u64 + Sync),
         linking: bool,
     ) -> Result<Identity, MembershipError> {
         if self.installed(conn).await? {
@@ -611,10 +792,6 @@ impl<H: Hooks> Library<H> {
         }
         self.check_registration_schema(conn).await?;
         drop_next(store).await?;
-        let purpose = match ask {
-            Ask::Create { .. } => Purpose::Create,
-            Ask::Join => Purpose::Join,
-        };
         let stored = store.load().await.map_err(MembershipError::Store)?;
         if stored
             .as_ref()
@@ -637,7 +814,7 @@ impl<H: Hooks> Library<H> {
                     .as_ref()
                     .is_none_or(|fresh| stored.credentials.recovery_code() == fresh.recovery_code())
         });
-        let mut identity = match (stored, fresh) {
+        let identity = match (stored, fresh) {
             (Some(stored), _) => stored,
             (None, Some(fresh)) => Identity::new(fresh, server, purpose),
             (None, None) => Identity::new(
@@ -647,6 +824,30 @@ impl<H: Hooks> Library<H> {
             ),
         };
         keep(store, &identity).await?;
+        Ok(identity)
+    }
+
+    /// [`Library::register`] under the turn and the sync lock the caller holds; `linking` for a
+    /// link's own create, which a grant stored does not refuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_held<T: Transport, S: CredentialStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        transport: &T,
+        server: &str,
+        store: &S,
+        ask: Ask<'_>,
+        fresh: Option<Credentials>,
+        now: &(impl Fn() -> u64 + Sync),
+        linking: bool,
+    ) -> Result<Identity, MembershipError> {
+        let purpose = match ask {
+            Ask::Create { .. } => Purpose::Create,
+            Ask::Join => Purpose::Join,
+        };
+        let mut identity = self
+            .attempt(conn, server, store, purpose, fresh, linking)
+            .await?;
         let max = fongo_sync_client::max_envelope(transport)
             .await
             .map_err(MembershipError::Client)?;

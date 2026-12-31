@@ -1,12 +1,12 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
-use fongo_sync_client::SyncReport;
-use fongo_sync_client::protocol::LibraryId;
+use fongo_sync_client::protocol::{DeviceId, LibraryId};
 use fongo_sync_client::sqlite::core::Gid;
 use fongo_sync_client::sqlite::{Applied, Collected, Held, Registry, TooLarge, Unsendable, Unsent};
+use fongo_sync_client::{Refusal, Refused, SyncReport};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqliteConnection;
-use sqlx::{Connection, Row};
+use sqlx::{AssertSqlSafe, Connection, Row};
 
 use crate::library::{Hooks, Library};
 
@@ -22,13 +22,23 @@ const VERSION_KEY: &str = "notices_version";
 const FOUND_KEY: &str = "found";
 const APPLICATION: &str = "app:";
 
-/// What a notice tells.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a notice tells. `Debug` shows a key and the application's data by their lengths alone, as
+/// they may hold what the user typed.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Told {
     /// A field edited here and elsewhere at once, as the kernel's `Conflict` reports it: the
     /// field's strategy chose between the two, and `remote_won` says which it kept. Told again
     /// whenever an apply reports it again.
+    ///
+    /// Of two devices that edited the field at once, only the one whose edit the server took later
+    /// is told. The other takes the winning value without a notice, even where its own edit lost.
+    /// The notice holds neither value: they are in the `applied.conflicts` of the [`SyncReport`]
+    /// of the sync that found the conflict.
+    ///
+    /// Where `field` is `$deleted`, a deletion took concurrent work on the row: work done here
+    /// where `remote_won` is true, work done elsewhere where this device deleted the row. `key`
+    /// is then `None`, and `Replica::merged` reads what the row held by [`Notice::conflict_gid`].
     Conflict {
         collection: String,
         key: Option<String>,
@@ -73,10 +83,37 @@ pub enum Told {
     /// copy of this database, such as a backup restored, syncs as this device; otherwise two
     /// copies of another device's database sync as that device.
     Copied { node: Gid, here: bool },
+    /// An envelope the server served was skipped, as the client's
+    /// [`Refused`](fongo_sync_client::Refused) reports it: changes one device sent could not be
+    /// read here and are missing on this device until they are sent again. The other devices may
+    /// have read them. It is told once for each place `seq` in a library's log, and stays seen
+    /// once marked.
+    ///
+    /// `device` is the device the envelope names as its author, `None` where not even that could
+    /// be read. Where `why` is anything but [`Refusal::Undecryptable`], [`Refusal::Malformed`] or
+    /// [`Refusal::SteppedPast`] no signature vouches for it: say that the changes claim to come
+    /// from that device, not that they do.
+    ///
+    /// Nothing this device can call brings the changes back, and what they were is not known.
+    /// The application can tell the user which device to look at. The changes come when the same
+    /// fields are edited again on a device that has them; when such a device resolves a
+    /// [`LogFault`](fongo_sync_client::LogFault) of its own with
+    /// [`resend_all`](fongo_sync_client::resend_all), which refuses to run without one; or when
+    /// the devices move to a new library, as each then sends everything it holds.
+    Refused {
+        seq: u64,
+        device: Option<DeviceId>,
+        why: Refusal,
+    },
     /// Claiming, settling or retiring files stopped short, after the rows were exchanged.
     FilesFailed { message: String },
     /// The device's secrets are kept where its credential store would rather not keep them, as
     /// in a file because the keychain refused them ([`crate::CredentialStore::secrets_in_file`]).
+    /// A create, join or move tells it. An [`IdentityFile`](crate::IdentityFile) given no keychain
+    /// always has it told, and nothing failed: mark it seen, and it stays seen until the device
+    /// leaves the library. Where a keychain was given, tell the user, and try again with
+    /// [`IdentityFile::move_to_keychain`](crate::IdentityFile::move_to_keychain), which leaves this
+    /// notice as it is.
     SecretsInFile,
     /// One of the application's own, from [`Library::tell`].
     Application {
@@ -84,6 +121,107 @@ pub enum Told {
         key: String,
         data: String,
     },
+}
+
+/// Text or bytes by their length.
+struct Length(usize);
+
+impl fmt::Debug for Length {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({} bytes)", self.0)
+    }
+}
+
+impl fmt::Debug for Told {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let some = |key: &Option<String>| key.as_ref().map(|key| Length(key.len()));
+        match self {
+            Told::Conflict {
+                collection,
+                key,
+                field,
+                remote_won,
+            } => f
+                .debug_struct("Conflict")
+                .field("collection", collection)
+                .field("key", &some(key))
+                .field("field", field)
+                .field("remote_won", remote_won)
+                .finish(),
+            Told::SetConflict {
+                collection,
+                gid,
+                key,
+                fields,
+                remote_won,
+            } => f
+                .debug_struct("SetConflict")
+                .field("collection", collection)
+                .field("gid", gid)
+                .field("key", &some(key))
+                .field("fields", fields)
+                .field("remote_won", remote_won)
+                .finish(),
+            Told::Held {
+                collection,
+                gid,
+                key,
+            } => f
+                .debug_struct("Held")
+                .field("collection", collection)
+                .field("gid", gid)
+                .field("key", &some(key))
+                .finish(),
+            Told::TooLarge {
+                collection,
+                key,
+                field,
+                bytes,
+                max,
+            } => f
+                .debug_struct("TooLarge")
+                .field("collection", collection)
+                .field("key", &Length(key.len()))
+                .field("field", field)
+                .field("bytes", bytes)
+                .field("max", max)
+                .finish(),
+            Told::Unsendable {
+                collection,
+                key,
+                key_bytes,
+                why,
+            } => f
+                .debug_struct("Unsendable")
+                .field("collection", collection)
+                .field("key", &Length(key.len()))
+                .field("key_bytes", &Length(key_bytes.len()))
+                .field("why", why)
+                .finish(),
+            Told::Copied { node, here } => f
+                .debug_struct("Copied")
+                .field("node", node)
+                .field("here", here)
+                .finish(),
+            Told::Refused { seq, device, why } => f
+                .debug_struct("Refused")
+                .field("seq", seq)
+                .field("device", device)
+                .field("why", why)
+                .finish(),
+            Told::FilesFailed { message } => f
+                .debug_struct("FilesFailed")
+                .field("message", message)
+                .finish(),
+            Told::SecretsInFile => f.write_str("SecretsInFile"),
+            Told::Application { kind, key, data } => f
+                .debug_struct("Application")
+                .field("kind", kind)
+                .field("key", &Length(key.len()))
+                .field("data", &Length(data.len()))
+                .finish(),
+        }
+    }
 }
 
 /// One thing told, kept until there are too many of its kind.
@@ -143,10 +281,10 @@ impl Notice {
             if readable(conn).await?.is_none() {
                 return Ok(None);
             }
-            let row: Option<(String, String)> = sqlx::query_as(&format!(
-                "SELECT key, data FROM main.{NOTICES}
-                 WHERE id = ?1 AND rev = ?2 AND at = ?3 AND kind = 'conflict'"
-            ))
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT key, data FROM main.fongo_app_notices
+                 WHERE id = ?1 AND rev = ?2 AND at = ?3 AND kind = 'conflict'",
+            )
             .bind(self.id)
             .bind(self.rev)
             .bind(self.at)
@@ -293,6 +431,11 @@ enum Stored {
         node: String,
         here: bool,
     },
+    Refused {
+        seq: u64,
+        device: Option<String>,
+        why: String,
+    },
     FilesFailed {
         message: String,
     },
@@ -358,6 +501,33 @@ fn unsent_from(name: &str) -> Option<Unsent> {
         "key_not_utf8" => Some(Unsent::KeyNotUtf8),
         _ => None,
     }
+}
+
+fn refusal_name(why: Refusal) -> &'static str {
+    match why {
+        Refusal::Malformed => "malformed",
+        Refusal::WrongLibrary => "wrong_library",
+        Refusal::RecoveryKey => "recovery_key",
+        Refusal::UnknownDevice => "unknown_device",
+        Refusal::BadSignature => "bad_signature",
+        Refusal::Undecryptable => "undecryptable",
+        Refusal::SteppedPast => "stepped_past",
+        _ => "other",
+    }
+}
+
+fn refusal_from(name: &str) -> Option<Refusal> {
+    [
+        Refusal::Malformed,
+        Refusal::WrongLibrary,
+        Refusal::RecoveryKey,
+        Refusal::UnknownDevice,
+        Refusal::BadSignature,
+        Refusal::Undecryptable,
+        Refusal::SteppedPast,
+    ]
+    .into_iter()
+    .find(|&why| refusal_name(why) == name)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -464,6 +634,15 @@ impl Telling {
                     here,
                 },
             ),
+            Told::Refused { seq, device, why } => (
+                "refused".to_string(),
+                seq.to_string(),
+                Stored::Refused {
+                    seq,
+                    device: device.map(|d| hex(&d.0)),
+                    why: refusal_name(why).to_string(),
+                },
+            ),
             Told::FilesFailed { message } => (
                 "files_failed".to_string(),
                 String::new(),
@@ -561,6 +740,14 @@ fn told_from(stored: Stored) -> Option<Told> {
         Stored::Copied { node, here } => Told::Copied {
             node: Gid::from_hex(&node)?,
             here,
+        },
+        Stored::Refused { seq, device, why } => Told::Refused {
+            seq,
+            device: match device {
+                Some(device) => Some(DeviceId(unhex(&device)?.try_into().ok()?)),
+                None => None,
+            },
+            why: refusal_from(&why)?,
         },
         Stored::FilesFailed { message } => Told::FilesFailed { message },
         Stored::SecretsInFile => Told::SecretsInFile,
@@ -689,6 +876,24 @@ pub(crate) fn of_collected(collected: &Collected) -> Vec<Telling> {
     out
 }
 
+/// What the envelopes one transaction skipped tell, kept in it. A place in the log is told once,
+/// though the log is read again from its start; another library's log has places of its own.
+pub(crate) fn of_refused(refused: &[Refused], library: LibraryId) -> Vec<Telling> {
+    refused
+        .iter()
+        .map(|one| {
+            let told = Told::Refused {
+                seq: one.seq,
+                device: one.device,
+                why: one.reason,
+            };
+            let mut telling = Telling::of(&told, Again::Keep);
+            telling.key = serde_json::json!([hex(&library.0), one.seq]).to_string();
+            telling
+        })
+        .collect()
+}
+
 /// What a round that succeeded tells beyond its applies: its conflicts as it leaves them, which
 /// the applies kept already unless the client kept them, or an apply's key for one has changed
 /// since; and files that failed.
@@ -718,23 +923,20 @@ pub(crate) fn found_of(report: &SyncReport, at: i64, library: LibraryId) -> Foun
 
 /// Lays down the notices' tables where they are not.
 pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
-        "CREATE TABLE IF NOT EXISTS main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
-    ))
+    sqlx::query("CREATE TABLE IF NOT EXISTS main.fongo_app_meta (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID")
     .execute(&mut *conn)
     .await?;
     // A later layout may have retired the notice table or either key.
-    let layout: Option<i64> = sqlx::query_scalar(&format!(
-        "SELECT (SELECT value FROM main.{META} WHERE key = ?)"
-    ))
-    .bind(LAYOUT_KEY)
-    .fetch_one(&mut *conn)
-    .await?;
+    let layout: Option<i64> =
+        sqlx::query_scalar("SELECT (SELECT value FROM main.fongo_app_meta WHERE key = ?)")
+            .bind(LAYOUT_KEY)
+            .fetch_one(&mut *conn)
+            .await?;
     if layout.is_some_and(|found| found > LAYOUT) {
         return Ok(());
     }
-    sqlx::query(&format!(
-        "CREATE TABLE IF NOT EXISTS main.{NOTICES} (
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS main.fongo_app_notices (
            id INTEGER PRIMARY KEY,
            kind TEXT NOT NULL,
            key TEXT NOT NULL,
@@ -743,46 +945,38 @@ pub(crate) async fn create(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
            at INTEGER NOT NULL,
            data TEXT NOT NULL,
            UNIQUE (kind, key)
-         )"
-    ))
+         )",
+    )
     .execute(&mut *conn)
     .await?;
     // SQLite includes the rowid (the notice ID) after the revision.
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_app_notices_rev ON {NOTICES} (rev)"
-    ))
-    .execute(&mut *conn)
-    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS main.fongo_app_notices_rev ON fongo_app_notices (rev)")
+        .execute(&mut *conn)
+        .await?;
     // Acknowledged conflicts can remain until the next conflict arrives.
     // Count and page unread candidates without scanning that history.
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_app_unread ON {NOTICES} (id) WHERE seen < rev"
-    ))
+    sqlx::query("CREATE INDEX IF NOT EXISTS main.fongo_app_unread ON fongo_app_notices (id) WHERE seen < rev")
     .execute(&mut *conn)
     .await?;
     // A page in display order must also skip acknowledged entries
     // within one large revision. SQLite uses the notice ID as the tie-breaker.
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_app_unread_rev ON {NOTICES} (rev) WHERE seen < rev"
-    ))
+    sqlx::query("CREATE INDEX IF NOT EXISTS main.fongo_app_unread_rev ON fongo_app_notices (rev) WHERE seen < rev")
     .execute(&mut *conn)
     .await?;
     // Only acknowledged conflicts can be evicted. The unread backlog
     // is unbounded and need not occupy this index.
-    sqlx::query(&format!(
-        "CREATE INDEX IF NOT EXISTS main.fongo_app_seen_conflicts ON {NOTICES} (kind, rev)
-         WHERE kind = 'conflict' AND seen >= rev"
-    ))
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS main.fongo_app_seen_conflicts ON fongo_app_notices (kind, rev)
+         WHERE kind = 'conflict' AND seen >= rev",
+    )
     .execute(&mut *conn)
     .await?;
-    sqlx::query(&format!(
-        "INSERT OR IGNORE INTO main.{META} (key, value) VALUES (?1, ?2), (?3, 0)"
-    ))
-    .bind(LAYOUT_KEY)
-    .bind(LAYOUT)
-    .bind(VERSION_KEY)
-    .execute(&mut *conn)
-    .await?;
+    sqlx::query("INSERT OR IGNORE INTO main.fongo_app_meta (key, value) VALUES (?1, ?2), (?3, 0)")
+        .bind(LAYOUT_KEY)
+        .bind(LAYOUT)
+        .bind(VERSION_KEY)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -799,9 +993,7 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
             .await?;
     let version: Option<i64> = if meta > 0 {
         Some(
-            sqlx::query_scalar(&format!(
-                "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM main.{META} WHERE key = ?), 0)"
-            ))
+            sqlx::query_scalar("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM main.fongo_app_meta WHERE key = ?), 0)")
             .bind(VERSION_KEY)
             .fetch_one(&mut *tx)
             .await?,
@@ -809,26 +1001,25 @@ pub(crate) async fn forget(conn: &mut SqliteConnection) -> Result<(), sqlx::Erro
     } else {
         None
     };
-    for table in [NOTICES, META] {
-        sqlx::query(&format!("DROP TABLE IF EXISTS main.{table}"))
-            .execute(&mut *tx)
-            .await?;
+    for sql in [
+        "DROP TABLE IF EXISTS main.fongo_app_notices",
+        "DROP TABLE IF EXISTS main.fongo_app_meta",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await?;
     }
     if let Some(version) = version {
-        sqlx::query(&format!(
-            "CREATE TABLE main.{META} (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID"
-        ))
+        sqlx::query(
+            "CREATE TABLE main.fongo_app_meta (key TEXT PRIMARY KEY NOT NULL, value) WITHOUT ROWID",
+        )
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
-            "INSERT INTO main.{META} (key, value) VALUES (?1, ?2), (?3, ?4)"
-        ))
-        .bind(LAYOUT_KEY)
-        .bind(LAYOUT)
-        .bind(VERSION_KEY)
-        .bind(version)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("INSERT INTO main.fongo_app_meta (key, value) VALUES (?1, ?2), (?3, ?4)")
+            .bind(LAYOUT_KEY)
+            .bind(LAYOUT)
+            .bind(VERSION_KEY)
+            .bind(version)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await
 }
@@ -854,9 +1045,7 @@ async fn standing(conn: &mut SqliteConnection) -> Result<Standing, NoticesError>
     if !meta {
         return Ok(Standing::default());
     }
-    let row = sqlx::query(&format!(
-        "SELECT (SELECT value FROM main.{META} WHERE key = ?1), (SELECT value FROM main.{META} WHERE key = ?2)"
-    ))
+    let row = sqlx::query("SELECT (SELECT value FROM main.fongo_app_meta WHERE key = ?1), (SELECT value FROM main.fongo_app_meta WHERE key = ?2)")
     .bind(LAYOUT_KEY)
     .bind(VERSION_KEY)
     .fetch_one(conn)
@@ -899,7 +1088,7 @@ fn next_revision(version: i64) -> Result<i64, NoticesError> {
 }
 
 async fn set_version(conn: &mut SqliteConnection, version: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!("UPDATE main.{META} SET value = ?2 WHERE key = ?1"))
+    sqlx::query("UPDATE main.fongo_app_meta SET value = ?2 WHERE key = ?1")
         .bind(VERSION_KEY)
         .bind(version)
         .execute(conn)
@@ -930,9 +1119,9 @@ pub(crate) async fn keep(
     for t in tellings {
         if let Some((key, expected)) = &t.covered_by {
             // Compare the notice itself across serialization versions.
-            let saved: Option<String> = sqlx::query_scalar(&format!(
-                "SELECT data FROM main.{NOTICES} WHERE kind = 'conflict' AND key = ?1"
-            ))
+            let saved: Option<String> = sqlx::query_scalar(
+                "SELECT data FROM main.fongo_app_notices WHERE kind = 'conflict' AND key = ?1",
+            )
             .bind(key)
             .fetch_optional(&mut *conn)
             .await
@@ -945,10 +1134,10 @@ pub(crate) async fn keep(
             // A previous build may have kept this conflict before a failed
             // send. Adopt an exact replay once, preserving id, rev and seen.
             // Fresh applies cannot safely infer an old notice's entity.
-            sqlx::query(&format!(
-                "UPDATE OR IGNORE main.{NOTICES} SET key = ?1
-                 WHERE kind = 'conflict' AND key = ?2 AND data = ?3"
-            ))
+            sqlx::query(
+                "UPDATE OR IGNORE main.fongo_app_notices SET key = ?1
+                 WHERE kind = 'conflict' AND key = ?2 AND data = ?3",
+            )
             .bind(&t.key)
             .bind(legacy)
             .bind(&t.data)
@@ -960,11 +1149,9 @@ pub(crate) async fn keep(
             Again::Retell => "",
             Again::Keep => "WHERE data IS NOT excluded.data",
         };
-        changed += sqlx::query(&format!(
-            "INSERT INTO main.{NOTICES} (kind, key, rev, seen, at, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)
+        changed += sqlx::query(AssertSqlSafe(format!("INSERT INTO main.{NOTICES} (kind, key, rev, seen, at, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)
              ON CONFLICT (kind, key) DO UPDATE
-             SET rev = excluded.rev, at = excluded.at, data = excluded.data {only_changed}"
-        ))
+             SET rev = excluded.rev, at = excluded.at, data = excluded.data {only_changed}")))
         .bind(&t.kind)
         .bind(&t.key)
         .bind(rev)
@@ -989,26 +1176,24 @@ pub(crate) async fn keep(
         if kind == "conflict" {
             // Count unread entries only until they fill the allowance.
             // Keep the newest seen entries that fit in the remaining places.
-            sqlx::query(&format!(
-                "DELETE FROM main.{NOTICES} WHERE id IN (
-                   SELECT id FROM main.{NOTICES}
+            sqlx::query(
+                "DELETE FROM main.fongo_app_notices WHERE id IN (
+                   SELECT id FROM main.fongo_app_notices
                     WHERE kind = 'conflict' AND seen >= rev
                     ORDER BY rev DESC, id DESC LIMIT -1 OFFSET (
                       SELECT ?1 - count(*) FROM (
-                        SELECT 1 FROM main.{NOTICES}
-                         WHERE kind = 'conflict' AND seen < rev LIMIT ?1)))"
-            ))
+                        SELECT 1 FROM main.fongo_app_notices
+                         WHERE kind = 'conflict' AND seen < rev LIMIT ?1)))",
+            )
             .bind(bound)
             .execute(&mut *conn)
             .await
             .map_err(NoticesError::Database)?;
         } else {
-            sqlx::query(&format!(
-                "DELETE FROM main.{NOTICES} WHERE id IN (
-                   SELECT id FROM main.{NOTICES} WHERE kind = ?1
+            sqlx::query("DELETE FROM main.fongo_app_notices WHERE id IN (
+                   SELECT id FROM main.fongo_app_notices WHERE kind = ?1
                     ORDER BY seen >= rev DESC, rev, id
-                    LIMIT max(0, (SELECT count(*) FROM main.{NOTICES} WHERE kind = ?1) - ?2))"
-            ))
+                    LIMIT max(0, (SELECT count(*) FROM main.fongo_app_notices WHERE kind = ?1) - ?2))")
             .bind(kind)
             .bind(bound)
             .execute(&mut *conn)
@@ -1029,10 +1214,10 @@ pub(crate) async fn keep_found(
         Err(NoticesError::Newer { .. }) => return Ok(()),
         Err(error) => return Err(error),
     }
-    sqlx::query(&format!(
-        "INSERT INTO main.{META} (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value"
-    ))
+    sqlx::query(
+        "INSERT INTO main.fongo_app_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
     .bind(FOUND_KEY)
     .bind(serde_json::to_string(found).unwrap_or_default())
     .execute(conn)
@@ -1043,11 +1228,16 @@ pub(crate) async fn keep_found(
 
 /// A leave can drop the tables after the layout check, and a telling
 /// can change the count after the revision has been read. Even independent
-/// openers must see the entire result from one database snapshot.
+/// openers must see the entire result from one database snapshot. A caller's
+/// transaction is one already. Beginning a savepoint in it would let a call
+/// dropped there roll the caller's transaction back (sqlx 0.9).
 async fn snapshot<T>(
     conn: &mut SqliteConnection,
     read: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, NoticesError>,
 ) -> Result<T, NoticesError> {
+    if conn.is_in_transaction() {
+        return read(conn).await;
+    }
     let mut tx = conn.begin().await.map_err(NoticesError::Database)?;
     let value = read(&mut tx).await?;
     tx.commit().await.map_err(NoticesError::Database)?;
@@ -1073,12 +1263,10 @@ async fn unseen(
         && last.version == version
     {
         if last.count == 0
-            || sqlx::query_scalar::<_, bool>(&format!(
-                "SELECT EXISTS(SELECT 1 FROM main.{NOTICES})"
-            ))
-            .fetch_one(conn)
-            .await
-            .map_err(NoticesError::Database)?
+            || sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM main.fongo_app_notices)")
+                .fetch_one(conn)
+                .await
+                .map_err(NoticesError::Database)?
         {
             return Ok(last);
         }
@@ -1098,7 +1286,7 @@ async fn count_unread(
     // takes constant space even with an unbounded unread conflict history.
     let filter = if kind.is_some() { " AND kind = ?2" } else { "" };
     let sql = format!("SELECT data FROM main.{NOTICES} WHERE seen < rev AND rev <= ?1{filter}");
-    let mut query = sqlx::query(&sql).bind(version);
+    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(version);
     if let Some(kind) = kind {
         query = query.bind(kind);
     }
@@ -1126,9 +1314,10 @@ impl<H: Hooks> Library<H> {
     /// collection, even offline, what syncs of this library told on this device
     /// in any process, and what the application told ([`Library::tell`]), each kind
     /// kept to [`NOTICES_KEPT_PER_KIND`]. Each is kept in the transaction that found it: an
-    /// apply's conflicts with the apply, so that none is lost to a round that fails later, and
-    /// what a round found as a whole once it has succeeded. Leaving sync forgets them. One a
-    /// newer build told, of a kind this build does not know, is left out.
+    /// apply's conflicts with the apply, and an envelope skipped with the client's cursor past it,
+    /// so that none is lost to a round that fails later, and what a round found as a whole once it
+    /// has succeeded. Leaving sync forgets them. One a newer build told, of a kind this build does
+    /// not know, is left out.
     ///
     /// They are kept in two tables of the database, `fongo_app_notices` and `fongo_app_meta`,
     /// which an open of a synced library, a create, a join or the first telling lays down. Their
@@ -1382,13 +1571,13 @@ async fn scan_page(
     });
     let mut last = None;
     // A tuple comparison can scan every preceding ID in a large telling.
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(AssertSqlSafe(format!(
         "SELECT id, rev, seen, at, data FROM main.{NOTICES}
          WHERE rev = ?1 AND id {comparison} ?2 {filter}
          UNION ALL
          SELECT id, rev, seen, at, data FROM main.{NOTICES} WHERE rev < ?1 {filter}
          ORDER BY rev DESC, id DESC LIMIT ?3"
-    ))
+    )))
     .bind(position.rev)
     .bind(position.id)
     .bind(i64::try_from(take).unwrap_or(i64::MAX))
@@ -1485,14 +1674,13 @@ async fn tell_with_badge(
         (_, None) => previous,
         _ => None,
     };
-    let shown: (i64, i64) = sqlx::query_as(&format!(
-        "SELECT id, rev FROM main.{NOTICES} WHERE kind = ?1 AND key = ?2"
-    ))
-    .bind(&telling.kind)
-    .bind(&telling.key)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(NoticesError::Database)?;
+    let shown: (i64, i64) =
+        sqlx::query_as("SELECT id, rev FROM main.fongo_app_notices WHERE kind = ?1 AND key = ?2")
+            .bind(&telling.kind)
+            .bind(&telling.key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(NoticesError::Database)?;
     tx.commit().await.map_err(NoticesError::Database)?;
     Ok((
         Shown {
@@ -1525,7 +1713,7 @@ async fn mark_batch(conn: &mut SqliteConnection, shown: &[[i64; 2]]) -> Result<u
     if shown.is_empty() {
         return Ok(0);
     }
-    Ok(sqlx::query(&mark_sql())
+    Ok(sqlx::query(AssertSqlSafe(mark_sql()))
         .bind(serde_json::json!(shown).to_string())
         .bind(shown.len() as i64)
         .execute(conn)
@@ -1542,7 +1730,7 @@ async fn mark_selected(
     conn: &mut SqliteConnection,
     pairs: &[[i64; 2]],
 ) -> Result<(u64, u64), NoticesError> {
-    let ids: Vec<i64> = sqlx::query_scalar(&format!("{} RETURNING id", mark_sql()))
+    let ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!("{} RETURNING id", mark_sql())))
         .bind(serde_json::json!(pairs).to_string())
         .bind(pairs.len() as i64)
         .fetch_all(&mut *conn)
@@ -1552,11 +1740,11 @@ async fn mark_selected(
         return Ok((0, 0));
     }
     let mut visible = 0;
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "{POSITIONS}
          SELECT n.data FROM shown CROSS JOIN main.{NOTICES} AS n
          WHERE n.id = json_extract(?1, '$[' || i || ']')"
-    ))
+    )))
     .bind(serde_json::json!(ids).to_string())
     .bind(ids.len() as i64)
     .try_map(|row: sqlx::sqlite::SqliteRow| {
@@ -1579,12 +1767,12 @@ async fn unchanged(
 ) -> Result<Vec<[i64; 2]>, NoticesError> {
     let ids: Vec<_> = notices.iter().map(|n| n.id).collect();
     let mut matches = Vec::new();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "{POSITIONS}
          SELECT i, n.rev, n.at, n.data
          FROM shown CROSS JOIN main.{NOTICES} AS n
          WHERE n.id = json_extract(?1, '$[' || i || ']') AND n.seen < n.rev"
-    ))
+    )))
     .bind(serde_json::json!(ids).to_string())
     .bind(ids.len() as i64)
     .try_map(|row: sqlx::sqlite::SqliteRow| {
@@ -1686,7 +1874,7 @@ async fn found_on(conn: &mut SqliteConnection) -> Result<Option<Found>, NoticesE
         return Ok(None);
     }
     let value: Option<String> =
-        sqlx::query_scalar(&format!("SELECT value FROM main.{META} WHERE key = ?1"))
+        sqlx::query_scalar("SELECT value FROM main.fongo_app_meta WHERE key = ?1")
             .bind(FOUND_KEY)
             .fetch_optional(conn)
             .await
@@ -1709,6 +1897,64 @@ mod tests {
         tell_with_badge(conn, telling, None)
             .await
             .map(|(shown, _)| shown)
+    }
+
+    /// A notice names the row it is about by its key, which may be what the user typed.
+    #[test]
+    fn the_debug_output_of_notices_hides_keys_and_the_applications_data() {
+        let secret = || "[\"s3cret-title\"]".to_owned();
+        let collection = || "books".to_owned();
+        for told in [
+            Told::Conflict {
+                collection: collection(),
+                key: Some(secret()),
+                field: "title".into(),
+                remote_won: true,
+            },
+            Told::SetConflict {
+                collection: collection(),
+                gid: Gid([1; 16]),
+                key: Some(secret()),
+                fields: vec!["title".into()],
+                remote_won: true,
+            },
+            Told::Held {
+                collection: collection(),
+                gid: Gid([1; 16]),
+                key: Some(secret()),
+            },
+            Told::TooLarge {
+                collection: collection(),
+                key: secret(),
+                field: "title".into(),
+                bytes: 9,
+                max: 8,
+            },
+            Told::Unsendable {
+                collection: collection(),
+                key: secret(),
+                key_bytes: secret().into_bytes(),
+                why: Unsent::KeyNotUtf8,
+            },
+            Told::Application {
+                kind: collection(),
+                key: secret(),
+                data: secret(),
+            },
+        ] {
+            let notice = Notice {
+                id: 1,
+                rev: 1,
+                at: 0,
+                seen: false,
+                told,
+            };
+            for text in [format!("{notice:?}"), format!("{notice:#?}")] {
+                assert!(!text.contains("s3cret"), "{text}");
+                assert!(!text.contains("115, 51, 99"), "{text}");
+                assert!(text.contains("books"), "{text}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1795,6 +2041,46 @@ mod tests {
         assert_eq!(both.len(), 2);
         assert_eq!(both[1], before[0]);
         assert!(!both[0].seen);
+    }
+
+    #[tokio::test]
+    async fn every_reason_an_envelope_is_refused_for_is_told_once_in_each_library() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let refused: Vec<Refused> = [
+            Refusal::Malformed,
+            Refusal::WrongLibrary,
+            Refusal::RecoveryKey,
+            Refusal::UnknownDevice,
+            Refusal::BadSignature,
+            Refusal::Undecryptable,
+            Refusal::SteppedPast,
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(reason, seq)| Refused {
+            seq,
+            device: (seq > 1).then_some(DeviceId([0xab; 16])),
+            reason,
+        })
+        .collect();
+        for library in [LibraryId([1; 16]), LibraryId([2; 16])] {
+            let tellings = of_refused(&refused, library);
+            let rev = keep(&mut conn, &tellings, 1).await.unwrap().unwrap();
+            assert_eq!(keep(&mut conn, &tellings, 2).await.unwrap(), None);
+            let mut told = list(&mut conn, None, 99, Listing::All).await.unwrap();
+            told.retain(|n| n.rev == rev);
+            told.reverse();
+            let want: Vec<Told> = refused
+                .iter()
+                .map(|r| Told::Refused {
+                    seq: r.seq,
+                    device: r.device,
+                    why: r.reason,
+                })
+                .collect();
+            let told: Vec<Told> = told.into_iter().map(|n| n.told).collect();
+            assert_eq!(told, want);
+        }
     }
 
     async fn count_instructions(conn: &mut SqliteConnection) -> Arc<AtomicUsize> {
