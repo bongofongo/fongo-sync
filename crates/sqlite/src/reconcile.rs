@@ -1522,7 +1522,29 @@ impl Replica {
                 return Ok(None);
             }
         }
+        // The write runs the triggers again, and one that goes by chance, by the time or by the
+        // connection's count of changes may do otherwise than it did, where any row is pinned.
+        let again = rows.pinning && !strays.is_empty();
+        if again {
+            db.exec("SAVEPOINT fongo_again", &[])?;
+        }
         let written = db.write_application(sql, params)?;
+        if again {
+            let mut taken = false;
+            if !matches!(written, ApplicationWrite::Refused(_)) {
+                for stray in &strays {
+                    let now = tables::read_row(db, self.collection(stray.idx), &stray.to)?;
+                    taken |= self.overwrites(db, stray, Some(&now), rows.pinning)?;
+                }
+            }
+            if taken {
+                db.exec("ROLLBACK TO fongo_again", &[])?;
+            }
+            db.exec("RELEASE fongo_again", &[])?;
+            if taken {
+                return Ok(None);
+            }
+        }
         if !matches!(written, ApplicationWrite::Refused(_)) {
             for stray in &strays {
                 self.take_stray(cx, rows, stray)?;

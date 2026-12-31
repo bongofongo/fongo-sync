@@ -1416,7 +1416,7 @@ async fn visited_over(
         .await;
     one.run("INSERT INTO visits VALUES (9)").await;
     let visit = one.push(hub).await;
-    if schema.len() == RANKED.len() {
+    if schema == RANKED {
         other.run("INSERT INTO ranks VALUES (9), (12)").await;
     }
     other.replica.apply(&mut other.conn, &visit).await.unwrap();
@@ -1928,6 +1928,54 @@ async fn a_greatest_value_that_gave_way_for_a_while_is_whose_it_was() {
             assert_eq!(other.lines(KEPT).await, [format!("[1] best {best}")]);
         }
     }
+}
+
+/// A trigger that does otherwise in the write than it did as the write was tried, here by how many
+/// changes the connection made, takes nothing either: it raises the value, or the write waits. So
+/// too where the apply is stopped at any statement and made again.
+#[tokio::test]
+async fn a_greatest_value_stays_though_a_trigger_does_otherwise_the_second_time() {
+    let then = "turns AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN
+                UPDATE scores SET best = CASE WHEN total_changes() < (SELECT n FROM bound)
+                 THEN 50 ELSE 3 END WHERE code = 'z'";
+    let bound = "CREATE TABLE bound (n INTEGER)";
+    let schema = [VISITS[0], VISITS[1], bound];
+    let mut hub = Vec::new();
+    let (world, mut one, mut from) = visited_over(&schema, then, None, &mut hub).await;
+    one.run("INSERT INTO visits VALUES (12)").await;
+    let visit = one.push(&mut hub).await;
+    let mut turned = 0;
+    let mut seen = [0; 2];
+    for more in 0..100 {
+        for n in 0.. {
+            let mut other = from.copy(&world, 3 + more).await;
+            other
+                .run(&format!(
+                    "INSERT INTO bound SELECT total_changes() + {more}"
+                ))
+                .await;
+            let at = format!("{more} more, stopped at {n}");
+            let statements = Statements::watch(&mut other.conn).await;
+            statements.stop_at(n);
+            let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
+            let turns = statements.started("ROLLBACK TO fongo_again") > 0;
+            statements.stop_at(0);
+            for _ in 0..2 {
+                let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+                let held = !applied.held.is_empty();
+                seen[usize::from(held)] += 1;
+                let best = if held { 9 } else { 50 };
+                assert_eq!(other.lines(BESTS).await, [format!("z {best} -")], "{at}");
+                assert_eq!(other.lines(KEPT).await, [format!("[1] best {best}")]);
+            }
+            // Stopped at each only where the two do differ.
+            turned += u32::from(turns);
+            if n == 0 && !turns || n > 0 && !stopped {
+                break;
+            }
+        }
+    }
+    assert!(turned > 1 && !seen.contains(&0), "{turned} {seen:?}");
 }
 
 /// How the user's edit of a row a trigger made comes to the kernel.
