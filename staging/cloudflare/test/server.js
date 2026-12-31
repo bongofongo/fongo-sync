@@ -1215,6 +1215,26 @@ export function testServer(store) {
     assert.deepEqual(kept(), [{ through: 2, arrived: START + 100 }]);
   });
 
+  // A device may forget a claim only once a query says that the file is not held complete, and that
+  // answer is the same for one whose upload is under way.
+  test("a file under way is not held yet, and a claim made meanwhile holds once it is", async () => {
+    const member = await Member.create(await serverWith());
+    const [id, path] = [blobId(1), `blobs/${blobId(1)}`];
+    const bytes = new Uint8Array(50);
+    const asked = async (what) => (await member.post(`blobs/${what}`, { ids: [id] })).json();
+    await member.append();
+    await member.post(path, { size: 50, chunks: 1 });
+    await member.post(`${path}/chunks/0`, bytes);
+    assert.deepEqual(await asked("query"), { complete: [] });
+    assert.deepEqual(await asked("claim"), { missing: [id] });
+    const digest = toHex(await sha256(await sha256(bytes)));
+    assert.equal((await member.post(`${path}/complete`, { digest })).status, 200);
+    assert.deepEqual(await asked("query"), { complete: [id] });
+    assert.equal((await member.post("blobs/retire", { through: 1, ids: [id] })).status, 204);
+    assert.deepEqual(member.rows("SELECT * FROM retirements"), []);
+    assert.deepEqual(await asked("claim"), { missing: [] });
+  });
+
   test("a lifetime that is no number of days from 1 to 30 is 7", async (t) => {
     clock(t);
     const lifetimes = { 1: 1, 30: 30, 31: 7, 0: 7, 1.5: 7, "-1": 7, x: 7 };
