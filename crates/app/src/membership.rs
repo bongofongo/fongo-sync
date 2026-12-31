@@ -550,7 +550,9 @@ impl<H: Hooks> Library<H> {
     ///   ([`Resume::Baseline`](fongo_sync_client::sqlite::Resume::Baseline)), are not sent and not
     ///   counted. Rows and fields a newer version of the application sent that this one cannot write are kept
     ///   for its update. They are no loss while the server holds the library, but count where it
-    ///   deleted it or cannot be asked, since this may be the last copy: have the user update the
+    ///   deleted it, may delete it since the library is not entitled any more
+    ///   ([`fongo_sync_client::library_status`]), or cannot be asked, since this may be the last
+    ///   copy: have the user renew the subscription or update the
     ///   application, which then writes them, or choose to give them up with
     ///   [`leave_and_discard`](Library::leave_and_discard).
     /// - `files`: files this device would lose or keep from the others: each that a row names unless

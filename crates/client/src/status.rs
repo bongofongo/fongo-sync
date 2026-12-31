@@ -31,6 +31,14 @@ pub async fn library_status<T: Transport>(
         now: &now,
     };
     offered(&rpc).await?;
+    status(&rpc, credentials).await
+}
+
+/// [`library_status`] of a server known to offer it.
+pub(crate) async fn status<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+) -> Result<LibraryStatus, Error> {
     let body = rpc
         .call(
             Method::Get,

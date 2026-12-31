@@ -2967,6 +2967,52 @@ async fn an_older_app_that_is_synced_leaves_a_library_its_server_still_holds() {
     }
 }
 
+/// A server may delete a library it is no longer paid for, though it still answers reads: what an
+/// older app received and cannot write counts there, and a renewal makes it no loss again.
+#[tokio::test]
+async fn an_older_app_does_not_leave_a_lapsed_library_with_rows_it_cannot_write() {
+    for (name, registry) in [
+        ("lapsed-collection", without_notes()),
+        ("lapsed-field", without_bodies()),
+    ] {
+        let server = TestServer::new();
+        server.offer_files(true);
+        let older = beside_a_newer_app(&server, name, registry).await;
+        let clock = || server.time();
+        let leave = || older.library.leave(&server, &older.store, &(), clock);
+        server.require_entitlement("renewal");
+        server.lapse();
+        for lost_answer in [false, true] {
+            // Where the server does not say whether the library lapsed, it may have.
+            if lost_answer {
+                server.drop_at(Endpoint::Status, 1);
+            }
+            let left = leave().await;
+            let Err(MembershipError::WouldLose {
+                changes: 1,
+                files: 0,
+                unread,
+                ..
+            }) = left
+            else {
+                panic!("{name}, {lost_answer}: {left:?}");
+            };
+            assert_eq!(unread, (!lost_answer).then_some(0), "{name}");
+            assert_ne!(older.installed().await, Installed::Absent, "{name}");
+        }
+        if name == "lapsed-collection" {
+            let credentials = older.store.kept().unwrap().credentials;
+            fongo_sync_client::present_entitlement(&server, &credentials, "renewal", clock)
+                .await
+                .unwrap();
+            leave().await.unwrap();
+        } else {
+            older.library.leave_and_discard(&older.store).await.unwrap();
+        }
+        assert_eq!(older.installed().await, Installed::Absent, "{name}");
+    }
+}
+
 /// Leaves with nothing known to be on a server: once it deleted the library, while it cannot be
 /// reached, and without credentials to ask with. Each is refused for one row, changing nothing.
 async fn refused_for_the_last_copy(name: &str, registry: Registry) {
