@@ -216,6 +216,53 @@ async fn an_acknowledgment_of_what_a_database_held_before_drops_nothing_made_sin
     }
 }
 
+/// Rows found as their collection is first installed are dated from no wall clock, in their order,
+/// so an older copy of the database put back dates them again as the database it replaced did: a
+/// value written there before that install waits at the position and the clock of the one sent, and
+/// is told from it by the value alone. It stays to be sent.
+#[tokio::test]
+async fn an_acknowledgment_leaves_another_value_at_the_position_and_clock_of_one_sent() {
+    let world = World::new(43);
+    let mut c = world.connect(0).await;
+    run(
+        &mut c,
+        "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, colour TEXT)",
+    )
+    .await;
+    run(&mut c, "INSERT INTO tags VALUES ('sea', 'blue')").await;
+    let nothing = Replica::new(Registry::new(vec![]).unwrap());
+    nothing.install(&mut c).await.unwrap();
+    let mut copy = world.copy(&mut c, 0).await;
+    let tags = Collection::natural("tags", "tags", &["tag"])
+        .field("tag")
+        .field("colour");
+    let replica = Replica::new(Registry::new(vec![tags]).unwrap());
+    replica.install(&mut c).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    let old = replica.outbox(&mut c, u32::MAX).await.unwrap();
+
+    world.restore(&mut copy, &mut c).await;
+    run(&mut c, "UPDATE tags SET colour = 'green'").await;
+    replica.install(&mut c).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    let new = replica.outbox(&mut c, u32::MAX).await.unwrap();
+    let colour = |changes: &[Change]| {
+        let at = changes.iter().position(|c| c.field == "colour").unwrap();
+        (at, changes[at].clone())
+    };
+    let ((sent_at, sent), (at, waits)) = (colour(&old.changes), colour(&new.changes));
+    assert_eq!((at, new.through), (sent_at, old.through));
+    assert_eq!((waits.gid, waits.clock), (sent.gid, sent.clock));
+    assert_ne!(waits.value, sent.value);
+
+    replica
+        .acknowledge(&mut c, old.through, &old.changes)
+        .await
+        .unwrap();
+    let left = replica.outbox(&mut c, u32::MAX).await.unwrap();
+    assert_eq!(left.changes, [waits]);
+}
+
 /// An apply made while suspended would write a field the application wrote meanwhile without
 /// recording that write anywhere; it is refused, and once resumed the write is sent.
 #[tokio::test]

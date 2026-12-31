@@ -1280,6 +1280,9 @@ enum Replaced {
     /// A backup made while an envelope of its edits was recorded as being sent, which this
     /// sync sends again.
     Sending,
+    /// A backup as [`Replaced::Level`], where an envelope of the edits made since is in the log,
+    /// its answer lost, and this sync finds it there.
+    Landed,
     /// What a build that began every count at 0 rebuilt, after such a build had made the first.
     EarlierBuild,
 }
@@ -1351,7 +1354,7 @@ async fn replaced_while_waiting(
         .await;
         z.sync(&server).await.unwrap();
     }
-    if replaced == Replaced::Level {
+    if matches!(replaced, Replaced::Level | Replaced::Landed) {
         a.sync(&server).await.unwrap();
         a.back_up(&backup).await;
     }
@@ -1359,8 +1362,8 @@ async fn replaced_while_waiting(
         a.run(&format!("INSERT INTO books (title) VALUES ('{title}')"))
             .await;
     }
-    if replaced == Replaced::Sending {
-        let hold = server.hold_if(is_append, false);
+    if matches!(replaced, Replaced::Sending | Replaced::Landed) {
+        let hold = server.hold_if(is_append, replaced == Replaced::Landed);
         {
             let mut cut = Box::pin(a.sync(&server));
             tokio::select! {
@@ -1369,7 +1372,9 @@ async fn replaced_while_waiting(
             }
         }
         server.behave();
-        a.back_up(&backup).await;
+        if replaced == Replaced::Sending {
+            a.back_up(&backup).await;
+        }
     }
 
     let (at_gap, at_request) = match waits {
@@ -1505,6 +1510,13 @@ async fn a_backup_behind_restored_during_a_sync_keeps_its_edits_and_reads_the_wh
 #[tokio::test]
 async fn a_level_backup_restored_during_a_sync_keeps_its_edits_and_reads_the_whole_log() {
     assert!(replaced_at_each(Replaced::Level).await >= 9);
+}
+
+/// So where that sync reads in the log the envelope whose answer never came: the position it covers
+/// is of the outbox it was sealed from, which only its record in the database shows is still there.
+#[tokio::test]
+async fn an_envelope_found_landed_as_a_backup_is_restored_takes_no_edit_made_since() {
+    assert!(replaced_at_each(Replaced::Landed).await >= 5);
 }
 
 /// A backup that records the envelope being sent holds the edits it covers, and an answer to that

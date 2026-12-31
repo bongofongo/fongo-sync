@@ -1165,7 +1165,10 @@ async fn run<T: Transport, A: Apply>(
         if ours && !state::still_sending(conn, library, &sending.envelope).await? {
             // Another sync acknowledged it, or found it refused, since this one began.
         } else if ours {
-            let changes = changes_of(credentials, &sending);
+            let count = open(&sending.envelope, credentials.library(), |_| {
+                Some(credentials.device().verifying_key())
+            })
+            .map_or(0, |opened| opened.changes.len());
             let found = if read_all {
                 None
             } else {
@@ -1191,9 +1194,8 @@ async fn run<T: Transport, A: Apply>(
             };
             match appended {
                 Ok(seq) => {
-                    let sent = (&sending, &changes[..]);
-                    confirm(&rpc, credentials, conn, &mut steps, sent, seq).await?;
-                    report.sent += changes.len();
+                    confirm(&rpc, credentials, conn, &mut steps, &sending, seq).await?;
+                    report.sent += count;
                     report.head = report.head.max(seq);
                 }
                 Err(Error::Server { code, .. })
@@ -1238,11 +1240,11 @@ async fn run<T: Transport, A: Apply>(
         };
         tx.commit().await?;
         steps.committed(began);
-        let (sending, changes) = match claimed {
-            Claim::Sealed(sending, changes) => {
+        let (sending, count) = match claimed {
+            Claim::Sealed(sending, count) => {
                 // Without files on the server its ids were kept to claim as it was sealed.
                 steps.unclaimed |= !caps.blobs;
-                (sending, changes)
+                (sending, count)
             }
             Claim::Empty => break,
             Claim::GaveWay => continue,
@@ -1263,9 +1265,8 @@ async fn run<T: Transport, A: Apply>(
             &mut report.files,
         )
         .await?;
-        let sent = (&sending, &changes[..]);
-        confirm(&rpc, credentials, conn, &mut steps, sent, seq).await?;
-        report.sent += changes.len();
+        confirm(&rpc, credentials, conn, &mut steps, &sending, seq).await?;
+        report.sent += count;
         report.head = report.head.max(seq);
     }
     if !hashing {
@@ -1394,8 +1395,8 @@ async fn clear_sending<A: Apply>(
 
 /// What [`Sealing::claim`] found.
 enum Claim {
-    /// The envelope sealed and recorded, and the changes it holds.
-    Sealed(Sending, Vec<Change>),
+    /// The envelope sealed and recorded, and how many changes it holds.
+    Sealed(Sending, usize),
     /// Nothing waited to be sent.
     Empty,
     /// Another envelope was recorded as being sent.
@@ -1504,7 +1505,7 @@ impl Sealing<'_> {
             false,
         )
         .await?;
-        Ok(Claim::Sealed(sending, outbox.changes))
+        Ok(Claim::Sealed(sending, outbox.changes.len()))
     }
 }
 
@@ -1785,8 +1786,8 @@ struct Pull {
     unrecorded: Vec<Unrecorded>,
     /// The envelope recorded before an append whose answer never came, until the pull finds it.
     sending: Option<Sending>,
-    /// The outbox position, bytes and changes of a recorded envelope, once found at `read`.
-    landed: Option<(i64, Vec<u8>, Vec<Change>)>,
+    /// The outbox position and bytes of a recorded envelope, once found at `read`.
+    landed: Option<(i64, Vec<u8>)>,
     /// Where a build that keeps no digest moved the cursor past where the pull begins: the log
     /// must reach it.
     reach: Option<u64>,
@@ -1898,12 +1899,13 @@ impl Pull {
                 state::keep_listed(&mut tx, library, *device, keys).await?;
             }
             state::advance(&mut tx, library, self.read, self.anchor, self.chain).await?;
-            if let Some((through, envelope, changes)) = &self.landed {
+            if let Some((through, envelope)) = &self.landed {
                 let digest = state::digest(envelope);
                 let recorded = files::sending_landed(&mut tx, library, envelope, true).await?;
                 if recorded {
                     files::unclaimed_landed(&mut tx, library).await?;
-                    replica.acknowledge(&mut tx, *through, changes).await?;
+                    // The record just cleared shows these changes are still what waits there.
+                    replica.acknowledge_recorded(&mut tx, *through).await?;
                 }
                 // Neither recorded as being sent nor as landed, its outbox position is not of this
                 // outbox: another sync found it refused, or an older copy took the database's place.
@@ -2147,8 +2149,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             // appended here, and must not be appended again.
             if let Some(sending) = landed {
                 report.sent += pull.held.len() - before;
-                let changes = pull.held[before..].to_vec();
-                pull.landed = Some((sending.through, sending.envelope, changes));
+                pull.landed = Some((sending.through, sending.envelope));
                 pull.appended.insert(batch.seq);
             }
             // Another sync on this database may have appended it since this one began.
@@ -2176,8 +2177,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                         }
                     }
                     Some(state::Known::Sending(through)) => {
-                        let changes = pull.held[before..].to_vec();
-                        pull.landed = Some((through, batch.envelope.clone(), changes));
+                        pull.landed = Some((through, batch.envelope.clone()));
                         pull.appended.insert(batch.seq);
                     }
                     None => {}
@@ -2395,17 +2395,7 @@ async fn send_unanswered<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     }
     steps.check(conn).await?;
     let seq = deliver(rpc, conn, steps, credentials, caps, &sending, false, report).await?;
-    let changes = changes_of(credentials, &sending);
-    confirm(rpc, credentials, conn, steps, (&sending, &changes), seq).await
-}
-
-/// The changes `sending` holds, an envelope this device sealed; none where it does not open, so
-/// that all it was sealed from stays in the outbox, to be sent again.
-fn changes_of(credentials: &Credentials, sending: &Sending) -> Vec<Change> {
-    open(&sending.envelope, credentials.library(), |_| {
-        Some(credentials.device().verifying_key())
-    })
-    .map_or(Vec::new(), |opened| opened.changes)
+    confirm(rpc, credentials, conn, steps, &sending, seq).await
 }
 
 /// The envelope at `seq`, which a page held before, asked for alone.
@@ -2819,8 +2809,7 @@ async fn deliver<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     append(rpc, credentials, sending.envelope.clone()).await
 }
 
-/// Drops what the server confirmed, `changes` in the envelope `sending`, from the outbox and
-/// records where the envelope landed. When it
+/// Drops what the server confirmed from the outbox and records where the envelope landed. When it
 /// landed right after the stored cursor, nothing came between, so the cursor moves past it too.
 /// The bases of its edits are released at once when the cursor is past it, which is also the case
 /// when the server answers with an earlier copy of the same envelope; otherwise by the pull that
@@ -2839,7 +2828,7 @@ async fn acknowledge<A: Apply>(
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     library: fongo_sync_protocol::LibraryId,
-    (sending, changes): (&Sending, &[Change]),
+    sending: &Sending,
     seq: u64,
     verified: bool,
 ) -> Result<Option<LogFault>, Error> {
@@ -2857,7 +2846,8 @@ async fn acknowledge<A: Apply>(
         let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
         let named = sending.claims.as_ref().is_none_or(|ids| !ids.is_empty());
         if files::sending_landed(&mut tx, library, &sending.envelope, named).await? {
-            replica.acknowledge(&mut tx, through, changes).await?;
+            // The record just cleared shows these changes are still what waits there.
+            replica.acknowledge_recorded(&mut tx, through).await?;
         } else if !state::landed(&mut tx, library, digest).await? {
             return Err(Error::ResolvedMeanwhile);
         }
@@ -2908,17 +2898,17 @@ async fn confirm<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     credentials: &Credentials,
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
-    sent: (&Sending, &[Change]),
+    sending: &Sending,
     seq: u64,
 ) -> Result<(), Error> {
     let library = credentials.library_id();
-    let Some(suspect) = acknowledge(conn, steps, library, sent, seq, false).await? else {
+    let Some(suspect) = acknowledge(conn, steps, library, sending, seq, false).await? else {
         return Ok(());
     };
     let page = read_page(rpc, credentials, seq - 1, None, 1).await?;
     match page.batches.first() {
-        Some(there) if there.seq == seq && there.envelope == sent.0.envelope => {
-            acknowledge(conn, steps, library, sent, seq, true).await?;
+        Some(there) if there.seq == seq && there.envelope == sending.envelope => {
+            acknowledge(conn, steps, library, sending, seq, true).await?;
             Ok(())
         }
         _ => Err(Error::LogFault(suspect)),

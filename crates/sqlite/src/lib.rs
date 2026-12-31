@@ -46,7 +46,7 @@
 //! - While capture is suspended (a suspend is recorded, or a collection that was installed
 //!   lacks a trigger on its table; see [`Replica::resume`]), `install`, `install_step`,
 //!   `collect`, `collect_step`, `apply`, `purge_step` and `uncollected_rows` refuse
-//!   ([`Error::Suspended`]); the reads, `acknowledge` and `release_bases` answer as at any other
+//!   ([`Error::Suspended`]); the reads, `acknowledge`, `acknowledge_recorded` and `release_bases` answer as at any other
 //!   time.
 //! - Under a SQLite that writes a real in JSON otherwise than SQLite 3.54.1 does, `install`,
 //!   `install_step` and `resume` refuse a registry keying a collection by a column of `REAL`

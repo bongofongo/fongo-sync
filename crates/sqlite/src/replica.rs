@@ -4394,6 +4394,36 @@ impl Replica {
         .await
     }
 
+    /// Drops every change through `through` from the outbox, whatever it is: [`Replica::acknowledge`]
+    /// without the look at each, which costs about as much again as the drop. For
+    /// `fongo-sync-client`; a transport of the application's own calls the other.
+    ///
+    /// Sound only in a transaction that holds the write lock and found in it, in a table named
+    /// `fongo_client_...`, the caller's own record that exactly these changes are being sent:
+    /// written in the transaction that read them from [`Replica::outbox`], under bytes no other
+    /// send has, and removed in this one. [`Replica::uninstall`] removes such a table with the
+    /// outbox, a copy of the database holds both as they were together, and a position is never
+    /// given to another change, so what the record is of is still what waits there. Nothing else
+    /// shows it: a position kept in memory, or the server's answer, may be of an outbox that is
+    /// gone, and this then drops changes that were never sent.
+    pub async fn acknowledge_recorded(
+        &self,
+        conn: &mut SqliteConnection,
+        through: i64,
+    ) -> Result<()> {
+        with_db(conn, |db| {
+            db.atomically_writing(|db| {
+                state(db)?.current()?;
+                db.exec(
+                    "DELETE FROM main.fongo_outbox WHERE seq <= ?1",
+                    &[Value::Int(through)],
+                )?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
     /// Takes the first change in the outbox out of it where no replica can come to show it, and
     /// with it those of the same write no replica can, so that a set written whole gives way
     /// whole. Returns whether it did; the others stay in their order. `fongo-sync-client` calls it
