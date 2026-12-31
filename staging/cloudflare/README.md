@@ -11,7 +11,8 @@ what follows. It is plain JavaScript with no dependencies.
 
 **The server is that of `f4f0cbf`, deployed again on 31 December 2026 with each store. Devices with the
 client of `8e4d52f` synced through both deployments, and both passed the conformance suite of that commit, the
-one with R2 at its second run: in the first one append was answered `internal`, for a reason not found.**
+one with R2 at its second run: in the first one append was answered `internal`, for a reason not found.
+Later that day both passed the suite again, and four scenarios, with the client of `40d9401`.**
 What the contract has come to say between `fa12c8e` and `8e4d52f` binds devices, not servers: when a device may
 forget a claim, and what is claimed after a rebuild. [What has been checked](#what-has-been-checked) says what that leaves open.
 
@@ -544,6 +545,10 @@ On a computer with Node 26, on 24 to 28 December 2026:
   passed, 0 failed and 16 skipped with `durable-object`, and with `r2` one failure and then the same twice;
   [below](#the-client-of-8e4d52f). Before that all of it, `late` and five minutes of `soak` too, passed with each
   store on workerd under `wrangler dev --local`, and `npm test` with 164 of 164, two of them new.
+- Later on 31 December, 15:05 to 15:14 UTC, with the client of `40d9401`, against the same two deployments, which
+  were not made anew: the suite with 79 passed, 0 failed and 16 skipped on both at the first run, and `sync`,
+  `refuse`, `rebuild` and `writers` on both; [below](#the-client-of-40d9401). Before that the suite and the first
+  three passed with each store on workerd under `wrangler dev --local`.
 - The conformance suite of `03f771f`, through the real client and `HttpTransport` over plain HTTP on
   loopback, against `07c1bec`: 76 passed, 0 failed, 15 skipped, with each store. The three checks more
   than in the suite of `acc8853`, which the lines below about `6f707fc` and `f61a6dc` are of, are those
@@ -994,6 +999,36 @@ The harness counted 17,000 requests for both Workers, and with some 590 for each
 comes to 19,400.
 
 Not run with this client: `late` on Cloudflare; the end of a library; and notifications, which this server lacks.
+
+### The client of `40d9401`
+
+Later on 31 December 2026, 15:07 to 15:14 UTC, on Cloudflare, against the versions deployed that morning: the
+server's code did not change, nor did the contract or the suite. Both stores were run at the same time; the
+clock's offset was 0 s in every run. Everything passed at the first run, and the harness needed no change.
+
+| Scenario | Store | Requests with `8e4d52f` | Requests | Bytes up | Bytes down | Seconds | of them waiting |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `sync` | `durable-object` | 76 | 76 | 6,381,655 | 12,776,460 | 21 | 6 |
+| | `r2` | 76 | 76 | 6,381,655 | 12,776,460 | 25 | 10 |
+| `refuse` | `durable-object` | 138 | 138 | 710,581 | 748,222 | 14 | 10 |
+| | `r2` | 138 | 138 | 710,581 | 748,222 | 19 | 14 |
+| `rebuild` | `durable-object` | 98 | 98 | 508,016 | 425,374 | 13 | 9 |
+| | `r2` | 98 | 98 | 508,016 | 425,374 | 16 | 11 |
+| `writers` | `durable-object` | 1,672 | 1,829 | 347,917 | 1,730,740 | 185 | 119 |
+| | `r2` | 1,353 | 1,554 | 295,221 | 1,577,411 | 186 | 234 |
+
+- Where the content is fixed, requests and bytes are the same to the byte as with `8e4d52f`, on workerd too. In
+  `writers` no sync failed, and 584 and 492 appends made logs of 584 and 492 envelopes.
+- **The `internal` of that morning did not come back.** The suite passed on both, and the scenarios got no answer
+  of 500 or above. `wrangler tail` ran beside all of it and showed no exception, but it passed on only about a
+  quarter of the requests, so an exception could be missed by it. The cause of the one in the morning is still
+  not known.
+- Cloudflare counted 5,232 requests for these runs, some 600 of them for each run of the suite, whose bytes the
+  harness does not count, and 24,709 for both Workers on that UTC day until then.
+
+What this client does anew is not asked for by any scenario: a leave without credentials, a leave from a library
+the server deleted, and a move that stopped before the database moved. Not run with it: `pages`, `cut`,
+`scheduled`, `lost`, `late`, `expiry` and `soak`; the end of a library; and notifications, which this server lacks.
 
 A reviewer that had not written the server, another instance of the same kind of AI model, read it
 against the contract and Cloudflare's documentation and tried to break it. It found a way to replay
