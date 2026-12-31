@@ -1850,7 +1850,8 @@ cannot ask what would be lost, and changes nothing. `Library::leave` removes the
 sync tables first, in the transaction that finds nothing left to send, and the
 identity after them. If the process stops partway through either, call it again;
 where the identity is gone and the tables are not, `Library::leave` finishes
-only if no edit waits to be sent.
+only if it finds nothing here that would be lost: no edit that waits to be sent,
+no row or file that this device may be the last to hold, and no conflict unseen.
 
 The app checks the registry, client table layout and `Hooks::check_schema`
 in one read transaction before registering a destination for a remake or
