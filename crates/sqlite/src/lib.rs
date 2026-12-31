@@ -124,9 +124,13 @@
 //!   with nothing of its own pending. The answers above are about what it holds now; only while
 //!   this holds, and every envelope before the last one it merged is merged too, are they about
 //!   the changes through that envelope.
-//! - [`Replica::pending_rows`]: how many rows an uninstall would drop something of.
-//! - [`Replica::kept_rows`]: how many where no server holds what this registry cannot write.
-//! - [`Replica::long_rows`]: how many of those wait for a value a resend does not send.
+//! - [`Replica::pending_rows`]: how many rows hold something no other replica was sent, or that was
+//!   received and is not yet written here. What this registry cannot write is counted only by
+//!   `kept_rows`.
+//! - [`Replica::kept_rows`]: that count, and with it the rows this replica keeps something of that
+//!   this registry cannot write: how many rows an uninstall would drop something of where this may
+//!   be the last copy.
+//! - [`Replica::long_rows`]: how many of the pending rows wait for a value a resend does not send.
 //! - [`Replica::purge_step`]: clears, as local writes, the file fields of minted entities
 //!   deleted long enough ago, in a way that never changes what any row shows.
 //!

@@ -136,9 +136,9 @@ pub enum Error {
     /// leaving the library, removing itself from it or moving to another. Nothing was changed, here
     /// or on the server. [`crate::check_leave`] says what each count holds, and
     /// [`crate::check_move`] how a move's differ: rows with `changes` not sent or not written here,
-    /// `files`, and envelopes `unread`, of which there may be more; `None` where the server could
-    /// not say, or, from [`crate::move_to_library`], where the log was read on since the check, or
-    /// the check was of another database.
+    /// `files`, and at least `unread` envelopes, as one page of the log is looked at; `None` where
+    /// the server could not say, or, from [`crate::move_to_library`], where the log was read on
+    /// since the check, or the check was of another database.
     /// Sync, upload and fetch, then call again; a call whose name ends in `_and_discard` goes
     /// ahead all the same.
     #[error(

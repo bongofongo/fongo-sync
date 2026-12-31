@@ -1669,7 +1669,8 @@ changed here or on the server, while something would be lost: `Error::WouldLose`
 `start_remake_link` and `poll_link`. It counts the rows with `changes` not sent or not yet written
 here (a move takes those along, and counts only a row waiting for a value longer than the connection
 stores), the `files` this device does not hold, or, as it
-leaves, that the server does not have complete, and the envelopes `unread` in the log. Where the
+leaves, that the server does not have complete, and the envelopes `unread` in the log, at least
+that many, as one page of it is looked at. Where the
 server cannot say, as offline or once it removed the device, `unread` is `None`, or the call fails
 with why (`MembershipError::NotChecked`); of a library the server deleted, only what is here can be
 lost. What a newer version of the application sent and this one cannot write counts among `changes`

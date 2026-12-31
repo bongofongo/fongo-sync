@@ -65,8 +65,9 @@ pub(crate) struct Read {
 ///   file named in the log that this device has yet to claim, which the server may delete. On a
 ///   server that offers no files, every file the state names counts.
 /// - `unread`: envelopes in the log that this device has not read and did not append, those its
-///   pull is stopped at included. It counts one page of the log, so there may be more; those a
-///   sync refused or stepped past ([`crate::SyncReport::refused`]) are not among them.
+///   pull is stopped at included. That is at least how many there are: one page of the log is
+///   looked at. Those a sync refused or stepped past ([`crate::SyncReport::refused`]) are not among
+///   them.
 ///
 /// Where the server cannot be asked, does not answer this device, as once it was removed, or holds
 /// another log than this device read ([`Error::LogFault`]), nothing is known of what it holds:

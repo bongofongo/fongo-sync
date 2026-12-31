@@ -273,8 +273,8 @@ pub enum MembershipError {
     /// credentials stay stored beside the device's own, so that the move called again goes to it
     /// rather than make another. [`Library::leave`] says what
     /// each count holds, and [`Library::remake`] how a move's differ: rows with `changes`,
-    /// `files`, and envelopes `unread`, of which there may be more, or `None` where the server could
-    /// not say. Sync, upload and fetch, then call again; or, once the user was told and chose it,
+    /// `files`, and at least `unread` envelopes, as one page of the log is looked at, or `None`
+    /// where the server could not say. Sync, upload and fetch, then call again; or, once the user was told and chose it,
     /// use the call whose name ends in `_and_discard`.
     #[error(
         "this would lose what only this device or the server holds: {changes} changed rows, \
@@ -563,8 +563,8 @@ impl<H: Hooks> Library<H> {
     ///   [`Library::purge`] clears them.
     /// - `unread`: envelopes in the library's log this device has not read, one at which its sync is
     ///   stopped included, for want of an update or of a device the server lists. An envelope it
-    ///   refused is passed over ([`refused`](fongo_sync_client::SyncReport::refused)). It counts one
-    ///   page of the log, so there may be more.
+    ///   refused is passed over ([`refused`](fongo_sync_client::SyncReport::refused)). That is at
+    ///   least how many there are: one page of the log is looked at.
     ///
     /// Where that cannot be told, nothing is changed either: [`MembershipError::NotChecked`] where
     /// the server could not be asked, no longer answers this device, as once it was removed, or
@@ -879,10 +879,12 @@ impl<H: Hooks> Library<H> {
     ///
     /// To go for good a device removes itself first and then leaves, since a leave drops the
     /// credentials it asks with. The server no longer answers it by then, so [`Library::leave`]
-    /// returns [`MembershipError::WouldLose`] where something was written here since, and otherwise
-    /// [`MembershipError::NotChecked`] with [`Standing::DeviceRemoved`]: then
+    /// returns [`MembershipError::WouldLose`] where something was written here since, or where this
+    /// device keeps rows or fields this version cannot write, as this may be the last copy, and
+    /// otherwise [`MembershipError::NotChecked`] with [`Standing::DeviceRemoved`]: then
     /// [`Library::leave_and_discard`] gives up nothing this call did not look for, but what others
-    /// sent since. The files it uploaded that nothing it sent names stay on the server, whether it
+    /// sent since. This call does not count those rows and fields while the server holds the
+    /// library, so with them it gives up this device's copy. The files it uploaded that nothing it sent names stay on the server, whether it
     /// removes itself or only leaves, until the server has a grace period for them
     /// ([`fongo_sync_client::remove_this_device`]). Call again after a lost answer. Takes the turn
     /// and the sync lock as [`Library::sync`] does, and keeps transfers out while it looks.
