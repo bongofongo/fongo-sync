@@ -2527,6 +2527,78 @@ async fn the_user_deleting_one_of_two_rows_that_are_one_record_keeps_the_other()
     }
 }
 
+/// What the user kept there on resuming then stays in it whatever the record holds, from the row
+/// deleted or from what was written elsewhere while it waited, which no row showed. As in any row,
+/// it gives way to what is next written. So too where the apply is stopped at any statement and made
+/// again.
+#[tokio::test]
+async fn a_value_the_user_kept_in_the_other_of_two_rows_stays_as_the_user_deletes_one() {
+    let (seed, _) = MET[0];
+    for (best, theirs) in [("NULL", Some(7)), ("NULL", Some(12)), ("12", None)] {
+        for seen in [Seen::Captured, Seen::Suspended] {
+            let mut hub = Vec::new();
+            let (world, mut one, mut from, sent, kept) = met(seed, &VISITS, best, &mut hub).await;
+            assert!(kept);
+            from.replica.suspend(&mut from.conn).await.unwrap();
+            from.run("UPDATE scores SET best = 10 WHERE id = 9").await;
+            let resumed = from.replica.resume(&mut from.conn, Resume::Baseline);
+            resumed.await.unwrap();
+            let applied = from.replica.apply(&mut from.conn, &sent).await.unwrap();
+            assert!(!applied.held.is_empty());
+            let own = sent_by(&mut from).await;
+            one.apply(&own).await;
+            world.later(5_000);
+            let mut last = Vec::new();
+            if let Some(best) = theirs {
+                one.run(&format!("UPDATE scores SET best = {best}")).await;
+                last = one.push(&mut hub).await;
+                let applied = from.replica.apply(&mut from.conn, &last).await.unwrap();
+                assert!(!applied.held.is_empty());
+            }
+            // The row kept waits to be written with it.
+            let shown = best.replace("NULL", "-");
+            let rows = ["z 10 -".to_string(), format!("y {shown} -")];
+            assert_eq!(from.lines(BESTS).await, rows);
+            world.later(5_000);
+            edits_as(&mut from, seen, "DELETE FROM scores WHERE id <> 9").await;
+            if seen != Seen::Captured {
+                let resumed = from.replica.resume(&mut from.conn, Resume::Send).await;
+                resumed.unwrap();
+            }
+            for n in 1.. {
+                let at = format!("{best}, then {theirs:?}, {seen:?}, stopped at {n}");
+                let mut other = from.copy(&world, 2 + n).await;
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let stopped = other.replica.apply(&mut other.conn, &last).await.is_err();
+                statements.stop_at(0);
+                for _ in 0..2 {
+                    let applied = other.replica.apply(&mut other.conn, &last).await.unwrap();
+                    assert!(applied.held.is_empty(), "{at}: {:?}", applied.held);
+                    assert_eq!(other.lines(BESTS).await, ["z 10 -"], "{at}");
+                    assert_eq!(other.lines(KEPT).await, ["[9] best 10"], "{at}");
+                }
+                if stopped {
+                    continue;
+                }
+                assert!(n > 10, "{at}");
+                let own = sent_by(&mut other).await;
+                assert!(own.iter().all(|c| c.field != "best"), "{at}: {own:?}");
+                one.apply(&own).await;
+                world.later(5_000);
+                one.run("UPDATE scores SET best = 13").await;
+                let next = one.push(&mut hub).await;
+                other.replica.apply(&mut other.conn, &next).await.unwrap();
+                for peer in [&mut one, &mut other] {
+                    assert_eq!(peer.lines(BESTS).await, ["z 13 -"], "{at}");
+                }
+                assert!(other.lines(KEPT).await.is_empty(), "{at}");
+                break;
+            }
+        }
+    }
+}
+
 /// Where the row kept refuses the value by a trigger that had deleted another row first, both are
 /// undone, and the row that was not deleted after all is written as it is to be, and reported so.
 #[tokio::test]

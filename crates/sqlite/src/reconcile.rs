@@ -13,7 +13,9 @@ use fongo_sync_core::plan::{self, Columns, Planned, RowAction, Step};
 use fongo_sync_core::{ALIAS, Change, Gid, Strategy, Value};
 
 use crate::collect::{Edits, Found, any_made, forget_made, keep_made, kept_made, marked_at};
-use crate::db::{ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted};
+use crate::db::{
+    ApplicationWrite, Db, as_blob, as_gid, as_text, loaded, main_table, quoted, stored,
+};
 use crate::error::{Error, Result};
 use crate::follow::{Moved, Standing, Writer, alike};
 use crate::image;
@@ -482,7 +484,7 @@ impl Replica {
         }
 
         type Wanted = BTreeMap<(usize, Gid), (Option<Row>, BTreeMap<String, Gid>)>;
-        let (wanted, doomed, keeps) = loop {
+        let (wanted, doomed, keeps, given_up) = loop {
             let mut wanted: Wanted = BTreeMap::new();
             // Rows to remove: the entity held if that fails, and the entity reported.
             let mut doomed: BTreeMap<(usize, String), (Gid, Gid)> = BTreeMap::new();
@@ -578,7 +580,7 @@ impl Replica {
                 }
             }
             if more.is_empty() {
-                break (wanted, doomed, keeps);
+                break (wanted, doomed, keeps, given_up);
             }
             set.extend(more);
         };
@@ -648,6 +650,7 @@ impl Replica {
             if rows.pinning
                 && let Some(key) = rows.slots[i].key.clone()
             {
+                let waited = given_up.contains(&(*idx, key.clone()));
                 for r in db.query(
                     "SELECT field, against, is_ref FROM main.fongo_pins WHERE collection = ?1 AND key = ?2",
                     &[Value::Text(c.name.clone()), Value::Text(key.clone())],
@@ -658,7 +661,26 @@ impl Replica {
                     if image.as_ref().is_some_and(|im| image::deferred(im).any(|f| f == field)) {
                         continue;
                     }
-                    let against = loaded(&r[1], &r[2])?;
+                    let mut against = loaded(&r[1], &r[2])?;
+                    // What the user kept in a row a merge gave up, which waited to be removed and
+                    // stays after all, as the user deleted the other, gives way to what is written
+                    // next, as in any row, not to what the record got while it waited.
+                    let triggers = |im: &Row| self.greatest(*idx, &field) && image::is_stray(im, &field);
+                    if waited && !image.as_ref().is_some_and(triggers) {
+                        against = row.get(&field).cloned().unwrap_or(Value::Null);
+                        let (value, kind) = stored(&against);
+                        db.exec(
+                            "UPDATE main.fongo_pins SET against = ?4, is_ref = ?5
+                              WHERE collection = ?1 AND key = ?2 AND field = ?3",
+                            &[
+                                Value::Text(c.name.clone()),
+                                Value::Text(key.clone()),
+                                Value::Text(field.clone()),
+                                value,
+                                kind,
+                            ],
+                        )?;
+                    }
                     let stands = row.get(&field).is_some_and(|now| same(now, &against));
                     match image_rids.as_ref().and_then(|im| im.get(&field)) {
                         Some(kept) if stands => {

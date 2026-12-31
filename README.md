@@ -1452,7 +1452,8 @@ waits, reported so too, until the user writes another value in the row to be rem
 one it shows changes nothing. Both rows show until then. Where the user deletes one of two rows
 that are one record, while the other waits to be removed for this or any other reason, the other
 stays as the record, on every replica, with what was written to it and not what only the row
-deleted had. Where such a row is
+deleted had, and shows what `Resume::Baseline` kept in it until the field is next written, whatever
+the record got while the row waited. Where such a row is
 too long for the kernel to keep what the trigger put in it, the write that set the trigger off
 waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
 three runs, each write of the last made twice, or three times where it writes more than its own row
