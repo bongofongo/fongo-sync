@@ -1625,8 +1625,9 @@ impl Replica {
 
     /// Whether any row holds what nothing else does: a value kept as this replica's own, where any
     /// row is `pinning` one, or a local edit not collected yet. An apply collects first, so few
-    /// edits are left then: those held back. A bounded step leaves any number, which would be put
-    /// aside around each write ([`Replica::write_marking`]), and is not told of them.
+    /// edits are left then: those held back. A bounded step leaves any number, and is told only of
+    /// kept values, not to put every edit aside around each write ([`Replica::write_marking`]).
+    /// Where there is a kept value, each such write does so all the same.
     fn holds_own(&self, cx: &Ctx, pinning: bool) -> Result<bool> {
         Ok(pinning
             || cx.watch.is_none()
