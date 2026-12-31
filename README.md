@@ -697,10 +697,21 @@ write. Every call that writes, uninstalling included, refuses one whose `SQLITE_
 lowered, whenever it was, with `Error::LengthLimit` and before it changes anything; those that only
 read do not. Leave the limit alone, or raise it, on every connection given to the kernel. The
 kernel does not see the application's other connections to the same database, and they must not
-lower it either: on one, SQLite refuses to read or update a row longer than the limit, with
-`SQLITE_TOOBIG`, but deletes and replaces it, and that is sent. A database that an earlier build
-wrote on such a connection may keep such values aside, their rows held with `SQLITE_TOOBIG`: the
-first apply with the limit raised takes them in, with every edit that waited for them. The triggers an install lays capture a key changed through any name of the rowid
+lower it either: on one, a statement that reads or measures a value longer than the limit, or
+updates its row, fails with `SQLITE_TOOBIG`, while a `SELECT` of the row's other columns works, and
+a `DELETE` or `REPLACE` of the row succeeds, and is sent.
+
+A database that an earlier build wrote on such a connection may keep such values aside, their rows
+held with `SQLITE_TOOBIG`, and so may one on a device whose SQLite was compiled to store less than
+another device's. The first apply that can store them takes them in, with the edits that waited for
+them. Until then a row that waits so loses the long value, on every device and with no report, where
+it is
+
+- given another key, and `rescan` runs before the value is taken in;
+- given another key, and another row is made at the old one;
+- written with `INSERT OR REPLACE` with another value in every field that was not NULL.
+
+The triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again.
 

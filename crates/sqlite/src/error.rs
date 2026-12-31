@@ -111,8 +111,9 @@ pub enum Error {
     /// where that is less.
     ///
     /// The kernel sees no other connection. One of the application's own that writes to a synced
-    /// table must not have the limit lowered either: SQLite refuses to read or update a row longer
-    /// than it with `SQLITE_TOOBIG`, but deletes and replaces it.
+    /// table must not have the limit lowered either: reading or measuring a value longer than it, or
+    /// updating its row, fails there with `SQLITE_TOOBIG`, while reading the row's other columns
+    /// works, and deleting or replacing the row succeeds and is sent.
     #[error(
         "this connection stores at most {allowed} bytes in a value, and the sync kernel needs {needed} to keep every device's values whole; raise SQLITE_LIMIT_LENGTH on every connection given to it"
     )]

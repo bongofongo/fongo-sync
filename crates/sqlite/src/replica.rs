@@ -5366,6 +5366,9 @@ impl Replica {
     /// each later remote edit to a value written or found here is reported as a conflict, and one
     /// row is kept in `fongo_bases` for each such value of a field that reports conflicts.
     ///
+    /// Such a transport acknowledges first ([`Replica::acknowledge`]), then releases: one that
+    /// releases first keeps the bases of what it had not acknowledged until it releases again.
+    ///
     /// The base of an edit still in the outbox stays, whatever `through` says: a position read
     /// before the kernel was uninstalled and installed anew, or an older copy of the database put
     /// in its place, may be past edits made since. Of those it forgets the bases only once they
