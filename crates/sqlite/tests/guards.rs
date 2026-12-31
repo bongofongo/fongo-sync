@@ -323,6 +323,7 @@ enum Call {
     Refers,
     HeldFiles,
     NothingPending,
+    PendingRows,
     PurgeStep,
     InstalledState,
     /// [`fongo_sync_sqlite::installed_state`], which takes no registry.
@@ -363,6 +364,7 @@ const CALLS: &[Call] = &[
     Call::Refers,
     Call::HeldFiles,
     Call::NothingPending,
+    Call::PendingRows,
     Call::PurgeStep,
     Call::InstalledState,
     Call::InstalledStateUnregistered,
@@ -444,6 +446,7 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .map(|_| String::new()),
         Call::HeldFiles => replica.files_to_claim(conn).await.map(|_| String::new()),
         Call::NothingPending => replica.nothing_pending(conn).await.map(|v| v.to_string()),
+        Call::PendingRows => replica.pending_rows(conn).await.map(|v| v.to_string()),
         Call::PurgeStep => replica
             .purge_step(conn, u64::MAX, None, 10)
             .await
@@ -674,12 +677,14 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Installed | InstalledWithRegistry => ("Ok(true)".into(), true),
             Suspended => ("Ok(false)".into(), true),
             UncollectedRows => ("Ok(1)".into(), true),
+            // The one not collected, and the two whose changes wait in the outbox.
+            PendingRows => ("Ok(3)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             _ => ok(read),
         },
         Laid::Suspended | Laid::TriggersLost | Laid::OddFlag => match call {
             Install | InstallStep | Collect | CollectStep | Rescan | Apply | UncollectedRows
-            | PurgeStep => refused("Suspended"),
+            | PendingRows | PurgeStep => refused("Suspended"),
             Installed | InstalledWithRegistry | Suspended => ("Ok(true)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             // Without a record, suspending records one.
@@ -731,7 +736,7 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             // It removes the client's tables too.
             Uninstall => ok(matches!(state, Laid::Absent)),
             Installed | InstalledWithRegistry => ("Ok(false)".into(), true),
-            UncollectedRows => ("Ok(0)".into(), true),
+            UncollectedRows | PendingRows => ("Ok(0)".into(), true),
             _ => refused("NotInstalled"),
         },
     }

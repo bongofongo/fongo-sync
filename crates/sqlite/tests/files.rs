@@ -1504,6 +1504,7 @@ async fn nothing_pending_holds_only_when_the_state_is_what_was_merged() {
     // A first install in steps that has not adopted every row it found.
     assert!(replica.install_step(&mut a, 1).await.unwrap().more);
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 2);
     support::collect_in_steps(&replica, &mut a, 1).await;
     // Changes waiting in the outbox.
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
@@ -1512,12 +1513,27 @@ async fn nothing_pending_holds_only_when_the_state_is_what_was_merged() {
     // A row written and not collected.
     run(&mut a, "UPDATE books SET title = 'Felix Holt' WHERE id = 1").await;
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 1);
     replica.collect(&mut a).await.unwrap();
+    // Its change waits, and it is written again: one row all the same. A new row, not collected,
+    // has no entity yet, and a deleted one still has.
+    for (sql, rows) in [
+        ("UPDATE books SET title = 'Silas Marner' WHERE id = 1", 1),
+        ("INSERT INTO books (title) VALUES ('Adam Bede')", 2),
+        ("DELETE FROM books WHERE id = 2", 3),
+    ] {
+        run(&mut a, sql).await;
+        assert_eq!(replica.pending_rows(&mut a).await.unwrap(), rows, "{sql}");
+    }
+    replica.collect(&mut a).await.unwrap();
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 3);
     sent(&replica, &mut a).await;
     assert!(replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 0);
     // Capture suspended: what is written meanwhile is not known.
     replica.suspend(&mut a).await.unwrap();
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert!(replica.pending_rows(&mut a).await.is_err());
     replica
         .resume(&mut a, fongo_sync_sqlite::Resume::Send)
         .await

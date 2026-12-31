@@ -124,6 +124,7 @@
 //!   with nothing of its own pending. The answers above are about what it holds now; only while
 //!   this holds, and every envelope before the last one it merged is merged too, are they about
 //!   the changes through that envelope.
+//! - [`Replica::pending_rows`]: how many rows an uninstall would drop something of.
 //! - [`Replica::purge_step`]: clears, as local writes, the file fields of minted entities
 //!   deleted long enough ago, in a way that never changes what any row shows.
 //!

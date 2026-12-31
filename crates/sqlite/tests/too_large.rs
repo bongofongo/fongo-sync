@@ -757,6 +757,7 @@ async fn a_row_held_for_its_size_keeps_its_files_as_they_were_and_is_pending() {
     let applied = replica.apply(c, &[]).await.unwrap();
     assert_eq!(applied.files, Default::default());
     assert!(!replica.nothing_pending(c).await.unwrap());
+    assert_eq!(replica.pending_rows(c).await.unwrap(), 1);
     let settling = replica.settling(c).await.unwrap();
     assert!(
         settling.pending && settling.claim.is_empty(),
