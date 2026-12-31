@@ -2809,7 +2809,7 @@ async fn acknowledge<A: Apply>(
     seq: u64,
     verified: bool,
 ) -> Result<Option<LogFault>, Error> {
-    let (replica, unclaimed) = (steps.replica, steps.unclaimed);
+    let replica = steps.replica;
     let through = sending.through;
     let digest = state::digest(&sending.envelope);
     let mut moved_to = 0;
@@ -2823,12 +2823,13 @@ async fn acknowledge<A: Apply>(
         let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
         let named = sending.claims.as_ref().is_none_or(|ids| !ids.is_empty());
         if files::sending_landed(&mut tx, library, &sending.envelope, named).await? {
-            if unclaimed {
-                files::unclaimed_landed(&mut tx, library).await?;
-            }
             replica.acknowledge(&mut tx, through).await?;
         } else if !state::landed(&mut tx, library, digest).await? {
             return Err(Error::ResolvedMeanwhile);
+        }
+        // Whichever sync kept them to claim, before this one began or since.
+        if named || steps.unclaimed {
+            files::unclaimed_landed(&mut tx, library).await?;
         }
         state::record_appended(&mut tx, library, seq, through, digest).await?;
         if follows {

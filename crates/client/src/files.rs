@@ -549,7 +549,9 @@ async fn keep_to_claim(
 
 /// Counts the files kept to claim as named by an envelope in the log, in the transaction that
 /// records that the one being sent landed: there is one at a time, so every other they were kept for
-/// landed before it, or was refused, for which a claim does no harm. From then on they are claimed
+/// landed before it, or was refused, for which a claim does no harm. Where another sync recorded that
+/// first, the next envelope may be being sent already: its files are claimed early then, and stay
+/// kept to claim until it has landed ([`claim_unclaimed`]). From then on they are claimed
 /// though the next envelope names them too and never goes through.
 pub(crate) async fn unclaimed_landed(
     conn: &mut SqliteConnection,
