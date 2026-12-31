@@ -2378,6 +2378,94 @@ async fn a_lower_value_the_user_kept_waits_as_two_rows_become_one() {
     }
 }
 
+/// While one of two rows that are one record waits to be removed, the user sees both. Where the user
+/// deletes the one kept, the other stays with the values it keeps, as the record, here and
+/// elsewhere, however the kernel comes to know of it; where the user deletes both, the record goes.
+/// So too where the apply is stopped at any statement and made again.
+#[tokio::test]
+async fn the_user_deleting_one_of_two_rows_that_are_one_record_keeps_the_other() {
+    let (seed, _) = MET[0];
+    let lowers = answers(5);
+    for (schema, best) in [
+        (&VISITS[..], Some(10)),
+        (&[VISITS[0], VISITS[1], &lowers], None),
+    ] {
+        for (seen, both) in [
+            (Seen::Captured, false),
+            (Seen::Suspended, false),
+            (Seen::Captured, true),
+        ] {
+            let mut hub = Vec::new();
+            let (world, mut one, mut from, sent, kept) = met(seed, schema, "NULL", &mut hub).await;
+            assert!(kept);
+            if let Some(best) = best {
+                from.replica.suspend(&mut from.conn).await.unwrap();
+                from.run(&format!("UPDATE scores SET best = {best} WHERE id = 9"))
+                    .await;
+                let resumed = from.replica.resume(&mut from.conn, Resume::Baseline);
+                resumed.await.unwrap();
+            }
+            let best = best.unwrap_or(9);
+            let applied = from.replica.apply(&mut from.conn, &sent).await.unwrap();
+            assert!(!applied.held.is_empty());
+            let rows = [format!("z {best} -"), "y - -".into()];
+            assert_eq!(from.lines(BESTS).await, rows);
+            let own = sent_by(&mut from).await;
+            one.apply(&own).await;
+            assert_eq!(one.lines(BESTS).await, ["z - -"]);
+            world.later(5_000);
+            let deletes = if both { "" } else { " WHERE code = 'y'" };
+            edits_as(&mut from, seen, &format!("DELETE FROM scores{deletes}")).await;
+            if seen != Seen::Captured {
+                let resumed = from.replica.resume(&mut from.conn, Resume::Send).await;
+                resumed.unwrap();
+            }
+            for n in 1.. {
+                let at = format!("{best}, {seen:?}, both: {both}, stopped at {n}");
+                let mut other = from.copy(&world, 2 + n).await;
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let stopped = other.replica.apply(&mut other.conn, &sent).await.is_err();
+                statements.stop_at(0);
+                for _ in 0..2 {
+                    let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
+                    assert!(applied.held.is_empty(), "{at}: {:?}", applied.held);
+                    let (row, pin) = (format!("z {best} -"), format!("[9] best {best}"));
+                    let there = usize::from(!both);
+                    assert_eq!(other.lines(BESTS).await, vec![row; there], "{at}");
+                    assert_eq!(other.lines(KEPT).await, vec![pin; there], "{at}");
+                }
+                if stopped {
+                    continue;
+                }
+                assert!(n > 20, "{at}");
+                let own = sent_by(&mut other).await;
+                one.apply(&own).await;
+                if both {
+                    assert!(one.lines(BESTS).await.is_empty(), "{at}");
+                    break;
+                }
+                assert_eq!(one.lines(BESTS).await, ["z - -"], "{at}");
+                // It is the record's row: what the user writes there is sent and shows elsewhere.
+                world.later(5_000);
+                other.run("UPDATE scores SET best = 11, note = 'own'").await;
+                let own = sent_by(&mut other).await;
+                one.apply(&own).await;
+                for peer in [&mut one, &mut other] {
+                    assert_eq!(peer.lines(BESTS).await, ["z 11 own"], "{at}");
+                }
+                // And what is written elsewhere shows here.
+                world.later(5_000);
+                one.run("UPDATE scores SET best = 20, note = 'm'").await;
+                let theirs = one.push(&mut hub).await;
+                other.replica.apply(&mut other.conn, &theirs).await.unwrap();
+                assert_eq!(other.lines(BESTS).await, ["z 20 m"], "{at}");
+                break;
+            }
+        }
+    }
+}
+
 /// Where the row kept refuses the value by a trigger that had deleted another row first, both are
 /// undone, and the row that was not deleted after all is written as it is to be, and reported so.
 #[tokio::test]

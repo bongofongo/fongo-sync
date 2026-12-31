@@ -1438,7 +1438,10 @@ be one record with another and is the one removed, the value goes to the row tha
 that one is to show as great a one. Where it cannot, or the row removed holds a value
 `Resume::Baseline` kept and the row that stays is to show another, a greater one too, the removal
 waits, reported so too, until the user writes another value in the row to be removed: writing the
-one it shows changes nothing. Where such a row is
+one it shows changes nothing. Both rows show until then. Where the user deletes one of two rows
+that are one record, while the other waits to be removed for this or any other reason, the other
+stays as the record, on every replica, with what was written to it and not what only the row
+deleted had. Where such a row is
 too long for the kernel to keep what the trigger put in it, the write that set the trigger off
 waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
 three runs, each write of the last made twice, but only where a write set off a trigger or action

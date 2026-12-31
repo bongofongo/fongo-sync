@@ -44,7 +44,7 @@ use crate::overwritten::{Overwritten, no_ones};
 use crate::reconcile::pinned;
 use crate::registry::{Collection, Field, Key, Kind};
 use crate::replica::{
-    Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
+    Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, rows_of, same,
 };
 use crate::store::Remembered;
 use crate::tables::{self, local_of, minted_key, read_row};
@@ -1081,7 +1081,12 @@ impl Replica {
                 let entity = item.keeps.or(item.old);
                 let old = match entity {
                     Some(g) => match session.target(&name, g) {
-                        Ok(t) => Some(t),
+                        Ok(mut t) => {
+                            if t.members.len() > 1 && found.contains(&FieldEdit::Deleted) {
+                                self.spare_waiting(db, item.idx, &item.key, &mut t)?;
+                            }
+                            Some(t)
+                        }
                         Err(_) => {
                             items[i].waits = true;
                             continue;
@@ -2596,6 +2601,24 @@ impl Replica {
             }
         }
         Ok(Some(made))
+    }
+
+    /// Leaves out of `t`, the target of the row of collection `idx` the application deleted at
+    /// `key`, the members that other rows here stand for. A merge gave those rows up and they wait
+    /// to be removed, as one holding a value nothing else does, so the user saw them beside the one
+    /// deleted: they stay, as the record. One statement a member, and one for each such row.
+    fn spare_waiting(&self, db: &Db, idx: usize, key: &str, t: &mut Target) -> Result<()> {
+        let c = self.collection(idx);
+        let mut spared = BTreeSet::new();
+        for &member in &t.members {
+            for (other, doomed) in rows_of(db, &c.name, member)? {
+                if doomed && other != key && tables::read_row(db, c, &other)?.is_some() {
+                    spared.insert(member);
+                }
+            }
+        }
+        t.members.retain(|m| !spared.contains(m));
+        Ok(())
     }
 
     /// What every row decides alone: a row a merge gave up is forgotten once the application
