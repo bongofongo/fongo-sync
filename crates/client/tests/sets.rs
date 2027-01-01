@@ -378,7 +378,7 @@ async fn taken_out(peer: &mut Peer) -> Vec<Change> {
     peer.replica.collect(&mut peer.conn).await.unwrap();
     let outbox = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
     peer.replica
-        .acknowledge(&mut peer.conn, outbox.through)
+        .acknowledge(&mut peer.conn, outbox.through, &outbox.changes)
         .await
         .unwrap();
     outbox.changes

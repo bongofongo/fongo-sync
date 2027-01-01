@@ -1613,8 +1613,11 @@ async fn an_edit_beside_a_waiting_rename_stopped_at_any_statement_does_not_undo_
     replica.apply(&mut conn, &hub[..from]).await.unwrap();
     run(&mut conn, "INSERT INTO labels VALUES (9, 'mine', 'x')").await;
     replica.collect(&mut conn).await.unwrap();
-    let through = replica.outbox(&mut conn, u32::MAX).await.unwrap().through;
-    replica.acknowledge(&mut conn, through).await.unwrap();
+    let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
+    replica
+        .acknowledge(&mut conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     conn.close().await.unwrap();
     later();
     for collecting in [false, true] {
@@ -1822,4 +1825,68 @@ async fn an_unsynced_row_that_follows_a_computed_value_is_never_left_without_it(
         assert_eq!(peers[1].lines(jots).await, ["p Z", "q X"], "{kept}");
         same_everywhere(&mut peers, SHELVES).await;
     }
+}
+
+/// What an earlier build kept of a row a trigger made, though it recorded the row, goes with the
+/// row also where a first try of the writes had it go and is undone: a row made later at its key
+/// would be taken for it.
+#[tokio::test]
+async fn what_was_kept_of_a_row_goes_with_it_where_a_try_that_removed_it_is_undone() {
+    let registry = || {
+        let plain = |name: &str| Collection::minted(name, name, "id").field("name");
+        Registry::new(vec![
+            Collection::minted("shelves", "shelves", "id")
+                .field("code")
+                .field("name"),
+            Collection::minted("labels", "labels", "id")
+                .field("body")
+                .field("code"),
+            plain("snacks"),
+            plain("tins"),
+        ])
+        .unwrap()
+    };
+    let [shelves, labels] = labels_with("ON UPDATE CASCADE");
+    let schema = [
+        shelves.as_str(),
+        labels.as_str(),
+        "CREATE TABLE snacks (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE tins (id INTEGER PRIMARY KEY, name TEXT)",
+    ];
+    let mut hub = Vec::new();
+    let mut peers = make(2, &schema, registry).await;
+    peers[0]
+        .run(
+            "INSERT INTO shelves VALUES (1, 'x', 'one'), (2, 'y', 'two');
+             INSERT INTO labels VALUES (1, 'p', 'x');
+             INSERT INTO snacks VALUES (1, 'nuts'); INSERT INTO tins VALUES (1, 'beans')",
+        )
+        .await;
+    settle(&mut peers, &mut hub).await;
+    later();
+    peers[1]
+        .run(
+            "CREATE TRIGGER empties AFTER UPDATE OF code ON shelves WHEN NEW.code = 'z' BEGIN
+             DELETE FROM tins; END;
+             CREATE TRIGGER refuses BEFORE UPDATE OF code ON shelves WHEN NEW.code = 'x' BEGIN
+             SELECT RAISE(ABORT, 'no'); END;
+             INSERT INTO fongo_found (collection, key, batch, gid, seq, image)
+             SELECT collection, key, -2, NULL, 0, image FROM fongo_ids WHERE collection = 'tins'",
+        )
+        .await;
+    move_codes(&mut peers[0]).await;
+    peers[0].run("DELETE FROM snacks; DELETE FROM tins").await;
+    let mut sent = peers[0].push(&mut hub).await;
+    sent.retain(|c| c.collection != "labels");
+    let peer = &mut peers[1];
+    let statements = Statements::watch(&mut peer.conn).await;
+    let applied = peer.replica.apply(&mut peer.conn, &sent).await.unwrap();
+    assert!(statements.started("ROLLBACK TO fongo_followed") > 0);
+    let held: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
+    assert!(
+        held.contains(&Some(HeldReason::StillReferenced)),
+        "{held:?}"
+    );
+    assert_eq!(peer.int("SELECT count(*) FROM tins").await, 0);
+    assert_eq!(peer.int("SELECT count(*) FROM fongo_found").await, 0);
 }

@@ -17,9 +17,10 @@
 //!   and after the device settled past a retirement of a file it names. So the files an envelope of
 //!   this device's names that the database does not know of are kept to claim in the transaction
 //!   that moves the cursor past it ([`keep_unrecorded`]), every one, as an edit not sent yet may be
-//!   all that replaces its value. They are claimed as the others are. Only one the server has no
-//!   room to record and does not hold, and so cannot delete, is forgotten unclaimed, where a state
-//!   with nothing unsent does not refer to it ([`forget_replaced`]).
+//!   all that replaces its value. They are claimed as the others are, and where the server has no
+//!   room for a list, each by itself ([`claim_alone`]). Only one the server has no record of,
+//!   neither the file nor an upload of it, and no room for one, is forgotten unclaimed, where a
+//!   state with nothing unsent does not refer to it.
 //! - Every operation of a sync that merges reports the contents its state stopped referring to,
 //!   which are kept as candidates in the transaction of that operation. An envelope refused or
 //!   stepped past is recorded as skipped in the transaction that moves the cursor past it; from
@@ -549,7 +550,9 @@ async fn keep_to_claim(
 
 /// Counts the files kept to claim as named by an envelope in the log, in the transaction that
 /// records that the one being sent landed: there is one at a time, so every other they were kept for
-/// landed before it, or was refused, for which a claim does no harm. From then on they are claimed
+/// landed before it, or was refused, for which a claim does no harm. Where another sync recorded that
+/// first, the next envelope may be being sent already: its files are claimed early then, and stay
+/// kept to claim until it has landed ([`claim_unclaimed`]). From then on they are claimed
 /// though the next envelope names them too and never goes through.
 pub(crate) async fn unclaimed_landed(
     conn: &mut SqliteConnection,
@@ -1052,16 +1055,24 @@ pub(crate) async fn settle_and_retire<T: Transport, N: Fn() -> u64 + Sync, A: Ap
     .execute(&mut *conn)
     .await?;
     let max = id_limit(caps);
-    claim_unclaimed(rpc, conn, steps, credentials, max, report).await?;
-    // Some refused before anything was sent may be replaced only by what was.
-    forget_replaced(conn, steps, credentials).await?;
-    let resets = steps.resets;
+    let mut claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await;
+    if claimed.is_ok() {
+        // Some refused before anything was sent may be replaced only by what was.
+        claimed = claim_alone(rpc, conn, steps, credentials, report).await;
+    }
+    // A claim that failed, as under a rate limit, keeps no file from being retired: that is what
+    // makes room for the ones a full library refuses.
+    let failed = claimed.err().map(of_a_request).transpose()?;
+    let resets = *steps.resets;
     steps.turned = false;
     let snap = snapshot(conn, steps.replica, resets, library, max * DUE_LISTS, now).await?;
     report.skipped = snap.skipped;
     let quiet = !snap.sending && !snap.pending && !snap.fault;
     if quiet && !snap.skipped && !snap.past && snap.cursor > 0 && !snap.due.is_empty() {
         retire(rpc, conn, steps, credentials, max, &snap, now, report).await?;
+    }
+    if let Some(error) = failed {
+        return Err(error);
     }
     if quiet && !snap.unclaimed && owes_a_report(conn, steps, &snap, read_from, now).await? {
         settle(rpc, conn, steps, credentials, max, &snap, now, report).await?;
@@ -1106,53 +1117,122 @@ pub(crate) async fn claim_early<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     report: &mut FilesReport,
 ) -> Result<(), Error> {
     let max = id_limit(caps);
-    match claim_unclaimed(rpc, conn, steps, credentials, max, report).await {
-        Err(
-            Error::Transport(_)
-            | Error::Server { .. }
-            | Error::ClockSkew
-            | Error::MalformedResponse(_),
-        ) => {}
-        claimed => claimed?,
-    }
-    forget_replaced(conn, steps, credentials).await
+    let claimed = claim_unclaimed(rpc, conn, steps, credentials, max, report).await;
+    unless_failed(claimed)?;
+    unless_failed(claim_alone(rpc, conn, steps, credentials, report).await)
 }
 
-/// Forgets, of the files kept to claim for envelopes in the log, those this sync found
-/// absent ([`Steps::absent_claims`]) that the state does not refer to, where nothing is unsent.
-/// Those envelopes are among the changes the state is of, all of them in the log, so a later change
-/// replaced each value that named such a file, and no change added to them brings it back: only one
-/// that names the file anew, which carries its own claim. The server has no room to record a claim
-/// of such a file, one it deleted long ago for example, and would refuse it for good, and the
-/// device would never settle again. One the server holds is claimed though it was replaced: another
-/// device may have copied the reference before it was, and not have sent that yet.
-async fn forget_replaced<A: Apply>(
+/// Passes over the failure of a request about files that a later one makes again.
+fn unless_failed(result: Result<(), Error>) -> Result<(), Error> {
+    result.or_else(|error| of_a_request(error).map(|_| ()))
+}
+
+/// The failure of a request about files, which leaves the device as it was; any other error is
+/// returned as one.
+fn of_a_request(error: Error) -> Result<Error, Error> {
+    match error {
+        Error::Transport(_)
+        | Error::Server { .. }
+        | Error::ClockSkew
+        | Error::MalformedResponse(_) => Ok(error),
+        error => Err(error),
+    }
+}
+
+/// Most files [`claim_alone`] claims at once: a device rebuilt from a long log may have many, and the
+/// rest wait for the next look, the device not settling until then.
+const CLAIMED_ALONE: usize = 64;
+
+/// Claims by itself each of the files kept to claim that this sync found absent
+/// ([`Steps::absent_claims`]). The server refuses a list whole over one id it has no record of and
+/// no room for, but it has a record of each upload under way, which it does not hold complete
+/// either: once that ends, it may be waiting for nothing but this claim before it deletes the file.
+/// Where nothing was refused for want of room, there is none, and this asks nothing.
+///
+/// One the server refuses for room even so has no record there. It is forgotten if the state does
+/// not refer to it, where nothing is unsent. The envelopes that named it are among the changes the
+/// state is of, all of them in the log, so a later change replaced each value that named it, and no
+/// change added to them brings it back: only one that names the file anew, which carries its own
+/// claim. The server would refuse such a file, one it deleted long ago for example, for good, and
+/// the device would never settle again. One it has a record of is claimed though it was replaced:
+/// another device may have copied the reference before it was, and not have sent that yet.
+///
+/// One the state refers to stays to be claimed, and so does one whose answer does not come, or says
+/// anything else. They are taken in no order, so that none is always behind as many that the server
+/// has no room for, and in one sync each only once, unless it may be forgotten.
+async fn claim_alone<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
+    rpc: &Rpc<'_, T, N>,
     conn: &mut SqliteConnection,
     steps: &mut Steps<'_, A>,
     credentials: &Credentials,
+    report: &mut FilesReport,
 ) -> Result<(), Error> {
     if steps.absent_claims.is_empty() {
         return Ok(());
     }
     let library = credentials.library_id();
     let mut tx = reading(conn).await?;
-    let replaced = replaced(&mut tx, steps, credentials).await;
-    tx.rollback().await?;
-    let replaced = replaced?;
-    if replaced.is_empty() {
-        return Ok(());
+    let read = async {
+        // One an envelope being sent may name is claimed again once that has landed.
+        let sending = state::sending(&mut tx, library).await?;
+        let kept: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT id, added FROM main.fongo_client_unclaimed WHERE library = ? ORDER BY random()",
+        )
+        .bind(&library.0[..])
+        .fetch_all(&mut *tx)
+        .await?;
+        let replaced = replaced(&mut tx, steps, credentials).await?;
+        Ok::<_, Error>((sending, kept, HashMap::<BlobId, i64>::from_iter(replaced)))
     }
-    // One kept again since is of an envelope the state read here may not have held.
-    write(conn, steps, async |tx: &mut SqliteConnection| {
-        for (id, added) in &replaced {
-            forget_unclaimed(tx, library, id, *added).await?;
+    .await;
+    tx.rollback().await?;
+    let (sending, kept, replaced) = read?;
+    let bytes: Vec<u8> = kept.iter().flat_map(|(id, _)| id.clone()).collect();
+    let ids = state::ids_of(Some(bytes))?.unwrap_or_default();
+    let due: Vec<(BlobId, i64)> = ids
+        .into_iter()
+        .zip(kept.iter().map(|(_, added)| *added))
+        .filter(|(id, _)| steps.absent_claims.contains(id))
+        .filter(|(id, _)| replaced.contains_key(id) || !steps.alone_claims.contains(id))
+        .take(CLAIMED_ALONE)
+        .collect();
+    let mut done = Vec::new();
+    let mut failed = Ok(());
+    for (id, added) in due {
+        match claim_list(rpc, credentials, &[id], report).await {
+            Ok(true) => {
+                steps.absent_claims.remove(&id);
+                if !sending {
+                    done.push((id, added));
+                }
+            }
+            Ok(false) if report.refused != Some(ErrorCode::LibraryFull) => break,
+            Ok(false) => {
+                steps.alone_claims.insert(id);
+                if replaced.contains_key(&id) {
+                    done.push((id, added));
+                }
+            }
+            Err(error) => {
+                failed = Err(error);
+                break;
+            }
         }
-        Ok(())
-    })
-    .await
+    }
+    if !done.is_empty() {
+        // One kept again since is of an envelope the state read here may not have held.
+        write(conn, steps, async |tx: &mut SqliteConnection| {
+            for (id, added) in &done {
+                forget_unclaimed(tx, library, id, *added).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    failed
 }
 
-/// The ids [`forget_replaced`] forgets, each with its count, from one read of the database. The
+/// The ids [`claim_alone`] may forget, each with its count, from one read of the database. The
 /// table has no content to look for in the state, but each content an envelope named is kept as
 /// named or as a candidate to retire, unless the device skipped an envelope: an id of neither is
 /// left to claim.
@@ -1371,8 +1451,8 @@ async fn claim_list<T: Transport, N: Fn() -> u64 + Sync>(
 
 /// Claims those of `ids`, a list the server refused to claim, that it holds complete, and returns
 /// them. It refuses a list whole over one id it has no room to record, but it has a record of each
-/// file it holds complete, and those alone can it delete: the others lose nothing by waiting, and
-/// are added to `absent`.
+/// file it holds complete, and those alone can it delete now. The others are added to `absent`, one
+/// still being uploaded among them, which [`claim_alone`] claims.
 async fn claim_held<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
@@ -1486,12 +1566,12 @@ async fn settle<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     }
     // The report asserts that nothing is unsent now: a write, apply or fault on another
     // connection since the snapshot leaves it to the next sync.
-    if !unchanged(conn, library, steps.resets, snap, true).await? {
+    if !unchanged(conn, library, *steps.resets, snap, true).await? {
         return Ok(());
     }
     // So does what the application did on this one, in a turn given since.
     if steps.turned {
-        let again = snapshot(conn, steps.replica, steps.resets, library, 0, now).await?;
+        let again = snapshot(conn, steps.replica, *steps.resets, library, 0, now).await?;
         if !again.still_settles(snap) {
             return Ok(());
         }
@@ -1577,7 +1657,7 @@ async fn retire<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if to_retire.is_empty() {
             continue;
         }
-        if !unchanged(conn, library, steps.resets, snap, false).await? {
+        if !unchanged(conn, library, *steps.resets, snap, false).await? {
             break;
         }
         let retire = RetireBlobs {

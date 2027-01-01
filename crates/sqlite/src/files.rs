@@ -8,15 +8,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fongo_sync_core::model::ALIAS;
 use fongo_sync_core::{Change, DELETED, Gid, Strategy, Value, wins};
 use fongo_sync_protocol::{ContentHash, FILE_REF_FORMAT, FileRef};
 use sqlx::SqliteConnection;
 
-use crate::db::{Db, as_gid, as_text, loaded, main_table, quoted};
+use crate::db::{Db, as_gid, as_int, as_text, loaded, main_table, quoted};
 use crate::error::{Error, Result};
+use crate::long::PIECES;
 use crate::registry::{Collection, Fetch, Key, Kind, file_of};
 use crate::replica::{Ctx, Replica, files_ever_declared, rows_of, with_db};
-use crate::store::{Facts, MAY_NAME_A_FILE, as_clock, state};
+use crate::store::{Facts, MAY_NAME_A_FILE, State, as_clock, state};
 use crate::tables::{key_params, where_key};
 
 /// What an operation did to the files this replica refers to, as [`Replica::refers`] counts them,
@@ -1061,6 +1063,138 @@ impl Replica {
         Ok(false)
     }
 
+    /// How many rows an uninstall would drop something of that no other replica was sent, or that
+    /// was received and never written here. Counted are:
+    ///
+    /// - rows written or deleted and not collected, those held back whole ([`crate::TooLarge`],
+    ///   [`crate::Unsendable`]) among them;
+    /// - rows a first install in steps found and has not adopted;
+    /// - entities the outbox has changes of;
+    /// - entities whose rows wait ([`Applied::held`](crate::Applied::held)), those that wait for a
+    ///   value longer than the connection it came on stores among them ([`Replica::long_rows`]).
+    ///
+    /// Each row counts once, whichever of these it is, but for one row's entities known to be one,
+    /// which count apart. Not counted are fields kept as this replica's own on resuming, which stay
+    /// in their rows; a row one of the application's triggers made that is sent only once the user
+    /// edits it, which stays too; and what was received that this registry cannot write, which the
+    /// server it came from holds: where that one no longer does, or cannot be asked,
+    /// [`Replica::kept_rows`] counts it.
+    ///
+    /// Refused while capture is suspended, when what was written meanwhile is not known; 0 with no
+    /// kernel tables. Reads everything that waits. A read that writes nothing.
+    pub async fn pending_rows(&self, conn: &mut SqliteConnection) -> Result<u64> {
+        self.count_rows(conn, false).await
+    }
+
+    /// [`Replica::pending_rows`], and with them the rows of which the kernel keeps what this
+    /// registry cannot write, for one that can: how many rows an uninstall would drop something of
+    /// where this replica may hold the last copy. Counted besides are
+    ///
+    /// - entities of a collection this registry lacks that changes were received of, unless the
+    ///   last says that the entity is deleted;
+    /// - entities not deleted of a collection it has with a value, not NULL, of a field it does not
+    ///   declare, the latest or the greatest, either of which a registry that declares it may show.
+    ///   Nothing tells a value received from one written here before a registry left the field out,
+    ///   so both count.
+    ///
+    /// Each row counts once here too. Refused, and 0, as there. Reads every value the kernel keeps.
+    /// A read that writes nothing.
+    pub async fn kept_rows(&self, conn: &mut SqliteConnection) -> Result<u64> {
+        self.count_rows(conn, true).await
+    }
+
+    /// The count of [`Replica::pending_rows`], or, with `kept`, of [`Replica::kept_rows`].
+    async fn count_rows(&self, conn: &mut SqliteConnection, kept: bool) -> Result<u64> {
+        with_db(conn, |db| {
+            db.reading(|db| {
+                let kernel = self.ready(db)?;
+                if kernel.state == State::Absent {
+                    return Ok(0);
+                }
+                let kept = match kept {
+                    true => self.kept_sql(),
+                    false => String::new(),
+                };
+                // A row with an entity goes by its id, so that its marks meet its changes; a new
+                // one has none yet and goes by its key.
+                let sql = format!(
+                    "WITH waiting (collection, key) AS (
+                         SELECT collection, key FROM main.fongo_dirty
+                         UNION SELECT collection, key FROM main.fongo_found WHERE batch >= 0)
+                     SELECT count(*) FROM (
+                         SELECT w.collection, coalesce(i.gid, w.key)
+                           FROM waiting w LEFT JOIN main.fongo_ids i
+                             ON i.collection = w.collection AND i.key = w.key
+                         UNION SELECT collection, gid FROM main.fongo_outbox
+                         UNION SELECT collection, gid FROM main.fongo_held
+                         UNION SELECT collection, gid FROM main.fongo_found WHERE batch = {PIECES}
+                         {kept})"
+                );
+                let rows = db.query(&sql, &[])?;
+                let count = rows.first().map_or(Ok(0), |r| as_int(&r[0]))?;
+                Ok(u64::try_from(count).unwrap_or(0))
+            })
+        })
+        .await
+    }
+
+    /// The entities [`Replica::kept_rows`] counts besides the pending ones, as terms of a union.
+    fn kept_sql(&self) -> String {
+        // The names are identifiers, so they need no quoting.
+        let undeclared: Vec<String> = (self.registry.collections().iter())
+            .map(|c| {
+                let key = match &c.key {
+                    // The kernel keeps no value of a row's id, so one under its name is a field's.
+                    Key::Minted { .. } => &[][..],
+                    Key::Natural { fields } => fields,
+                };
+                let fields = c.fields.iter().map(|f| f.name.as_str());
+                let known: Vec<String> = (fields.chain(key.iter().map(String::as_str)))
+                    .chain([DELETED, ALIAS])
+                    .map(|name| format!("'{name}'"))
+                    .collect();
+                let known = known.join(", ");
+                format!("v.collection = '{}' AND v.field NOT IN ({known})", c.name)
+            })
+            .collect();
+        let undeclared = match undeclared.is_empty() {
+            true => "0".to_owned(),
+            false => undeclared.join(" OR "),
+        };
+        format!(
+            "UNION SELECT collection, gid FROM main.fongo_foreign AS f
+              WHERE NOT {} AND NOT coalesce(
+                    (SELECT d.value = 1 FROM main.fongo_foreign AS d
+                      WHERE d.collection = f.collection AND d.gid = f.gid
+                        AND d.field = '{DELETED}'
+                      ORDER BY d.clock DESC LIMIT 1), 0)
+             UNION SELECT collection, gid FROM (
+                     SELECT collection, gid, field, value FROM main.fongo_shadow
+                     UNION ALL SELECT collection, gid, field, value FROM main.fongo_foreign) AS v
+              WHERE ({undeclared}) AND v.value IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM main.fongo_shadow AS d
+                     WHERE d.collection = v.collection AND d.gid = v.gid
+                       AND d.field = '{DELETED}' AND d.value = 1)",
+            self.registry.among()
+        )
+    }
+
+    /// How many rows wait for a value longer than the connection it came on stores
+    /// (`SQLITE_LIMIT_LENGTH`), as an earlier build, which did not refuse a connection the limit was
+    /// lowered on ([`crate::Error::LengthLimit`]), left them. The value is kept aside until an apply
+    /// on a connection that stores it takes it in, so until then [`Replica::resend`] does not send
+    /// it. [`Replica::pending_rows`] counts these rows too. Refused while capture is suspended; 0
+    /// with no kernel tables. A read that writes nothing.
+    pub async fn long_rows(&self, conn: &mut SqliteConnection) -> Result<u64> {
+        with_db(conn, |db| {
+            db.reading(|db| match self.ready(db)?.state {
+                State::Absent => Ok(0),
+                _ => Ok(crate::long::waiting(db)?.len() as u64),
+            })
+        })
+        .await
+    }
+
     /// [`Replica::files_to_claim`] and whether anything is pending
     /// ([`Replica::nothing_pending`]), read from one state, for a device about to report that it
     /// has settled: it claims [`Settling::claim`] and reports only if [`Settling::pending`] is
@@ -1113,7 +1247,7 @@ impl Replica {
         from: Option<&PurgeFrom>,
         rows: usize,
     ) -> Result<Purged> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;

@@ -70,7 +70,10 @@ async fn sync(replica: &Replica, conn: &mut SqliteConnection, steps: bool) {
 /// Acknowledges every change in the outbox.
 async fn delivered(replica: &Replica, conn: &mut SqliteConnection) {
     let outbox = replica.outbox(conn, 1_000).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

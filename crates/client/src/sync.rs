@@ -459,7 +459,9 @@ pub struct SyncReport {
 /// never be acknowledged, to the next sync. Each sync clears the record only of the bytes it found
 /// or sent, and the record of where a pull stopped only once the stored cursor is past it, so
 /// neither erases what another wrote. A pull that meets an envelope another sync appended meanwhile
-/// knows it as this device's own. What remains: a sync that finds at its start an envelope recorded
+/// knows it as this device's own. Where one gives up an envelope no two of its reads of which agreed
+/// and another reads it whole, the one that stores its cursor first stands, and the other fails with
+/// [`Error::ResolvedMeanwhile`], writing nothing more. What remains: a sync that finds at its start an envelope recorded
 /// by another sync still sending it cannot tell it from one left by a crash, and appends the same
 /// bytes again, which a server that stores an identical envelope only once answers with the first
 /// copy's place, and which otherwise leaves a copy in the log as above.
@@ -920,8 +922,8 @@ async fn finish(
 }
 
 /// One sync; `settles` says whether to call [`Apply::caught_up`], which `()` leaves empty. Sets
-/// `resets` to the one it loaded, and `least` to where the stored cursor was when it last read or
-/// moved it.
+/// `resets` to the one it loaded, or stored since, and `least` to where the stored cursor was when
+/// it last read or moved it.
 #[allow(clippy::too_many_arguments)]
 async fn run<T: Transport, A: Apply>(
     conn: &mut SqliteConnection,
@@ -998,12 +1000,13 @@ async fn run<T: Transport, A: Apply>(
         passing: saved.passing,
         refused: Vec::new(),
         refused_total: 0,
+        given_up: None,
     };
     let keeps_conflicts = !settles || apply.keeps_conflicts();
     let mut steps = Steps {
         replica,
         library,
-        resets: saved.resets,
+        resets,
         least,
         pace,
         apply,
@@ -1013,6 +1016,7 @@ async fn run<T: Transport, A: Apply>(
         unclaimed: saved.unclaimed,
         refused_claims: HashSet::new(),
         absent_claims: HashSet::new(),
+        alone_claims: HashSet::new(),
         listed: None,
         failed: false,
         held,
@@ -1511,8 +1515,8 @@ pub(crate) struct Steps<'a, A> {
     pub(crate) replica: &'a Replica,
     pub(crate) library: fongo_sync_protocol::LibraryId,
     /// Which record of the library this sync loaded, as [`State::resets`](state::State::resets)
-    /// tells it.
-    pub(crate) resets: i64,
+    /// tells it, or made of it by giving up an envelope ([`Pull::given_up`]).
+    pub(crate) resets: &'a mut i64,
     /// Where the stored cursor was when this sync last read or moved it. It never goes back in one
     /// record of the library.
     least: &'a mut u64,
@@ -1529,8 +1533,11 @@ pub(crate) struct Steps<'a, A> {
     pub(crate) unclaimed: bool,
     /// Those of them the server has refused to claim in this sync.
     pub(crate) refused_claims: HashSet<BlobId>,
-    /// Those of them refused for want of room that the server does not hold complete either.
+    /// Those of them refused for want of room that the server does not hold complete either, which
+    /// it may have an upload of all the same.
     pub(crate) absent_claims: HashSet<BlobId>,
+    /// Those of them refused for want of room by themselves too, so that it has none.
+    pub(crate) alone_claims: HashSet<BlobId>,
     /// The devices of the library, as the server listed them to this one during this sync, until
     /// the next commit of the pull keeps them.
     listed: Option<(DeviceId, Vec<VerifyingKey>)>,
@@ -1604,7 +1611,7 @@ impl<A: Apply> Steps<'_, A> {
     /// Fails once a fault is stored, or one was resolved, or the database rebuilt or an older copy
     /// put in its place, since this sync began.
     async fn check(&mut self, conn: &mut SqliteConnection) -> Result<(), Error> {
-        *self.least = state::check_turn(conn, self.library, self.resets, *self.least).await?;
+        *self.least = state::check_turn(conn, self.library, *self.resets, *self.least).await?;
         Ok(())
     }
 
@@ -1801,6 +1808,9 @@ struct Pull {
     refused: Vec<Refused>,
     /// How many `refused` stands for.
     refused_total: usize,
+    /// The first envelope this sync gives up because no two reads of it agreed, until the cursor is
+    /// stored past it.
+    given_up: Option<u64>,
 }
 
 impl Pull {
@@ -1826,13 +1836,25 @@ impl Pull {
             steps.collect(conn, report).await?;
         }
         let (mut tx, began) = steps.begin(conn).await?;
+        // The marker an envelope given up leaves in the fingerprint is no other log. Where another
+        // sync read past that envelope meanwhile, it had the bytes, and what it found stands. One
+        // that has yet to store what it read finds the record another, and begins again after it.
+        let gives_up = match self.given_up {
+            Some(seq) => state::give_up(&mut tx, library, seq).await,
+            None => Ok(true),
+        };
+        match gives_up {
+            Ok(true) => {}
+            Ok(false) => return Err(abandon(tx, Error::ResolvedMeanwhile).await),
+            Err(error) => return Err(abandon(tx, error).await),
+        }
         // Stored with its evidence, before anything is applied, so a crash cannot lose it.
         let diverged = state::diverges(&mut tx, library, self.read, self.anchor, self.chain).await;
         match diverged {
             Ok(None) => {}
             Ok(Some(fault)) => {
                 let stored = {
-                    let (resets, least) = (steps.resets, *steps.least);
+                    let (resets, least) = (*steps.resets, *steps.least);
                     state::record_fault_in(&mut tx, library, resets, least, fault).await
                 };
                 return match stored {
@@ -1886,7 +1908,8 @@ impl Pull {
                 let recorded = files::sending_landed(&mut tx, library, envelope, true).await?;
                 if recorded {
                     files::unclaimed_landed(&mut tx, library).await?;
-                    replica.acknowledge(&mut tx, *through).await?;
+                    // The record just cleared shows these changes are still what waits there.
+                    replica.acknowledge_recorded(&mut tx, *through).await?;
                 }
                 // Neither recorded as being sent nor as landed, its outbox position is not of this
                 // outbox: another sync found it refused, or an older copy took the database's place.
@@ -1913,6 +1936,9 @@ impl Pull {
         };
         tx.commit().await?;
         steps.committed(began);
+        if self.given_up.take().is_some() {
+            *steps.resets += 1;
+        }
         *steps.least = self.read.max(*steps.least);
         steps.unclaimed |= !self.unrecorded.is_empty();
         steps.listed = None;
@@ -1982,7 +2008,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         if done {
             probe = false;
         } else {
-            return check_cursor(rpc, keys.credentials, pull).await;
+            return check_cursor(rpc, keys.credentials, pull.read, pull.anchor).await;
         }
     }
     let mut first = true;
@@ -2023,7 +2049,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
             let Some((at_cursor, rest)) = batches.split_first() else {
                 return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
             };
-            check_anchor(rpc, keys.credentials, pull, at_cursor).await?;
+            check_anchor(rpc, keys.credentials, pull.read, pull.anchor, at_cursor).await?;
             batches = rest;
         }
         for batch in batches {
@@ -2065,6 +2091,7 @@ async fn read_pages<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
                         pull.stopped = Some((batch.seq, unlike));
                         return Ok(());
                     }
+                    pull.given_up.get_or_insert(batch.seq);
                     break (unlike, opened);
                 }
                 batch = Cow::Owned(read_again(rpc, keys.credentials, batch.seq).await?);
@@ -2256,41 +2283,84 @@ async fn rehash<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
     Ok(done)
 }
 
-/// Reads the envelope at `pull.read` alone, and fails where the log ends before it or holds another
-/// there.
+/// How many envelopes the log holds past `at` that this device neither read nor appended: at least
+/// this many, as it reads no further than the first page that holds one. Writes nothing, and fails
+/// where the log is not the one this device read and wrote, as a sync's pull does, without storing
+/// the fault.
+pub(crate) async fn unread<T: Transport, N: Fn() -> u64 + Sync>(
+    rpc: &Rpc<'_, T, N>,
+    credentials: &Credentials,
+    caps: &Capabilities,
+    state: Option<&state::State>,
+) -> Result<u64, Error> {
+    let mut at = state.map_or(0, |s| s.cursor);
+    if at > 0 {
+        check_cursor(rpc, credentials, at, state.and_then(|s| s.anchor)).await?;
+    }
+    let mut limit = caps.max_page_batches.unwrap_or(DEFAULT_PAGE).max(1);
+    let ours = |batch: &StoredBatch| {
+        state.is_some_and(|s| {
+            let digest = state::digest(&batch.envelope);
+            s.appended
+                .iter()
+                .any(|&(seq, own)| seq == batch.seq && own.is_none_or(|own| own == digest))
+                || (s.sending.as_ref()).is_some_and(|sending| sending.envelope == batch.envelope)
+        })
+    };
+    loop {
+        let page = read_fitting(rpc, credentials, at, None, &mut limit).await?;
+        let others = page.batches.iter().filter(|b| !ours(b)).count();
+        at = page.batches.last().map_or(at, |last| last.seq);
+        if others > 0 {
+            return Ok(others as u64);
+        }
+        if !page.more {
+            // The log ends here: an append of this device recorded further on is not in it.
+            return match state.and_then(|s| s.appended.iter().find(|(seq, _)| *seq > at)) {
+                Some(&(seq, _)) => Err(Error::LogFault(LogFault::AppendMissing { seq })),
+                None => Ok(0),
+            };
+        }
+    }
+}
+
+/// Reads the envelope at `read` alone, and fails where the log ends before it or holds another than
+/// `anchor` there.
 async fn check_cursor<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
-    pull: &Pull,
+    read: u64,
+    anchor: Option<Digest32>,
 ) -> Result<(), Error> {
-    let page = read_page(rpc, credentials, pull.read - 1, None, 1).await?;
+    let page = read_page(rpc, credentials, read - 1, None, 1).await?;
     let Some(at_cursor) = page.batches.first() else {
-        return Err(Error::LogFault(LogFault::Behind { cursor: pull.read }));
+        return Err(Error::LogFault(LogFault::Behind { cursor: read }));
     };
-    check_anchor(rpc, credentials, pull, at_cursor).await
+    check_anchor(rpc, credentials, read, anchor, at_cursor).await
 }
 
-/// Fails where `at_cursor`, read at `pull.read`, is not the envelope recorded there. A fault stops
+/// Fails where `at_cursor`, read at `read`, is not the envelope `anchor` records there. A fault stops
 /// every sync until the application resolves it, so one is found only once another read gave the
 /// same other bytes, or [`READS_TO_REFUSE`] reads all gave others: one answer may have been damaged
 /// on its way.
 async fn check_anchor<T: Transport, N: Fn() -> u64 + Sync>(
     rpc: &Rpc<'_, T, N>,
     credentials: &Credentials,
-    pull: &Pull,
+    read: u64,
+    anchor: Option<Digest32>,
     at_cursor: &StoredBatch,
 ) -> Result<(), Error> {
-    let Some(anchor) = pull.anchor else {
+    let Some(anchor) = anchor else {
         return Ok(());
     };
     let mut others = Vec::new();
     let mut digest = state::digest(&at_cursor.envelope);
     while digest != anchor {
         if others.contains(&digest) || others.len() + 1 == READS_TO_REFUSE {
-            return Err(Error::LogFault(LogFault::Rewritten { seq: pull.read }));
+            return Err(Error::LogFault(LogFault::Rewritten { seq: read }));
         }
         others.push(digest);
-        digest = state::digest(&read_again(rpc, credentials, pull.read).await?.envelope);
+        digest = state::digest(&read_again(rpc, credentials, read).await?.envelope);
     }
     Ok(())
 }
@@ -2325,7 +2395,7 @@ async fn send_unanswered<T: Transport, N: Fn() -> u64 + Sync, A: Apply>(
         return Ok(());
     }
     if pull.read > 0 {
-        check_cursor(rpc, credentials, pull).await?;
+        check_cursor(rpc, credentials, pull.read, pull.anchor).await?;
     }
     steps.check(conn).await?;
     let seq = deliver(rpc, conn, steps, credentials, caps, &sending, false, report).await?;
@@ -2766,7 +2836,7 @@ async fn acknowledge<A: Apply>(
     seq: u64,
     verified: bool,
 ) -> Result<Option<LogFault>, Error> {
-    let (replica, unclaimed) = (steps.replica, steps.unclaimed);
+    let replica = steps.replica;
     let through = sending.through;
     let digest = state::digest(&sending.envelope);
     let mut moved_to = 0;
@@ -2780,12 +2850,14 @@ async fn acknowledge<A: Apply>(
         let follows = Some(seq) == cursor.checked_add(1) && position.is_none_or(|at| at == cursor);
         let named = sending.claims.as_ref().is_none_or(|ids| !ids.is_empty());
         if files::sending_landed(&mut tx, library, &sending.envelope, named).await? {
-            if unclaimed {
-                files::unclaimed_landed(&mut tx, library).await?;
-            }
-            replica.acknowledge(&mut tx, through).await?;
+            // The record just cleared shows these changes are still what waits there.
+            replica.acknowledge_recorded(&mut tx, through).await?;
         } else if !state::landed(&mut tx, library, digest).await? {
             return Err(Error::ResolvedMeanwhile);
+        }
+        // Whichever sync kept them to claim, before this one began or since.
+        if named || steps.unclaimed {
+            files::unclaimed_landed(&mut tx, library).await?;
         }
         state::record_appended(&mut tx, library, seq, through, digest).await?;
         if follows {
@@ -3083,7 +3155,7 @@ mod tests {
             if n + 1 == sent {
                 let outbox = replica.outbox(&mut conn, u32::MAX).await.unwrap();
                 replica
-                    .acknowledge(&mut conn, outbox.through)
+                    .acknowledge(&mut conn, outbox.through, &outbox.changes)
                     .await
                     .unwrap();
             }

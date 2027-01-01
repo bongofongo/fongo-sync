@@ -423,6 +423,15 @@ struct State {
     /// Generation observed when the user opted out, until file replacement.
     /// A restored backup can contain an earlier forget.
     pending_opt_out: Option<u64>,
+    /// The user turned automatic sync on again over an opt-out the file held, until file
+    /// replacement: an opt-out found there since is that one, written back by a process that never
+    /// learned of the change.
+    pending_opt_in: bool,
+    /// No write has saved the setting as this scheduler holds it, chosen or forgotten here.
+    setting_unsaved: bool,
+    /// The generation a setting chosen here was written at without the lock. A process that held
+    /// the lock meanwhile may still replace that file with one made from what it read before.
+    unlocked_setting: Option<u64>,
     /// A refusal this process has not saved. Reading a partial schedule
     /// can change both file status and generation without resolving it.
     pending_stop: bool,
@@ -872,8 +881,10 @@ impl Scheduler {
     /// it could not be written, which the error says. Repeating the call or checking
     /// for a due sync retries the write. Repeating the setting repairs a partial
     /// schedule, and repeating "off" recreates a missing file so the setting
-    /// survives a restart. An opt-out that could not be saved is retried
-    /// even if another process recorded a sync for this library in the meantime.
+    /// survives a restart. A setting that could not be saved is retried
+    /// even if another process recorded a sync for this library in the meantime,
+    /// as is one saved while another process held the lock too long, where that
+    /// one then wrote what it had read before.
     /// If another process writes first, its schedule
     /// is taken in before applying any new setting. It cannot be changed while
     /// [`SCHEDULE_FILE`] is a newer build's
@@ -906,6 +917,10 @@ impl Scheduler {
             self.publish(&state);
             return Ok(());
         }
+        // Without an earlier look at the file nothing tells which opt-out it holds.
+        let over_opt_out = state.kept.only_when_asked
+            && state.pending_opt_out.is_none()
+            && state.last_seen.is_some();
         // A restored schedule can be behind the highest generation seen.
         // Failed writes advance the in-memory generation only, so retain
         // the original observation across retries.
@@ -916,6 +931,8 @@ impl Scheduler {
         } else {
             state.pending_opt_out.or(Some(state.file_generation))
         };
+        state.pending_opt_in = on && (state.pending_opt_in || over_opt_out);
+        state.setting_unsaved = true;
         state.kept.only_when_asked = !on;
         state.paused = false;
         self.write_past(&mut state)
@@ -1037,6 +1054,7 @@ impl Scheduler {
         forgotten.last_seen = state.last_seen.take();
         forgotten.named = state.named;
         forgotten.unlocked = state.unlocked;
+        forgotten.setting_unsaved = true;
         forgotten.epoch = state.epoch + 1;
         forgotten.running = state.running;
         forgotten.installed = state.installed;
@@ -1073,6 +1091,8 @@ impl Scheduler {
             ..Kept::default()
         };
         state.pending_opt_out = None;
+        state.pending_opt_in = false;
+        state.unlocked_setting = None;
         state.pending_stop = false;
         state.pending_result = None;
         state.library = library;
@@ -1218,6 +1238,9 @@ impl Scheduler {
         };
         state.file_generation = state.file_generation.max(kept.generation);
         if state.last_seen.as_ref() == Some(&bytes) {
+            if !state.unlocked {
+                state.unlocked_setting = None;
+            }
             return false;
         }
         // Another library's schedule remains its own even when an
@@ -1229,6 +1252,11 @@ impl Scheduler {
                 );
                 state.file = FileState::LeftBehind;
                 state.paused = paused;
+            } else if !state.named && !state.setting_unsaved {
+                // The setting is the device's, whichever library it stands with, and may have
+                // changed there since this scheduler opened on that schedule or was left behind.
+                state.kept.only_when_asked =
+                    kept.only_when_asked || (paused && state.kept.only_when_asked);
             }
             return false;
         }
@@ -1329,10 +1357,35 @@ impl Scheduler {
                 .or_else(|| kept.forgotten.then_some(kept.generation));
             if kept.only_when_asked || forgot.is_some_and(|at| at > observed) {
                 state.pending_opt_out = None;
+                state.setting_unsaved = false;
             } else {
                 kept.only_when_asked = true;
                 retry = true;
             }
+        } else if whole && state.pending_opt_in {
+            // Past a forget, which cleared the opt-out, one is new.
+            if kept.only_when_asked && kept.forget_generation == state.kept.forget_generation {
+                kept.only_when_asked = false;
+                retry = true;
+            } else {
+                state.pending_opt_in = false;
+                state.setting_unsaved = false;
+            }
+        } else if whole
+            && let Some(written) = state.unlocked_setting
+            && kept.generation <= written
+            && !kept.forgotten
+            && kept.only_when_asked != state.kept.only_when_asked
+        {
+            // Whoever had read the setting would have written past it.
+            kept.only_when_asked = state.kept.only_when_asked;
+            state.setting_unsaved = true;
+            retry = true;
+        } else if whole {
+            state.setting_unsaved = false;
+        }
+        if whole {
+            state.unlocked_setting = None;
         }
         // Only a recovered local refusal has a generation beyond the file.
         state.pending_stop = kept
@@ -1692,7 +1745,11 @@ impl Scheduler {
         // file as a successful write by another process.
         state.file_generation = kept.generation;
         state.last_seen = Some(bytes);
+        let own = state.setting_unsaved || state.unlocked_setting.is_some();
+        state.unlocked_setting = (own && state.unlocked).then_some(kept.generation);
+        state.setting_unsaved = false;
         state.pending_opt_out = None;
+        state.pending_opt_in = false;
         state.pending_stop = false;
         state.pending_result = None;
         state.named = true;
@@ -1829,6 +1886,9 @@ impl State {
             paused: false,
             read_error: None,
             pending_opt_out: None,
+            pending_opt_in: false,
+            setting_unsaved: false,
+            unlocked_setting: None,
             pending_stop: false,
             pending_result: None,
             file_generation: 0,

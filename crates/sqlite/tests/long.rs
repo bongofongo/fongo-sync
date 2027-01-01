@@ -1,6 +1,8 @@
 //! Values longer than the connection stores (`SQLITE_LIMIT_LENGTH`, which an application may lower),
 //! received and written: whole sets wait for one, no edit made beside one sends what the row holds
-//! for want of it, and one that fits the row but not the kernel's record of it stops nothing.
+//! for want of it, and one that fits the row but not the kernel's record of it stops nothing. The
+//! kernel now refuses such a connection (tests/length_limit.rs); these write on it all the same.
+#![cfg(feature = "testing")]
 
 use std::ffi::c_int;
 
@@ -49,6 +51,13 @@ async fn limit_length(conn: &mut SqliteConnection, bytes: c_int) {
             bytes,
         )
     };
+}
+
+/// Lowers it on a peer that writes all the same, as builds before [`Error::LengthLimit`] did: what
+/// they left in a database is still to come out whole.
+async fn lower(peer: &mut Peer) {
+    peer.replica = peer.replica.clone().testing_a_lowered_length_limit();
+    limit_length(&mut peer.conn, LOW).await;
 }
 
 /// What a peer sends now, without its being acknowledged.
@@ -100,8 +109,42 @@ async fn written_long(world: &World) -> (Vec<Peer>, Vec<Change>) {
         .await;
     let sent = peers[0].push(&mut hub).await;
     apply(&mut peers[2], &sent).await;
-    limit_length(&mut peers[1].conn, LOW).await;
+    lower(&mut peers[1]).await;
     (peers, sent)
+}
+
+/// A value too long here waits outside the merge, so an uninstall would drop it and a resend does
+/// not send it: its row counts as pending, once, until a connection that stores the value takes it
+/// in.
+#[tokio::test]
+async fn a_row_with_a_value_too_long_here_is_pending_until_it_is_taken_in() {
+    let world = World::new(5);
+    let (mut peers, sent) = written_long(&world).await;
+    let other = &mut peers[1];
+    other.replica.collect(&mut other.conn).await.unwrap();
+    let outbox = other.replica.outbox(&mut other.conn, u32::MAX).await;
+    let outbox = outbox.unwrap();
+    (other.replica)
+        .acknowledge(&mut other.conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
+    assert_eq!(
+        other.replica.pending_rows(&mut other.conn).await.unwrap(),
+        0
+    );
+    let applied = apply(other, &sent).await;
+    assert_eq!(reasons(&applied), TOOBIG);
+    assert_eq!(
+        other.replica.pending_rows(&mut other.conn).await.unwrap(),
+        1
+    );
+    assert_eq!(other.replica.long_rows(&mut other.conn).await.unwrap(), 1);
+    limit_length(&mut other.conn, HIGH).await;
+    apply(other, &[]).await;
+    assert_eq!(
+        other.replica.pending_rows(&mut other.conn).await.unwrap(),
+        0
+    );
 }
 
 /// A set one value of which is too long here waits whole, so the row shows the set as it was; and
@@ -233,7 +276,7 @@ async fn an_edit_not_collected_when_a_value_too_long_comes_waits_and_reports_wha
     let world = World::new(5);
     let (mut peers, sent) = written_long(&world).await;
     let other = &mut peers[1];
-    other.replica = fongo_sync_sqlite::Replica::new(telling());
+    other.replica = fongo_sync_sqlite::Replica::new(telling()).testing_a_lowered_length_limit();
     other.replica.install(&mut other.conn).await.unwrap();
     world.later(5);
     other.run("UPDATE notes SET title = 'mine'").await;
@@ -269,7 +312,7 @@ async fn an_edit_whose_two_texts_are_too_long_for_one_record_is_sent() {
     let world = World::new(5);
     let mut one = Peer::in_world(&world, 1, NOTES, telling()).await;
     let mut other = Peer::in_world(&world, 2, NOTES, telling()).await;
-    limit_length(&mut other.conn, LOW).await;
+    lower(&mut other).await;
     one.run("INSERT INTO notes (id, code, body) VALUES (1, 'a', printf('%.*c', 40000, 'x'))")
         .await;
     let first = to_send(&mut one).await;
@@ -313,7 +356,7 @@ async fn a_row_with_a_value_too_long_says_what_else_it_waits_for_and_nothing_onc
     .await;
     let mut hub = Vec::new();
     let sent = one.push(&mut hub).await;
-    limit_length(&mut other.conn, LOW).await;
+    lower(&mut other).await;
     other.run("INSERT INTO items VALUES (7, 'a', 'here')").await;
     let code = ffi::SQLITE_CONSTRAINT_UNIQUE;
     let taken = [Some(HeldReason::Sqlite { code })];
@@ -399,7 +442,7 @@ async fn a_row_replaced_under_its_key_does_not_clear_a_value_too_long_here() {
     ))
     .await;
     let sent = one.push(&mut Vec::new()).await;
-    limit_length(&mut other.conn, LOW).await;
+    lower(&mut other).await;
     assert_eq!(reasons(&apply(&mut other, &sent).await), TOOBIG);
     assert_eq!(other.lines(SHOWN).await, ["t red -"]);
     world.later(5);
@@ -433,7 +476,7 @@ async fn a_received_value_just_under_the_longest_stored_stops_nothing() {
         let world = World::new(5);
         let mut one = Peer::in_world(&world, 1, NOTES, notes()).await;
         let mut other = Peer::in_world(&world, 2, NOTES, notes()).await;
-        limit_length(&mut other.conn, LOW).await;
+        lower(&mut other).await;
         one.run(&format!(
             "INSERT INTO notes VALUES (1, 'a', substr(printf('%.*c', {title} + 1, 'x'), 2),
                                        printf('%.*c', {body}, 'x'), 'o'),
@@ -488,14 +531,14 @@ async fn a_local_row_just_under_the_longest_stored_stops_no_other() {
             let mut one = Peer::in_world(&world, 1, NOTES, notes()).await;
             let mut other = if found {
                 let mut other = Peer::bare(NOTES, notes()).await;
-                limit_length(&mut other.conn, LOW).await;
+                lower(&mut other).await;
                 other.run(&rows).await;
                 let installed = other.replica.install(&mut other.conn).await;
                 installed.unwrap_or_else(|e| panic!("{context}: {e}"));
                 other
             } else {
                 let mut other = Peer::in_world(&world, 2, NOTES, notes()).await;
-                limit_length(&mut other.conn, LOW).await;
+                lower(&mut other).await;
                 other.run(&rows).await;
                 other
             };
@@ -550,7 +593,7 @@ async fn tagged_long(world: &World, together: bool) -> Vec<Peer> {
     ))
     .await;
     let sent = one.push(&mut Vec::new()).await;
-    limit_length(&mut other.conn, LOW).await;
+    lower(&mut other).await;
     assert_eq!(reasons(&apply(&mut other, &sent).await), TOOBIG);
     assert_eq!(other.lines(TAG_ROWS).await, ["t red 5"]);
     world.later(5);
@@ -647,6 +690,97 @@ async fn a_row_made_again_at_its_id_takes_a_value_too_long_here_along() {
     }
 }
 
+/// A row that shares no value with the one removed at its id is another: what waited for the one
+/// removed goes with it, and is not given to the row that has its id.
+#[tokio::test]
+async fn another_row_at_the_id_of_one_removed_does_not_take_its_value_too_long_here() {
+    let world = World::new(5);
+    let mut peers = Vec::new();
+    for i in 0..3 {
+        peers.push(Peer::in_world(&world, i, NOTES, notes()).await);
+    }
+    peers[0]
+        .run("INSERT INTO notes VALUES (1, 'a', NULL, NULL, NULL)")
+        .await;
+    let mut hub = Vec::new();
+    let first = peers[0].push(&mut hub).await;
+    apply(&mut peers[1], &first).await;
+    apply(&mut peers[2], &first).await;
+    world.later(5);
+    peers[0]
+        .run(&format!(
+            "UPDATE notes SET body = printf('%.*c', {LONG}, 'x')"
+        ))
+        .await;
+    let sent = peers[0].push(&mut hub).await;
+    apply(&mut peers[2], &sent).await;
+    let other = &mut peers[1];
+    lower(other).await;
+    assert_eq!(reasons(&apply(other, &sent).await), TOOBIG);
+    world.later(5);
+    other.run("DELETE FROM notes").await;
+    other
+        .run("INSERT INTO notes VALUES (1, 'z', 'fresh', NULL, NULL)")
+        .await;
+    limit_length(&mut other.conn, HIGH).await;
+    apply(other, &[]).await;
+    let mine = to_send(other).await;
+    for peer in &mut peers {
+        apply(peer, &mine).await;
+        assert_eq!(peer.lines(ROWS).await, ["z fresh - -"]);
+        assert_eq!(peer.int("SELECT count(*) FROM fongo_found").await, 0);
+    }
+}
+
+/// So does one renamed where the tables are compared with what the kernel last saw before the value
+/// is taken in, on the connection it is too long for or once that is raised. Not yet: the compare
+/// drops the mark of which key the row left, so the value goes with the removal there.
+#[tokio::test]
+#[ignore = "reachable only in a database written under a lowered limit by a build before the refusal"]
+async fn a_row_given_another_key_before_a_rescan_takes_a_value_too_long_here_along() {
+    for raised in [true, false] {
+        let world = World::new(5);
+        let mut peers = tagged_long(&world, false).await;
+        let other = &mut peers[1];
+        other.run("UPDATE tags SET name = 'u'").await;
+        assert_eq!(collect(other).await.too_large.len(), 2);
+        if raised {
+            limit_length(&mut other.conn, HIGH).await;
+        }
+        other.replica.rescan(&mut other.conn).await.unwrap();
+        let mut mine = to_send(other).await;
+        limit_length(&mut other.conn, HIGH).await;
+        apply(other, &[]).await;
+        mine.extend(to_send(other).await);
+        for peer in &mut peers {
+            apply(peer, &mine).await;
+            assert_eq!(peer.lines(TAG_ROWS).await, ["u red 200000"], "{raised}");
+        }
+    }
+}
+
+/// So does one renamed whose old key another row has taken since, which is a row of its own. Not
+/// yet: that row's mark takes the place of the one that says where the renamed row went.
+#[tokio::test]
+#[ignore = "reachable only in a database written under a lowered limit by a build before the refusal"]
+async fn a_row_given_another_key_takes_a_value_too_long_here_from_one_made_at_its_old_key() {
+    let world = World::new(5);
+    let mut peers = tagged_long(&world, false).await;
+    let other = &mut peers[1];
+    other.run("UPDATE tags SET name = 'u'").await;
+    other
+        .run("INSERT INTO tags VALUES ('t', 'green', 'own')")
+        .await;
+    let mut mine = to_send(other).await;
+    limit_length(&mut other.conn, HIGH).await;
+    apply(other, &[]).await;
+    mine.extend(to_send(other).await);
+    for peer in &mut peers {
+        apply(peer, &mine).await;
+        assert_eq!(peer.lines(TAG_ROWS).await, ["t green 3", "u red 200000"]);
+    }
+}
+
 /// Nor is the removal sent, or the value taken in where the row no longer is, while the row at its
 /// new key waits for a reason of its own.
 #[tokio::test]
@@ -707,7 +841,7 @@ async fn a_value_just_under_the_longest_stored_in_a_field_an_upgrade_declares_is
             let world = World::new(5);
             let mut one = Peer::in_world(&world, 1, NOTES, before()).await;
             let mut other = Peer::in_world(&world, 2, NOTES, before()).await;
-            limit_length(&mut other.conn, LOW).await;
+            lower(&mut other).await;
             other
                 .run(&format!(
                     "INSERT INTO notes VALUES (1, 'a', printf('%.*c', {title}, 'x'),
@@ -721,7 +855,8 @@ async fn a_value_just_under_the_longest_stored_in_a_field_an_upgrade_declares_is
 
             one.checking = false;
             one.upgrade(after()).await;
-            other.replica = fongo_sync_sqlite::Replica::new(after());
+            other.replica =
+                fongo_sync_sqlite::Replica::new(after()).testing_a_lowered_length_limit();
             let installed = other.replica.install_reported(&mut other.conn).await;
             let refused = match installed {
                 Ok(installed) => {

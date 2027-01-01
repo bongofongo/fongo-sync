@@ -4,6 +4,9 @@
 #[allow(dead_code)]
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use fongo_sync_client::protocol::api::{Appended, BatchPage, ReadBatches, batches_path};
 use fongo_sync_client::protocol::{
     BATCH_FORMAT, DeviceId, ENVELOPE_FORMAT, Envelope, LibraryId, LibraryKeys, SigningKey,
@@ -695,6 +698,111 @@ async fn an_envelope_three_syncs_never_read_alike_is_reported_and_passed() {
         }
         assert_eq!(a.settings().await, ["mine=x", "s1=x", "s3=x", "s4=x"]);
     }
+}
+
+/// Two syncs of one database at once, one given an envelope whole and one that gives it up, as no
+/// two of its reads were alike, read no two logs: no fault is stored whichever ends first and
+/// wherever the other waits meanwhile, or is cut off there, what the envelope says is applied or
+/// reported as given up, and what was written here, before and meanwhile, is sent once.
+#[tokio::test]
+async fn an_envelope_one_of_two_syncs_gives_up_is_no_other_log() {
+    let (mut given_up, mut kept) = (0, 0);
+    for (first_alike, cut) in [(false, false), (false, true), (true, false), (true, true)] {
+        for n in 1.. {
+            let case = format!("held at {n}, given it alike: {first_alike}, cut off: {cut}");
+            let server = Server::new();
+            let [a, mut b] = pair(&server).await;
+            let dir = support::scratch("given-up-by-one");
+            let path = dir.join("library.db");
+            let mut a = Peer::new_at(&path, a.credentials).await;
+            serve_one_never_alike(&server, &mut a, &mut b).await;
+            for round in 0..2 {
+                stopped_at_unlike(a.sync(&server).await, &format!("sync {round}"));
+            }
+            a.run("INSERT INTO settings VALUES ('more', 'x')").await;
+            let mut beside = Peer::open(&path, stored(&a.credentials)).await;
+            // At another byte in each answer, whichever sync it goes to.
+            let served = Arc::new(AtomicUsize::new(0));
+            let serve = |alike: bool| {
+                let served = served.clone();
+                server.tamper(move |mut page| {
+                    if !alike && let Some(b) = page.batches.iter_mut().find(|b| b.seq == 2) {
+                        let n = served.fetch_add(1, Ordering::SeqCst);
+                        let at = b.envelope.len() - 1 - n;
+                        b.envelope[at] ^= 1;
+                    }
+                    page.encode()
+                });
+            };
+            serve(first_alike);
+            let mut seen = 0;
+            let nth = move |_: &Request| {
+                seen += 1;
+                seen == n
+            };
+            let hold = server.hold_if(nth, true);
+            let mut first = Box::pin(a.sync(&server));
+            let ended = tokio::select! {
+                biased;
+                ended = &mut first => Some(ended),
+                () = hold.reached() => None,
+            };
+            let held = ended.is_none();
+            if !held {
+                // Or it would hold a request of the other.
+                server.hold_if(|_| false, false);
+            }
+            serve(!first_alike);
+            beside
+                .run("INSERT INTO settings VALUES ('later', 'x')")
+                .await;
+            let second = beside.sync(&server).await;
+            serve(first_alike);
+            hold.release();
+            let first = match ended {
+                Some(ended) => {
+                    drop(first);
+                    Some(ended)
+                }
+                None if cut => {
+                    drop(first);
+                    None
+                }
+                None => Some(first.await),
+            };
+            server.behave();
+            let mut reported = false;
+            for ended in first.into_iter().chain([second]) {
+                match ended {
+                    Ok(report) => reported |= report.refused.iter().any(|r| r.seq == 2),
+                    Err(Error::ResolvedMeanwhile) => {}
+                    Err(error) => panic!("{case}: {error:?}"),
+                }
+            }
+            for _ in 0..2 {
+                let report = a.sync(&server).await.unwrap();
+                reported |= report.refused.iter().any(|r| r.seq == 2);
+                b.sync(&server).await.unwrap();
+            }
+            let applied = a.settings().await.contains(&"s2=x".to_string());
+            assert!(applied != reported, "{case}: {applied}, {reported}");
+            given_up += usize::from(reported);
+            kept += usize::from(applied);
+            let all = ["later=x", "mine=x", "more=x", "s1=x", "s2=x", "s3=x"];
+            assert_eq!(b.settings().await, all, "{case}");
+            assert_eq!(a.settings().await.len(), 5 + usize::from(applied), "{case}");
+            assert_eq!(
+                a.cursor().await,
+                server.log(a.credentials.library_id()).len() as u64
+            );
+            assert_no_change_sent_twice(&server, a.credentials.library());
+            std::fs::remove_dir_all(dir).unwrap();
+            if !held {
+                break;
+            }
+        }
+    }
+    assert!(given_up > 3 && kept > 3, "{given_up}, {kept}");
 }
 
 /// With the envelope last in the log, the cursor stands on it once it is passed: whatever the

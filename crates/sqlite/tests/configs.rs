@@ -664,7 +664,9 @@ fn fields_of(changes: &[Change]) -> Vec<&str> {
 async fn sent_by(peer: &mut Peer) -> Vec<Change> {
     peer.replica.collect(&mut peer.conn).await.unwrap();
     let outbox = peer.replica.outbox(&mut peer.conn, u32::MAX).await.unwrap();
-    let sent = peer.replica.acknowledge(&mut peer.conn, outbox.through);
+    let sent = peer
+        .replica
+        .acknowledge(&mut peer.conn, outbox.through, &outbox.changes);
     sent.await.unwrap();
     outbox.changes
 }
@@ -1617,9 +1619,8 @@ async fn a_row_an_application_trigger_makes_during_an_apply_sends_only_what_is_e
 
 /// A row a trigger makes without an identity is no other replica's, and stays unsent. Given an
 /// identity by the user later, it is found to be one with another replica's record, and what the
-/// trigger left in it is sent as written then.
+/// trigger left in it is sent as the oldest write.
 #[tokio::test]
-#[ignore = "data-loss risk K1c: a row a trigger makes without its identity is sent whole once the user gives it one"]
 async fn a_row_an_application_trigger_makes_without_an_identity_does_not_overwrite_the_one_it_joins()
  {
     let world = World::new(6);
@@ -1651,10 +1652,225 @@ async fn a_row_an_application_trigger_makes_without_an_identity_does_not_overwri
     assert_eq!(one.lines(ITEM_ROWS).await, ["z red"]);
 }
 
-/// A row a trigger makes without an identity has no record until the user edits it, so a row the
-/// user makes that names it cannot be sent, and nothing says so.
+/// What the user changes in a row a trigger made without an identity is an edit made then, and the
+/// rest is no one's, though the trigger wrote in the row again, or the user edited it before
+/// giving it the identity; a row made anew at its id is the user's whole. The record it joins is
+/// edited elsewhere meanwhile, and everything arrives twice.
 #[tokio::test]
-#[ignore = "data-loss risk K1d: a row naming one a trigger made without an identity waits unsent and unreported"]
+async fn a_users_edits_of_a_row_made_without_an_identity_are_all_that_wins_in_the_one_it_joins() {
+    let cases: [(&[&str], &str); 6] = [
+        (&["UPDATE items SET code = 'z'"], "z blue -"),
+        (&["UPDATE items SET code = 'z', title = 'mine'"], "z mine -"),
+        (
+            &["UPDATE items SET note = 'n'", "UPDATE items SET code = 'z'"],
+            "z blue n",
+        ),
+        (
+            &[
+                "UPDATE items SET title = 'mine'",
+                "UPDATE items SET code = 'z'",
+            ],
+            "z mine -",
+        ),
+        (
+            &["DELETE FROM items; INSERT INTO items VALUES (1, 'z', 'grey LAST', NULL)"],
+            "z grey LAST -",
+        ),
+        (
+            &[
+                "DELETE FROM items",
+                "INSERT INTO items VALUES (1, 'z', 'grey LAST', NULL)",
+            ],
+            "z grey LAST -",
+        ),
+    ];
+    for (edits, settled) in cases {
+        for last in ["a", "b"] {
+            let context = format!("{edits:?} after {last}");
+            let settled = settled.replace("LAST", last);
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+            peers[1]
+                .run(
+                    "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+                     INSERT INTO items (title) SELECT 'grey' WHERE NOT EXISTS (SELECT 1 FROM items);
+                     UPDATE items SET title = 'grey ' || NEW.name WHERE title LIKE 'grey%'; END",
+                )
+                .await;
+            let (one, other) = peers.split_at_mut(1);
+            let (one, other) = (&mut one[0], &mut other[0]);
+            for name in ["a", "b"] {
+                one.run(&format!("INSERT INTO tags VALUES ('{name}', 'red', NULL)"))
+                    .await;
+                let tag = one.push(&mut hub).await;
+                other.replica.apply(&mut other.conn, &tag).await.unwrap();
+                assert!(sent_by(other).await.is_empty(), "{context}");
+                if name == last {
+                    break;
+                }
+            }
+            one.run("INSERT INTO items VALUES (1, 'z', 'red', NULL)")
+                .await;
+            let mut theirs = one.push(&mut hub).await;
+            world.later(5);
+            one.run("UPDATE items SET title = 'blue'").await;
+            theirs.extend(one.push(&mut hub).await);
+            world.later(5);
+            let mut sent = Vec::new();
+            for sql in edits {
+                for sql in sql.split("; ") {
+                    other.run(&sql.replace("LAST", last)).await;
+                }
+                sent.extend(sent_by(other).await);
+                assert!(sent_by(other).await.is_empty(), "{context}");
+            }
+            for _ in 0..2 {
+                one.apply(&sent).await;
+                let applied = other.replica.apply(&mut other.conn, &theirs).await;
+                assert!(applied.unwrap().held.is_empty(), "{context}");
+            }
+            let rows = "SELECT code || ' ' || title || ' ' || COALESCE(note, '-') FROM items";
+            for peer in [&mut *one, &mut *other] {
+                assert_eq!(peer.lines(rows).await, [&*settled], "{context}: {sent:?}");
+            }
+            assert_eq!(other.int("SELECT count(*) FROM fongo_found").await, 0);
+            // What is written after goes both ways, a deletion too.
+            world.later(5);
+            one.run("UPDATE items SET title = 'late'").await;
+            let late = one.push(&mut hub).await;
+            other.replica.apply(&mut other.conn, &late).await.unwrap();
+            let titles = "SELECT title FROM items";
+            assert_eq!(other.lines(titles).await, ["late"], "{context}");
+            other.run("DELETE FROM items").await;
+            one.apply(&sent_by(other).await).await;
+            assert_eq!(one.int("SELECT count(*) FROM items").await, 0, "{context}");
+        }
+    }
+}
+
+/// A row a trigger made without an identity and a trigger removes again is forgotten: one the
+/// user makes at its id is the user's whole.
+#[tokio::test]
+async fn a_row_made_where_a_trigger_made_and_removed_one_without_an_identity_is_the_users() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             DELETE FROM items;
+             INSERT INTO items (title) SELECT 'grey' WHERE NEW.name = 'a'; END",
+        )
+        .await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    for (name, made) in [("a", 1), ("b", 0)] {
+        one.run(&format!("INSERT INTO tags VALUES ('{name}', 'red', NULL)"))
+            .await;
+        let tag = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        assert_eq!(other.int("SELECT count(*) FROM items").await, made);
+        assert_eq!(other.int("SELECT count(*) FROM fongo_found").await, made);
+    }
+    one.run("INSERT INTO items VALUES (1, 'z', 'red', NULL)")
+        .await;
+    one.push(&mut hub).await;
+    world.later(5);
+    other
+        .run("INSERT INTO items VALUES (1, 'z', 'grey', NULL)")
+        .await;
+    one.apply(&sent_by(other).await).await;
+    assert_eq!(one.lines(ITEM_ROWS).await, ["z grey"]);
+}
+
+/// A row a trigger gives an identity after making it without one is recorded then, as the oldest
+/// write.
+#[tokio::test]
+async fn a_row_a_trigger_gives_an_identity_later_is_recorded_as_the_oldest_write() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             UPDATE items SET code = 'z' WHERE title = 'grey';
+             INSERT INTO items (title) SELECT 'grey' WHERE NEW.name = 'a'; END",
+        )
+        .await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    let mut made = Vec::new();
+    for name in ["a", "b"] {
+        assert!(made.is_empty(), "{made:?}");
+        one.run(&format!("INSERT INTO tags VALUES ('{name}', 'red', NULL)"))
+            .await;
+        let tag = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        made = sent_by(other).await;
+    }
+    assert!(!made.is_empty() && oldest(&made), "{made:?}");
+    assert_eq!(other.int("SELECT count(*) FROM fongo_found").await, 0);
+    one.run("INSERT INTO items VALUES (1, 'z', 'red', NULL)")
+        .await;
+    let red = one.push(&mut hub).await;
+    one.apply(&made).await;
+    other.replica.apply(&mut other.conn, &red).await.unwrap();
+    for peer in [one, other] {
+        assert_eq!(peer.lines(ITEM_ROWS).await, ["z red"]);
+    }
+}
+
+/// What a migration changes in a row a trigger made without an identity is the user's edit or the
+/// replica's baseline, as the resume says; the rest is no one's, whenever the user gives it one.
+#[tokio::test]
+async fn a_row_made_without_an_identity_that_a_migration_changes_overwrites_only_with_that() {
+    for (how, changes, settled) in [
+        (Resume::Send, "upper(title)", "z GREY"),
+        (Resume::Baseline, "upper(title)", "z red"),
+        (Resume::Send, "title", "z red"),
+        (Resume::Baseline, "title", "z red"),
+    ] {
+        let context = format!("{how:?} {changes}");
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+        peers[1]
+            .run(
+                "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+                 INSERT INTO items (title) VALUES ('grey'); END",
+            )
+            .await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        one.run("INSERT INTO tags VALUES ('a', 'red', NULL)").await;
+        let tag = one.push(&mut hub).await;
+        other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        one.run("INSERT INTO items VALUES (1, 'z', 'red', NULL)")
+            .await;
+        let red = one.push(&mut hub).await;
+        world.later(5);
+        other.replica.suspend(&mut other.conn).await.unwrap();
+        other
+            .run(&format!("UPDATE items SET title = {changes}"))
+            .await;
+        let resumed = other.replica.resume(&mut other.conn, how).await;
+        resumed.unwrap();
+        let mut sent = sent_by(other).await;
+        world.later(5);
+        other.run("UPDATE items SET code = 'z'").await;
+        sent.extend(sent_by(other).await);
+        one.apply(&sent).await;
+        other.replica.apply(&mut other.conn, &red).await.unwrap();
+        for peer in [one, other] {
+            assert_eq!(peer.lines(ITEM_ROWS).await, [settled], "{context}");
+        }
+    }
+}
+
+/// A row a trigger makes without an identity has no record until the user edits it. A row the user
+/// makes that names it is sent with it, the row named as the oldest write.
+#[tokio::test]
 async fn a_row_naming_one_an_application_trigger_makes_without_an_identity_is_sent() {
     let world = World::new(6);
     let mut hub = Vec::new();
@@ -1676,6 +1892,490 @@ async fn a_row_naming_one_an_application_trigger_makes_without_an_identity_is_se
         .await;
     let sent = sent_by(other).await;
     assert!(fields_of(&sent).contains(&"body"), "nothing sent: {sent:?}");
+}
+
+/// So it is whatever the user writes that names such a row, itself or through another a trigger
+/// made, in a row made, moved, or that the trigger had name it: the rows named go before it, once,
+/// and with what the user changed in them meanwhile and nothing else dated as an edit. So too
+/// where nothing was kept of them, as by an earlier build, and collecting a row at a time.
+#[tokio::test]
+async fn rows_a_trigger_made_without_an_identity_go_with_the_first_row_sent_that_names_them() {
+    // What the user writes, the fields then sent as edits, and what both replicas show.
+    let cases: [(&[&str], &[&str], &[&str]); 5] = [
+        (
+            &["INSERT INTO notes (book_id, body) VALUES (2, 'mine')"],
+            &["body", "book_id"],
+            &["note mine on made", "note n1 on A"],
+        ),
+        (
+            &["UPDATE notes SET book_id = 2"],
+            &["book_id"],
+            &["note n1 on made"],
+        ),
+        (
+            &["UPDATE books SET title = 'B' WHERE id = 1"],
+            &["title"],
+            &["note n1 on B"],
+        ),
+        (
+            &[
+                "INSERT INTO notes (book_id, body) VALUES (2, 'mine')",
+                "UPDATE books SET title = 'own' WHERE id = 2",
+            ],
+            &["body", "book_id", "title"],
+            &["note mine on own", "note n1 on A"],
+        ),
+        (
+            &[
+                "UPDATE books SET isbn = 'z' WHERE id = 2",
+                "INSERT INTO notes (book_id, body) VALUES (2, 'mine')",
+            ],
+            &["body", "book_id", "isbn"],
+            &["note mine on Real", "note n1 on A"],
+        ),
+    ];
+    for (writes, edited, settled) in cases {
+        for kept in [true, false] {
+            // An edit of a row of which nothing was kept cannot be told from what was there.
+            if !kept && writes.len() > 1 {
+                continue;
+            }
+            for steps in [false, true] {
+                let context = format!("{writes:?}, kept: {kept}, steps: {steps}");
+                let world = World::new(6);
+                let mut hub = Vec::new();
+                let mut peers = shelved(&world, &mut hub).await;
+                peers[1]
+                    .run(
+                        "CREATE TRIGGER copies AFTER UPDATE OF archived ON books BEGIN
+                         INSERT INTO shelves (name) VALUES ('new');
+                         INSERT INTO books (shelf_id, title) SELECT max(id), 'made' FROM shelves;
+                         UPDATE books SET shelf_id = (SELECT max(id) FROM shelves)
+                          WHERE id = NEW.id; END",
+                    )
+                    .await;
+                let (one, other) = peers.split_at_mut(1);
+                let (one, other) = (&mut one[0], &mut other[0]);
+                one.run("UPDATE books SET archived = 1").await;
+                let archived = one.push(&mut hub).await;
+                one.run("INSERT INTO books VALUES (5, 1, 'Real', NULL, 0, 'z')")
+                    .await;
+                let real = one.push(&mut hub).await;
+                for _ in 0..2 {
+                    let applied = other.replica.apply(&mut other.conn, &archived).await;
+                    applied.unwrap();
+                }
+                assert!(sent_by(other).await.is_empty(), "{context}");
+                assert_eq!(other.int("SELECT count(*) FROM books").await, 2);
+                if !kept {
+                    other.run("DELETE FROM fongo_found").await;
+                }
+                world.later(5);
+                for sql in writes {
+                    other.run(sql).await;
+                }
+                let mut more = steps;
+                while more {
+                    let step = other.replica.collect_step(&mut other.conn, 1).await;
+                    more = step.unwrap().more;
+                }
+                let sent = sent_by(other).await;
+                assert!(sent_by(other).await.is_empty(), "{context}");
+                let (made, edits): (Vec<Change>, Vec<Change>) =
+                    sent.iter().cloned().partition(|c| c.clock.wall_ms == 0);
+                assert!(!made.is_empty(), "{context}: {sent:?}");
+                let mut fields = fields_of(&edits);
+                fields.retain(|f| *f != DELETED);
+                fields.sort_unstable();
+                assert_eq!(fields, edited, "{context}: {sent:?}");
+                for _ in 0..2 {
+                    assert!(one.apply(&sent).await.held.is_empty(), "{context}");
+                    let applied = other.replica.apply(&mut other.conn, &real).await.unwrap();
+                    assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+                }
+                let rows = "SELECT 'note ' || n.body || ' on ' || b.title
+                              FROM notes n JOIN books b ON b.id = n.book_id ORDER BY 1";
+                for peer in [&mut *one, &mut *other] {
+                    assert_eq!(peer.lines(rows).await, settled, "{context}: {sent:?}");
+                    let uncollected = "SELECT count(*) FROM fongo_dirty";
+                    assert_eq!(peer.int(uncollected).await, 0, "{context}");
+                }
+                // A deletion of what a trigger made is sent as any is.
+                world.later(5);
+                other
+                    .run("DELETE FROM books WHERE title IN ('made', 'own')")
+                    .await;
+                one.apply(&sent_by(other).await).await;
+                let made = "SELECT count(*) FROM books WHERE title IN ('made', 'own')";
+                assert_eq!(one.int(made).await, 0, "{context}");
+            }
+        }
+    }
+}
+
+/// A shelf at an id the user gave to another, which a book a trigger made there without an
+/// identity names, on the second of two peers, with foreign keys not enforced; and what the first
+/// sent since of a book `Real` whose identity the user is yet to give the one made.
+async fn made_on_a_replaced_shelf(
+    world: &World,
+    hub: &mut Vec<Change>,
+) -> (Vec<Peer>, Vec<Change>) {
+    let mut peers = shelved(world, hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER copies AFTER UPDATE OF archived ON books WHEN NEW.archived = 1 BEGIN
+             INSERT INTO books (shelf_id, title) VALUES (NEW.shelf_id, 'made'); END",
+        )
+        .await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER clears AFTER UPDATE OF archived ON books WHEN NEW.archived = 2 BEGIN
+             DELETE FROM books WHERE title = 'made'; END",
+        )
+        .await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    one.run("UPDATE books SET archived = 1").await;
+    let archived = one.push(hub).await;
+    one.run("INSERT INTO shelves VALUES (2, 'T')").await;
+    one.run("INSERT INTO books VALUES (5, 2, 'Real', NULL, 0, 'z')")
+        .await;
+    let real = one.push(hub).await;
+    let applied = other.replica.apply(&mut other.conn, &archived).await;
+    applied.unwrap();
+    assert!(sent_by(other).await.is_empty());
+    world.later(5);
+    other.run("PRAGMA foreign_keys = OFF").await;
+    other.run("DELETE FROM shelves WHERE id = 1").await;
+    other.run("INSERT INTO shelves VALUES (1, 'S2')").await;
+    (peers, real)
+}
+
+/// Copies of the two peers of [`made_on_a_replaced_shelf`], to go on from.
+async fn copies(world: &World, from: &mut [Peer]) -> [Peer; 2] {
+    let mut other = from[1].copy(world, 3).await;
+    other.run("PRAGMA foreign_keys = OFF").await;
+    [from[0].copy(world, 2).await, other]
+}
+
+/// A book a trigger made without an identity that names a shelf the user replaced at its id goes
+/// with the new shelf, still as the oldest write: given an identity later, what the trigger put in
+/// it replaces nothing of the record it joins. So too where nothing was kept of it, and where
+/// either collect is stopped at any statement and made again.
+#[tokio::test]
+async fn a_row_a_trigger_made_that_names_a_row_replaced_at_its_id_overwrites_nothing_it_joins() {
+    let world = World::new(6);
+    let (mut from, real) = made_on_a_replaced_shelf(&world, &mut Vec::new()).await;
+    for (kept, stopping) in [(true, Some(0)), (true, Some(1)), (false, None)] {
+        let mut n = 0;
+        loop {
+            n += 1;
+            let context = format!("kept: {kept}, collect {stopping:?} stopped at {n}");
+            let [one, other] = &mut copies(&world, &mut from).await;
+            if !kept {
+                other.run("DELETE FROM fongo_found").await;
+            }
+            let statements = Statements::watch(&mut other.conn).await;
+            let mut stopped = false;
+            let mut sent = Vec::new();
+            for collect in [0, 1] {
+                if collect == 1 {
+                    world.later(5);
+                    other
+                        .run("UPDATE books SET isbn = 'z' WHERE title = 'made'")
+                        .await;
+                }
+                if Some(collect) == stopping {
+                    statements.stop_at(n);
+                    stopped = other.replica.collect(&mut other.conn).await.is_err();
+                    statements.stop_at(0);
+                }
+                sent.extend(sent_by(other).await);
+            }
+            for _ in 0..2 {
+                for (peer, changes) in [(&mut *one, &sent), (&mut *other, &real)] {
+                    let applied = peer.replica.apply(&mut peer.conn, changes).await.unwrap();
+                    assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+                }
+            }
+            for peer in [one, other] {
+                let titles = peer.lines("SELECT title FROM books WHERE isbn = 'z'").await;
+                assert_eq!(titles, ["Real"], "{context}: {sent:?}");
+                assert_eq!(peer.int("SELECT count(*) FROM fongo_found").await, 0);
+                assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
+            }
+            if !stopped {
+                assert!(stopping.is_none() || n > 20, "{n}");
+                break;
+            }
+        }
+    }
+}
+
+/// How the row a trigger made goes from its id, whose next row is the user's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Goes {
+    /// Another replica deleted it.
+    Deleted,
+    /// A trigger deletes it as the kernel applies.
+    ByATrigger,
+}
+
+/// What was kept of a row a trigger made goes once the row has a record, and with the row at the
+/// latest, where an earlier build left it: a row the user makes at its id is the user's whole,
+/// though it holds what the trigger put in the one before. So too where the collect that records
+/// the first, the apply that removes it or the collect of the second is stopped at any statement
+/// and made again.
+#[tokio::test]
+async fn a_row_made_at_the_id_of_one_a_trigger_made_and_that_was_sent_is_the_users_whole() {
+    let world = World::new(6);
+    let (mut from, real) = made_on_a_replaced_shelf(&world, &mut Vec::new()).await;
+    for goes in [Goes::Deleted, Goes::ByATrigger] {
+        for (left, stopping) in [(false, 0), (false, 1), (false, 2), (true, 1)] {
+            let mut n = 0;
+            loop {
+                n += 1;
+                let context = format!("{goes:?}, left: {left}, {stopping} stopped at {n}");
+                let [one, other] = &mut copies(&world, &mut from).await;
+                other
+                    .run("CREATE TABLE before AS SELECT * FROM fongo_found")
+                    .await;
+                let statements = Statements::watch(&mut other.conn).await;
+                let mut stopped = false;
+                let mut sent = Vec::new();
+                for step in 0..3 {
+                    let mut changes = Vec::new();
+                    if step == 1 {
+                        if left {
+                            other
+                                .run("INSERT OR REPLACE INTO fongo_found SELECT * FROM before")
+                                .await;
+                        }
+                        one.replica.apply(&mut one.conn, &sent).await.unwrap();
+                        world.later(5);
+                        one.run(match goes {
+                            Goes::Deleted => "DELETE FROM books WHERE title = 'made'",
+                            Goes::ByATrigger => "UPDATE books SET archived = 2 WHERE title = 'A'",
+                        })
+                        .await;
+                        changes = sent_by(one).await;
+                    } else if step == 2 {
+                        let left = "SELECT count(*) FROM books WHERE id = 2";
+                        assert_eq!(other.int(left).await, 0, "{context}");
+                        world.later(5);
+                        other
+                            .run("INSERT INTO books VALUES (2, 1, 'made', NULL, NULL, 'z')")
+                            .await;
+                    }
+                    for again in [false, true] {
+                        if !again {
+                            if step != stopping {
+                                continue;
+                            }
+                            statements.stop_at(n);
+                        }
+                        let done = match step {
+                            1 => other
+                                .replica
+                                .apply(&mut other.conn, &changes)
+                                .await
+                                .map(drop),
+                            _ => other.replica.collect(&mut other.conn).await.map(drop),
+                        };
+                        statements.stop_at(0);
+                        match again {
+                            true => done.unwrap(),
+                            false => stopped = done.is_err(),
+                        }
+                    }
+                    sent = sent_by(other).await;
+                }
+                let edited = |f: &str| sent.iter().any(|c| c.field == f && c.clock.wall_ms > 0);
+                assert!(edited("title") && edited("shelf_id"), "{context}: {sent:?}");
+                for (peer, changes) in [(&mut *one, &sent), (&mut *other, &real)] {
+                    let applied = peer.replica.apply(&mut peer.conn, changes).await.unwrap();
+                    assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+                }
+                for peer in [one, other] {
+                    let titles = peer.lines("SELECT title FROM books WHERE isbn = 'z'").await;
+                    assert_eq!(titles, ["made"], "{context}: {sent:?}");
+                }
+                if !stopped {
+                    assert!(n > 20, "{n}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A row a trigger makes of a record known by its key, which names one it made without an
+/// identity, goes at once with the one it names, both as the oldest writes, and neither waits.
+#[tokio::test]
+async fn a_natural_row_a_trigger_makes_goes_with_the_row_it_names_that_the_trigger_made() {
+    let schema = [
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)",
+        "CREATE TABLE tags (book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+             tag TEXT NOT NULL, note TEXT, PRIMARY KEY (book_id, tag))",
+    ];
+    let registry = || {
+        Registry::new(vec![
+            Collection::minted("books", "books", "id").field("title"),
+            Collection::natural("tags", "tags", &["book_id", "tag"])
+                .owner("book_id", "books")
+                .field("tag")
+                .field("note"),
+        ])
+        .unwrap()
+    };
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, &schema, registry).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER copies AFTER INSERT ON books WHEN NEW.title = 'A' BEGIN
+             INSERT INTO books (title) VALUES ('made');
+             INSERT INTO tags (book_id, tag) SELECT max(id), 't' FROM books; END",
+        )
+        .await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    one.run("INSERT INTO books VALUES (1, 'A')").await;
+    let book = one.push(&mut hub).await;
+    for _ in 0..2 {
+        let applied = other.replica.apply(&mut other.conn, &book).await.unwrap();
+        assert!(applied.held.is_empty(), "{:?}", applied.held);
+    }
+    let made = sent_by(other).await;
+    assert!(!made.is_empty() && oldest(&made), "{made:?}");
+    world.later(5);
+    other.run("UPDATE tags SET note = 'n'").await;
+    let edited = sent_by(other).await;
+    assert_eq!(fields_of(&edited), ["note"]);
+    one.apply(&made).await;
+    one.apply(&edited).await;
+    let rows = "SELECT b.title || ' ' || t.tag || ' ' || t.note
+                  FROM tags t JOIN books b ON b.id = t.book_id";
+    for peer in [one, other] {
+        assert_eq!(peer.lines(rows).await, ["made t n"]);
+        assert_eq!(peer.int("SELECT count(*) FROM books").await, 2);
+        assert_eq!(peer.int("SELECT count(*) FROM fongo_dirty").await, 0);
+    }
+}
+
+/// A row that names one a trigger made that is too large to send waits, and every collect reports
+/// the one it waits for; both go once it can.
+#[tokio::test]
+async fn a_row_naming_one_a_trigger_made_that_cannot_be_sent_waits_and_is_reported() {
+    for kept in [true, false] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut peers = shelved(&world, &mut hub).await;
+        peers[1]
+            .run(
+                "CREATE TRIGGER copies AFTER UPDATE OF archived ON books BEGIN
+                 INSERT INTO books (shelf_id, title)
+                 VALUES (NEW.shelf_id, printf('%.*c', 5000, 'x')); END",
+            )
+            .await;
+        let (one, other) = peers.split_at_mut(1);
+        let (one, other) = (&mut one[0], &mut other[0]);
+        one.run("UPDATE books SET archived = 1").await;
+        let archived = one.push(&mut hub).await;
+        let limited = other.replica.clone();
+        let limited = limited.record_max_envelope(&mut other.conn, Some(2_000));
+        limited.await.unwrap();
+        let applied = other.replica.apply(&mut other.conn, &archived).await;
+        applied.unwrap();
+        if !kept {
+            other.run("DELETE FROM fongo_found").await;
+        }
+        other
+            .run("INSERT INTO notes (book_id, body) VALUES (2, 'mine')")
+            .await;
+        for _ in 0..2 {
+            let collected = other.replica.collect_reported(&mut other.conn).await;
+            let too_large = collected.unwrap().too_large;
+            let named: Vec<_> = too_large
+                .iter()
+                .map(|t| (&*t.collection, &*t.key))
+                .collect();
+            assert_eq!(named, [("books", "[2]")], "kept: {kept}");
+            assert!(sent_by(other).await.is_empty(), "kept: {kept}");
+        }
+        let raised = other.replica.clone();
+        let raised = raised.record_max_envelope(&mut other.conn, None);
+        raised.await.unwrap();
+        let sent = sent_by(other).await;
+        assert!(oldest(
+            &sent
+                .iter()
+                .filter(|c| c.collection == "books")
+                .cloned()
+                .collect::<Vec<_>>()
+        ));
+        one.apply(&sent).await;
+        let notes = "SELECT n.body || ' on ' || length(b.title)
+                       FROM notes n JOIN books b ON b.id = n.book_id ORDER BY 1";
+        for peer in [one, other] {
+            assert_eq!(peer.lines(notes).await, ["mine on 5000", "n1 on 1"]);
+        }
+    }
+}
+
+/// Where the one named is longer than the kernel's record of it can be and nothing was kept of it,
+/// as by an earlier build, it is reported all the same, and stops neither a collect nor an apply.
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_row_naming_one_a_trigger_made_too_long_to_keep_waits_and_stops_nothing_else() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = shelved(&world, &mut hub).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER copies AFTER UPDATE OF archived ON books BEGIN
+             INSERT INTO books (shelf_id, title)
+             VALUES (NEW.shelf_id, printf('%.*c', 49900, 'x')); END",
+        )
+        .await;
+    let (one, other) = peers.split_at_mut(1);
+    let (one, other) = (&mut one[0], &mut other[0]);
+    one.run("UPDATE books SET archived = 1").await;
+    let archived = one.push(&mut hub).await;
+    one.run("INSERT INTO shelves VALUES (2, 'T')").await;
+    let shelf = one.push(&mut hub).await;
+    let applied = other.replica.apply(&mut other.conn, &archived).await;
+    applied.unwrap();
+    other.run("DELETE FROM fongo_found").await;
+    other.replica = other.replica.clone().testing_a_lowered_length_limit();
+    limit_length(&mut other.conn, 50_000).await;
+    other
+        .run("INSERT INTO notes (book_id, body) VALUES (2, 'mine')")
+        .await;
+    other.run("INSERT INTO shelves VALUES (7, 'own')").await;
+    for again in [false, true] {
+        let collected = other.replica.collect_reported(&mut other.conn).await;
+        let too_large = collected.unwrap().too_large;
+        let named: Vec<_> = too_large
+            .iter()
+            .map(|t| (&*t.collection, &*t.key))
+            .collect();
+        assert_eq!(named, [("books", "[2]")]);
+        let sent = sent_by(other).await;
+        assert_eq!(sent.is_empty(), again, "{sent:?}");
+        assert!(sent.iter().all(|c| c.collection == "shelves"), "{sent:?}");
+        one.apply(&sent).await;
+        other.replica.apply(&mut other.conn, &shelf).await.unwrap();
+    }
+    limit_length(&mut other.conn, 1_000_000).await;
+    let sent = sent_by(other).await;
+    one.apply(&sent).await;
+    let rows = "SELECT n.body || ' on ' || length(b.title)
+                  FROM notes n JOIN books b ON b.id = n.book_id ORDER BY 1";
+    for peer in [one, other] {
+        assert_eq!(peer.lines(rows).await, ["mine on 49900", "n1 on 1"]);
+        assert_eq!(peer.int("SELECT count(*) FROM shelves").await, 3);
+    }
 }
 
 /// The record comes with the change whose trigger makes its row, before or after it, and shows as
@@ -2027,6 +2727,116 @@ async fn a_write_whose_trigger_makes_a_row_that_cannot_be_recorded_waits() {
         assert!(applied.held.is_empty(), "{key}: {:?}", applied.held);
         for peer in [one, other] {
             assert_eq!(peer.lines(ITEM_ROWS).await, ["a one", "b two"], "{key}");
+        }
+    }
+}
+
+/// So does one whose trigger makes a row without an identity that its table holds but the kernel's
+/// record of it does not: what the trigger put there could not be told from the user's later.
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_write_whose_trigger_makes_a_row_too_long_to_keep_a_record_of_waits() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+    peers[1]
+        .run(
+            "CREATE TRIGGER item AFTER INSERT ON tags BEGIN
+             INSERT INTO items (title) VALUES (printf('%.*c', 49900, 'x')); END",
+        )
+        .await;
+    peers[0]
+        .run("INSERT INTO tags VALUES ('a', 'red', NULL)")
+        .await;
+    let tag = peers[0].push(&mut hub).await;
+    let other = &mut peers[1];
+    other.replica = other.replica.clone().testing_a_lowered_length_limit();
+    limit_length(&mut other.conn, 50_000).await;
+    for _ in 0..2 {
+        let applied = other.replica.apply(&mut other.conn, &tag).await.unwrap();
+        assert_eq!(reasons_of(&applied), [ANSWERED]);
+        assert_eq!(other.int("SELECT count(*) FROM items").await, 0);
+        assert!(other.lines(TAG_ROWS).await.is_empty());
+    }
+    other.run("DROP TRIGGER item").await;
+    let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    assert_eq!(other.lines(TAG_ROWS).await, ["a red -"]);
+}
+
+/// So does one whose trigger grows a row it made before past what the kernel can keep a record of,
+/// or puts text in it that cannot be sent, whether the row was made in the same apply or an earlier
+/// one, whether or not it then has an identity, and once the user's edit gave it a record too.
+/// Nothing else waits with it.
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_write_whose_trigger_grows_a_row_it_made_past_what_can_be_kept_waits_alone() {
+    const GROWN: &str = "printf('%.*c', 49970, 'x')";
+    let made = "INSERT INTO items (title) VALUES ('grey')";
+    for (first, then) in [
+        (made, format!("UPDATE items SET title = {GROWN}")),
+        (
+            made,
+            format!("UPDATE items SET code = 'z', title = {GROWN}"),
+        ),
+        (
+            made,
+            "UPDATE items SET code = 'z', title = CAST(x'6dff' AS TEXT)".into(),
+        ),
+        (
+            made,
+            format!("INSERT INTO items (code, title) VALUES ('z', {GROWN})"),
+        ),
+    ] {
+        for together in [false, true] {
+            let context = format!("{then}, together: {together}");
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let mut peers = peers_in(&world, 2, ITEMS_AND_TAGS, items_and_tags).await;
+            for (name, does) in [("a", first), ("b", &then)] {
+                peers[1]
+                    .run(&format!(
+                        "CREATE TRIGGER on_{name} AFTER INSERT ON tags WHEN NEW.name = '{name}'
+                         BEGIN {does}; END"
+                    ))
+                    .await;
+            }
+            let (one, other) = peers.split_at_mut(1);
+            let (one, other) = (&mut one[0], &mut other[0]);
+            let mut batches = Vec::new();
+            for name in ["a", "b", "c"] {
+                one.run(&format!("INSERT INTO tags VALUES ('{name}', 'red', NULL)"))
+                    .await;
+                batches.push(one.push(&mut hub).await);
+            }
+            if together {
+                batches = vec![batches.concat()];
+            }
+            other.replica = other.replica.clone().testing_a_lowered_length_limit();
+            limit_length(&mut other.conn, 50_000).await;
+            for _ in 0..2 {
+                for batch in &batches {
+                    let applied = other.replica.apply(&mut other.conn, batch).await;
+                    let applied = applied.unwrap_or_else(|e| panic!("{context}: {e}"));
+                    let held = applied.held.len();
+                    assert!(held <= 1, "{context}: {:?}", applied.held);
+                    if held == 1 {
+                        assert_eq!(reasons_of(&applied), [ANSWERED], "{context}");
+                    }
+                }
+                assert_eq!(other.lines(ITEM_ROWS).await, ["- grey"], "{context}");
+                assert_eq!(other.lines(TAG_ROWS).await, ["a red -", "c red -"]);
+                assert!(sent_by(other).await.is_empty(), "{context}");
+            }
+            world.later(5);
+            other.run("UPDATE items SET code = 'y'").await;
+            let mut sent = sent_by(other).await;
+            sent.retain(|c| c.clock.wall_ms > 0 && c.field != DELETED);
+            assert_eq!(fields_of(&sent), ["code"], "{context}");
+            other.run("DROP TRIGGER on_b").await;
+            let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
+            assert!(applied.held.is_empty(), "{context}: {:?}", applied.held);
+            assert_eq!(other.int("SELECT count(*) FROM tags").await, 3);
         }
     }
 }
@@ -2529,6 +3339,9 @@ async fn a_release_forgets_every_edit_sent_through_it_and_no_other() {
         // Some releases bring nothing, and some leave most of what is remembered.
         let last = a.int("SELECT max(seq) FROM fongo_bases").await;
         through += (last - through) * (round % 4) / 4;
+        // As once sent and acknowledged: the base of an edit still waiting stays.
+        a.run(&format!("DELETE FROM fongo_outbox WHERE seq <= {through}"))
+            .await;
         replica.release_bases(&mut a.conn, through).await.unwrap();
         expected.retain(|_, seq| *seq > through);
         let left: Vec<String> = expected.iter().map(|(c, s)| format!("{c} {s}")).collect();
@@ -2539,6 +3352,7 @@ async fn a_release_forgets_every_edit_sent_through_it_and_no_other() {
             left.len()
         );
     }
+    a.run("DELETE FROM fongo_outbox").await;
     replica.release_bases(&mut a.conn, i64::MAX).await.unwrap();
     assert_eq!(a.int("SELECT count(*) FROM fongo_bases").await, 0);
 }
@@ -3527,7 +4341,7 @@ async fn a_field_unknown_when_its_changes_arrived_is_merged_by_its_later_strateg
     b.replica.resend(&mut b.conn).await.unwrap();
     let outbox = b.replica.outbox(&mut b.conn, u32::MAX).await.unwrap();
     b.replica
-        .acknowledge(&mut b.conn, outbox.through)
+        .acknowledge(&mut b.conn, outbox.through, &outbox.changes)
         .await
         .unwrap();
     let resent = outbox.changes;
@@ -4686,6 +5500,7 @@ async fn limit_variables(conn: &mut SqliteConnection, variables: c_int) {
 }
 
 /// Lowers, or raises, the longest text or blob `conn` stores to `bytes`.
+#[cfg(feature = "testing")]
 async fn limit_length(conn: &mut SqliteConnection, bytes: c_int) {
     let mut handle = support::lock(conn).await;
     // SAFETY: the handle is open and locked.
@@ -4702,6 +5517,7 @@ async fn limit_length(conn: &mut SqliteConnection, bytes: c_int) {
 /// held and reported by every apply, while the rest of its row applies, and goes in with the first
 /// apply on a connection that stores it, though nothing sends it again. So too where an apply is
 /// stopped at any of its statements and made again.
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_received_value_longer_than_the_connection_stores_is_held_until_it_can_be_stored() {
     const ROWS: &str = "SELECT code || ' ' || COALESCE(length(title), '-') FROM items ORDER BY 1";
@@ -4725,6 +5541,7 @@ async fn a_received_value_longer_than_the_connection_stores_is_held_until_it_can
             let mut hub = Vec::new();
             let sent = peers[0].push(&mut hub).await;
             let other = &mut peers[1];
+            other.replica = other.replica.clone().testing_a_lowered_length_limit();
             limit_length(&mut other.conn, 50_000).await;
             let mut stopped = false;
             if !raises {
@@ -4784,6 +5601,7 @@ async fn a_received_value_longer_than_the_connection_stores_is_held_until_it_can
 /// A row that cannot be without such a value waits whole, and says why; so it does where the value
 /// comes again on a connection that stores still less, and where a later registry is the first to
 /// declare its collection.
+#[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_row_that_needs_a_value_longer_than_the_connection_stores_waits_for_it() {
     const SCHEMA: &[&str] = &[
@@ -4812,6 +5630,7 @@ async fn a_row_that_needs_a_value_longer_than_the_connection_stores_waits_for_it
         let mut hub = Vec::new();
         let sent = one.push(&mut hub).await;
         for bytes in [50_000, 20_000, 100_000] {
+            other.replica = other.replica.clone().testing_a_lowered_length_limit();
             limit_length(&mut other.conn, bytes).await;
             let applied = other.replica.apply(&mut other.conn, &sent).await.unwrap();
             let held: Vec<_> = applied.held.iter().map(|h| h.reason).collect();
@@ -4822,7 +5641,7 @@ async fn a_row_that_needs_a_value_longer_than_the_connection_stores_waits_for_it
         }
         limit_length(&mut other.conn, 1_000_000).await;
         if !declared {
-            other.replica = Replica::new(both());
+            other.replica = Replica::new(both()).testing_a_lowered_length_limit();
             other.replica.install(&mut other.conn).await.unwrap();
         }
         let applied = other.replica.apply(&mut other.conn, &[]).await.unwrap();
@@ -4901,7 +5720,7 @@ async fn a_row_taking_more_variables_than_the_connection_binds_is_refused_at_ins
                 replica.collect(&mut from).await.unwrap();
                 let outbox = replica.outbox(&mut from, u32::MAX).await.unwrap();
                 replica
-                    .acknowledge(&mut from, outbox.through)
+                    .acknowledge(&mut from, outbox.through, &outbox.changes)
                     .await
                     .unwrap();
                 let applied = replica.apply(&mut to, &outbox.changes).await;
@@ -8724,7 +9543,7 @@ async fn nothing_is_written_in_a_database_without_a_journal_until_it_has_one() {
         refused.push(replica.resume(conn, Resume::Send).await);
         refused.push(replica.resend(conn).await.map(drop));
         refused.push(replica.give_way(conn).await.map(drop));
-        refused.push(replica.acknowledge(conn, 1).await);
+        refused.push(replica.acknowledge(conn, 1, &[]).await);
         refused.push(replica.release_bases(conn, 1).await.map(drop));
         refused.push(replica.uninstall(conn).await);
         for (n, refused) in refused.into_iter().enumerate() {

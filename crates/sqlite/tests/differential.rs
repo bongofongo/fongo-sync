@@ -914,7 +914,9 @@ impl<'s> Both<'s> {
         }
         peer.apply(conn, &sql_in).await.unwrap();
         let outbox = peer.outbox(conn, 1_000_000).await.unwrap();
-        peer.acknowledge(conn, outbox.through).await.unwrap();
+        peer.acknowledge(conn, outbox.through, &outbox.changes)
+            .await
+            .unwrap();
         self.taken[i].extend(sql_in);
         self.taken[i].extend(outbox.changes.iter().cloned());
         let sql_out = netted(&outbox.changes);
@@ -1277,7 +1279,7 @@ fn a_key_changed_away_and_back_does_not_overwrite_a_concurrent_note() {
             peer.1.collect(&mut peer.0).await.unwrap();
             let outbox = peer.1.outbox(&mut peer.0, 1000).await.unwrap();
             peer.1
-                .acknowledge(&mut peer.0, outbox.through)
+                .acknowledge(&mut peer.0, outbox.through, &outbox.changes)
                 .await
                 .unwrap();
             outbox.changes
@@ -1333,7 +1335,10 @@ fn a_natural_row_removed_and_made_again_sends_the_fields_it_left_null() {
         }
         replica.collect(&mut conn).await.unwrap();
         let first = replica.outbox(&mut conn, 1000).await.unwrap();
-        replica.acknowledge(&mut conn, first.through).await.unwrap();
+        replica
+            .acknowledge(&mut conn, first.through, &first.changes)
+            .await
+            .unwrap();
         world.later(1000);
         for sql in [
             "DELETE FROM tags",
@@ -1568,7 +1573,7 @@ fn a_natural_row_removed_and_made_again_outlives_an_earlier_removal_elsewhere() 
             peer.1.collect(&mut peer.0).await.unwrap();
             let outbox = peer.1.outbox(&mut peer.0, 1000).await.unwrap();
             peer.1
-                .acknowledge(&mut peer.0, outbox.through)
+                .acknowledge(&mut peer.0, outbox.through, &outbox.changes)
                 .await
                 .unwrap();
             outbox.changes

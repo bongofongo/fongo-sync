@@ -397,7 +397,10 @@ async fn run(conn: &mut SqliteConnection, statements: &[String]) {
 async fn send(replica: &Replica, from: &mut SqliteConnection, to: &mut SqliteConnection) {
     replica.collect(from).await.unwrap();
     let outbox = replica.outbox(from, u32::MAX).await.unwrap();
-    replica.acknowledge(from, outbox.through).await.unwrap();
+    replica
+        .acknowledge(from, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     replica.apply(to, &outbox.changes).await.unwrap();
 }
 
@@ -1204,7 +1207,10 @@ async fn a_found_row_ticks_after_the_rows_of_its_millisecond() {
         .await;
         replica.collect(&mut a).await.unwrap();
         let o = replica.outbox(&mut a, u32::MAX).await.unwrap();
-        replica.acknowledge(&mut a, o.through).await.unwrap();
+        replica
+            .acknowledge(&mut a, o.through, &o.changes)
+            .await
+            .unwrap();
         world.later(1000);
         run(
             &mut a,
@@ -1439,7 +1445,10 @@ async fn books_a_deleted_author_let_go_of_are_one_step_with_the_deletion() {
     .await;
     replica.collect(&mut a).await.unwrap();
     let sent = replica.outbox(&mut a, u32::MAX).await.unwrap();
-    replica.acknowledge(&mut a, sent.through).await.unwrap();
+    replica
+        .acknowledge(&mut a, sent.through, &sent.changes)
+        .await
+        .unwrap();
     run(
         &mut a,
         &[
@@ -1586,7 +1595,10 @@ async fn a_row_written_back_between_steps_sends_what_two_collects_would() {
         .await;
         replica.collect(&mut a).await.unwrap();
         let outbox = replica.outbox(&mut a, u32::MAX).await.unwrap();
-        replica.acknowledge(&mut a, outbox.through).await.unwrap();
+        replica
+            .acknowledge(&mut a, outbox.through, &outbox.changes)
+            .await
+            .unwrap();
         world.later(100);
         run(
             &mut a,
@@ -1951,7 +1963,7 @@ async fn a_step_that_grows_to_every_row_gave_up_fewer_than_it_takes() {
     }
 }
 
-/// A book naming an author the kernel has not given an entity waits, and is first of the rows to
+/// A book naming an author that cannot be sent waits as the author does, both first of the rows to
 /// collect: a step whose rows all wait takes more, so steps of one go on past it to the rest.
 #[tokio::test]
 async fn steps_go_on_past_a_row_that_waits() {
@@ -1968,14 +1980,10 @@ async fn steps_go_on_past_a_row_that_waits() {
     )
     .await;
     replica.collect(&mut a).await.unwrap();
-    // As the kernel's own writes are, so the author is neither marked nor mapped.
+    // Its name is not UTF-8, so it waits, and what names it with it.
     run(
         &mut a,
-        &[
-            "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 1)".into(),
-            "INSERT INTO authors (id, name) VALUES (1, 'unknown')".into(),
-            "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 0)".into(),
-        ],
+        &["INSERT INTO authors (id, name) VALUES (1, CAST(x'6dff' AS TEXT))".into()],
     )
     .await;
     world.later(1);
@@ -2009,7 +2017,8 @@ async fn steps_go_on_past_a_row_that_waits() {
         assert!(steps < 20, "steps of one never got past the row that waits");
     }
     let left = replica.inspect(&mut a).await.unwrap().uncollected;
-    assert_eq!(left, [("books".to_string(), "[1]".to_string())]);
+    let waits = |collection: &str| (collection.to_string(), "[1]".to_string());
+    assert_eq!(left, [waits("authors"), waits("books")]);
 }
 
 /// A book on a shelf a merge gave up, and another shelf, removed in one millisecond, the shelf
@@ -2081,9 +2090,8 @@ fn an_author_made_again_with_its_book_in_one_millisecond_is_one_step() {
     }
 }
 
-/// Books each written alone, `n` of them, and `wait` books naming authors the kernel has not
-/// given an entity, which cannot be collected yet, written before them (`head`), among them
-/// (`middle`) or after them (`tail`).
+/// Books each written alone, `n` of them, and `wait` books whose titles are not UTF-8, which cannot
+/// be collected yet, written before them (`head`), among them (`middle`) or after them (`tail`).
 async fn waiting_and_new(
     world: &World,
     n: usize,
@@ -2102,20 +2110,6 @@ async fn waiting_and_new(
     )
     .await;
     replica.collect(&mut a).await.unwrap();
-    // As the kernel's own writes are, so the authors are neither marked nor mapped.
-    run(
-        &mut a,
-        &[
-            "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 1)".into(),
-            format!(
-                "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {})
-                 INSERT INTO authors (id, name) SELECT i, 'unknown' FROM k",
-                wait.max(1)
-            ),
-            "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 0)".into(),
-        ],
-    )
-    .await;
     let at = match place {
         "head" => 0,
         "middle" => n / 2,
@@ -2141,8 +2135,8 @@ async fn waiting_and_new(
                 run(
                     &mut a,
                     &[format!(
-                        "INSERT INTO books (id, shelf_id, title, author_id, seen)
-                         VALUES ({w}, 1, 'waits', {w}, 0)"
+                        "INSERT INTO books (id, shelf_id, title, seen)
+                         VALUES ({w}, 1, CAST(x'6dff' AS TEXT), 0)"
                     )],
                 )
                 .await;
@@ -2158,8 +2152,8 @@ async fn waiting_and_new(
                 run(
                     &mut a,
                     &[format!(
-                        "INSERT INTO books (id, shelf_id, title, author_id, seen)
-                         VALUES ({w}, 1, 'waits', {w}, 0)"
+                        "INSERT INTO books (id, shelf_id, title, seen)
+                         VALUES ({w}, 1, CAST(x'6dff' AS TEXT), 0)"
                     )],
                 )
                 .await;

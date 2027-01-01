@@ -258,8 +258,11 @@ pub enum Problem {
     NewerApplication { collection: String, field: String },
     /// The registry cannot be used on this database: the tables lack what it names, it gives a
     /// field another kind than a registry the database was installed under, or a trigger of the
-    /// application's has a name reserved to the kernel. A fault of the application's.
-    #[error("the application's sync registry does not fit this database")]
+    /// application's has a name reserved to the kernel. Or the application's connection cannot be
+    /// used, as where a hook lowered `SQLITE_LIMIT_LENGTH` on it ([`KernelError::LengthLimit`]). A
+    /// fault of the application's: nothing kept is lost, and a sync that met it backs off as any
+    /// that failed.
+    #[error("the application's sync registry or connection does not fit this database")]
     Registry(#[source] KernelError),
     /// Another connection held the database past the busy timeout.
     #[error("the library is busy")]
@@ -292,7 +295,8 @@ impl Problem {
             }
             KernelError::Registry(_)
             | KernelError::FileKind { .. }
-            | KernelError::Reserved { .. } => Problem::Registry(error),
+            | KernelError::Reserved { .. }
+            | KernelError::LengthLimit { .. } => Problem::Registry(error),
             KernelError::Sqlite { code, .. } if busy(code) => Problem::Busy,
             KernelError::Sql(e) => Problem::of_sql(e),
             other => Problem::Kernel(other),

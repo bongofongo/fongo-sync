@@ -7,15 +7,15 @@ use std::future::Future;
 use fongo_sync_client::protocol::{DeviceId, LibraryId};
 use fongo_sync_client::sqlite::{Error as KernelError, Installed};
 use fongo_sync_client::{
-    Credentials, DeviceList, Error as ClientError, Registered, Removal, Standing, Transport,
-    WrapListing,
+    Credentials, DeviceList, Error as ClientError, FileStore, Registered, Removal, Request,
+    Response, Standing, Transport, TransportError, WrapListing,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
 use crate::hosted::{Link, LinkSeen};
 use crate::library::{BoxError, Hooks, Library, Problem, Step};
-use crate::notices::{self, Told};
+use crate::notices::{self, NoticesError, Told};
 use crate::round::{SyncError, SyncLock};
 
 /// How a device came to its library, kept with its credentials so that an attempt whose answer
@@ -143,7 +143,7 @@ pub trait CredentialStore: Send + Sync {
     /// Removes the identity stored; where none is, does nothing.
     fn remove(&self) -> impl Future<Output = Result<(), BoxError>> + Send;
 
-    /// Removes an identity that failed to load during [`Library::leave`].
+    /// Removes an identity that failed to load during [`Library::leave_and_discard`].
     /// The library calls the returned function under the sync lock if the
     /// confirmation read errors or uninstall fails. On success
     /// [`Self::remove_next`] can finish any deferred cleanup. By default this
@@ -253,9 +253,10 @@ pub enum MembershipError {
     /// rows in that library again.
     #[error("this device still holds the credentials of a library it synced with")]
     LeftOver,
-    /// The store still holds an identity after it was removed: the device's own after a leave,
-    /// which did nothing more, so that the library syncs as before; or the one a move stored, which
-    /// the next leave, create, join or move removes again.
+    /// The store still holds an identity after it was removed: the device's own after a leave, or
+    /// the one a move stored, which the next leave, create, join or move removes again. After
+    /// [`Library::leave_and_discard`] of a library that syncs nothing more was done, so that it syncs
+    /// as before; after [`Library::leave`] sync is off, and leaving again removes the identity.
     #[error("the device's credentials could not be removed")]
     NotRemoved,
     /// A move, the devices or a device's removal was asked of a library that does not sync.
@@ -265,6 +266,34 @@ pub enum MembershipError {
     /// library this one syncs with.
     #[error("the device's credentials for this library are not stored")]
     NoIdentity,
+    /// A leave, a move or this device's own removal would lose something for good, or put it out of
+    /// this device's reach. The device syncs as before, and nothing was changed, here or on the
+    /// server, but where a move found it only as the database was to move, the old library's log
+    /// having been read on since the look: the new library is registered by then, and its
+    /// credentials stay stored beside the device's own, so that the move called again goes to it
+    /// rather than make another. [`Library::leave`] says what
+    /// each count holds, and [`Library::remake`] how a move's differ: rows with `changes`,
+    /// `files`, and at least `unread` envelopes, as one page of the log is looked at, or `None`
+    /// where the server could not say. `notices` are those a leave would forget unseen; a move and a
+    /// device's removal keep them, so it is 0 there. Sync, upload and fetch, show the notices and
+    /// mark them seen ([`Library::mark_seen`]), then call again; or, once the user was told and
+    /// chose it, use the call whose name ends in `_and_discard`.
+    #[error(
+        "this would lose what only this device or the server holds: {changes} changed rows, \
+         {files} files, {} envelopes not read and {notices} notices not seen",
+        unread.map_or("an unknown number of".into(), |n| n.to_string())
+    )]
+    WouldLose {
+        changes: u64,
+        files: u64,
+        unread: Option<u64>,
+        notices: u64,
+    },
+    /// Whether a leave or a move would lose anything could not be told, as where the server could
+    /// not be reached. Nothing was changed, here or on the server. Call again, or, once the user
+    /// was told and chose it, use the call whose name ends in `_and_discard`.
+    #[error("what would be lost could not be checked")]
+    NotChecked(#[source] ClientError),
     /// The remote library changed or a queued sync observed a new local replica.
     /// The requested operation did not run.
     #[error("the linked library or local replica changed meanwhile")]
@@ -289,7 +318,8 @@ pub enum MembershipError {
     RemakeUnfinished,
     /// The database moved to a library whose credentials are not stored registered, as when they
     /// were lost: nothing was changed. Follow the library it moved to with its recovery code, or
-    /// make it anew again.
+    /// make it anew again with [`Library::remake_and_discard`]. From [`Library::finish_move`], also
+    /// that the database has not moved: call [`Library::remake`] or [`Library::follow`] again.
     #[error("the move cannot be finished with the credentials stored")]
     MoveUnfinished,
     /// The client could not prepare or commit the move. A newer client layout
@@ -306,7 +336,8 @@ pub enum MembershipError {
     /// credentials, which registers nothing twice, and installs.
     #[error("sync could not begin on this library")]
     Install(#[source] Problem),
-    /// The kernel's tables are of a layout this build does not know: nothing was changed.
+    /// The kernel's tables, or, from [`Library::leave`], those of the notices, are of a layout this
+    /// build does not know: nothing was changed.
     #[error("this library was synced by a newer version of the application; update to leave it")]
     NewerKernel { found: i64 },
     #[error("the library's sync or attachment lock could not be taken")]
@@ -347,6 +378,91 @@ pub enum MembershipError {
     /// invisible character.
     #[error("a device's name for the site is 1 to 64 visible characters")]
     Label,
+}
+
+/// What a leave or a move does about what it would lose.
+pub(crate) enum Losses<'a, T, F> {
+    /// Refuses, having asked the server `from` reaches of the library given up, and `files`.
+    Refuse {
+        from: &'a T,
+        files: &'a F,
+    },
+    Discard,
+}
+
+/// What a leave's look for losses, which found none, learnt of the server.
+struct Look {
+    /// The envelopes not read, or `None` where no server could be asked.
+    unread: Option<u64>,
+    /// Whether the server holds what this device received, so that dropping it here is no loss.
+    holds: bool,
+}
+
+/// The transport of a call that asks no server, of which there is none.
+enum Nowhere {}
+
+impl Transport for Nowhere {
+    async fn send(&self, _: Request) -> Result<Response, TransportError> {
+        match *self {}
+    }
+}
+
+/// Why a look for what would be lost gave no leave to go ahead.
+pub(crate) fn losing(error: ClientError) -> MembershipError {
+    match error {
+        ClientError::WouldLose {
+            changes,
+            files,
+            unread,
+        } => MembershipError::WouldLose {
+            changes,
+            files,
+            unread,
+            notices: 0,
+        },
+        error => MembershipError::NotChecked(error),
+    }
+}
+
+/// [`losing`] for a leave, which would forget `notices` unseen besides.
+fn leaving(error: ClientError, notices: u64) -> MembershipError {
+    match losing(error) {
+        MembershipError::WouldLose {
+            changes,
+            files,
+            unread,
+            ..
+        } => MembershipError::WouldLose {
+            changes,
+            files,
+            unread,
+            notices,
+        },
+        // Found all the same, as changes and files are.
+        MembershipError::NotChecked(_) if notices > 0 => MembershipError::WouldLose {
+            changes: 0,
+            files: 0,
+            unread: None,
+            notices,
+        },
+        error => error,
+    }
+}
+
+/// The notices a leave would forget unseen ([`notices::untold`]).
+async fn unseen_notices(conn: &mut SqliteConnection) -> Result<u64, MembershipError> {
+    notices::untold(conn).await.map_err(of_notices)
+}
+
+/// Why the notices could not be counted or forgotten.
+fn of_notices(error: NoticesError) -> MembershipError {
+    match error {
+        NoticesError::Newer { found } => MembershipError::NewerKernel { found },
+        NoticesError::Database(error) => MembershipError::Database(error),
+        NoticesError::RevisionExhausted => {
+            unreachable!("neither counting nor forgetting takes a revision")
+        }
+    }
 }
 
 /// What the device asks the server.
@@ -463,59 +579,116 @@ impl<H: Hooks> Library<H> {
             .await
     }
 
-    /// Stops syncing on this device and keeps every application row. First removes
-    /// the identity from `store`, even if it cannot be decoded, and checks that it
+    /// Stops syncing on this device and keeps every application row, where nothing is lost by it.
+    ///
+    /// First looks for what would be, asking the library's server, which `transport` reaches, as the
+    /// identity in `store`, and `files`, the store [`Library::upload`] takes, or `&()` for an
+    /// application that keeps no files. Where there is anything, returns
+    /// [`MembershipError::WouldLose`] with the counts, and nothing is changed, here or on the
+    /// server: the device syncs as before. Sync, upload and fetch, then call again; or tell the user
+    /// what the counts say and, if they choose to give it up,
+    /// [`leave_and_discard`](Library::leave_and_discard).
+    ///
+    /// - `changes`: rows edited, added or deleted here that were not sent, those held back whole
+    ///   among them, and rows received that still wait to be written here. The rows here would stay
+    ///   as they are, but no other device would learn of them, and joining again does not send them
+    ///   as the changes they were. Values kept as this device's own, such as what a migration wrote
+    ///   ([`Resume::Baseline`](fongo_sync_client::sqlite::Resume::Baseline)), are not sent and not
+    ///   counted. Rows and fields a newer version of the application sent that this one cannot write are kept
+    ///   for its update. They are no loss while the server holds the library, but count where it
+    ///   deleted it, may delete it since the library is not entitled any more
+    ///   ([`fongo_sync_client::library_status`]), or cannot be asked, since this may be the last
+    ///   copy: have the user renew the subscription or update the
+    ///   application, which then writes them, or choose to give them up with
+    ///   [`leave_and_discard`](Library::leave_and_discard). A server that offers no files cannot say
+    ///   whether the library is entitled, so there they always count, though all is well with it:
+    ///   only an update or `leave_and_discard` lets such a device go.
+    /// - `files`: files this device would lose or keep from the others: each that a row names unless
+    ///   `files` holds it and the server has it complete, those queued for upload, and those sent
+    ///   whose claim the server does not have yet. A file let go of ([`Library::may_drop`]) or never
+    ///   fetched counts whatever other devices there are, since nothing says that they are still in
+    ///   use: [`Library::fetch`] it first. A deleted row names its files until
+    ///   [`Library::purge`] clears them.
+    /// - `unread`: envelopes in the library's log this device has not read, one at which its sync is
+    ///   stopped included, for want of an update or of a device the server lists. An envelope it
+    ///   refused is passed over ([`refused`](fongo_sync_client::SyncReport::refused)). That is at
+    ///   least how many there are: one page of the log is looked at.
+    /// - `notices`: notices not marked seen of what is told nowhere else, which a leave forgets: a
+    ///   conflict, an envelope refused or one of the application's own ([`Library::tell`]). Show them
+    ///   ([`Library::unseen_notices_page`]) and mark them seen. One only a newer version of the
+    ///   application can read counts too, until that version marks it or it is given up.
+    ///
+    /// Where that cannot be told, nothing is changed either: [`MembershipError::NotChecked`] where
+    /// the server could not be asked, no longer answers this device, as once it was removed, or
+    /// serves another log than this device read, where the store cannot serve a file now, or while
+    /// capture is suspended; `unread` is `None` in place of that error where changes, files or
+    /// notices were found all the same. [`MembershipError::Store`] where the credentials to ask with
+    /// cannot be read, and [`MembershipError::NewerKernel`] where a newer version of the application
+    /// laid the notices down. Where the server says that it deleted the library,
+    /// only what is here can be lost, `changes` and the uploads that wait; one that has no such
+    /// library may only be another server.
+    /// [`fongo_sync_client::check_leave`] says what is asked.
+    ///
+    /// The look is of that moment. What is written here after it is found in the transaction that
+    /// uninstalls, which holds SQLite's write lock, and the leave refused with those rows in
+    /// `changes`, or with what was told since in `notices`. Another process's transfers and syncs are
+    /// kept out by their locks. What can still be missed is an envelope another device appends after the
+    /// look, which stays on the server for the devices that remain and the recovery code, and a file
+    /// the application drops from its store in that time other than by [`Library::evict`].
+    ///
+    /// Then removes change capture and the kernel and client tables, and only then the identity from
+    /// `store`, checking that it is gone. If interrupted between the two, or where the store fails or
+    /// keeps the identity ([`MembershipError::NotRemoved`]), sync is off with the identity left over
+    /// ([`MembershipError::LeftOver`]): call it again. A library that
+    /// does not sync has only `notices` to lose: nothing is asked, `unread` is `None`, and with none
+    /// unseen stored identities and notices are removed.
+    ///
+    /// A notice of those `notices` counts that is told once the look for them is over, while `store`
+    /// removes the identity, is not forgotten: this returns `Ok` and [`Library::notices`] still
+    /// lists it, unseen. Show it then; a later leave is refused for it until it is marked seen.
+    ///
+    /// Where sync is installed and `store` holds no identity, as when
+    /// [`leave_and_discard`](Library::leave_and_discard) was interrupted, or only the database came
+    /// back from a backup, no server can be asked. Then `changes` are looked for, and of `files`
+    /// what can be told here: those a row names that `files` lacks, those queued for upload and
+    /// those sent whose claim the server does not have yet
+    /// ([`fongo_sync_client::check_leave_offline`]). Where there are any,
+    /// [`MembershipError::WouldLose`] with `unread` `None`, and otherwise this finishes the leave.
+    /// What only the server holds is out of this device's reach by then but for the recovery code,
+    /// with which it can join again only once it left.
+    ///
+    /// The files a row names stay with the application's store. Have the user save the recovery
+    /// code before the last device leaves ([`Credentials::recovery_code`]): only it reads the
+    /// library again.
+    pub async fn leave<T: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        transport: &T,
+        store: &S,
+        files: &F,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<(), MembershipError> {
+        let losses = Losses::Refuse {
+            from: transport,
+            files,
+        };
+        self.leave_with(store, losses, &now).await
+    }
+
+    /// [`Library::leave`] without looking at what is lost: what was not sent is lost to the
+    /// library for good, edits and deletions alike, queued uploads are dropped, and what this device
+    /// has not read or fetched stays on the server, out of its reach. Notices not seen are
+    /// forgotten. Only for a user who was told so and chose it, as after [`MembershipError::WouldLose`] or [`MembershipError::NotChecked`],
+    /// or to finish a leave that was interrupted. Asks the server nothing, so it works offline.
+    ///
+    /// First removes the identity from `store`, even if it cannot be decoded, and checks that it
     /// is gone. A storage error returns [`MembershipError::Store`] and an identity
     /// still present returns [`MembershipError::NotRemoved`], both before uninstalling.
     /// If removal itself fails while the kernel is installed, the library tries
     /// to restore the loaded identity only if a fresh read confirms it is gone.
     ///
-    /// What was not sent is lost to the library for good, edits and deletions alike: the rows here
-    /// stay as they are, no other device learns of them, and joining again does not send them as
-    /// the changes they were. Queued uploads are dropped, so a file whose bytes only this device
-    /// holds never reaches the others. A file a row here names that this device let go of
-    /// ([`Library::may_drop`]) or never fetched stays on the server, out of this device's reach;
-    /// where this was the last device, only the recovery code still reads it, so have the user save
-    /// that first ([`Credentials::recovery_code`]).
-    ///
-    /// Nothing here checks for any of this, or says that it was given up. An application can check
-    /// first, in this order. These checks cover what the library can tell, in one process, at that
-    /// moment: a write made after or between them, by any process, is not covered.
-    ///
-    /// - The log is read: the last [`Library::sync`] succeeded, its
-    ///   [`Synced::needs_another_round`](crate::Synced::needs_another_round) is false, and its
-    ///   [`Synced::last`](crate::Synced::last) report has neither
-    ///   [`blocked`](fongo_sync_client::SyncReport::blocked) nor
-    ///   [`newer`](fongo_sync_client::SyncReport::newer). An envelope this device refused is
-    ///   passed over all the same: [`refused`](fongo_sync_client::SyncReport::refused) lists those
-    ///   of each round, and [`FilesReport::skipped`](fongo_sync_client::FilesReport::skipped) of
-    ///   the last report's `files` is true where this device has skipped one, or cannot tell.
-    /// - The files sent are claimed, where the library has any: that report's
-    ///   [`files`](fongo_sync_client::SyncReport::files) has `offered` true, and `refused` and
-    ///   `failed` `None`. A sync succeeds without its claims, and the server may then delete files
-    ///   the log names.
-    /// - The changes captured here are sent:
-    ///   [`Replica::nothing_pending`](fongo_sync_client::sqlite::Replica::nothing_pending) of
-    ///   [`Library::replica`] is true. It does not count values kept as this device's own, such as
-    ///   what a migration wrote ([`Resume::Baseline`](fongo_sync_client::sqlite::Resume::Baseline)),
-    ///   which are not sent, nor rows received that still wait to be written here
-    ///   ([`Applied::waiting`](fongo_sync_client::sqlite::Applied::waiting)).
-    /// - Every file is held here: page through
-    ///   [`Replica::files`](fongo_sync_client::sqlite::Replica::files), ask
-    ///   [`FileStore::open`](fongo_sync_client::FileStore::open) for each, and
-    ///   [`Library::fetch`] those the store does not have.
-    /// - The files held are uploaded: a [`Library::upload`] run returned a
-    ///   [`TransferReport`](fongo_sync_client::TransferReport) with `offered` true, `stopped`
-    ///   `None`, and `parked`, `away` and `waiting` 0, and [`Library::queued_uploads`] is then
-    ///   empty. That list alone leaves out contents no run has looked at yet: one run looks at
-    ///   4,000 at most, and does not say whether more remain, so run it again where the library
-    ///   names more. It also leaves out files recorded as
-    ///   [`NotOnServer`](fongo_sync_client::FileRefusal::NotOnServer), held neither by the server
-    ///   nor here, which [`Library::file_status`] tells.
-    ///
     /// Next removes change capture and the kernel and client tables, then any
     /// identity saved for a move, then the notices ([`Library::notices`]) and the
-    /// last round's findings. If interrupted, call `leave` again to finish. Leaving
+    /// last round's findings. If interrupted, call it again to finish. Leaving
     /// a library that does not sync still removes stored identities and notices.
     ///
     /// Checks for a newer kernel layout ([`MembershipError::NewerKernel`]) and,
@@ -533,13 +706,84 @@ impl<H: Hooks> Library<H> {
     /// one removes it ([`Library::remove_device`]). Forget the device's schedule too
     /// ([`crate::Scheduler::forget`]). Takes the turn and the sync lock as [`Library::sync`]
     /// does.
-    pub async fn leave<S: CredentialStore>(&self, store: &S) -> Result<(), MembershipError> {
+    pub async fn leave_and_discard<S: CredentialStore>(
+        &self,
+        store: &S,
+    ) -> Result<(), MembershipError> {
+        self.leave_with(store, Losses::<Nowhere, ()>::Discard, &|| 0)
+            .await
+    }
+
+    async fn leave_with<T: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        store: &S,
+        losses: Losses<'_, T, F>,
+        now: &(impl Fn() -> u64 + Sync),
+    ) -> Result<(), MembershipError> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
         let _transfers = self.exclude_transfers()?;
         let mut conn = self.connect().await.map_err(MembershipError::Database)?;
         let absent = self.check_leave_layouts(&mut conn).await? == Installed::Absent;
         let loaded = store.load().await;
+        let refuses = matches!(losses, Losses::Refuse { .. });
+        let unseen = match refuses {
+            true => unseen_notices(&mut conn).await?,
+            false => 0,
+        };
+        // Nothing of a library that does not sync is looked for, but its notices are forgotten too.
+        if absent && unseen > 0 {
+            return Err(MembershipError::WouldLose {
+                changes: 0,
+                files: 0,
+                unread: None,
+                notices: unseen,
+            });
+        }
+        if let Losses::Refuse { from, files } = losses
+            && !absent
+        {
+            let replica = self.replica();
+            let look = match loaded.map_err(MembershipError::Store)? {
+                Some(Identity { credentials, .. }) => {
+                    let holds = fongo_sync_client::check_leave(
+                        &mut conn,
+                        replica,
+                        from,
+                        &credentials,
+                        files,
+                        now,
+                    )
+                    .await
+                    .map_err(|error| leaving(error, unseen))?;
+                    Look {
+                        unread: Some(0),
+                        holds,
+                    }
+                }
+                // Nothing of the library can be asked for, now or later, so what is here is all
+                // there is to give up.
+                None => {
+                    fongo_sync_client::check_leave_offline(&mut conn, replica, files)
+                        .await
+                        .map_err(|error| leaving(error, unseen))?;
+                    Look {
+                        unread: None,
+                        holds: false,
+                    }
+                }
+            };
+            // The credentials go only once this found, in the transaction that uninstalls, that
+            // nothing was written since: a refusal then never depends on putting them back. Where
+            // this stops between the two, they are left over, which the next leave removes.
+            self.uninstall_for_leave(&mut conn, Some(look)).await?;
+            self.forget_synced_as();
+            store.remove().await.map_err(MembershipError::Store)?;
+            if (store.load().await.map_err(MembershipError::Store)?).is_some() {
+                return Err(MembershipError::NotRemoved);
+            }
+            return self.forget_left(&mut conn, store, refuses).await;
+        }
         let (identity, restore) = if loaded.is_err() && !absent {
             // A locked keychain leaves no identity to restore. Check for
             // writers and, in rollback journal mode, readers that would
@@ -581,7 +825,7 @@ impl<H: Hooks> Library<H> {
             Err(e) => Err(MembershipError::Store(e)),
             Ok(None) if absent => Ok(()),
             // Include both transaction boundaries in the restoration path.
-            Ok(None) => self.uninstall_for_leave(&mut conn).await,
+            Ok(None) => self.uninstall_for_leave(&mut conn, None).await,
         };
         if !absent && result.is_err() {
             if let Some(restore) = restore {
@@ -591,13 +835,25 @@ impl<H: Hooks> Library<H> {
             }
         }
         result?;
+        self.forget_left(&mut conn, store, refuses).await
+    }
+
+    /// Forgets what is kept beside the identity and the kernel's tables, both gone, of a library
+    /// left. With `keep_untold`, a notice told since the leave found none unseen stays: the notice
+    /// turn is not held while the store works, which may wait for the user or itself tell one.
+    async fn forget_left<S: CredentialStore>(
+        &self,
+        conn: &mut SqliteConnection,
+        store: &S,
+        keep_untold: bool,
+    ) -> Result<(), MembershipError> {
         self.forget_synced_as();
         drop_next(store).await?;
         let _notices = self.notice_turn.lock().await;
-        notices::forget(&mut conn)
+        notices::forget(conn, keep_untold)
             .await
-            .map_err(MembershipError::Database)?;
-        let _ = self.refresh_unseen(&mut conn).await;
+            .map_err(of_notices)?;
+        let _ = self.refresh_unseen(conn).await;
         Ok(())
     }
 
@@ -659,8 +915,8 @@ impl<H: Hooks> Library<H> {
         Ok(identity)
     }
 
-    /// Removes `device`, such as a lost phone, from the library this one syncs with, as the
-    /// device's identity in `store`, whose server `transport` reaches. The ids are those
+    /// Removes `device`, not this one but another, such as a lost phone, from the library this one
+    /// syncs with, as the device's identity in `store`, whose server `transport` reaches. The ids are those
     /// [`Library::list_devices`] gives. From then on the server refuses the removed
     /// device: its next sync fails so, which stops its schedule
     /// ([`Stop::DeviceRemoved`](crate::Stop::DeviceRemoved)), and what it had not sent does not
@@ -668,11 +924,8 @@ impl<H: Hooks> Library<H> {
     /// does not protect from, and how each [`Removal`] and refusal ([`MembershipError::Client`])
     /// reads. Call again after a lost answer: removing a removed device changes nothing.
     ///
-    /// A device may remove itself, and then keeps its rows, its identity and its record of the
-    /// library; to go for good it removes itself first and then leaves ([`Library::leave`]), since
-    /// a leave drops the credentials it asks with. The files it uploaded that nothing it sent names
-    /// stay on the server, whether it removes itself or only leaves, until the server has a grace
-    /// period for them ([`fongo_sync_client::remove_this_device`]). [`MembershipError::Off`] where
+    /// Naming this device fails with [`ClientError::ThisDevice`], having asked nothing: it removes
+    /// itself with [`Library::remove_this_device`]. [`MembershipError::Off`] where
     /// the library does not sync, and [`ClientError::MovedAway`] where a move stopped before its switch, as for
     /// [`Library::list_devices`]: a device of the library left is not removed from there. Takes
     /// the turn and the sync lock as [`Library::sync`] does.
@@ -686,20 +939,74 @@ impl<H: Hooks> Library<H> {
         let _turn = self.turn.lock().await;
         let _lock = self.membership_lock()?;
         let credentials = self.syncing_as(store).await?.credentials;
-        if device == credentials.device_id() {
-            let mut conn = self.connect().await.map_err(MembershipError::Database)?;
-            fongo_sync_client::remove_this_device(
-                &mut conn,
-                self.replica(),
-                transport,
-                &credentials,
-                now,
-            )
+        fongo_sync_client::remove_device(transport, &credentials, device, now)
             .await
-        } else {
-            fongo_sync_client::remove_device(transport, &credentials, device, now).await
-        }
-        .map_err(MembershipError::Client)
+            .map_err(MembershipError::Client)
+    }
+
+    /// Removes this device from the library it syncs with, as [`Library::remove_device`] removes
+    /// another. It keeps its rows, its identity and its record of the library, but can neither send
+    /// nor fetch from then on, so it is refused as [`Library::leave`] is where that would lose
+    /// something ([`MembershipError::WouldLose`]), with `files` as there; where that cannot be told,
+    /// the error is the [`MembershipError::Client`] that says why. Nothing was removed then.
+    ///
+    /// To go for good a device removes itself first and then leaves, since a leave drops the
+    /// credentials it asks with. The server no longer answers it by then, so [`Library::leave`]
+    /// returns [`MembershipError::WouldLose`] where something was written here since, where this
+    /// device keeps rows or fields this version cannot write, as this may be the last copy, or where
+    /// there are notices not seen, and otherwise [`MembershipError::NotChecked`] with
+    /// [`Standing::DeviceRemoved`]: then [`Library::leave_and_discard`] gives up nothing this call
+    /// did not look for, but what others sent since. This call does not count the notices, which it
+    /// keeps, nor those rows and fields while the server says that the library is entitled. Where
+    /// it is not, or the server offers no files and so cannot say, it is refused for them as a leave
+    /// is: update the application, or use [`Library::remove_this_device_and_discard`], which keeps
+    /// them here too. The files
+    /// it uploaded that nothing it sent names stay on the server, whether it removes itself or only leaves, until the server has a grace period for them
+    /// ([`fongo_sync_client::remove_this_device`]). Call again after a lost answer. Takes the turn
+    /// and the sync lock as [`Library::sync`] does, and keeps transfers out while it looks.
+    pub async fn remove_this_device<T: Transport, S: CredentialStore, F: FileStore>(
+        &self,
+        transport: &T,
+        store: &S,
+        files: &F,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Removal, MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let _transfers = self.exclude_transfers()?;
+        let credentials = self.syncing_as(store).await?.credentials;
+        let mut conn = self.connect().await.map_err(MembershipError::Database)?;
+        let replica = self.replica();
+        fongo_sync_client::remove_this_device(
+            &mut conn,
+            replica,
+            transport,
+            &credentials,
+            files,
+            now,
+        )
+        .await
+        .map_err(|error| match losing(error) {
+            MembershipError::NotChecked(error) => MembershipError::Client(error),
+            lost => lost,
+        })
+    }
+
+    /// [`Library::remove_this_device`] without looking at what is lost: what this device has not
+    /// sent reaches the others only if it rejoins with its stored credentials. Only for a user who
+    /// was told so and chose it.
+    pub async fn remove_this_device_and_discard<T: Transport, S: CredentialStore>(
+        &self,
+        transport: &T,
+        store: &S,
+        now: impl Fn() -> u64 + Sync,
+    ) -> Result<Removal, MembershipError> {
+        let _turn = self.turn.lock().await;
+        let _lock = self.membership_lock()?;
+        let credentials = self.syncing_as(store).await?.credentials;
+        fongo_sync_client::remove_this_device_and_discard(transport, &credentials, now)
+            .await
+            .map_err(MembershipError::Client)
     }
 
     async fn check_leave_layouts(
@@ -721,9 +1028,12 @@ impl<H: Hooks> Library<H> {
         Ok(installed)
     }
 
+    /// Uninstalls; after `look`, only where the rows it counted, such as those written since and
+    /// before this took the write lock, are none still, and every notice was seen.
     async fn uninstall_for_leave(
         &self,
         conn: &mut SqliteConnection,
+        look: Option<Look>,
     ) -> Result<(), MembershipError> {
         let _notices = self.notice_turn.lock().await;
         // Wait for writers and readers on SQLx's worker. Taking the lock
@@ -736,6 +1046,22 @@ impl<H: Hooks> Library<H> {
         // The store ran outside the database lock. Recheck both layouts
         // before uninstall drops all fongo_client_ tables.
         if self.check_leave_layouts(&mut tx).await? != Installed::Absent {
+            if let Some(Look { unread, holds }) = look {
+                let changes = match holds {
+                    true => self.replica().pending_rows(&mut tx).await,
+                    false => self.replica().kept_rows(&mut tx).await,
+                }
+                .map_err(|error| MembershipError::NotChecked(error.into()))?;
+                let notices = unseen_notices(&mut tx).await?;
+                if changes > 0 || notices > 0 {
+                    return Err(MembershipError::WouldLose {
+                        changes,
+                        files: 0,
+                        unread,
+                        notices,
+                    });
+                }
+            }
             self.replica()
                 .uninstall(&mut tx)
                 .await
@@ -1012,7 +1338,7 @@ mod tests {
         keychain.fail(Some(KeychainError::Unavailable));
         // Pause between removal and uninstall, after the initial lock check.
         let guard = library.notice_turn.lock().await;
-        let mut leave = Box::pin(library.leave(&store));
+        let mut leave = Box::pin(library.leave_and_discard(&store));
         tokio::select! {
             result = &mut leave => panic!("unexpected early leave result {result:?}"),
             waited = tokio::time::timeout(Duration::from_secs(5), async {

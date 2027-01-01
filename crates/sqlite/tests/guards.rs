@@ -15,6 +15,7 @@ use libsqlite3_sys as ffi;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::Counted;
+use support::statements::Statements;
 use support::visits::Visits;
 use support::world::World;
 
@@ -60,7 +61,10 @@ async fn titles(conn: &mut SqliteConnection) -> Vec<String> {
 
 async fn sent(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     outbox.changes
 }
 
@@ -121,6 +125,209 @@ async fn writes_made_while_suspended_are_not_lost_to_an_install() {
         sends(&sent(&replica, &mut c).await, "Middlemarch, a study"),
         "the write made while suspended is sent"
     );
+}
+
+/// A transport's answer that comes once the database was rebuilt, or an older copy of it was put
+/// back, names positions other changes wait at since: those stay to be sent, with an edit made
+/// beside them, whichever statement of the acknowledgment is the last to run.
+#[tokio::test]
+async fn an_acknowledgment_of_what_a_database_held_before_drops_nothing_made_since() {
+    for restored in [false, true] {
+        for in_transaction in [false, true] {
+            for stop in 1.. {
+                let case = format!("restored: {restored}, {in_transaction}, stopped at {stop}");
+                let world = World::new(41);
+                let mut c = database(&world, 0).await;
+                let replica = Replica::new(registry());
+                replica.install(&mut c).await.unwrap();
+                // What waits in the copy too was sent, and is dropped.
+                run(&mut c, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+                replica.collect(&mut c).await.unwrap();
+                let mut copy = world.copy(&mut c, 0).await;
+                run(
+                    &mut c,
+                    "INSERT INTO books (title) VALUES ('Romola'), ('Felix Holt')",
+                )
+                .await;
+                replica.collect(&mut c).await.unwrap();
+                let old = replica.outbox(&mut c, u32::MAX).await.unwrap();
+                if restored {
+                    world.restore(&mut copy, &mut c).await;
+                } else {
+                    replica.uninstall(&mut c).await.unwrap();
+                    run(&mut c, "DELETE FROM books").await;
+                    replica.install(&mut c).await.unwrap();
+                }
+                run(
+                    &mut c,
+                    "INSERT INTO books (title) VALUES ('Emma'), ('Persuasion')",
+                )
+                .await;
+                replica.collect(&mut c).await.unwrap();
+                run(&mut c, "INSERT INTO books (title) VALUES ('Shirley')").await;
+                let new = replica.outbox(&mut c, u32::MAX).await.unwrap();
+                assert!(
+                    !new.changes.is_empty() && new.through <= old.through,
+                    "{case}"
+                );
+
+                if in_transaction {
+                    run(&mut c, "BEGIN IMMEDIATE").await;
+                }
+                let statements = Statements::watch(&mut c).await;
+                statements.stop_at(stop);
+                let acknowledged = replica.acknowledge(&mut c, old.through, &old.changes).await;
+                let ended = statements.count() < stop;
+                statements.stop_at(0);
+                // Some statements, such as a commit, run to their end though interrupted.
+                assert!(acknowledged.is_ok() || !ended, "{case}: {acknowledged:?}");
+                if in_transaction && acknowledged.is_ok() {
+                    run(&mut c, "COMMIT").await;
+                } else if in_transaction {
+                    // SQLite may have ended it already, as it does for a write interrupted.
+                    let _ = sqlx::query("ROLLBACK").execute(&mut c).await;
+                }
+                let waiting = replica.outbox(&mut c, u32::MAX).await.unwrap();
+                let mut left = new.changes.clone();
+                if acknowledged.is_ok() {
+                    left.retain(|change| !old.changes.contains(change));
+                    assert_eq!(left.len() < new.changes.len(), restored, "{case}");
+                }
+                assert_eq!(waiting.changes, left, "{case}");
+                assert_eq!(waiting.through, new.through, "{case}");
+                // Again, as after a lost answer, and then with what was sent since.
+                replica
+                    .acknowledge(&mut c, old.through, &old.changes)
+                    .await
+                    .unwrap();
+                replica.collect(&mut c).await.unwrap();
+                let taken = sent(&replica, &mut c).await;
+                for title in ["Emma", "Persuasion", "Shirley"] {
+                    assert!(sends(&taken, title), "{case}: {title}");
+                }
+                let left = replica.outbox(&mut c, u32::MAX).await.unwrap();
+                assert!(left.changes.is_empty(), "{case}");
+                if ended {
+                    assert!(stop > 2, "{case}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The base of an edit still waiting to be sent is kept, though a transport releases bases through a
+/// position it read before the database was rebuilt or an older copy of it put back: a change made
+/// elsewhere without knowing the edit is still reported as a conflict with it.
+#[tokio::test]
+async fn releasing_the_bases_of_what_a_database_held_before_keeps_those_of_edits_not_yet_sent() {
+    let registry = || {
+        let books = Collection::minted("books", "books", "id")
+            .field_reporting_conflicts("title")
+            .field("isbn");
+        Registry::new(vec![books]).unwrap()
+    };
+    for restored in [false, true] {
+        let world = World::new(47);
+        let (mut a, mut b) = (database(&world, 0).await, database(&world, 1).await);
+        let replica = Replica::new(registry());
+        replica.install(&mut a).await.unwrap();
+        replica.install(&mut b).await.unwrap();
+        run(&mut b, "INSERT INTO books (title) VALUES ('Emma')").await;
+        replica.collect(&mut b).await.unwrap();
+        let emma = sent(&replica, &mut b).await;
+        replica.apply(&mut a, &emma).await.unwrap();
+        let mut copy = world.copy(&mut a, 0).await;
+        for title in ["Romola", "Felix Holt", "Shirley"] {
+            run(
+                &mut a,
+                &format!("INSERT INTO books (title) VALUES ('{title}')"),
+            )
+            .await;
+        }
+        replica.collect(&mut a).await.unwrap();
+        let old = replica.outbox(&mut a, u32::MAX).await.unwrap();
+        if restored {
+            world.restore(&mut copy, &mut a).await;
+        } else {
+            replica.uninstall(&mut a).await.unwrap();
+            run(&mut a, "DELETE FROM books").await;
+            replica.install(&mut a).await.unwrap();
+            replica.apply(&mut a, &emma).await.unwrap();
+        }
+        run(&mut a, "UPDATE books SET title = 'Mine'").await;
+        replica.collect(&mut a).await.unwrap();
+        let new = replica.outbox(&mut a, u32::MAX).await.unwrap();
+        assert!(!new.changes.is_empty() && new.through <= old.through);
+
+        replica
+            .acknowledge(&mut a, old.through, &old.changes)
+            .await
+            .unwrap();
+        replica.release_bases(&mut a, old.through).await.unwrap();
+        run(&mut b, "UPDATE books SET title = 'Theirs'").await;
+        replica.collect(&mut b).await.unwrap();
+        let theirs = sent(&replica, &mut b).await;
+        let applied = replica.apply(&mut a, &theirs).await.unwrap();
+        assert_eq!(applied.conflicts.len(), 1, "restored: {restored}");
+
+        // Once it is sent, and the log read past it, its base goes.
+        let new = sent(&replica, &mut a).await;
+        assert!(sends(&new, "Mine"));
+        replica.release_bases(&mut a, old.through).await.unwrap();
+        run(&mut b, "UPDATE books SET title = 'Theirs again'").await;
+        replica.collect(&mut b).await.unwrap();
+        let theirs = sent(&replica, &mut b).await;
+        let applied = replica.apply(&mut a, &theirs).await.unwrap();
+        assert!(applied.conflicts.is_empty(), "restored: {restored}");
+    }
+}
+
+/// Rows found as their collection is first installed are dated from no wall clock, in their order,
+/// so an older copy of the database put back dates them again as the database it replaced did: a
+/// value written there before that install waits at the position and the clock of the one sent, and
+/// is told from it by the value alone. It stays to be sent.
+#[tokio::test]
+async fn an_acknowledgment_leaves_another_value_at_the_position_and_clock_of_one_sent() {
+    let world = World::new(43);
+    let mut c = world.connect(0).await;
+    run(
+        &mut c,
+        "CREATE TABLE tags (tag TEXT NOT NULL PRIMARY KEY, colour TEXT)",
+    )
+    .await;
+    run(&mut c, "INSERT INTO tags VALUES ('sea', 'blue')").await;
+    let nothing = Replica::new(Registry::new(vec![]).unwrap());
+    nothing.install(&mut c).await.unwrap();
+    let mut copy = world.copy(&mut c, 0).await;
+    let tags = Collection::natural("tags", "tags", &["tag"])
+        .field("tag")
+        .field("colour");
+    let replica = Replica::new(Registry::new(vec![tags]).unwrap());
+    replica.install(&mut c).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    let old = replica.outbox(&mut c, u32::MAX).await.unwrap();
+
+    world.restore(&mut copy, &mut c).await;
+    run(&mut c, "UPDATE tags SET colour = 'green'").await;
+    replica.install(&mut c).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    let new = replica.outbox(&mut c, u32::MAX).await.unwrap();
+    let colour = |changes: &[Change]| {
+        let at = changes.iter().position(|c| c.field == "colour").unwrap();
+        (at, changes[at].clone())
+    };
+    let ((sent_at, sent), (at, waits)) = (colour(&old.changes), colour(&new.changes));
+    assert_eq!((at, new.through), (sent_at, old.through));
+    assert_eq!((waits.gid, waits.clock), (sent.gid, sent.clock));
+    assert_ne!(waits.value, sent.value);
+
+    replica
+        .acknowledge(&mut c, old.through, &old.changes)
+        .await
+        .unwrap();
+    let left = replica.outbox(&mut c, u32::MAX).await.unwrap();
+    assert_eq!(left.changes, [waits]);
 }
 
 /// An apply made while suspended would write a field the application wrote meanwhile without
@@ -323,6 +530,9 @@ enum Call {
     Refers,
     HeldFiles,
     NothingPending,
+    PendingRows,
+    KeptRows,
+    LongRows,
     PurgeStep,
     InstalledState,
     /// [`fongo_sync_sqlite::installed_state`], which takes no registry.
@@ -363,6 +573,9 @@ const CALLS: &[Call] = &[
     Call::Refers,
     Call::HeldFiles,
     Call::NothingPending,
+    Call::PendingRows,
+    Call::KeptRows,
+    Call::LongRows,
     Call::PurgeStep,
     Call::InstalledState,
     Call::InstalledStateUnregistered,
@@ -405,7 +618,7 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .await
             .map(|v| v.to_string()),
         Call::Outbox => replica.outbox(conn, 10).await.map(|_| String::new()),
-        Call::Acknowledge => replica.acknowledge(conn, 1).await.map(none),
+        Call::Acknowledge => replica.acknowledge(conn, 1, &[]).await.map(none),
         Call::Apply => replica.apply(conn, &[]).await.map(|_| String::new()),
         Call::ReleaseBases => replica.release_bases(conn, 1).await.map(none),
         Call::Merged => replica
@@ -444,6 +657,9 @@ async fn call(call: Call, replica: &Replica, conn: &mut SqliteConnection) -> Str
             .map(|_| String::new()),
         Call::HeldFiles => replica.files_to_claim(conn).await.map(|_| String::new()),
         Call::NothingPending => replica.nothing_pending(conn).await.map(|v| v.to_string()),
+        Call::PendingRows => replica.pending_rows(conn).await.map(|v| v.to_string()),
+        Call::KeptRows => replica.kept_rows(conn).await.map(|v| v.to_string()),
+        Call::LongRows => replica.long_rows(conn).await.map(|v| v.to_string()),
         Call::PurgeStep => replica
             .purge_step(conn, u64::MAX, None, 10)
             .await
@@ -674,12 +890,15 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             Installed | InstalledWithRegistry => ("Ok(true)".into(), true),
             Suspended => ("Ok(false)".into(), true),
             UncollectedRows => ("Ok(1)".into(), true),
+            // The one not collected, and the two whose changes wait in the outbox.
+            PendingRows | KeptRows => ("Ok(3)".into(), true),
+            LongRows => ("Ok(0)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             _ => ok(read),
         },
         Laid::Suspended | Laid::TriggersLost | Laid::OddFlag => match call {
             Install | InstallStep | Collect | CollectStep | Rescan | Apply | UncollectedRows
-            | PurgeStep => refused("Suspended"),
+            | PendingRows | KeptRows | LongRows | PurgeStep => refused("Suspended"),
             Installed | InstalledWithRegistry | Suspended => ("Ok(true)".into(), true),
             NothingPending => ("Ok(false)".into(), true),
             // Without a record, suspending records one.
@@ -731,7 +950,7 @@ fn expected(state: Laid, call: Call) -> (String, bool) {
             // It removes the client's tables too.
             Uninstall => ok(matches!(state, Laid::Absent)),
             Installed | InstalledWithRegistry => ("Ok(false)".into(), true),
-            UncollectedRows => ("Ok(0)".into(), true),
+            UncollectedRows | PendingRows | KeptRows | LongRows => ("Ok(0)".into(), true),
             _ => refused("NotInstalled"),
         },
     }
@@ -917,7 +1136,7 @@ async fn write(w: Writer, replica: &Replica, conn: &mut SqliteConnection) -> Res
         Writer::Resume => replica.resume(conn, Resume::Send).await,
         Writer::Suspend => replica.suspend(conn).await,
         Writer::Uninstall => replica.uninstall(conn).await,
-        Writer::Acknowledge => replica.acknowledge(conn, i64::MAX).await,
+        Writer::Acknowledge => replica.acknowledge(conn, i64::MAX, &[]).await,
         Writer::ReleaseBases => replica.release_bases(conn, i64::MAX).await,
         Writer::PurgeStep => replica.purge_step(conn, u64::MAX, None, 10).await.map(drop),
     }
@@ -2041,8 +2260,35 @@ async fn a_row_made_again_before_marks_are_set_aside_is_the_old_entity_changed()
     assert_eq!(replica.gid_of(&mut c, "books", 1).await.unwrap(), gid);
 }
 
+/// A row found when its collection is first installed that names one the kernel has no entity for,
+/// and that nothing marks, is adopted with it, both as the oldest writes.
+#[tokio::test]
+async fn a_found_row_naming_one_never_recorded_is_adopted_with_it() {
+    let world = World::new(24);
+    let mut c = database(&world, 0).await;
+    let books = Replica::new(Registry::new(vec![registry().collections()[0].clone()]).unwrap());
+    books.install(&mut c).await.unwrap();
+    // As the kernel's own writes are, so the book is neither marked nor mapped.
+    for sql in [
+        "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 1)",
+        "INSERT INTO books (id, title) VALUES (9, 'Middlemarch')",
+        "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 0)",
+        "INSERT INTO notes (book_id, body) VALUES (9, 'found')",
+    ] {
+        run(&mut c, sql).await;
+    }
+    let replica = Replica::new(registry());
+    replica.install(&mut c).await.unwrap();
+    replica.collect(&mut c).await.unwrap();
+    assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 0);
+    let out = sent(&replica, &mut c).await;
+    assert_eq!(sent_times(&out, "title", "Middlemarch"), 1, "{out:?}");
+    assert_eq!(sent_times(&out, "body", "found"), 1, "{out:?}");
+    assert!(out.iter().all(|ch| ch.clock.wall_ms == 0), "{out:?}");
+}
+
 /// A row found when its collection is first installed that cannot be adopted yet, a note naming
-/// a book the kernel has no entity for, waits marked as the oldest write. A resume, whether it
+/// a book too large to send, waits marked as the oldest write. A resume, whether it
 /// trusts the marks or sets them aside, leaves it so: once it can be collected it is adopted at
 /// clock zero, as it would have been without the resume.
 #[tokio::test]
@@ -2060,10 +2306,12 @@ async fn a_found_row_that_waits_keeps_the_oldest_clock_through_a_resume() {
             .unwrap(),
         );
         books.install(&mut c).await.unwrap();
+        let limited = books.record_max_envelope(&mut c, Some(2_000)).await;
+        limited.unwrap();
         // As the kernel's own writes are, so the book is neither marked nor mapped.
         for sql in [
             "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 1)",
-            "INSERT INTO books (id, title) VALUES (9, 'Middlemarch')",
+            "INSERT INTO books (id, title) VALUES (9, printf('%.*c', 5000, 'x'))",
             "INSERT OR REPLACE INTO fongo_meta (key, value) VALUES ('applying', 0)",
             "INSERT INTO notes (book_id, body) VALUES (9, 'waiting')",
         ] {
@@ -2071,7 +2319,7 @@ async fn a_found_row_that_waits_keeps_the_oldest_clock_through_a_resume() {
         }
         let replica = Replica::new(registry());
         replica.install(&mut c).await.unwrap();
-        assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 1);
+        assert_eq!(replica.uncollected_rows(&mut c, 10).await.unwrap(), 2);
         match lose {
             Some(true) => drop_triggers(&mut c, "fongo%").await,
             Some(false) => replica.suspend(&mut c).await.unwrap(),

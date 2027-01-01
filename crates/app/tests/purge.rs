@@ -197,9 +197,30 @@ async fn a_library_that_removes_its_own_device_leaves_a_cover_only_it_knew_of() 
     assert_eq!(upload().await.unwrap().done, 1);
     assert_eq!(server.files(), 2);
 
+    // Naming itself as another device is refused: a device goes only by a call that looks for what
+    // would be lost, and this one gives up the book it did not send.
     let me = a.credentials.device_id();
-    let removal = a.library.remove_device(&server, &store, me, clock).await;
-    assert_eq!(removal.unwrap(), Removal::ThisDevice);
+    let named = a.library.remove_device(&server, &store, me, clock).await;
+    assert!(
+        matches!(
+            named,
+            Err(fongo_sync_app::MembershipError::Client(
+                ClientError::ThisDevice
+            ))
+        ),
+        "{named:?}"
+    );
+    let library = &a.library;
+    let refused = library.remove_this_device(&server, &store, &source, clock);
+    assert!(
+        matches!(
+            refused.await,
+            Err(fongo_sync_app::MembershipError::WouldLose { changes: 1, .. })
+        ),
+        "the book was not sent"
+    );
+    let removal = library.remove_this_device_and_discard(&server, &store, clock);
+    assert_eq!(removal.await.unwrap(), Removal::ThisDevice);
     b.sync(&server).await.unwrap();
     assert_eq!(server.sweep(), 0);
     assert_eq!(server.files(), 2);
@@ -674,6 +695,125 @@ async fn a_migration_reports_a_broken_lock_path_without_running() {
     }
 }
 
+/// Where the credentials are gone, as when only the database came back from a backup, a leave still
+/// finds, without the server, the files it would lose: one whose upload waits, one this device has
+/// yet to claim and one its store lacks. It refuses then, changing nothing, and otherwise finishes.
+#[tokio::test]
+async fn a_leave_without_credentials_counts_the_files_that_need_no_server() {
+    use fongo_sync_app::MembershipError;
+
+    let server = TestServer::new();
+    server.offer_files(true);
+    let a = shelf("leave-files", new_library(&server).await.unwrap()).await;
+    let source = MemStore::new();
+    let cover = source.put(b"cover 1");
+    a.shelve(1).await;
+    a.sync(&server).await.unwrap();
+    let nowhere = IdentityFile::new(&a.dir);
+    let clock = || server.time();
+    let leave = || a.library.leave(&server, &nowhere, &source, clock);
+    let refused = async |why: &str| {
+        let requests = server.requests();
+        let left = leave().await;
+        assert!(
+            matches!(
+                left,
+                Err(MembershipError::WouldLose {
+                    changes: 0,
+                    files: 1,
+                    unread: None,
+                    notices: 0
+                })
+            ),
+            "{why}: {left:?}"
+        );
+        assert_eq!(server.requests(), requests, "{why}");
+    };
+    refused("an upload that waits").await;
+    assert_eq!(
+        a.count("SELECT count(*) FROM fongo_client_uploads").await,
+        1
+    );
+
+    a.library
+        .upload(&server, &a.credentials, &source, clock, 1)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    source.evict(&cover);
+    refused("a file the store lacks").await;
+    source.put(b"cover 1");
+    a.exec(
+        "INSERT INTO fongo_client_unclaimed (library, id, added)
+         SELECT library, randomblob(32), 1 FROM fongo_client_state",
+    )
+    .await;
+    refused("a file to claim").await;
+
+    a.exec("DELETE FROM fongo_client_unclaimed").await;
+    leave().await.unwrap();
+    let left = "SELECT count(*) FROM sqlite_master WHERE name LIKE 'fongo_client_%'";
+    assert_eq!(a.count(left).await, 0);
+    assert_eq!(a.count("SELECT count(*) FROM books").await, 1);
+}
+
+/// What this version cannot write may be the last copy too where the credentials are gone, and is
+/// found where it came only after the leave looked: the transaction that uninstalls looks again.
+#[tokio::test]
+async fn a_leave_without_credentials_counts_a_row_it_cannot_write_that_came_after_its_look() {
+    use fongo_sync_app::MembershipError;
+
+    let server = TestServer::new();
+    server.offer_files(true);
+    let a = shelf("leave-late", new_library(&server).await.unwrap()).await;
+    let source = MemStore::new();
+    source.put(b"cover 1");
+    a.shelve(1).await;
+    a.sync(&server).await.unwrap();
+    a.library
+        .upload(&server, &a.credentials, &source, || server.time(), 1)
+        .await
+        .unwrap();
+    a.sync(&server).await.unwrap();
+    let nowhere = IdentityFile::new(&a.dir);
+    let leave = || {
+        a.library
+            .leave(&server, &nowhere, &source, || server.time())
+    };
+
+    // The rows are counted before the files a row names are opened.
+    let looked = source.gate(store::Step::Open);
+    source.with(|s| s.stop_at_open = Some(s.opened.len() + 1));
+    let write = async {
+        looked.reached().await;
+        a.exec(
+            "INSERT INTO fongo_foreign (collection, gid, field, value, clock)
+             VALUES ('notes', randomblob(16), 'body', 'slow', '1')",
+        )
+        .await;
+        looked.release();
+    };
+    let (left, ()) = tokio::join!(leave(), write);
+    assert!(
+        matches!(
+            left,
+            Err(MembershipError::WouldLose {
+                changes: 1,
+                files: 0,
+                unread: None,
+                notices: 0
+            })
+        ),
+        "{left:?}"
+    );
+    let kernel = "SELECT count(*) FROM sqlite_master WHERE name = 'fongo_foreign'";
+    assert_eq!(a.count(kernel).await, 1);
+
+    a.exec("DELETE FROM fongo_foreign").await;
+    leave().await.unwrap();
+    assert_eq!(a.count(kernel).await, 0);
+}
+
 /// A held upload protects both the original library and an independent
 /// opener using the same state directory. Cancellation releases both guards.
 #[tokio::test]
@@ -710,7 +850,7 @@ async fn an_active_upload_excludes_leave_and_move_until_cancelled() {
             Err(MembershipError::Busy)
         ));
         assert!(matches!(
-            other.leave(&identity).await,
+            other.leave_and_discard(&identity).await,
             Err(MembershipError::Busy)
         ));
         assert_eq!(
@@ -719,7 +859,7 @@ async fn an_active_upload_excludes_leave_and_move_until_cancelled() {
         );
         drop(sending);
         server.release();
-        other.leave(&identity).await.unwrap();
+        other.leave_and_discard(&identity).await.unwrap();
         let requests = server.requests();
         assert!(matches!(
             writer
@@ -918,7 +1058,7 @@ async fn app_fetch_on_demand_can_publish_alongside_row_sync() {
         () = server.held() => {}
     }
     assert!(matches!(
-        reader.leave(&identity).await,
+        reader.leave_and_discard(&identity).await,
         Err(fongo_sync_app::MembershipError::Busy)
     ));
     sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
@@ -1490,9 +1630,14 @@ async fn standalone_collection_follows_a_move_and_never_guesses_between_librarie
     a.sync(&server).await.unwrap();
     let old = a.credentials.library_id();
     let next = new_library(&server).await.unwrap().library_id();
-    fongo_sync_client::move_to_library(&mut a.conn().await, a.library.replica(), old, next)
-        .await
-        .unwrap();
+    fongo_sync_client::move_to_library_and_discard(
+        &mut a.conn().await,
+        a.library.replica(),
+        old,
+        next,
+    )
+    .await
+    .unwrap();
     let cover = FileRef::of(b"after move");
     sqlx::query("UPDATE books SET cover = ?")
         .bind(cover.encode())
@@ -3166,7 +3311,7 @@ mod directory_store {
             Err(OpenError::Busy)
         ));
         assert!(matches!(
-            reader.leave(&identity).await,
+            reader.leave_and_discard(&identity).await,
             Err(MembershipError::Busy)
         ));
         assert!(matches!(
@@ -3259,7 +3404,7 @@ mod directory_store {
             file.layout().unwrap().stored_chunk_len(1).unwrap()
         );
         assert_eq!(contents(&target, file).await, bytes);
-        reader.leave(&identity).await.unwrap();
+        reader.leave_and_discard(&identity).await.unwrap();
     }
 
     #[tokio::test]
@@ -3886,6 +4031,13 @@ mod last_copy {
             file
         }
 
+        async fn leave(&self, server: &TestServer) -> Result<(), MembershipError> {
+            let clock = || server.time();
+            self.library
+                .leave(server, &self.identity, &self.files, clock)
+                .await
+        }
+
         /// Makes the library anew though its server still serves it.
         async fn remake(&self, server: &TestServer) -> Result<Identity, MembershipError> {
             let asked = Remake {
@@ -3895,7 +4047,15 @@ mod last_copy {
             };
             let clock = || server.time();
             self.library
-                .remake(server, server, SERVER, &self.identity, asked, clock)
+                .remake(
+                    server,
+                    server,
+                    SERVER,
+                    &self.identity,
+                    &self.files,
+                    asked,
+                    clock,
+                )
                 .await
         }
 
@@ -3908,18 +4068,26 @@ mod last_copy {
             let code = made.credentials.recovery_code();
             let clock = || server.time();
             self.library
-                .follow(server, SERVER, &self.identity, seen, &code, clock)
+                .follow(
+                    server,
+                    server,
+                    SERVER,
+                    &self.identity,
+                    &self.files,
+                    seen,
+                    &code,
+                    clock,
+                )
                 .await
         }
     }
 
     #[tokio::test]
-    #[ignore = "data-loss risk A2: leaving on the last device returns Ok without telling that a file only the server holds is reachable only with the recovery code from then on"]
     async fn a_last_device_that_leaves_does_not_give_up_a_file_only_the_server_holds() {
         let server = serving_files();
         let [a] = devices(&server, "leave-evicted").await;
         let file = a.add_evicted(&server).await;
-        let left = a.library.leave(&a.identity).await;
+        let left = a.leave(&server).await;
         let read = a.read(&server, file).await;
         assert!(
             read.is_some(),
@@ -3928,7 +4096,6 @@ mod last_copy {
     }
 
     #[tokio::test]
-    #[ignore = "data-loss risk A2: leaving drops the changes not sent yet and says nothing"]
     async fn a_device_that_leaves_does_not_drop_what_it_has_not_sent() {
         let server = serving_files();
         let [a, b] = devices(&server, "leave-unsent").await;
@@ -3938,7 +4105,7 @@ mod last_copy {
         a.exec("UPDATE books SET title = 'Middlemarch, revised' WHERE title = 'Middlemarch'")
             .await;
         a.exec("DELETE FROM books WHERE title = 'Adam Bede'").await;
-        let left = a.library.leave(&a.identity).await;
+        let left = a.leave(&server).await;
         let _ = a.sync(&server).await;
         b.sync(&server).await.unwrap();
         assert_eq!(
@@ -3949,7 +4116,6 @@ mod last_copy {
     }
 
     #[tokio::test]
-    #[ignore = "data-loss risk C3: a forced remake returns Ok without telling that a file only the old server holds is reachable only with the old recovery code from then on"]
     async fn a_forced_remake_does_not_give_up_a_file_only_the_old_server_holds() {
         let server = serving_files();
         let [a] = devices(&server, "remake-evicted").await;
@@ -3963,7 +4129,6 @@ mod last_copy {
     }
 
     #[tokio::test]
-    #[ignore = "data-loss risk C3: a forced remake gives up the envelopes it has not read"]
     async fn a_forced_remake_does_not_give_up_what_it_has_not_read() {
         let server = serving_files();
         let [a, lost] = devices(&server, "remake-unread").await;
@@ -3981,7 +4146,6 @@ mod last_copy {
 
     /// The file is named in the old library only after the other device left it.
     #[tokio::test]
-    #[ignore = "data-loss risk C3: a follow returns Ok without telling that a file only the old server holds is reachable only with the old recovery code, or from a device still on the old library"]
     async fn a_follow_does_not_give_up_a_file_only_the_old_server_holds() {
         let server = serving_files();
         let [a, b] = devices(&server, "follow-evicted").await;
@@ -3997,7 +4161,6 @@ mod last_copy {
     }
 
     #[tokio::test]
-    #[ignore = "data-loss risk C3: a follow gives up the envelopes it has not read"]
     async fn a_follow_does_not_give_up_what_it_has_not_read() {
         let server = serving_files();
         let [a, b, lost] = devices(&server, "follow-unread").await;
@@ -4022,7 +4185,9 @@ mod last_copy {
         let clock = || server.time();
         let [a, b] = devices(&server, "move-fetched").await;
         let file = b.add_evicted(&server).await;
-        assert!(a.read(&server, file).await.is_some());
+        for d in [&a, &b] {
+            assert!(d.read(&server, file).await.is_some());
+        }
         let made = a.remake(&server).await.unwrap();
         b.follow(&server, &made).await.unwrap();
         a.sync(&server).await.unwrap();
@@ -4036,5 +4201,217 @@ mod last_copy {
             assert!(d.read(&server, file).await.is_some());
             assert_eq!(d.titles().await, ["Middlemarch", "Romola"]);
         }
+    }
+
+    fn lost<T: std::fmt::Debug>(result: Result<T, MembershipError>) -> (u64, u64, Option<u64>) {
+        match result {
+            Err(MembershipError::WouldLose {
+                changes,
+                files,
+                unread,
+                notices: 0,
+            }) => (changes, files, unread),
+            other => panic!("expected what would be lost, got {other:?}"),
+        }
+    }
+
+    impl Device {
+        async fn upload(&self, server: &TestServer) -> usize {
+            let credentials = self.credentials().await.unwrap();
+            let clock = || server.time();
+            let sent = self
+                .library
+                .upload(server, &credentials, &self.files, clock, 9);
+            sent.await.unwrap().done
+        }
+
+        /// The library it is on, and what it is stored under for a move under way.
+        async fn stored(&self) -> (Option<fongo_sync_client::protocol::LibraryId>, bool) {
+            (
+                self.credentials().await.map(|c| c.library_id()),
+                self.identity.load_next().await.unwrap().is_some(),
+            )
+        }
+    }
+
+    /// A refused leave says how many edits, deletions, files and envelopes would be lost, and
+    /// changes nothing: the device still syncs, its uploads go, and once all is exchanged the same
+    /// leave goes ahead, with nothing lost to the others.
+    #[tokio::test]
+    async fn a_refused_leave_changes_nothing_and_goes_ahead_once_all_is_exchanged() {
+        let server = serving_files();
+        let [a, b] = devices(&server, "leave-refused").await;
+        a.add("Adam Bede", None).await;
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        let on = a.stored().await;
+
+        let cover = a.files.put(b"a cover");
+        a.add("Romola", Some(cover)).await;
+        a.sync(&server).await.unwrap();
+        a.exec("UPDATE books SET title = 'Middlemarch, revised' WHERE title = 'Middlemarch'")
+            .await;
+        a.exec("DELETE FROM books WHERE title = 'Adam Bede'").await;
+        b.add("Felix Holt", None).await;
+        b.sync(&server).await.unwrap();
+        let held = server.envelopes();
+        assert_eq!(lost(a.leave(&server).await), (2, 1, Some(1)));
+        assert_eq!(a.stored().await, on);
+        assert_eq!(server.envelopes(), held);
+        assert_eq!(server.devices(), 2);
+
+        a.sync(&server).await.unwrap();
+        assert_eq!(lost(a.leave(&server).await), (0, 1, Some(0)));
+        assert_eq!(a.upload(&server).await, 1);
+        a.sync(&server).await.unwrap();
+        a.leave(&server).await.unwrap();
+        assert_eq!(a.stored().await, (None, false));
+        assert!(matches!(a.sync(&server).await, Err(SyncError::Off)));
+
+        assert_eq!(b.read(&server, cover).await.unwrap(), b"a cover");
+        let all = ["Felix Holt", "Middlemarch, revised", "Romola"];
+        assert_eq!(b.titles().await, all);
+        assert_eq!(a.titles().await, all, "a device that leaves keeps its rows");
+    }
+
+    /// A row written while the leave asks the server is found as it uninstalls: the leave is refused
+    /// then, the credentials are back, and the row is sent.
+    #[tokio::test]
+    async fn a_row_written_while_a_leave_looks_is_not_lost() {
+        let server = serving_files();
+        let [a, b] = devices(&server, "leave-raced").await;
+        let on = a.stored().await;
+        server.hold_on(fongo_sync_testkit::Endpoint::Read);
+        let write = async {
+            server.held().await;
+            a.add("Romola", None).await;
+            server.release();
+        };
+        let (left, ()) = tokio::join!(a.leave(&server), write);
+        assert_eq!(lost(left), (1, 0, Some(0)));
+        assert_eq!(a.stored().await, on);
+        a.sync(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        assert_eq!(b.titles().await, ["Middlemarch", "Romola"]);
+        a.leave(&server).await.unwrap();
+    }
+
+    /// Where the server does not say what it holds, a leave is refused with what was found here, or
+    /// with why it did not say; so is a device the server removed. The named override asks
+    /// nothing, and gives up what was not sent.
+    #[tokio::test]
+    async fn a_leave_the_server_cannot_answer_is_refused_unless_told_to_discard() {
+        let server = serving_files();
+        server.offer_removal(true);
+        let [a, b] = devices(&server, "leave-offline").await;
+        let on = a.stored().await;
+        server.drop_at(fongo_sync_testkit::Endpoint::Read, 1);
+        let left = a.leave(&server).await;
+        assert!(
+            matches!(
+                left,
+                Err(MembershipError::NotChecked(ClientError::Transport(_)))
+            ),
+            "{left:?}"
+        );
+        server.behave();
+        a.add("Romola", None).await;
+        server.drop_at(fongo_sync_testkit::Endpoint::Read, 1);
+        assert_eq!(lost(a.leave(&server).await), (1, 0, None));
+        server.behave();
+        assert_eq!(a.stored().await, on);
+
+        let requests = server.requests();
+        a.library.leave_and_discard(&a.identity).await.unwrap();
+        assert_eq!(server.requests(), requests);
+        assert_eq!(a.stored().await, (None, false));
+        assert_eq!(a.titles().await, ["Middlemarch", "Romola"]);
+        b.sync(&server).await.unwrap();
+        assert_eq!(b.titles().await, ["Middlemarch"], "given up as asked");
+
+        let clock = || server.time();
+        let removed = b
+            .library
+            .remove_this_device(&server, &b.identity, &b.files, clock)
+            .await;
+        assert_eq!(removed.unwrap(), Removal::ThisDevice);
+        let left = b.leave(&server).await;
+        assert!(
+            matches!(&left, Err(MembershipError::NotChecked(e)) if e.standing().is_some()),
+            "{left:?}"
+        );
+        b.library.leave_and_discard(&b.identity).await.unwrap();
+    }
+
+    /// A refused remake registers no library and stores nothing for one, forced as it is, and an
+    /// edit not sent is no reason to refuse, since it moves. With the file fetched the same call
+    /// goes ahead; the override goes ahead without it.
+    #[tokio::test]
+    async fn a_refused_remake_registers_nothing_and_the_override_goes_ahead() {
+        let server = serving_files();
+        for discard in [false, true] {
+            let [a, b] = devices(&server, &format!("remake-refused-{discard}")).await;
+            let file = a.add_evicted(&server).await;
+            b.add("Felix Holt", None).await;
+            b.sync(&server).await.unwrap();
+            a.exec("UPDATE books SET title = 'Middlemarch, revised' WHERE title = 'Middlemarch'")
+                .await;
+            let (on, libraries) = (a.stored().await, server.libraries().len());
+            assert_eq!(lost(a.remake(&server).await), (0, 1, Some(1)));
+            assert_eq!(a.stored().await, on);
+            assert_eq!(server.libraries().len(), libraries);
+
+            if discard {
+                let asked = Remake {
+                    seen: on.0.unwrap(),
+                    entitlement: None,
+                    force: true,
+                };
+                let clock = || server.time();
+                let made = a
+                    .library
+                    .remake_and_discard(&server, &server, SERVER, &a.identity, asked, clock)
+                    .await;
+                assert_ne!(Some(made.unwrap().credentials.library_id()), on.0);
+                assert!(a.read(&server, file).await.is_none(), "given up as asked");
+                assert_eq!(a.titles().await, ["Middlemarch, revised", "Romola"]);
+                continue;
+            }
+            assert!(a.read(&server, file).await.is_some());
+            a.remake(&server).await.unwrap();
+            assert_ne!(a.stored().await.0, on.0);
+            a.sync(&server).await.unwrap();
+            assert_eq!(a.upload(&server).await, 1);
+            assert_eq!(
+                a.titles().await,
+                ["Felix Holt", "Middlemarch, revised", "Romola"]
+            );
+        }
+    }
+
+    /// A refused follow leaves the device on its library with nothing registered in the other; the
+    /// override goes ahead, and gives up what it had not read.
+    #[tokio::test]
+    async fn a_refused_follow_changes_nothing_and_the_override_goes_ahead() {
+        let server = serving_files();
+        let [a, b, c] = devices(&server, "follow-refused").await;
+        let made = a.remake(&server).await.unwrap();
+        c.add("Romola", None).await;
+        c.sync(&server).await.unwrap();
+        b.add("Felix Holt", None).await;
+        let on = b.stored().await;
+        let added = server.count(fongo_sync_testkit::Endpoint::AddDevice);
+        assert_eq!(lost(b.follow(&server, &made).await), (0, 0, Some(1)));
+        assert_eq!(b.stored().await, on);
+        assert_eq!(server.count(fongo_sync_testkit::Endpoint::AddDevice), added);
+
+        let (seen, code) = (on.0.unwrap(), made.credentials.recovery_code());
+        let clock = || server.time();
+        b.library
+            .follow_and_discard(&server, SERVER, &b.identity, seen, &code, clock)
+            .await
+            .unwrap();
+        b.sync(&server).await.unwrap();
+        assert_eq!(b.titles().await, ["Felix Holt", "Middlemarch"]);
     }
 }

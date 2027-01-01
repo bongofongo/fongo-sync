@@ -128,7 +128,10 @@ async fn collect(replica: &Replica, conn: &mut SqliteConnection) {
 
 async fn drain(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     outbox.changes
 }
 

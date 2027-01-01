@@ -5025,6 +5025,171 @@ async fn a_pending_opt_out_distinguishes_resume_from_forget() {
     }
 }
 
+/// A scheduler opened on the library to be joined, while the file still held the one left, starts
+/// with the setting as it stands at the join, on or off, not as it found it when it opened.
+#[tokio::test]
+async fn a_setting_changed_elsewhere_before_a_join_outlives_it() {
+    let server = TestServer::new();
+    for off in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("join-setting-{off}"), base()).await;
+        d.scheduler.set_automatic(off).await.unwrap();
+        let mut other = Other::start(&d);
+        other.tell("look");
+        let joined = LibraryId([5; 16]);
+        d.scheduler = scheduler(&d.dir.join("elsewhere"), &d.clock, joined, "1.0");
+        d.scheduler = scheduler(&d.dir, &d.clock, joined, "1.0");
+        assert_eq!(d.scheduler.health().borrow().automatic, off);
+        other.tell(if off { "off" } else { "on" });
+        d.scheduler.anew(joined).await;
+        assert_eq!(kept(&d)["library"], joined.to_hex());
+        assert_eq!(
+            kept(&d)["only_when_asked"],
+            off,
+            "turned off elsewhere: {off}"
+        );
+        assert_eq!(d.scheduler.health().borrow().automatic, !off);
+    }
+}
+
+/// So does one left behind on a library, that then joins a third.
+#[tokio::test]
+async fn a_process_left_behind_joins_a_third_library_with_the_setting_as_it_stands() {
+    let server = TestServer::new();
+    for off in [false, true] {
+        let d = opened_and_synced(&server, &format!("third-setting-{off}"), base()).await;
+        d.scheduler.set_automatic(off).await.unwrap();
+        let mut other = Other::start(&d);
+        other.tell(&format!("anew {}", LibraryId([5; 16]).to_hex()));
+        other.tell(if off { "off" } else { "on" });
+        let third = LibraryId([6; 16]);
+        d.scheduler.anew(third).await;
+        assert_eq!(kept(&d)["library"], third.to_hex());
+        assert_eq!(
+            kept(&d)["only_when_asked"],
+            off,
+            "turned off elsewhere: {off}"
+        );
+        assert_eq!(d.scheduler.health().borrow().automatic, !off);
+    }
+}
+
+/// A setting made here that could not be written is the one the library joined starts with, though
+/// another process wrote the schedule of the library left meanwhile.
+#[tokio::test]
+async fn an_unsaved_setting_is_the_one_a_join_starts_with() {
+    let server = TestServer::new();
+    for off in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("join-unsaved-{off}"), base()).await;
+        d.scheduler.set_automatic(off).await.unwrap();
+        let mut other = Other::start(&d);
+        let joined = LibraryId([5; 16]);
+        d.scheduler = scheduler(&d.dir.join("elsewhere"), &d.clock, joined, "1.0");
+        d.scheduler = scheduler(&d.dir, &d.clock, joined, "1.0");
+        {
+            let _read_only = ReadOnly::new(&d.dir);
+            assert!(d.scheduler.set_automatic(!off).await.is_err());
+        }
+        other.tell("success");
+        d.scheduler.anew(joined).await;
+        assert_eq!(kept(&d)["library"], joined.to_hex());
+        assert_eq!(kept(&d)["only_when_asked"], off);
+    }
+}
+
+/// Automatic sync turned on again stays on where that could not be written and another process,
+/// which never learned of it, then wrote the setting it held: devices would stop syncing with
+/// nothing said. Once written, one turned off elsewhere stands.
+#[tokio::test]
+async fn an_unsaved_opt_in_survives_another_process_recording_a_sync() {
+    let server = TestServer::new();
+    for command in ["success", "failed", "stop"] {
+        let mut d = opened_and_synced(&server, &format!("unsaved-on-{command}"), base()).await;
+        d.scheduler.set_automatic(false).await.unwrap();
+        let mut other = Other::start(&d);
+        {
+            let _read_only = ReadOnly::new(&d.dir);
+            assert!(d.scheduler.set_automatic(true).await.is_err());
+        }
+        other.tell(command);
+        assert_eq!(kept(&d)["only_when_asked"], true);
+        let theirs = kept(&d);
+        {
+            let _read_only = ReadOnly::new(&d.dir);
+            d.scheduler.resume(|_| false).await;
+            assert!(d.scheduler.health().borrow().automatic, "{command}");
+        }
+        other.tell(command);
+        let _ = d.idle_sync().await;
+        assert!(d.scheduler.health().borrow().automatic, "{command}");
+        assert_eq!(kept(&d)["only_when_asked"], false, "{command}");
+        assert_eq!(kept(&d)["stopped"], theirs["stopped"], "{command}");
+        other.tell("off");
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        d.reopen("1.0");
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+    }
+}
+
+/// A process stopped while it holds the lock, as by a debugger or a sleeping machine, writes what it
+/// had read once it goes on. A setting written meanwhile without the lock outlives that, and is
+/// written again; a change made by one that had read it stands, whatever it is.
+#[tokio::test]
+async fn a_setting_written_without_the_lock_outlives_a_write_that_never_saw_it() {
+    let server = TestServer::new();
+    for (off, first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d = opened_and_synced(&server, &format!("unlocked-{off}-{first}"), base()).await;
+        d.scheduler.set_automatic(off).await.unwrap();
+        d.scheduler = d.scheduler.with_lock_wait(Duration::from_millis(50));
+        let mut stale = kept(&d);
+        stale["generation"] = (stale["generation"].as_u64().unwrap() + 1).into();
+        stale["failures"] = 1.into();
+        let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+        lock.lock().unwrap();
+        d.scheduler.set_automatic(!off).await.unwrap();
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Unlocked);
+        assert_eq!(kept(&d)["only_when_asked"], off);
+        if first {
+            // Looked at before that write lands, still without the lock.
+            d.scheduler.resume(|_| false).await;
+        }
+        std::fs::write(d.dir.join(SCHEDULE_FILE), stale.to_string()).unwrap();
+        lock.unlock().unwrap();
+        let _ = d.idle_sync().await;
+        assert_eq!(d.scheduler.health().borrow().automatic, !off);
+        assert_eq!(kept(&d)["only_when_asked"], off, "{off} {first}");
+        assert!(kept(&d)["generation"].as_u64() > stale["generation"].as_u64());
+
+        let mut other = Other::start(&d);
+        other.tell(if off { "off" } else { "on" });
+        d.scheduler.stop(Stop::NotEntitled).await;
+        assert_eq!(kept(&d)["only_when_asked"], off);
+        d.scheduler.set_automatic(!off).await.unwrap();
+        other.tell("success");
+        d.reopen("1.0");
+        assert_eq!(d.scheduler.health().borrow().automatic, !off);
+    }
+}
+
+/// A scheduler that found the file damaged, and waits for a repair, takes in the setting another
+/// process repaired it with, on or off, before it writes anything of its own.
+#[tokio::test]
+async fn a_setting_a_damaged_schedule_was_repaired_with_elsewhere_stands() {
+    let server = TestServer::new();
+    for off in [false, true] {
+        let mut d = opened_and_synced(&server, &format!("repaired-{off}"), base()).await;
+        d.scheduler.set_automatic(off).await.unwrap();
+        let mut other = Other::start(&d);
+        other.tell("look");
+        std::fs::write(d.dir.join(SCHEDULE_FILE), "{").unwrap();
+        assert_eq!(d.idle_sync().await, IfDue::Off);
+        assert_eq!(d.scheduler.health().borrow().file, FileState::Unreadable);
+        other.tell(if off { "off" } else { "on" });
+        d.scheduler.stop(Stop::NotEntitled).await;
+        assert_eq!(kept(&d)["only_when_asked"], off);
+        assert_eq!(d.scheduler.health().borrow().automatic, !off);
+    }
+}
+
 /// An opt-out can fail after reading the schedule, before the rename.
 /// A concurrent success must not let a notification start an automatic run.
 #[tokio::test]

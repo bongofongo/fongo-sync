@@ -8,7 +8,7 @@
 //! triggers); and the entities whose rows wait (`fongo_held`).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fongo_sync_core::eval::{Evaluator, Origin};
 use fongo_sync_core::model::{Row, Schema};
@@ -113,8 +113,9 @@ pub struct Collected {
 /// A declaration naming the row is refused ([`Refusal::TooLarge`]), and a
 /// merge or a delete from elsewhere that would give the row, or a row waiting with it, up waits,
 /// reported in [`Applied::held`], until the write fits. A delete then removes the row.
-/// A row is held so, too, where the connection is what stores too little (`SQLITE_LIMIT_LENGTH`,
-/// which the application may lower): for the kernel's record of the row, a few hundred bytes longer
+/// A row is held so, too, where the connection is what stores too little (`SQLITE_LIMIT_LENGTH`;
+/// one an application lowered is refused, [`Error::LengthLimit`], so only near the most the SQLite
+/// linked stores, 1,000,000,000 bytes by default): for the kernel's record of the row, a few hundred bytes longer
 /// than the row and more with each field, or, where a write to a set would go without it, for a
 /// value received for another field of the set ([`HeldReason::Sqlite`]). Then `max` is that limit,
 /// and `bytes` the length of the record or of the value.
@@ -179,7 +180,7 @@ pub enum Unsent {
 #[non_exhaustive]
 pub struct Outbox {
     pub changes: Vec<Change>,
-    /// Pass to [`Replica::acknowledge`] once `changes` are safely delivered.
+    /// Pass to [`Replica::acknowledge`], with `changes`, once they are safely delivered.
     pub through: i64,
     /// The files `changes` set references to, the ids to claim with them: each value that is a
     /// [`FileRef`](fongo_sync_protocol::FileRef), once, in the order of the changes, of any
@@ -374,7 +375,10 @@ pub enum HeldReason {
     /// So is a write that a trigger would answer with a synced row that cannot be recorded, made
     /// once the trigger no longer does.
     /// `SQLITE_TOOBIG` is the code of an entity a change of which holds a text or blob longer than
-    /// this connection stores (`SQLITE_LIMIT_LENGTH`), lowered below what other devices write. The
+    /// the connection it came on stores (`SQLITE_LIMIT_LENGTH`). Every call that writes refuses a
+    /// connection that limit was lowered on ([`Error::LengthLimit`]), so an earlier build, which did
+    /// not, received the value, or it is longer than the SQLite linked was compiled to store. The
+    /// application's other connections to the database must not lower the limit either. The
     /// rest of its row is written, but for the other fields of a set it changes with, and what is
     /// not is kept until an apply on a connection that stores it, which takes it in; the entity is
     /// reported until then while it is shown, whatever is written to the field meanwhile. A row held
@@ -537,7 +541,8 @@ pub struct Inspection {
     /// Rows written, or removed, since the last collect, and rows a first install in steps found
     /// and has not adopted yet, as (collection, key).
     pub uncollected: Vec<(String, String)>,
-    /// Fields whose value the application kept as this replica's own on resuming, as
+    /// Fields whose value the application kept as this replica's own on resuming, or that hold a
+    /// greatest value a trigger of the application's put there and that is not sent, as
     /// (collection, key, field).
     pub pinned: Vec<(String, String, String)>,
 }
@@ -581,6 +586,8 @@ pub struct Replica {
     pub(crate) registry: Registry,
     pub(crate) schema: Schema,
     pub(crate) max_envelope: Option<u64>,
+    #[cfg(feature = "testing")]
+    lowered: bool,
 }
 
 /// The wall time and counter of the reading [`Ctx::successor`] gives.
@@ -631,6 +638,38 @@ fn outboxed(r: &[Value]) -> Result<Change> {
         value: loaded(&r[3], &r[4])?,
         clock: as_clock(&r[5])?,
     })
+}
+
+/// Those of `rows`, each an outbox position and its change, whose change is not among `sent`.
+fn unsent<'a>(rows: &'a [Vec<Value>], sent: &[Change]) -> Result<Vec<&'a [Value]>> {
+    // What is one change is told by its clock too, but for a value two databases wrote as one node.
+    let mut values: HashMap<_, Vec<&Value>> = HashMap::with_capacity(sent.len());
+    for change in sent {
+        let of = (
+            &*change.collection,
+            change.gid,
+            &*change.field,
+            change.clock,
+        );
+        values.entry(of).or_default().push(&change.value);
+    }
+    let mut unsent = Vec::new();
+    for row in rows {
+        let change = outboxed(&row[1..])?;
+        let of = (
+            &*change.collection,
+            change.gid,
+            &*change.field,
+            change.clock,
+        );
+        let was_sent = values
+            .get(&of)
+            .is_some_and(|sent| sent.iter().any(|value| same(value, &change.value)));
+        if !was_sent {
+            unsent.push(&row[..]);
+        }
+    }
+    Ok(unsent)
 }
 
 /// Whether two changes are of one entity at one clock: of one write, where they write a set.
@@ -1418,6 +1457,9 @@ pub(crate) struct Ctx<'d> {
     pub sequence: Option<bool>,
     /// The foreign keys [`tables::cascades`] finds, read before the operation's first delete.
     pub cascades: Option<Vec<tables::Cascade>>,
+    /// Whether anything was kept of a row a trigger made ([`crate::collect::any_made`]), read at the
+    /// operation's first delete, and again at the next once anything done since is undone.
+    pub kept: Option<bool>,
     /// What [`tables::cascades_beyond`] finds, read once a delete changed another synced row.
     pub beyond: Option<BTreeSet<(usize, usize)>>,
     /// Whether a delete waits for a row that is to go too, so that another round may make it.
@@ -1525,6 +1567,7 @@ impl<'d> Ctx<'d> {
             recorded: Vec::new(),
             sequence: None,
             cascades: None,
+            kept: None,
             beyond: None,
             follows_on: false,
             others: None,
@@ -1626,6 +1669,8 @@ impl<'d> Ctx<'d> {
         self.unsendable.truncate(saved.unsendable);
         self.behind.truncate(saved.behind);
         self.recorded = saved.recorded;
+        // What was forgotten of a row since is kept again.
+        self.kept = None;
         self.watch = None;
     }
 
@@ -1730,7 +1775,35 @@ impl Replica {
             registry,
             schema,
             max_envelope: None,
+            #[cfg(feature = "testing")]
+            lowered: false,
         }
+    }
+
+    /// This replica, writing on a connection that [`Error::LengthLimit`] refuses, as builds before
+    /// that refusal did: how a test makes the state such a build left in a database. Never for an
+    /// application, whose values could be lost so. Only with the `testing` feature, which alone
+    /// changes nothing.
+    #[cfg(feature = "testing")]
+    pub fn testing_a_lowered_length_limit(self) -> Replica {
+        Replica {
+            lowered: true,
+            ..self
+        }
+    }
+
+    /// [`with_db`], for an operation that writes.
+    pub(crate) async fn with_db<T>(
+        &self,
+        conn: &mut SqliteConnection,
+        work: impl FnOnce(&Db) -> Result<T>,
+    ) -> Result<T> {
+        with_db(conn, |db| {
+            #[cfg(feature = "testing")]
+            db.lowered.set(self.lowered);
+            work(db)
+        })
+        .await
     }
 
     /// This replica, with every collect it makes holding back whole each row whose pending
@@ -1779,7 +1852,7 @@ impl Replica {
         if self.recorded_max_envelope(conn).await? == max {
             return Ok(false);
         }
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 if recorded_max_envelope(db)? == max {
@@ -2532,7 +2605,7 @@ impl Replica {
     /// [`Replica::install`], reporting what it did as [`Replica::install_step`] does, with
     /// [`Collected::more`] false.
     pub async fn install_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| self.install_in(db, Install::Normal(None)))
         })
         .await
@@ -2560,7 +2633,7 @@ impl Replica {
         conn: &mut SqliteConnection,
         rows: usize,
     ) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| self.install_in(db, Install::Normal(Some(rows))))
         })
         .await
@@ -2580,7 +2653,7 @@ impl Replica {
     /// the entire operation. Check [`Collected::files`] as for a collect.
     /// Capture must be running. If suspended, call [`Replica::resume`] instead.
     pub async fn rescan(&self, conn: &mut SqliteConnection) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| self.install_in(db, Install::Rescan))
         })
         .await
@@ -3542,7 +3615,7 @@ impl Replica {
     /// [`Replica::suspend`], reporting what adopting the rows a first install in steps found
     /// did to the files referred to.
     pub async fn suspend_reported(&self, conn: &mut SqliteConnection) -> Result<FileChanges> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let mut kernel = read(db)?;
                 if let State::Older(_) = kernel.state {
@@ -3651,9 +3724,9 @@ impl Replica {
     /// waiting row to tell the edit by. One whose natural key no row has at the resume is taken for
     /// deleted, as a row already sent is, and its record, which this device may never have shown, is
     /// then deleted everywhere. Of a row that a trigger of the application's made during an
-    /// apply and that waits it keeps one: with [`Resume::Send`] the fields changed meanwhile are
-    /// sent as edits, and the rest, as ever, as the oldest write; with [`Resume::Baseline`] the
-    /// whole row still is. The order of writing meanwhile is not known: the rows
+    /// apply and that is not sent yet it keeps one: with [`Resume::Send`] the fields changed
+    /// meanwhile are sent as edits, and the rest, as ever, as the oldest write; with
+    /// [`Resume::Baseline`] the whole row still is. The order of writing meanwhile is not known: the rows
     /// changed meanwhile are dated after every write captured before the suspend, all as one
     /// write, and a row captured before keeps its place among the writes captured, even if it
     /// was written again meanwhile (see [`Replica::collect`]).
@@ -3702,7 +3775,7 @@ impl Replica {
         conn: &mut SqliteConnection,
         how: Resume,
     ) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| self.install_in(db, Install::Resume(how)))
         })
         .await
@@ -3869,9 +3942,25 @@ impl Replica {
                         !same(was, row.get(&f.name).unwrap_or(&Value::Null))
                     };
                     let changed = c.fields.iter().any(differs);
+                    // What the user kept is told from what the trigger put there.
+                    let baseline = || {
+                        let mut kept = row.clone();
+                        for f in &c.fields {
+                            if differs(f) || image::kept(was, &f.name) {
+                                image::mark_kept(&mut kept, &f.name);
+                            }
+                        }
+                        kept
+                    };
                     let marked = marked_at(db, &c.name, key)?.map(|(seq, _)| seq);
                     match (marked, how) {
                         (None, _) if !changed => mark_made(db, &c.name, key)?,
+                        // Nothing says that a user's edit was captured, which a mark set aside may
+                        // have.
+                        (None, Resume::Baseline) if !untrusted.contains(&idx) => {
+                            keep_made(db, &c.name, key, &baseline())?;
+                            mark_made(db, &c.name, key)?;
+                        }
                         (Some(0), Resume::Send) if changed => {
                             db.exec(
                                 &format!(
@@ -3887,7 +3976,7 @@ impl Replica {
                         }
                         // As it is now it is this replica's baseline, and still no one's choice.
                         (Some(0), Resume::Baseline) if changed => {
-                            keep_made(db, &c.name, key, row)?;
+                            keep_made(db, &c.name, key, &baseline())?;
                         }
                         _ => {}
                     }
@@ -3949,12 +4038,12 @@ impl Replica {
     /// `fongo_`. Installing again afterwards is a fresh join: every row becomes a new entity, so syncing
     /// with replicas that knew the old ones gives two copies of each row that has no identity.
     /// The outbox then counts from 1 again: a transport of the application's own must not
-    /// [`Replica::acknowledge`] afterwards what it read before, which would drop changes made since
-    /// and never sent. `fongo-sync-client` does not. Ends a suspension with the rest. Removes tables of an earlier layout too, whatever it
-    /// was, but refuses those of a later one ([`Error::NewerLayout`]), which may hold what this
-    /// build does not know to remove.
+    /// [`Replica::release_bases`] afterwards through a position it read before, which would forget
+    /// the bases of changes sent since. `fongo-sync-client` does not. Ends a suspension with the
+    /// rest. Removes tables of an earlier layout too, whatever it was, but refuses those of a later
+    /// one ([`Error::NewerLayout`]), which may hold what this build does not know to remove.
     pub async fn uninstall(&self, conn: &mut SqliteConnection) -> Result<()> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 if let State::Newer(found) = state(db)? {
                     return Err(Error::NewerLayout {
@@ -3999,7 +4088,7 @@ impl Replica {
     /// [`Replica::collect`], reporting what it did as a step of [`Replica::collect_step`] does,
     /// with [`Collected::more`] false.
     pub async fn collect_reported(&self, conn: &mut SqliteConnection) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -4089,7 +4178,7 @@ impl Replica {
         conn: &mut SqliteConnection,
         rows: usize,
     ) -> Result<Collected> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -4265,7 +4354,7 @@ impl Replica {
     /// when resuming, and rows held back for a clash, are this replica's alone and were never
     /// sent.
     pub async fn resend(&self, conn: &mut SqliteConnection) -> Result<usize> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -4313,8 +4402,60 @@ impl Replica {
         .await
     }
 
-    pub async fn acknowledge(&self, conn: &mut SqliteConnection, through: i64) -> Result<()> {
-        with_db(conn, |db| {
+    /// Drops from the outbox the changes `sent`, once they are safely delivered: those among its
+    /// entries through [`Outbox::through`], which both came from one [`Replica::outbox`].
+    ///
+    /// Any other change waiting at one of those positions stays, to be sent. An outbox counts from
+    /// 1 again once the kernel was uninstalled and installed anew, and from where it was in an
+    /// older copy of the database put in its place, so an answer that comes only then names
+    /// positions other changes may wait at. Calling it again for the same changes does nothing.
+    pub async fn acknowledge(
+        &self,
+        conn: &mut SqliteConnection,
+        through: i64,
+        sent: &[Change],
+    ) -> Result<()> {
+        self.with_db(conn, |db| {
+            db.atomically_writing(|db| {
+                state(db)?.current()?;
+                let rows = db.query(
+                    "DELETE FROM main.fongo_outbox WHERE seq <= ?1
+                     RETURNING seq, collection, gid, field, value, is_ref, clock",
+                    &[Value::Int(through)],
+                )?;
+                // Taken out and put back rather than read first: nearly always all were sent.
+                for row in unsent(&rows, sent)? {
+                    db.exec(
+                        "INSERT INTO main.fongo_outbox
+                             (seq, collection, gid, field, value, is_ref, clock)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        row,
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Drops every change through `through` from the outbox, whatever it is: [`Replica::acknowledge`]
+    /// without the look at each, which costs about as much again as the drop. For
+    /// `fongo-sync-client`; a transport of the application's own calls the other.
+    ///
+    /// Sound only in a transaction that holds the write lock and found in it, in a table named
+    /// `fongo_client_...`, the caller's own record that exactly these changes are being sent:
+    /// written in the transaction that read them from [`Replica::outbox`], under bytes no other
+    /// send has, and removed in this one. [`Replica::uninstall`] removes such a table with the
+    /// outbox, a copy of the database holds both as they were together, and a position is never
+    /// given to another change, so what the record is of is still what waits there. Nothing else
+    /// shows it: a position kept in memory, or the server's answer, may be of an outbox that is
+    /// gone, and this then drops changes that were never sent.
+    pub async fn acknowledge_recorded(
+        &self,
+        conn: &mut SqliteConnection,
+        through: i64,
+    ) -> Result<()> {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 db.exec(
@@ -4346,7 +4487,7 @@ impl Replica {
     /// with changes from elsewhere, once no other change of it waits: the one that replaced it was
     /// as it was applied, and no replica ever sees the edit.
     pub async fn give_way(&self, conn: &mut SqliteConnection) -> Result<bool> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 let mut limit = GIVING_WAY;
@@ -4496,7 +4637,7 @@ impl Replica {
     /// Merges changes from other replicas and brings the application's tables in line. Local
     /// writes are collected first, so each has a clock to be compared by.
     pub async fn apply(&self, conn: &mut SqliteConnection, changes: &[Change]) -> Result<Applied> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -4705,7 +4846,7 @@ impl Replica {
         keep: &str,
         fold: &str,
     ) -> Result<Declared> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 let kernel = self.ready(db)?;
                 kernel.state.current()?;
@@ -5224,8 +5365,16 @@ impl Replica {
     /// syncs through `fongo-sync-client` need not; any other must, after sending: until it does,
     /// each later remote edit to a value written or found here is reported as a conflict, and one
     /// row is kept in `fongo_bases` for each such value of a field that reports conflicts.
+    ///
+    /// Such a transport acknowledges first ([`Replica::acknowledge`]), then releases: one that
+    /// releases first keeps the bases of what it had not acknowledged until it releases again.
+    ///
+    /// The base of an edit still in the outbox stays, whatever `through` says: a position read
+    /// before the kernel was uninstalled and installed anew, or an older copy of the database put
+    /// in its place, may be past edits made since. Of those it forgets the bases only once they
+    /// were sent, which may be before the log is read past them.
     pub async fn release_bases(&self, conn: &mut SqliteConnection, through: i64) -> Result<()> {
-        with_db(conn, |db| {
+        self.with_db(conn, |db| {
             db.atomically_writing(|db| {
                 state(db)?.current()?;
                 // The table has no index by `seq`, and holds a row for each text a first install
@@ -5234,12 +5383,16 @@ impl Replica {
                 // remembered again in place may stand out of order: what is past one of those is
                 // forgotten with it, once it is sent. What is kept for an apply to report is no
                 // edit, and stays whatever is released.
+                let sent = "(SELECT min(?1, coalesce(
+                                (SELECT min(seq) - 1 FROM main.fongo_outbox), ?1)))";
                 db.exec(
-                    "DELETE FROM main.fongo_bases
-                      WHERE seq <= ?1 AND collection <> ?2 AND rowid < coalesce(
-                            (SELECT rowid FROM main.fongo_bases
-                              WHERE seq > ?1 AND collection <> ?2 ORDER BY rowid LIMIT 1),
-                            9223372036854775807)",
+                    &format!(
+                        "DELETE FROM main.fongo_bases
+                          WHERE seq <= {sent} AND collection <> ?2 AND rowid < coalesce(
+                                (SELECT rowid FROM main.fongo_bases
+                                  WHERE seq > {sent} AND collection <> ?2 ORDER BY rowid LIMIT 1),
+                                9223372036854775807)"
+                    ),
                     &[Value::Int(through), Value::Text(OVERWRITTEN.into())],
                 )?;
                 Ok(())

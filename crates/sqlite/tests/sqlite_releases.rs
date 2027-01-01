@@ -90,7 +90,7 @@ impl Device {
         self.replica.collect(&mut self.conn).await.unwrap();
         let outbox = self.replica.outbox(&mut self.conn, u32::MAX).await.unwrap();
         self.replica
-            .acknowledge(&mut self.conn, outbox.through)
+            .acknowledge(&mut self.conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
         outbox.changes

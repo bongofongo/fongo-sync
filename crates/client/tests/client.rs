@@ -19,7 +19,8 @@ use fongo_sync_client::sqlite::{Applied, Conflict, Held, HeldReason, Replica};
 use fongo_sync_client::{
     Apply, Blocked, Credentials, Error, LogFault, Method, Refusal, Refused, Request, Response,
     Standing, SyncReport, Transport, TransportError, add_device, clock_offset, create_library,
-    join_library, log_fault, max_envelope, move_to_library, sync, sync_with, worth_syncing,
+    join_library, log_fault, max_envelope, move_to_library_and_discard, sync, sync_with,
+    worth_syncing,
 };
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -760,7 +761,7 @@ async fn a_kept_device_list_is_forgotten_with_the_device_and_the_library_it_was_
         let to = join_library(&server, &made.recovery_code(), now)
             .await
             .unwrap();
-        move_to_library(&mut peer.conn, &peer.replica, from, to.library_id())
+        move_to_library_and_discard(&mut peer.conn, &peer.replica, from, to.library_id())
             .await
             .unwrap();
         peer.credentials = to;

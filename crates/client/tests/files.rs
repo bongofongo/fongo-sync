@@ -35,8 +35,8 @@ use fongo_sync_client::sqlite::{Collection, Fetch, Registry, Replica, Resume};
 use fongo_sync_client::{
     Apply, Credentials, Error, FileRefusal, FileStatus, Method, Pace, Request, Response,
     SyncReport, Transport, TransportError, add_device, create_library_with, download, fetch,
-    file_status, join_library_with, may_drop, move_to_library, note_files, remove_device,
-    remove_this_device, sync, sync_with, upload,
+    file_status, join_library_with, may_drop, move_to_library_and_discard, note_files,
+    remove_device, remove_this_device_and_discard, sync, sync_with, upload,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, SqliteConnection};
@@ -373,15 +373,9 @@ impl Device {
 
     async fn leave(&mut self, server: &Server) {
         let clock = || server.time();
-        let removal = remove_this_device(
-            &mut self.conn,
-            &self.replica,
-            &self.wire,
-            &self.credentials,
-            clock,
-        )
-        .await
-        .unwrap();
+        let removal = remove_this_device_and_discard(&self.wire, &self.credentials, clock)
+            .await
+            .unwrap();
         assert_eq!(removal, fongo_sync_client::Removal::ThisDevice);
     }
 
@@ -709,8 +703,7 @@ impl World {
             }
             let gone = &mut self.devices[d];
             let clock = || server.time();
-            let (conn, own) = (&mut gone.conn, &gone.credentials);
-            let removal = remove_this_device(conn, &gone.replica, &*server, own, clock)
+            let removal = remove_this_device_and_discard(&*server, &gone.credentials, clock)
                 .await
                 .unwrap();
             assert_eq!(removal, fongo_sync_client::Removal::ThisDevice);
@@ -3514,7 +3507,7 @@ async fn a_move_forgets_the_files_no_envelope_named() {
     assert_eq!(a.remembered().await.len(), 1);
     let to = Credentials::for_new_library().unwrap();
     let from = a.library();
-    move_to_library(&mut a.conn, &a.replica, from, to.library_id())
+    move_to_library_and_discard(&mut a.conn, &a.replica, from, to.library_id())
         .await
         .unwrap();
     assert!(a.remembered().await.is_empty());
@@ -3580,7 +3573,7 @@ async fn a_device_that_moved_here_reports_though_it_knows_of_no_file() {
         .await
         .unwrap();
     let from = a.library();
-    move_to_library(&mut a.conn, &a.replica, from, to.library_id())
+    move_to_library_and_discard(&mut a.conn, &a.replica, from, to.library_id())
         .await
         .unwrap();
     a.credentials = to;
@@ -4293,6 +4286,160 @@ async fn assert_kept_as_sent_plainly(stuck: Stuck) {
     }
 }
 
+/// So where two syncs of the device run at once, held at any of their requests in turn, and it is
+/// the other that finds the envelope landed: with a pull that reads past it, or with one stopped
+/// short of it by an envelope of a device the server does not list yet, and though the one that
+/// sent it is cut off before the answer comes.
+#[tokio::test]
+async fn a_file_sent_plainly_is_kept_whichever_of_two_syncs_finds_it_landed() {
+    for (blocked, cut) in [(false, false), (true, false), (true, true)] {
+        let mut both_held = 0;
+        for first_at in 1.. {
+            let mut first_held = false;
+            for second_at in 1.. {
+                let held = plainly_sent_by_two_syncs(blocked, cut, first_at, second_at).await;
+                first_held |= held[0];
+                both_held += usize::from(held[0] && held[1]);
+                if !held[1] {
+                    break;
+                }
+            }
+            if !first_held {
+                break;
+            }
+        }
+        assert!(both_held > 20, "{both_held}");
+    }
+}
+
+/// What `future` came to, or `None` once it waits at `hold`.
+async fn ended_or_held<F: Future + Unpin>(
+    future: &mut F,
+    hold: &support::Hold,
+) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        ended = future => Some(ended),
+        () = hold.reached() => None,
+    }
+}
+
+/// Two syncs of one device at once: the first gets no answer to its request `first_at` until the
+/// second, begun meanwhile, comes to its request `second_at`; the second then waits while the first
+/// goes on to its next request, and ends before the answer to that one comes, or with `cut` before
+/// the first is cut off there. The edit they send
+/// names content 3, which every device settled past a retirement of, and the server refuses its
+/// claims. Checks that the file is kept though the next edit names it too and never goes through.
+/// Returns whether each came to the request it was to wait at.
+async fn plainly_sent_by_two_syncs(
+    blocked: bool,
+    cut: bool,
+    first_at: usize,
+    second_at: usize,
+) -> [bool; 2] {
+    let case = format!("blocked: {blocked}, cut off: {cut}, held at {first_at} and {second_at}");
+    let mut w = library(None, 1090).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let y = server.complete_with(id, &w.keys, &content_bytes(3));
+    let z = &mut w.devices[1];
+    z.run(
+        "INSERT INTO books (title, cover) VALUES ('Emma', ?)",
+        Some(content(3)),
+    )
+    .await;
+    z.sync(&server).await.unwrap();
+    z.run("UPDATE books SET cover = NULL", None).await;
+    for _ in 0..3 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+    }
+    let unlisted = SigningKey::from_bytes(&keyed(1090, 77));
+    if blocked {
+        let envelope = fongo_sync_client::protocol::seal(&[], &w.keys, 0, &unlisted, [9; 24]);
+        server.inject(id, envelope);
+    }
+    server.respond(|r| {
+        let claiming = r.target.ends_with("/batches/claiming");
+        claiming.then(|| refusal(ErrorCode::LibraryFull))
+    });
+    server.fail_if(is_claim);
+    let a = &mut w.devices[0];
+    let named = "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)";
+    a.run(named, Some(content(3))).await;
+    let before = server.log(id).len();
+
+    let hold = |at: usize, handled: bool| {
+        let mut seen = 0;
+        let nth = move |_: &Request| {
+            seen += 1;
+            seen == at
+        };
+        server.hold_if(nth, handled)
+    };
+    let (path, credentials) = (a.path.clone(), a.credentials.clone());
+    let mut beside = connect(&path).await;
+    let replica = Replica::new(registry(1));
+    let clock = || server.time();
+    let mut first = Box::pin(a.sync(&server));
+    let mut second = Box::pin(sync(&mut beside, &replica, &*server, &credentials, clock));
+
+    let held_first = hold(first_at, true);
+    let mut first_ended = ended_or_held(&mut first, &held_first).await;
+    let held_second = hold(second_at, false);
+    let mut second_ended = ended_or_held(&mut second, &held_second).await;
+    let held = [first_ended.is_none(), second_ended.is_none()];
+    let held_again = hold(1, true);
+    held_first.release();
+    if first_ended.is_none() {
+        first_ended = ended_or_held(&mut first, &held_again).await;
+    }
+    server.hold_if(|_| false, false);
+    held_second.release();
+    if second_ended.is_none() {
+        second_ended = Some(second.as_mut().await);
+    }
+    held_again.release();
+    if first_ended.is_none() && !cut {
+        first_ended = Some(first.as_mut().await);
+    }
+    drop((first, second));
+    assert!(cut || first_ended.is_some());
+    for ended in first_ended.into_iter().chain(second_ended) {
+        assert!(ended.is_ok(), "{case}: {ended:?}");
+    }
+    server.behave();
+    let log = server.log(id).len();
+    if cut && log == before {
+        // Cut off before the envelope was sent plainly, which the next sync sends with its claims.
+        return held;
+    }
+    assert_eq!(unclaimed(&mut beside).await, [y.0.to_vec()], "{case}");
+    let at = log as u64;
+    assert!(server.files(id).claimed_at(&y) < at, "{case}");
+    if blocked {
+        // Listed as removed since, so that no file waits for it to settle.
+        server.register(id, unlisted.verifying_key());
+        server.mark_removed(id, unlisted.verifying_key());
+    }
+
+    // The next edit names the file again and is sealed while the claim fails too.
+    let a = &mut w.devices[0];
+    a.run(named, Some(content(3))).await;
+    server.fail_if(|r| is_claim(r) || is_any_append(r));
+    a.sync(&server).await.unwrap_err();
+    server.fail_if(is_any_append);
+    assert_kept_while_stuck(&mut w, y, &case).await;
+    assert!(server.files(id).claimed_at(&y) >= at, "{case}");
+    server.behave();
+    assert_kept(&mut w, y).await;
+    let a = &mut w.devices[0];
+    assert!(a.unsent().await.is_empty(), "{case}");
+    assert!(unclaimed(&mut a.conn).await.is_empty(), "{case}");
+    held
+}
+
 /// So where the answer to the plain append is lost, and the device learns from the log alone that
 /// the envelope landed, while the next edit names the file again and never goes through.
 #[tokio::test]
@@ -4565,6 +4712,301 @@ async fn files_a_rebuilt_devices_history_no_longer_names_do_not_keep_it_from_set
         );
         assert_eq!(server.files(id).claimed_at(&y), head);
         assert!(unclaimed(&mut w.devices[0].conn).await.is_empty());
+    }
+}
+
+/// A file another device is still uploading, sent plainly beside one the server has no room to
+/// record and replaced since, is claimed by itself before the device forgets it, whichever of its
+/// requests about files fails first: another device may have copied the reference and not have sent
+/// the copy. The upload then ends, and a retirement every device had settled past before the file
+/// was named again arrives only then.
+#[tokio::test]
+async fn a_file_still_uploading_is_claimed_beside_one_the_server_has_no_room_for() {
+    for fails in 0.. {
+        let mut w = library(None, 1090).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let uploading = |on: bool| {
+            server.with(|s| {
+                let complete = &mut s.libraries.get_mut(&id).unwrap().files.complete;
+                assert!(if on {
+                    complete.remove(&y)
+                } else {
+                    complete.insert(y)
+                });
+            });
+        };
+        uploading(true);
+        let z = &mut w.devices[1];
+        let emma = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        z.run(emma, Some(content(3))).await;
+        z.sync(&server).await.unwrap();
+        z.run("UPDATE books SET cover = ?", Some(content(4))).await;
+        for _ in 0..2 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+        }
+        let through = server.log(id).len() as u64;
+        let settled = server.files(id).settled;
+        assert!(settled.len() == 3 && settled.values().all(|at| *at == through));
+
+        server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+        let a = &mut w.devices[0];
+        for (title, k) in [("Persuasion", 3), ("Shirley", 20)] {
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, Some(content(k))).await;
+        }
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.files.plain, report.files.settled), (1, None));
+        let at = server.log(id).len() as u64;
+        let b = &mut w.devices[2];
+        b.sync(&server).await.unwrap();
+        let copied = "UPDATE books SET cover = (SELECT cover FROM books WHERE title = 'Persuasion')
+                       WHERE title = 'Emma'";
+        b.run(copied, None).await;
+        let z = &mut w.devices[1];
+        z.sync(&server).await.unwrap();
+        let replaced = "UPDATE books SET cover = NULL WHERE title != 'Emma'";
+        z.run(replaced, None).await;
+        z.sync(&server).await.unwrap();
+
+        let mut asked = 0;
+        let failed = Arc::new(Mutex::new(false));
+        let noted = failed.clone();
+        server.respond(move |r| {
+            asked += usize::from(r.target.contains("/blobs/"));
+            let now = r.target.contains("/blobs/") && asked == fails;
+            *noted.lock().unwrap() |= now;
+            now.then(|| refusal(ErrorCode::Internal))
+        });
+        let a = &mut w.devices[0];
+        for _ in 0..2 {
+            a.sync(&server).await.unwrap();
+        }
+        server.behave();
+        assert!(unclaimed(&mut a.conn).await.is_empty(), "{fails}");
+        uploading(false);
+        server.with(|s| {
+            let retirement = support::blobs::Retirement {
+                through,
+                arrived: s.now,
+                device: w.devices[1].credentials.device_id(),
+            };
+            let files = &mut s.libraries.get_mut(&id).unwrap().files;
+            files.retire(y, retirement);
+        });
+        server.advance(8 * DAY);
+        let deleted = server.sweep(id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{fails}: {deleted:?}");
+        assert!(server.files(id).claimed_at(&y) >= at, "{fails}");
+        server.with(|s| s.max_records = None);
+        assert_kept(&mut w, y).await;
+        for device in &mut w.devices {
+            assert!(device.shown().await.contains(&content(3)), "{fails}");
+        }
+        if fails > 0 && !*failed.lock().unwrap() {
+            assert!(fails > 4, "{fails}");
+            break;
+        }
+    }
+}
+
+/// So is one the state still refers to, which waits for nothing but the end of its upload: the
+/// device is then away as the upload ends and the retirement arrives, and the log names the file.
+#[tokio::test]
+async fn a_file_still_uploading_that_the_state_refers_to_is_claimed_beside_one_with_no_room() {
+    for fails in 0.. {
+        let mut w = library(None, 1100).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let y = server.complete_with(id, &w.keys, &content_bytes(3));
+        let uploads = |ended: bool| {
+            server.with(|s| {
+                let complete = &mut s.libraries.get_mut(&id).unwrap().files.complete;
+                assert!(if ended {
+                    complete.insert(y)
+                } else {
+                    complete.remove(&y)
+                });
+            });
+        };
+        uploads(false);
+        let z = &mut w.devices[1];
+        let emma = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        z.run(emma, Some(content(3))).await;
+        z.sync(&server).await.unwrap();
+        z.run("UPDATE books SET cover = ?", Some(content(4))).await;
+        for _ in 0..2 {
+            for device in &mut w.devices {
+                device.sync(&server).await.unwrap();
+            }
+        }
+        let through = server.log(id).len() as u64;
+        let settled = server.files(id).settled;
+        assert!(settled.len() == 3 && settled.values().all(|at| *at == through));
+
+        server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+        let mut asked = 0;
+        let failed = Arc::new(Mutex::new(false));
+        let noted = failed.clone();
+        server.respond(move |r| {
+            asked += usize::from(r.target.contains("/blobs/"));
+            let now = r.target.contains("/blobs/") && asked == fails;
+            *noted.lock().unwrap() |= now;
+            now.then(|| refusal(ErrorCode::Internal))
+        });
+        let a = &mut w.devices[0];
+        for (title, k) in [("Persuasion", 3), ("Shirley", 20)] {
+            let sql = format!("INSERT INTO books (title, cover) VALUES ('{title}', ?)");
+            a.run(&sql, Some(content(k))).await;
+        }
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!((report.files.plain, report.files.settled), (1, None));
+        let at = server.log(id).len() as u64;
+        // Where a request failed, the next sync makes it again.
+        if fails > 0 {
+            a.sync(&server).await.unwrap();
+        }
+        server.behave();
+        let kept = unclaimed(&mut a.conn).await;
+        uploads(true);
+        server.with(|s| {
+            let retirement = support::blobs::Retirement {
+                through,
+                arrived: s.now,
+                device: w.devices[1].credentials.device_id(),
+            };
+            let files = &mut s.libraries.get_mut(&id).unwrap().files;
+            files.retire(y, retirement);
+        });
+        server.advance(8 * DAY);
+        let deleted = server.sweep(id);
+        assert!(!deleted.iter().any(|d| d.id == y), "{fails}: {deleted:?}");
+        assert!(server.files(id).claimed_at(&y) >= at, "{fails}");
+        let missing = w.keys.file_name_key().blob_id(&content(20).hash);
+        assert_eq!(kept, [missing.0], "{fails}");
+        server.with(|s| s.max_records = None);
+        assert_kept(&mut w, y).await;
+        if fails > 0 && !*failed.lock().unwrap() {
+            assert!(fails > 3, "{fails}");
+            break;
+        }
+    }
+}
+
+/// Of many such files at most 64 are claimed by themselves at a look, and the rest at the next
+/// ones; one whose claim is refused for another reason than room stays to be claimed, and ends the
+/// look. Where the server has room, none is claimed by itself.
+#[tokio::test]
+async fn many_files_still_uploading_are_claimed_by_themselves_a_part_at_a_time() {
+    const MANY: u64 = 150;
+    let mut w = library(None, 1102).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    for k in 100..100 + MANY {
+        let y = server.complete_with(id, &w.keys, &content_bytes(k));
+        server.with(|s| {
+            let complete = &mut s.libraries.get_mut(&id).unwrap().files.complete;
+            assert!(complete.remove(&y));
+        });
+    }
+    server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+    // How many files each claim of the device named, and whether those of one are refused.
+    let claims = Arc::new(Mutex::new(Vec::new()));
+    let refusing = Arc::new(AtomicBool::new(true));
+    let (noted, refuses) = (claims.clone(), refusing.clone());
+    server.respond(move |r| {
+        if !r.target.ends_with("/blobs/claim") {
+            return None;
+        }
+        let list: fongo_sync_client::protocol::api::BlobIds =
+            serde_json::from_slice(&r.body).unwrap();
+        noted.lock().unwrap().push(list.ids.len());
+        (list.ids.len() == 1 && refuses.load(Ordering::Relaxed))
+            .then(|| refusal(ErrorCode::Internal))
+    });
+    let alone = || {
+        let claims = std::mem::take(&mut *claims.lock().unwrap());
+        claims.iter().filter(|n| **n == 1).count()
+    };
+    let a = &mut w.devices[0];
+    for k in std::iter::once(20).chain(100..100 + MANY) {
+        let sql = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        a.run(sql, Some(content(k))).await;
+    }
+    let all = usize::try_from(MANY).unwrap() + 1;
+    a.sync(&server).await.unwrap();
+    assert_eq!(unclaimed(&mut a.conn).await.len(), all);
+    assert_eq!(alone(), 1);
+
+    refusing.store(false, Ordering::Relaxed);
+    let mut left = all;
+    for n in 0.. {
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.files.settled, None);
+        let now = unclaimed(&mut a.conn).await.len();
+        // A sync looks twice.
+        assert!(alone() <= 128, "{n}");
+        assert!(now < left || left == 1, "{n}: {now} of {left}");
+        left = now;
+        if left == 1 {
+            break;
+        }
+    }
+    // The one there is no room for is asked for once a sync, by itself.
+    a.sync(&server).await.unwrap();
+    alone();
+    let missing = w.keys.file_name_key().blob_id(&content(20).hash);
+    assert_eq!(unclaimed(&mut a.conn).await, [missing.0]);
+
+    server.with(|s| s.max_records = None);
+    for k in [21, 22] {
+        let sql = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        a.run(sql, Some(content(k))).await;
+    }
+    let report = a.sync(&server).await.unwrap();
+    assert!(report.files.settled.is_some(), "{:?}", report.files);
+    assert!(unclaimed(&mut a.conn).await.is_empty());
+    // Its own list, of the one file, and no other.
+    assert_eq!(alone(), 1);
+}
+
+/// A temporary limit on claiming keeps no file from being retired, which is what makes the room the
+/// claims wait for, whether it is met claiming a list or a file by itself. It is still reported, and
+/// the files stay to be claimed.
+#[tokio::test]
+async fn a_rate_limited_claim_keeps_no_file_from_being_retired() {
+    for alone in [true, false] {
+        let mut w = library(None, 1103).await;
+        let server = w.server.clone();
+        let id = w.keys.id;
+        let old = w.keys.file_name_key().blob_id(&content(1).hash);
+        let a = &mut w.devices[0];
+        let sql = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+        a.run(sql, Some(content(1))).await;
+        a.sync(&server).await.unwrap();
+        server.complete_directly(id, old);
+        a.run("UPDATE books SET cover = NULL", None).await;
+        a.run(sql, Some(content(2))).await;
+        a.run(sql, Some(content(3))).await;
+        server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+        server.rate_limit_if(move |r| {
+            r.target.ends_with("/blobs/claim") && {
+                let list: fongo_sync_client::protocol::api::BlobIds =
+                    serde_json::from_slice(&r.body).unwrap();
+                (list.ids.len() == 1) == alone
+            }
+        });
+        for retired in [1, 0] {
+            let report = a.sync(&server).await.unwrap();
+            assert!(report.files.failed.is_some(), "{alone}: {report:?}");
+            assert_eq!(report.files.retired, retired, "{alone}: {report:?}");
+            assert_eq!(report.files.settled, None, "{alone}");
+            assert!(server.files(id).retirements.contains_key(&old), "{alone}");
+            assert_eq!(unclaimed(&mut a.conn).await.len(), 2, "{alone}");
+        }
     }
 }
 

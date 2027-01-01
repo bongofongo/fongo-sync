@@ -13,8 +13,8 @@ mod support;
 
 use std::str::FromStr;
 
-use fongo_sync_sqlite::core::Change;
-use fongo_sync_sqlite::{Collection, Registry, Replica};
+use fongo_sync_sqlite::core::{Change, Strategy};
+use fongo_sync_sqlite::{Collection, Registry, Replica, Resume};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, SqliteConnection};
 use support::visits::{Tally, Visits};
@@ -68,16 +68,27 @@ fn registry_with(identity: bool, text: fn(Collection, &str) -> Collection) -> Re
 }
 
 async fn database() -> SqliteConnection {
+    database_of(SCHEMA).await
+}
+
+async fn database_of(schema: &[&str]) -> SqliteConnection {
     let mut conn = SqliteConnectOptions::from_str("sqlite::memory:")
         .unwrap()
         .foreign_keys(true)
         .connect()
         .await
         .unwrap();
-    for sql in SCHEMA {
+    for sql in schema {
         run(&mut conn, sql).await;
     }
     conn
+}
+
+async fn count(conn: &mut SqliteConnection, table: &str) -> i64 {
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(conn)
+        .await
+        .unwrap()
 }
 
 async fn run(conn: &mut SqliteConnection, sql: &str) {
@@ -113,7 +124,10 @@ async fn write_books(conn: &mut SqliteConnection, from: u32, books: u32) {
 
 async fn drain(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     outbox.changes
 }
 
@@ -208,7 +222,7 @@ async fn sent(books: u32) -> (Tally, u64) {
         }
         changes += outbox.changes.len() as u64;
         replica
-            .acknowledge(&mut conn, outbox.through)
+            .acknowledge(&mut conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
     }
@@ -407,7 +421,7 @@ async fn released(books: u32, kept: u32) -> Tally {
             break;
         }
         replica
-            .acknowledge(&mut conn, outbox.through)
+            .acknowledge(&mut conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
         let visits = Visits::watch(&mut conn).await;
@@ -536,4 +550,99 @@ async fn idle_work_costs_the_same_however_many_rows_a_library_holds() {
         small.busiest(8),
         large.busiest(8)
     );
+}
+
+/// What applying `visits` visits costs where the user kept the best of `kept` scores on resuming,
+/// and a trigger answers each visit up to `noted` by writing to another score.
+async fn kept_beside(kept: u32, visits: u32, noted: u32) -> Tally {
+    let schema = [
+        "CREATE TABLE visits (n INTEGER PRIMARY KEY)",
+        "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT, best INTEGER, note TEXT)",
+        "CREATE INDEX scores_code ON scores (code)",
+    ];
+    let registry = Registry::new(vec![
+        Collection::natural("visits", "visits", &["n"]).field("n"),
+        Collection::minted("scores", "scores", "id")
+            .field("code")
+            .field_with("best", Strategy::Max)
+            .field("note")
+            .identity(&["code"]),
+    ])
+    .unwrap();
+    let first = Replica::new(registry.clone());
+    let mut conn = database_of(&schema).await;
+    first.install(&mut conn).await.unwrap();
+    for n in 1..=visits {
+        run(&mut conn, &format!("INSERT INTO visits VALUES ({n})")).await;
+    }
+    first.collect(&mut conn).await.unwrap();
+    let found = drain(&first, &mut conn).await;
+
+    let replica = Replica::new(registry);
+    let mut conn = database_of(&schema).await;
+    replica.install(&mut conn).await.unwrap();
+    for sql in [
+        "INSERT INTO scores (code, best) VALUES ('free', 1)".to_string(),
+        format!(
+            "WITH n (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < {kept})
+             INSERT INTO scores (code, best) SELECT 'c' || n, 5 FROM n WHERE {kept} > 0"
+        ),
+        format!(
+            "CREATE TRIGGER noted AFTER INSERT ON visits WHEN NEW.n <= {noted} BEGIN
+                UPDATE scores SET note = NEW.n WHERE code = 'free'; END"
+        ),
+    ] {
+        run(&mut conn, &sql).await;
+    }
+    replica.collect(&mut conn).await.unwrap();
+    drain(&replica, &mut conn).await;
+    replica.suspend(&mut conn).await.unwrap();
+    run(&mut conn, "UPDATE scores SET best = 3 WHERE code <> 'free'").await;
+    replica.resume(&mut conn, Resume::Baseline).await.unwrap();
+    assert_eq!(count(&mut conn, "fongo_pins").await, i64::from(kept));
+    let counted = Visits::watch(&mut conn).await;
+    let applied = replica.apply(&mut conn, &found).await.unwrap();
+    let tally = counted.take();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    assert_eq!(count(&mut conn, "visits").await, i64::from(visits));
+    assert_eq!(count(&mut conn, "fongo_pins").await, i64::from(kept));
+    assert_eq!(count(&mut conn, "fongo_dirty").await, 0);
+    tally
+}
+
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn writes_a_trigger_answers_cost_the_same_however_many_values_are_kept() {
+    let small = kept_beside(200, 50, 50).await;
+    let large = kept_beside(2_000, 50, 50).await;
+    let (s, l) = (small.total(), large.total());
+    eprintln!("50 writes a trigger answers beside 200 kept values: {s}; beside 2,000: {l}");
+    assert!(
+        l.statements <= s.statements && l.steps <= s.steps + s.steps / 10,
+        "what a write costs grew with the values kept, from {s} to {l}. The busiest at 200:\n{}\
+         and at 2,000:\n{}",
+        small.busiest(8),
+        large.busiest(8)
+    );
+}
+
+/// Once an apply tries its writes, one no trigger answers costs what it does where nothing is kept,
+/// but for the one statement that gives up what an earlier row at the key of a new one kept.
+#[tokio::test]
+#[ignore = "part of the speed suite: make speed"]
+async fn a_write_no_trigger_answers_costs_the_same_where_a_value_is_kept() {
+    let mut more = Vec::new();
+    for kept in [0, 200] {
+        let mut ran = Vec::new();
+        for visits in [10, 50] {
+            let mut tally = kept_beside(kept, visits, 1).await;
+            tally
+                .0
+                .retain(|text, _| !text.starts_with("DELETE FROM main.fongo_pins"));
+            ran.push(tally.total().statements);
+        }
+        more.push(ran[1] - ran[0]);
+    }
+    eprintln!("40 writes more that no trigger answers: {more:?} statements");
+    assert_eq!(more[0], more[1]);
 }

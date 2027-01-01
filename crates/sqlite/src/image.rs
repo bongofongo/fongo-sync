@@ -94,6 +94,11 @@ pub(crate) fn mark_stray(row: &mut Row, field: &str) {
     row.insert(format!("{STRAY}{field}"), Value::Null);
 }
 
+/// Whether [`mark_stray`] noted `field`.
+pub(crate) fn is_stray(row: &Row, field: &str) -> bool {
+    row.contains_key(&format!("{STRAY}{field}"))
+}
+
 /// Forgets what [`mark_stray`] noted, as the kernel writes the field.
 pub(crate) fn clear_stray(row: &mut Row, field: &str) {
     row.remove(&format!("{STRAY}{field}"));
@@ -110,6 +115,17 @@ pub(crate) fn strays<'a>(image: &'a Row, now: &'a Row) -> impl Iterator<Item = &
                 .zip(now.get(*f))
                 .is_some_and(|(a, b)| same(a, b))
         })
+}
+
+/// Notes, in what is kept of a row a trigger of the application's made, that the user kept what it
+/// holds of `field` on resuming.
+pub(crate) fn mark_kept(row: &mut Row, field: &str) {
+    row.insert(format!("{PINNED}{field}"), Value::Null);
+}
+
+/// Whether [`mark_kept`] noted `field`.
+pub(crate) fn kept(row: &Row, field: &str) -> bool {
+    row.contains_key(&format!("{PINNED}{field}"))
 }
 
 /// Notes that the value found in `field` is to give way to one from elsewhere, written at `clock`.

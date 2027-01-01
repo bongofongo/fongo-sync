@@ -146,7 +146,7 @@ impl Followers {
 }
 
 /// Whether a column may hold `a` where `b` was written, by its affinity alone.
-fn alike(a: &Value, b: &Value) -> bool {
+pub(crate) fn alike(a: &Value, b: &Value) -> bool {
     let number = |v: &Value| match v {
         Value::Int(n) => Some(*n as f64),
         Value::Real(r) => Some(*r),

@@ -654,6 +654,54 @@ async fn a_collection_an_update_adds_is_installed_in_steps() {
     assert_eq!(replica.uncollected_rows(&mut conn, 100).await.unwrap(), 0);
 }
 
+/// A hook that lowers the longest value its connection stores keeps sync off, as a fault of the
+/// application's, and the library open. What was written meanwhile goes once it no longer does.
+#[tokio::test]
+async fn a_connection_whose_length_limit_was_lowered_keeps_sync_off_but_the_library_open() {
+    use fongo_sync_client::sqlite::Error;
+    use libsqlite3_sys as ffi;
+
+    struct Lowers(Arc<AtomicBool>);
+    impl Hooks for Lowers {
+        async fn check_schema(&self, conn: &mut SqliteConnection) -> Result<(), BoxError> {
+            if self.0.load(Ordering::SeqCst) {
+                conn.ping().await?;
+                let mut handle = conn.lock_handle().await?;
+                let raw = handle.as_raw_handle().as_ptr();
+                // SAFETY: the handle is open and locked.
+                unsafe { ffi::sqlite3_limit(raw, ffi::SQLITE_LIMIT_LENGTH, 1 << 20) };
+            }
+            Ok(())
+        }
+    }
+
+    let (path, mut conn) = database("lowered", Some(registry(vec![books()]))).await;
+    exec(&mut conn, "INSERT INTO books (title) VALUES ('Romola')").await;
+    let lowers = Arc::new(AtomicBool::new(true));
+    let books = || registry(vec![books()]);
+    let opened = open(&path, books(), Lowers(lowers.clone()), &()).await;
+    let opened = opened.unwrap();
+    assert!(
+        matches!(
+            opened.problem,
+            Some(Problem::Registry(Error::LengthLimit {
+                allowed: 1_048_576,
+                ..
+            }))
+        ),
+        "{:?}",
+        opened.problem
+    );
+    let settled = opened.library.settle().await;
+    assert!(settled.is_err(), "{settled:?}");
+    let replica = opened.library.replica();
+    assert!(sent(&mut conn, replica, "books", "title").await.is_empty());
+
+    lowers.store(false, Ordering::SeqCst);
+    opened.library.settle().await.unwrap();
+    assert_eq!(sent(&mut conn, replica, "books", "title").await.len(), 1);
+}
+
 /// Each step of `settle` waits for the pacer, which leaves the lock free for its pause once
 /// writers have held it for its hold.
 #[tokio::test]
@@ -2502,8 +2550,11 @@ async fn with_shelves(name: &str) -> (PathBuf, SqliteConnection) {
         exec(&mut conn, sql).await;
     }
     earlier.collect(&mut conn).await.unwrap();
-    let through = earlier.outbox(&mut conn, u32::MAX).await.unwrap().through;
-    earlier.acknowledge(&mut conn, through).await.unwrap();
+    let outbox = earlier.outbox(&mut conn, u32::MAX).await.unwrap();
+    earlier
+        .acknowledge(&mut conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     exec(&mut conn, "UPDATE books SET publisher = 'Smith, Elder'").await;
     exec(&mut conn, "UPDATE shelves SET name = 'collected'").await;
     earlier.collect(&mut conn).await.unwrap();

@@ -9,6 +9,9 @@
 //! A row a merge gave up still stands for the entity it stood for, a member of the group it
 //! joined: its edits are that entity's, and a row that names it names that entity. A row that names
 //! a row the kernel has not yet given an entity is not collected: it stays marked until it has one.
+//! One that nothing would give an entity, as a trigger of the application's made it while the kernel
+//! applied, gets one with the first row collected that names it, or that is made anew at the id of
+//! one it names, as the oldest write.
 //!
 //! Marked rows are collected in the order the application last wrote them, by the number the
 //! capture triggers gave that write, then by collection and key (rows the kernel marks together
@@ -41,7 +44,7 @@ use crate::overwritten::{Overwritten, no_ones};
 use crate::reconcile::pinned;
 use crate::registry::{Collection, Field, Key, Kind};
 use crate::replica::{
-    Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, same,
+    Base, Ctx, Mapped, Replica, TooLarge, Unsendable, Unsent, key_fields, mapping, rows_of, same,
 };
 use crate::store::Remembered;
 use crate::tables::{self, local_of, minted_key, read_row};
@@ -234,14 +237,21 @@ pub(crate) struct Found {
 const MADE: i64 = -1;
 
 /// The batch, which no found row has, of a record in `fongo_found` that holds what a trigger put
-/// in a row [`Found::made`] that waits. Only the row's own collect forgets it. Meanwhile the kernel
-/// makes no write whose triggers would change the row, and changes it itself only to follow a row
-/// it names (`Replica::repoint`), of which this is told: so what else differs is the user's.
+/// in a row [`Found::made`] that waits, or that no record is made of until the user edits it. Only
+/// the row's own collect forgets it, or the kernel's write whose triggers change the row while
+/// nothing marks it, after which it is kept anew, or that removes the row. The kernel makes no such
+/// write while it is marked, and changes it itself only to follow a row it names
+/// (`Replica::repoint`), of which this is told: so what else differs is the user's.
 const WAITING: i64 = -2;
 
 /// Keeps `row`, as a trigger made it at `key` of `collection` or as the kernel changed it since,
-/// so that a later collect tells what the user changed in it. One statement.
+/// so that a later collect tells what the user changed in it. One too long to keep is left as it
+/// was kept before, if it was: the row is reported for as long as it cannot be sent, and failing
+/// here would stop every other with it, each time. One statement.
 pub(crate) fn keep_made(db: &Db, collection: &str, key: &str, row: &Row) -> Result<()> {
+    if image::too_long(collection, key, row, db.length_limit()).is_some() {
+        return Ok(());
+    }
     db.exec(
         "INSERT OR REPLACE INTO main.fongo_found (collection, key, batch, gid, seq, image)
          VALUES (?1, ?2, ?3, NULL, 0, ?4)",
@@ -274,9 +284,18 @@ pub(crate) fn kept_made(db: &Db, only: Option<&str>) -> Result<BTreeMap<(String,
     Ok(kept)
 }
 
-/// Forgets what [`keep_made`] kept of a row. One statement.
-pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<()> {
-    db.exec(
+/// Whether [`keep_made`] kept anything of any row. One statement.
+pub(crate) fn any_made(db: &Db) -> Result<bool> {
+    let kept = db.query(
+        "SELECT 1 FROM main.fongo_found WHERE batch = ?1 LIMIT 1",
+        &[Value::Int(WAITING)],
+    )?;
+    Ok(!kept.is_empty())
+}
+
+/// Forgets what [`keep_made`] kept of a row, and says whether it kept any. One statement.
+pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<bool> {
+    let forgotten = db.exec(
         "DELETE FROM main.fongo_found WHERE collection = ?1 AND key = ?2 AND batch = ?3",
         &[
             Value::Text(collection.into()),
@@ -284,7 +303,7 @@ pub(crate) fn forget_made(db: &Db, collection: &str, key: &str) -> Result<()> {
             Value::Int(WAITING),
         ],
     )?;
-    Ok(())
+    Ok(forgotten > 0)
 }
 
 /// Has `was`, kept of the row at `key` that now holds `row`, hold what the row does of each field
@@ -329,8 +348,16 @@ pub(crate) fn mark_made(db: &Db, collection: &str, key: &str) -> Result<()> {
 /// wrote for its record. Of one `known` here that is nothing: it holds what it holds. Clocks do not
 /// decide between greatest values, so of those only a stamp goes, as 0, the least there is, and
 /// what the row cannot be without: its key, and a value in a column that takes no NULL, for which
-/// every replica would otherwise hold the row back.
-fn unclaimed(db: &Db, c: &Collection, known: bool, changes: &mut Vec<Change>) -> Result<()> {
+/// every replica would otherwise hold the row back. A row not `shared`, of a record that no other
+/// replica can have written, keeps its greatest values: none is there to win over, and left out
+/// they would be nowhere. Where the user's edit made it `shared`, they stay in the row; see
+/// [`keep_own`].
+fn unclaimed(
+    db: &Db,
+    c: &Collection,
+    (known, shared): (bool, bool),
+    changes: &mut Vec<Change>,
+) -> Result<()> {
     if known {
         changes.clear();
     }
@@ -344,11 +371,29 @@ fn unclaimed(db: &Db, c: &Collection, known: bool, changes: &mut Vec<Change>) ->
             ch.value = Value::Int(0);
         }
     }
-    if changes.iter().any(|ch| merged(ch) && !stamps(ch)) {
+    if shared && changes.iter().any(|ch| merged(ch) && !stamps(ch)) {
         let needed = tables::never_null(db, c)?;
         changes.retain(|ch| !merged(ch) || stamps(ch) || needed.contains(&ch.field));
     }
     changes.retain(|ch| !(merged(ch) && stamps(ch) && ch.value == Value::Null));
+    Ok(())
+}
+
+/// Keeps `value`, which the row at `key` shows in `field` and which is not sent, as this replica's
+/// own, as [`Resume::Baseline`](crate::Resume::Baseline) does what it finds: the row goes on
+/// showing it while its record has none. Where a trigger put it there, the row's image is to note
+/// so ([`image::mark_stray`]), which tells it from what the user kept. One statement.
+fn keep_own(db: &Db, collection: &str, key: &str, field: &str, value: &Value) -> Result<()> {
+    db.exec(
+        "INSERT OR REPLACE INTO main.fongo_pins (collection, key, field, against, is_ref, shown)
+         VALUES (?1, ?2, ?3, NULL, 0, ?4)",
+        &[
+            Value::Text(collection.into()),
+            Value::Text(key.into()),
+            Value::Text(field.into()),
+            value.clone(),
+        ],
+    )?;
     Ok(())
 }
 
@@ -523,6 +568,7 @@ impl Replica {
             let start = decided;
             decided = items.len();
             for i in start..decided {
+                self.take_named(db, &mut items, &mut index, &mut names, through, i)?;
                 if !matches!(self.collection(items[i].idx).key, Key::Minted { .. }) {
                     continue;
                 }
@@ -546,7 +592,14 @@ impl Replica {
                             names.past((seq, c.name.clone(), key));
                             continue;
                         }
-                        let found = self.item(db, referrer, key, written, 0, true)?;
+                        let mut found = self.item(db, referrer, key.clone(), written, 0, true)?;
+                        // One that stands for nothing and is not marked is no one's yet.
+                        if found.mapped.is_none()
+                            && let Some(made) =
+                                self.made_at(db, &mut names, through, referrer, key)?
+                        {
+                            found = made;
+                        }
                         index.insert((referrer, found.key.clone()), items.len());
                         items.push(found);
                     }
@@ -768,6 +821,8 @@ impl Replica {
         let mut done = Vec::new();
         // The values found in rows, each to give way to one from elsewhere, sent in its place.
         let mut sent: BTreeSet<(usize, String)> = BTreeSet::new();
+        // The greatest values a trigger put in rows that the user then gave an identity.
+        let mut own: BTreeMap<usize, Vec<(String, Value)>> = BTreeMap::new();
         // The writes each went to the member of a group of several chosen before this step.
         let mut written: Vec<(std::ops::Range<usize>, String, Gid)> = Vec::new();
         let bases = cx.bases.len();
@@ -1026,7 +1081,12 @@ impl Replica {
                 let entity = item.keeps.or(item.old);
                 let old = match entity {
                     Some(g) => match session.target(&name, g) {
-                        Ok(t) => Some(t),
+                        Ok(mut t) => {
+                            if t.members.len() > 1 && found.contains(&FieldEdit::Deleted) {
+                                self.spare_waiting(db, item.idx, &item.key, &mut t)?;
+                            }
+                            Some(t)
+                        }
                         Err(_) => {
                             items[i].waits = true;
                             continue;
@@ -1077,6 +1137,8 @@ impl Replica {
                 } else {
                     cx.clock.tick(u64::try_from(item.at).unwrap_or(0))
                 };
+                let shared = |row: &Row| self.shared_record(item.idx, row);
+                let shared = item.row.as_ref().is_some_and(shared);
                 // Of a row a trigger made, what the user changed goes as an edit of a record shown
                 // here, and brings back one that is not; the rest is no one's.
                 let mut shown = None;
@@ -1107,7 +1169,21 @@ impl Replica {
                     let rest: Vec<_> = found.iter().filter(|e| !theirs(e)).cloned().collect();
                     let least = Hlc::zero(cx.node);
                     let mut rest = plan::record(&self.schema, &name, &rest, None, Some(new), least);
-                    unclaimed(db, c, new.known, &mut rest)?;
+                    let held = rest.clone();
+                    unclaimed(db, c, (new.known, shared), &mut rest)?;
+                    // Whether another replica has a record of the identity the user gave the row is
+                    // not known here. If one has, a greatest value sent could win over its own; if
+                    // none has, only the row holds it.
+                    let given = |was: &Row| !self.shared_record(item.idx, was);
+                    if shared && !new.known && item.was.as_ref().is_some_and(given) {
+                        let left = |ch: &Change| rest.iter().all(|r| r.field != ch.field);
+                        let left = held
+                            .into_iter()
+                            .filter(|ch| ch.value != Value::Null && left(ch))
+                            .map(|ch| (ch.field, ch.value))
+                            .collect();
+                        own.insert(i, left);
+                    }
                     let whole = shown.is_none();
                     let mut edits: Vec<_> =
                         whole.then_some(FieldEdit::Created).into_iter().collect();
@@ -1136,7 +1212,8 @@ impl Replica {
                 if item.chosen.is_some() {
                     // Dated above, each part as it is.
                 } else if item.made {
-                    unclaimed(db, c, new.is_some_and(|n| n.known), &mut recorded)?;
+                    let known = new.is_some_and(|n| n.known);
+                    unclaimed(db, c, (known, shared), &mut recorded)?;
                 } else if let Some(row) = &after {
                     let written = u64::try_from(item.at).unwrap_or(0);
                     self.date_by_stamps(cx, c, row, written, &mut recorded)?;
@@ -1301,6 +1378,11 @@ impl Replica {
                             }
                         }
                     }
+                    for (f, _) in own.get(&i).into_iter().flatten() {
+                        if !item.was.as_ref().is_some_and(|was| image::kept(was, f)) {
+                            image::mark_stray(&mut image, f);
+                        }
+                    }
                     // A row a merge gave up stays given up.
                     let doomed =
                         item.keeps.is_some() && item.mapped.as_ref().is_some_and(|m| m.doomed);
@@ -1342,6 +1424,9 @@ impl Replica {
             if item.was.is_some() {
                 forget_made(db, &c.name, &item.key)?;
             }
+            for (field, value) in own.get(&i).into_iter().flatten() {
+                keep_own(db, &c.name, &item.key, field, value)?;
+            }
         }
         // A found row that cannot be adopted yet is left marked, as a whole install leaves it.
         for item in items.iter().filter(|i| i.waits && i.recorded.is_some()) {
@@ -1367,6 +1452,15 @@ impl Replica {
             )?;
         }
         for item in items.iter().filter(|i| i.waits && i.found) {
+            if item.made {
+                // What is kept of it stays, or is kept from now on.
+                let name = &self.collection(item.idx).name;
+                mark_made(db, name, &item.key)?;
+                if let (None, Some(row)) = (&item.was, &item.row) {
+                    keep_made(db, name, &item.key, row)?;
+                }
+                continue;
+            }
             db.exec(
                 "INSERT OR IGNORE INTO main.fongo_dirty (collection, key, at, seq) VALUES (?1, ?2, ?3, ?4)",
                 &[
@@ -2071,11 +2165,12 @@ impl Replica {
 
     /// Finds each row of `items` given another key, or made again at its id, since it was
     /// collected, for which `cx` keeps a value the row does not show: a record removed and another
-    /// made, which without the value would leave it nowhere. Returns where in `items` the removal
-    /// is by where the row is, one place for a row made again. Both wait, reported, while this
-    /// connection cannot store the value, or the new one waits for another reason or could not be
-    /// sent with it. A statement for each such removal whose row `items` lack, and none where
-    /// nothing is kept.
+    /// made, which without the value would leave it nowhere. SQLite gives a removed row's id to the
+    /// next row made, so one there that shares nothing with it is another, and what is kept goes
+    /// with the row removed. Returns where in `items` the removal is by where the row is, one place
+    /// for a row made again. Both wait, reported, while this connection cannot store the value, or
+    /// the new one waits for another reason or could not be sent with it. A statement for each such
+    /// removal whose row `items` lack, and none where nothing is kept.
     fn moved_beside_long<S: Source>(
         &self,
         cx: &mut Ctx,
@@ -2121,6 +2216,9 @@ impl Replica {
                 },
             };
             let Some(row) = &items[to].row else { continue };
+            if to == from && !shares(c, &m.image, row) {
+                continue;
+            }
             let Ok(t) = session.target(&c.name, m.gid) else {
                 items[from].waits = true;
                 items[to].waits = true;
@@ -2413,6 +2511,116 @@ impl Replica {
         Ok(())
     }
 
+    /// Adds to `items` the rows that the row of `items[i]` names, that stand for no entity and that
+    /// nothing marks, so that no collect would give them one: rows a trigger made, of which nothing
+    /// is recorded or only what it put there ([`keep_made`]). Without them the row would wait for
+    /// as long as the user leaves them alone, and nothing say so. They go as the oldest writes, and
+    /// one held back is reported as any row is. A found row that waits to be adopted is not such a
+    /// row. A statement for each reference, whose answer [`Replica::will`] uses, and a few more for
+    /// one to a row that stands for no entity.
+    fn take_named(
+        &self,
+        db: &Db,
+        items: &mut Vec<Item>,
+        index: &mut BTreeMap<(usize, String), usize>,
+        names: &mut Names,
+        through: Option<&Place>,
+        i: usize,
+    ) -> Result<()> {
+        let item = &items[i];
+        let Some(row) = &item.row else { return Ok(()) };
+        // Found rows are recorded with those they name.
+        if item.unsendable.is_some() || names.adopting && !item.made {
+            return Ok(());
+        }
+        let c = self.collection(item.idx);
+        let named: Vec<(usize, i64)> = c
+            .fields
+            .iter()
+            .filter_map(|f| match (self.target_of(c, &f.name), row.get(&f.name)) {
+                (Some(t), Some(Value::Int(local))) => Some((t, *local)),
+                _ => None,
+            })
+            .collect();
+        for (t, local) in named {
+            let (tc, key) = (self.collection(t), minted_key(local));
+            if index.contains_key(&(t, key.clone())) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(e) = names.cache.entry((t, local)) {
+                e.insert(mapping(db, &tc.name, &key)?);
+            }
+            if names.cache[&(t, local)].is_some()
+                || read_row(db, tc, &key)?.is_none()
+                || marked_at(db, &tc.name, &key)?.is_some()
+            {
+                continue;
+            }
+            let Some(made) = self.made_at(db, names, through, t, key)? else {
+                continue;
+            };
+            index.insert((t, made.key.clone()), items.len());
+            items.push(made);
+        }
+        Ok(())
+    }
+
+    /// The row at `key` of collection `idx`, which stands for no entity and which nothing marks, as
+    /// a trigger made it, with what is kept of it. `None` for a found row that waits to be adopted.
+    fn made_at(
+        &self,
+        db: &Db,
+        names: &mut Names,
+        through: Option<&Place>,
+        idx: usize,
+        key: String,
+    ) -> Result<Option<Item>> {
+        let kept = db.query(
+            "SELECT batch, image FROM main.fongo_found WHERE collection = ?1 AND key = ?2",
+            &[
+                Value::Text(self.collection(idx).name.clone()),
+                Value::Text(key.clone()),
+            ],
+        )?;
+        let was = match kept.first() {
+            Some(r) if as_int(&r[0])? != WAITING => return Ok(None),
+            Some(r) => Some(image::decode(as_blob(&r[1])?)?),
+            None => None,
+        };
+        let mut made = self.item(db, idx, key, (MADE, 0), 0, true)?;
+        made.made = true;
+        if let Some(was) = was {
+            self.chosen_of(db, &mut made, was)?;
+        }
+        // `closed` does not know of this row, so what it names may be marked past the prefix.
+        if let (Some(edge), Some(row)) = (through, &made.row) {
+            let mut to = edge.clone();
+            self.named_past(db, idx, row, &mut to)?;
+            if to > *edge {
+                names.past(to);
+            }
+        }
+        Ok(Some(made))
+    }
+
+    /// Leaves out of `t`, the target of the row of collection `idx` the application deleted at
+    /// `key`, the members that other rows here stand for. A merge gave those rows up and they wait
+    /// to be removed, as one holding a value nothing else does, so the user saw them beside the one
+    /// deleted: they stay, as the record. One statement a member, and one for each such row.
+    fn spare_waiting(&self, db: &Db, idx: usize, key: &str, t: &mut Target) -> Result<()> {
+        let c = self.collection(idx);
+        let mut spared = BTreeSet::new();
+        for &member in &t.members {
+            for (other, doomed) in rows_of(db, &c.name, member)? {
+                if doomed && other != key && tables::read_row(db, c, &other)?.is_some() {
+                    spared.insert(member);
+                }
+            }
+        }
+        t.members.retain(|m| !spared.contains(m));
+        Ok(())
+    }
+
     /// What every row decides alone: a row a merge gave up is forgotten once the application
     /// removes or replaces it; a removed row's entity loses its row.
     fn decide_common(&self, item: &mut Item) {
@@ -2592,6 +2800,23 @@ impl Replica {
         let _ = key_fields(c);
         Ok((out, dangling))
     }
+}
+
+/// Whether `row`, made at the id of the row `before` was read from, may be that row made again: a
+/// field of both holds the same value, or no field of either holds any.
+fn shares(c: &Collection, before: &Row, row: &Row) -> bool {
+    fn held<'a>(r: &'a Row, f: &Field) -> Option<&'a Value> {
+        r.get(&f.name).filter(|v| **v != Value::Null)
+    }
+    let mut empty = true;
+    for f in &c.fields {
+        match (held(before, f), held(row, f)) {
+            (Some(a), Some(b)) if same(a, b) => return true,
+            (None, None) => {}
+            _ => empty = false,
+        }
+    }
+    empty
 }
 
 /// The gid the base of an edit of `field` of the group `t` is kept under: the member one is kept

@@ -58,6 +58,16 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "reconcile.rs",
+        "db.exec(\"SAVEPOINT fongo_again\", &[])?;",
+        "`Replica::write_apart`: one write of an operation, inside `atomically_writing`",
+    ),
+    (
+        "reconcile.rs",
+        "db.exec(\"SAVEPOINT fongo_handed\", &[])?;",
+        "`Replica::take_over`: one write of an operation, inside `atomically_writing`",
+    ),
+    (
+        "reconcile.rs",
         "None => Around::begin(cx, until, wrote)?,",
         "`Replica::reconcile`, which only operations inside `atomically_writing` run",
     ),

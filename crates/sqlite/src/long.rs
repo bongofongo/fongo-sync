@@ -1,5 +1,7 @@
-//! Received values longer than this connection stores (`SQLITE_LIMIT_LENGTH`, which an application
-//! may lower). One passed over would not come again: whoever applied it asks only for later
+//! Received values longer than this connection stores (`SQLITE_LIMIT_LENGTH`). A connection an
+//! application lowered it on is refused ([`Error::LengthLimit`]), so none comes but where SQLite is
+//! compiled to store less than another device's; earlier builds kept those that came on one so, and
+//! what they kept is still taken in here. One passed over would not come again: whoever applied it asks only for later
 //! changes. So each is kept in pieces that fit, and every apply reports its entity as held, until
 //! one on a connection that stores it takes it in as if it had come then: the merge does not mind
 //! the order.
@@ -22,7 +24,7 @@ const LONG: &str = "long_values";
 /// The batch in `fongo_found`, which no found row has, of a piece of such a value. Its key is no
 /// row's either, being a JSON object: it holds the clock and the field of the change and the number
 /// of the piece, and `image` a byte for the kind of value, then the piece.
-const PIECES: i64 = -3;
+pub(crate) const PIECES: i64 = -3;
 
 /// What the record of a value, or of a piece of one, takes besides it and the names in it, at
 /// most: an id, a clock, and what SQLite puts before the columns of a row.

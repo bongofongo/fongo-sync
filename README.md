@@ -389,7 +389,7 @@ of the process's memory (RUSTSEC-2026-0459, CVE-2026-119375). An application mov
 | `fongo-sync-sqlite` | the storage adapter: change capture by trigger, the core's facts kept in SQLite, and every row written as the core plans it. |
 | `fongo-sync-protocol` | the wire protocol: batch encoding, keys, encrypted and signed batches, request signatures, recovery codes, the format of stored files and server messages. Builds for `wasm32-unknown-unknown`. |
 | `fongo-sync-client` | a device's side: creating and joining a library, and one sync round against a server, over a transport the application implements with its own HTTP client or takes from `fongo-sync-http`. |
-| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps, and `Library::sync`, which syncs it round after round, one sync of it at a time across processes, trying again while the database is busy; `Library::create`, `join` and `leave`, which store the device's credentials, through the application's `CredentialStore`, before the server is asked, so that a lost answer is repeated without registering anything twice; `Library::prepare_create`, which says what library id a create will use, for a server whose entitlements are each for one library; `Library::list_devices` and `Library::remove_device`, which list the library's devices and remove one, as the identity stored; `IdentityFile`, such a store in one file of the state directory, written whole and readable only by its owner, with the secrets in the system's keychain where it takes them (the `system-keychain` feature; without it, no D-Bus or Security framework crate is built) and in the file where it does not; `Library::notices`, what syncs told (conflicts, rows held back, copies of a database syncing as one device) and what the application tells, kept in the library's database in the transaction that found each, so that a round that fails later loses none, until there are too many of a kind, with what was shown marked seen; `Library::purge`, which clears the fields naming files of deleted rows in paced steps and notes the files they named as candidates to retire; `Library::import_attachment`, which saves a file's bytes durably before the application's transaction writes the reference to it, with `Library::upload` and `download`, which move files' bytes on database connections of their own beside sync, and `DirectoryStore`, a store for those files in a private local directory (it and `import_attachment` are for Unix only); `Library::start_link` and `poll_link`, which link a library to a subscription the user confirms on a `HostedSite`, whose endpoints a `SiteApi` names, and create a new library with a token the site gives, and `Library::renew_by_link`, which renews it with a fresh one; `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does; and `Scheduler`, when a library syncs on its own (at open, once local writes settle, on an interval, after a notification, backing off after failures, stopped by a refusal that stands), with the stream of its sync's health. |
+| `fongo-sync-app` | what an application around a synced library would otherwise write for itself. So far `Library::open`, which runs the application's migrations with change capture suspended around them, resumes capture an earlier open left suspended and installs the registry, then takes what is left in paced steps, and `Library::sync`, which syncs it round after round, one sync of it at a time across processes, trying again while the database is busy; `Library::create`, `join` and `leave`, which store the device's credentials, through the application's `CredentialStore`, before the server is asked, so that a lost answer is repeated without registering anything twice, a leave refusing while it would lose anything; `Library::prepare_create`, which says what library id a create will use, for a server whose entitlements are each for one library; `Library::list_devices` and `Library::remove_device`, which list the library's devices and remove another, as the identity stored, and `Library::remove_this_device`; `IdentityFile`, such a store in one file of the state directory, written whole and readable only by its owner, with the secrets in the system's keychain where it takes them (the `system-keychain` feature; without it, no D-Bus or Security framework crate is built) and in the file where it does not; `Library::notices`, what syncs told (conflicts, rows held back, copies of a database syncing as one device) and what the application tells, kept in the library's database in the transaction that found each, so that a round that fails later loses none, until there are too many of a kind, with what was shown marked seen; `Library::purge`, which clears the fields naming files of deleted rows in paced steps and notes the files they named as candidates to retire; `Library::import_attachment`, which saves a file's bytes durably before the application's transaction writes the reference to it, with `Library::upload` and `download`, which move files' bytes on database connections of their own beside sync, and `DirectoryStore`, a store for those files in a private local directory (it and `import_attachment` are for Unix only); `Library::start_link` and `poll_link`, which link a library to a subscription the user confirms on a `HostedSite`, whose endpoints a `SiteApi` names, and create a new library with a token the site gives, and `Library::renew_by_link`, which renews it with a fresh one; `Pacer`, the write-lock budget a library's sync shares with the application's own bulk writers, so that together they leave SQLite's write lock free as often as a sync alone does; and `Scheduler`, when a library syncs on its own (at open, once local writes settle, on an interval, after a notification, backing off after failures, stopped by a refusal that stands), with the stream of its sync's health. |
 | `fongo-sync-http` | `HttpTransport`, the client's transport over HTTP (reqwest and rustls) for an application without an HTTP client of its own: only a server's root, `https://` but on this computer or a private network, no redirects, no request sent again once any of it was written, every answer bounded, and nothing of a request's target, headers or body in an error or a log line. |
 | `fongo-sync-testkit` | for an application's tests: a server in memory that follows the protocol and can be told to fail as a real one does, served directly as a transport or on a loopback port; several replicas of the application's own schema synced through it, with a check that they converge; and seeded schedules of writes, syncs, delivery faults and devices going away mid-sync, played against those replicas or the application's own, with a check that they settle. For someone building a server: `conformance::check`, a suite that holds any server a transport reaches to the written contract. |
 
@@ -689,18 +689,30 @@ kernel's widest statement binds, 11, or than writing a row of a collection binds
 plus one per local default given as a value and one for a minted key, or, for a natural key, the
 more of those defaults and its columns. A connection that lowers the limit after the install
 holds the rows it cannot write, each reported in `Applied::held` with
-`HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them. One
-that lowers `SQLITE_LIMIT_LENGTH` below a text or blob another device sent keeps that value aside,
-with the other values of the same write to a set, writes the rest of its row, and has every apply
-report the row as held with `SQLITE_TOOBIG`, until an apply on a connection that stores it takes it
-in. An edit of another field of such a set waits meanwhile, reported in `too_large`, as sending it
-would clear the value everywhere. So does a row written on such a connection that the kernel's own
-record of it, somewhat longer than the row, does not fit. A natural row given another key meanwhile,
-or a minted one removed and made again at its id, waits too, its removal with it, and takes the
-value along once it can. A minted row given another id, a row removed and made again at another key,
-and one given another key while capture is suspended do not wait: the removal takes the value with
-it everywhere. A resend does not carry a value kept so. The
-triggers an install lays capture a key changed through any name of the rowid
+`HeldReason::VariableLimit`, until an apply on a connection that binds enough writes them.
+
+A connection that stores less in a value than SQLite does by default, 1,000,000,000 bytes, or than
+the SQLite linked was compiled to where that is less, could not keep whole all that other devices
+write. Every call that writes, uninstalling included, refuses one whose `SQLITE_LIMIT_LENGTH` was
+lowered, whenever it was, with `Error::LengthLimit` and before it changes anything; those that only
+read do not. Leave the limit alone, or raise it, on every connection given to the kernel. The
+kernel does not see the application's other connections to the same database, and they must not
+lower it either: on one, a statement that reads or measures a value longer than the limit, or
+updates its row, fails with `SQLITE_TOOBIG`, while a `SELECT` of the row's other columns works, and
+a `DELETE` or `REPLACE` of the row succeeds, and is sent.
+
+A database that an earlier build wrote on such a connection may keep such values aside, their rows
+held with `SQLITE_TOOBIG`, and so may one on a device whose SQLite was compiled to store less than
+another device's. The first apply that can store them takes them in, with the edits that waited for
+them. Until then a row that waits so loses the long value, on every device and with no report, where
+it is
+
+- given another key, and `rescan` runs before the value is taken in;
+- given another key, and another row is made at the old one;
+- written, where its key is minted, with `INSERT OR REPLACE` with another value in every field that
+  was not NULL. One with a natural key stays the same record, and the value waits on.
+
+The triggers an install lays capture a key changed through any name of the rowid
 (`rowid`, `oid`, `_rowid_`); those an earlier build lays do not, so after such a build installs
 over the database a key changed that way goes unsent until this build installs again.
 
@@ -1404,9 +1416,9 @@ another record, sent as the row then stands. A synced column with an `ON UPDATE`
 what was received for it in the same apply, whether the action or a trigger wrote it, or the
 write that set that off waits as `HeldReason::StillReferenced`. A row a trigger deletes so comes
 back when its record, or that of a row naming it, next changes. Where a trigger would overwrite,
-delete or replace a local edit that is held back, not yet collected, or a value `Resume::Baseline`
-kept as this replica's own, the kernel's write waits for that edit, or until the value is given
-up, reported in `Applied::held` as `SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
+delete or replace a local edit that is held back, not yet collected, or a value kept as this
+replica's own, by `Resume::Baseline` or, as below, as a trigger put it there, the kernel's write
+waits for that edit, or until the value is given up, reported in `Applied::held` as `SQLITE_CONSTRAINT_TRIGGER`. So does one whose trigger writes a synced row at a key that is a
 blob or not UTF-8, or makes one of a record other replicas may write with text that is not,
 until the trigger no longer does. A write whose own row a trigger would take away at once, or
 put back once deleted, is not made either, and is reported as `NoRowsChanged`. A row a trigger
@@ -1420,10 +1432,35 @@ edit of a field such a stamp dates that leaves the stamp alone is dated by the t
 which the stamp is then given. While such a row waits, being too long to send or naming a row that
 waits, the kernel keeps what the trigger put in it: what the user changes in it meanwhile, also
 while capture is suspended or lost, is sent as the user's edit, and only the rest as the oldest
-write. Any other row a trigger makes stays unsent,
-and is sent whole once the user edits it; where that edit gives it an identity another replica's
-record has, what it holds replaces what that one held. Finding what a trigger wrote takes the
-apply up to three runs, each write of the last made twice, but only where a write set off a
+write. Any other row a trigger makes, as one without its identity, stays unsent until the user
+edits it, a resume compares it, a row that is sent names it, which would otherwise wait for it, or
+the user replaces at its id a row it names.
+Then too only what the user changed is sent as an edit, and the rest as the oldest write: where the
+edit gives the row an identity another replica's record has, it replaces nothing else there. Until
+it has one, what it holds of a field merged by greatest value is sent as well. Given one, that is
+not sent, as it would win over a record of that identity not received yet, and stays in the row
+as this replica's own, among the `pinned` of `Replica::inspect`, until the user writes another
+value or the record brings one. Unlike a value `Resume::Baseline` kept, it is the trigger's to
+raise, in the row where it is, while one `Resume::Baseline` kept is no trigger's to change at all.
+A write whose trigger would lower or clear it, delete the row, give
+it another id, or change its identity and the value at once, waits, reported as
+`SQLITE_CONSTRAINT_TRIGGER`, as nothing else holds the value; so does one that would raise it where
+its column has an `ON UPDATE` action, as `HeldReason::StillReferenced`. Where the row is found to
+be one record with another and is the one removed, the value goes to the row that stays, unless
+that one is to show as great a one. Where it cannot, or the row removed holds a value
+`Resume::Baseline` kept and the row that stays is to show another, a greater one too, the removal
+waits, reported so too, until the user writes another value in the row to be removed: writing the
+one it shows changes nothing. Both rows show until then. Where the user deletes one of two rows
+that are one record, while the other waits to be removed for this or any other reason, the other
+stays as the record, on every replica, with what was written to it and not what only the row
+deleted had. What `Resume::Baseline` kept in it still shows there, whatever the record got up to the
+first apply after the deletion, a write made elsewhere since the deletion that arrives in that apply
+included, which every other replica then shows; it gives way to the next write of the field after
+that. Where such a row is
+too long for the kernel to keep what the trigger put in it, the write that set the trigger off
+waits, reported as `SQLITE_CONSTRAINT_TRIGGER`. Finding what a trigger wrote takes the apply up to
+three runs, each write of the last made twice, or three times where it writes more than its own row
+while something here is held back or kept as this replica's own, but only where a write set off a
 trigger or action that may write a synced column. A trigger on a synced table may therefore
 write to synced tables only what the kernel writes there itself when it applies the same change.
 The case that arises is a trigger that, when a row is deleted, sets to NULL the references to it
@@ -1628,17 +1665,44 @@ everything it holds in its outbox again, drops its record of the old library and
 later sync and transfer of it, so that rows the devices shared arrive once from each and the merge
 keeps one copy, and the outbox goes to the new library alone. The new library's first sync reads
 its log from the start, its next transfers walk the state's references into its queues, and the
-device never retires a file there, its state holding changes from outside that log.
-`list_devices` lists the library's devices, and `remove_device` removes one, such as a lost phone,
-or this device as it leaves: the server refuses every request of the removed device, closes its
+device never retires a file there, its state holding changes from outside that log. What the device
+does not hold cannot move, so `check_move` looks first, and `move_to_library` takes its answer.
+
+Leaving a library, moving from it and removing this device from it are refused, with nothing
+changed here or on the server, while something would be lost: `Error::WouldLose`, or
+`MembershipError::WouldLose` from `Library::leave`, `remake`, `follow`, `remove_this_device`,
+`start_remake_link` and `poll_link`. It counts the rows with `changes` not sent or not yet written
+here (a move takes those along, and counts only a row waiting for a value longer than the connection
+stores), the `files` this device does not hold, or, as it
+leaves, that the server does not have complete, and the envelopes `unread` in the log, at least
+that many, as one page of it is looked at. Where the
+server cannot say, as offline or once it removed the device, `unread` is `None`, or the call fails
+with why (`MembershipError::NotChecked`); of a library the server deleted, only what is here can be
+lost. `Library::leave`, which forgets the notices, counts in `notices` those not marked seen that
+tell of a conflict or a refused envelope, or that the application told. What a newer version of the
+application sent and this one cannot write counts among `changes`
+as a device leaves only then, where `library_status` says that the library is not entitled, so that
+its server may delete it, or where the server cannot say, as one that offers no files never can,
+healthy or not: otherwise the server has it too.
+Files count whatever the other devices hold, since nothing says that those are still in use. Sync,
+upload and fetch, then call again. For a user who was told what would be lost and chose it, each has
+a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the
+call, a row written here is still found, and a notice told once a leave has uninstalled is kept past
+it; an envelope another device appends to the old library, or a file the application drops from its
+store by itself, is not found. The client crate has the look alone as
+`check_leave`, and as `check_leave_offline` for a device whose credentials are gone, which counts
+the changes and what can be told of the files without the server.
+
+`list_devices` lists the library's devices, and `remove_device` removes another, such as a lost
+phone: the server refuses every request of the removed device, closes its
 notification channel, which `channel_closed` says not to open again, and stops waiting for it
 before deleting files, which a lost device left in the library would hold back for good. A device
-that leaves goes with `remove_this_device`. The files it uploaded that nothing it sent names it
+that leaves goes with `remove_this_device`, which looks for what would be lost. The files it uploaded that nothing it sent names it
 remembers in its own database but does not retire, since that record cannot rule out that the log of
 a server restored from a backup comes to name one of them: they stay on the server, taking room,
 until the server has a grace period after which it deletes files no device ever claimed. In
-`fongo-sync-app` they are `Library::list_devices` and `Library::remove_device`, which ask as the
-identity stored. The
+`fongo-sync-app` they are `Library::list_devices`, `Library::remove_device` and
+`Library::remove_this_device`, which ask as the identity stored. The
 removed device keeps what it had not sent, and sends it if it rejoins with its stored
 credentials; the application tells the user that until then it will not arrive. To rejoin, the
 application asks for the recovery code, checks that `Credentials::for_recovery_code` reads it as one
@@ -1707,7 +1771,9 @@ An upload or a download leaves the lock free in the same way, at the default pac
 Syncs may also run at once on several connections to one database: each seals and records what
 it sends in one transaction, so no two seal the same changes, and none erases what another
 recorded as being sent or where another's pull stopped. One that comes to send while another's
-envelope is in flight sends nothing and says so in its report, and should be run again soon. One
+envelope is in flight sends nothing and says so in its report, and should be run again soon. Where
+one gives up an envelope that never came twice alike and another reads it whole, the one that stores
+its cursor first stands, and the other fails with `Error::ResolvedMeanwhile`: run it again. One
 that starts while another's envelope is in flight cannot tell it from one a crash left, and
 appends the same bytes again.
 
@@ -1773,10 +1839,10 @@ With sync installed, `Library::leave` checks both the kernel and client
 table layouts before touching the credential store. A newer client layout
 returns `MembershipError::Client` with `NewerClientTables`. The app checks
 again in the transaction that removes the tables. If another process
-upgraded either layout during credential removal, the tables stay intact
-and the app tries to restore the identity.
+upgraded either layout during credential removal by `Library::leave_and_discard`,
+the tables stay intact and the app tries to restore the identity.
 
-If a locked keychain prevents `Library::leave` from loading the identity,
+If a locked keychain prevents `Library::leave_and_discard` from loading the identity,
 the app checks that SQLite can take the lock needed to remove the sync tables
 before deleting the identity file. If the database is already busy and the
 wait times out, the file stays in place. The app releases this lock before
@@ -1785,8 +1851,15 @@ or SQLite cannot remove the sync tables,
 `IdentityFile` tries to restore the file that points to the keychain item.
 It defers keychain cleanup until the database commit succeeds. Custom
 stores can implement `CredentialStore::remove_unloaded` for similar recovery.
-By default they remove the identity without restoring it. If the process
-stops partway through removal, retry `leave` to finish.
+By default they remove the identity without restoring it. This is for
+`Library::leave_and_discard`: where the identity cannot be loaded `Library::leave`
+cannot ask what would be lost, and changes nothing. `Library::leave` removes the
+sync tables first, in the transaction that finds nothing left to send, and the
+identity after them. If the process stops partway through either, call it again;
+where the identity is gone and the tables are not, `Library::leave` finishes
+only if it finds nothing here that would be lost: no edit that waits to be sent,
+no row or file that this device may be the last to hold, and no notice unseen of a conflict, of a
+refused envelope or of the application's own.
 
 The app checks the registry, client table layout and `Hooks::check_schema`
 in one read transaction before registering a destination for a remake or
@@ -1796,7 +1869,8 @@ ends before the server request. A schema hook failure returns
 If a newer app added a field this version lacks or upgraded
 the client tables beyond this version, update the app before retrying.
 A newer client layout returns `MembershipError::Move` with `NewerClientTables`.
-A hosted remake checks again after approval, before requesting an entitlement.
+A hosted remake checks again after approval, before requesting an entitlement,
+and looks again for what would be lost before it registers the library.
 The move transaction repeats these checks under the write lock in case the database changed during
 registration. A destination already registered stays saved alongside the current
 identity so an updated app can finish the move without creating another library.
@@ -1810,7 +1884,10 @@ stored its approval can continue with `Library::poll_link` in the same process.
 If the old library refuses sync and the credential store cannot check for a
 pending move, `Library::sync_stored` reports `SyncError::Identity`. Automatic
 sync retries after backoff. If the store confirms there is no matching registered
-destination, the original refusal applies. `Library::link_status` reports a store
+destination, the original refusal applies. It applies too where the move stopped
+before the database moved and the server does not say that it deleted the old
+library: the device may have synced since the move looked for what it would lose,
+so `Library::remake` or `Library::follow`, called again, looks again. `Library::link_status` reports a store
 error when it cannot check the destination, since a hosted approval may be waiting
 there. A custom `CredentialStore` should return `Ok(None)` for an absent destination
 and an error for a temporary read failure.

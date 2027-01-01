@@ -47,7 +47,10 @@ fn long() -> String {
 /// What the outbox holds, acknowledged.
 async fn sent(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     outbox.changes
 }
 
@@ -757,6 +760,7 @@ async fn a_row_held_for_its_size_keeps_its_files_as_they_were_and_is_pending() {
     let applied = replica.apply(c, &[]).await.unwrap();
     assert_eq!(applied.files, Default::default());
     assert!(!replica.nothing_pending(c).await.unwrap());
+    assert_eq!(replica.pending_rows(c).await.unwrap(), 1);
     let settling = replica.settling(c).await.unwrap();
     assert!(
         settling.pending && settling.claim.is_empty(),
@@ -891,8 +895,11 @@ async fn waiting(replica: &Replica, conn: &mut SqliteConnection) -> Vec<String> 
 /// large.
 async fn sent_up_to(replica: &Replica, conn: &mut SqliteConnection, field: &str) {
     while waiting(replica, conn).await[0] != field {
-        let first = replica.outbox(conn, 1).await.unwrap().through;
-        replica.acknowledge(conn, first).await.unwrap();
+        let first = replica.outbox(conn, 1).await.unwrap();
+        replica
+            .acknowledge(conn, first.through, &first.changes)
+            .await
+            .unwrap();
     }
 }
 

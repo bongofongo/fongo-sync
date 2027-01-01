@@ -71,6 +71,7 @@ struct Store {
     keeps_on_remove: AtomicBool,
     fail_empty_load: AtomicBool,
     fail_remove: AtomicBool,
+    fail_store: AtomicBool,
     writes: AtomicUsize,
     removed: tokio::sync::Notify,
     /// A database and statement that the next remove uses to simulate an upgrade.
@@ -101,6 +102,9 @@ impl CredentialStore for Store {
 
     async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.fail_store.load(Ordering::SeqCst) {
+            return Err("the store takes nothing now".into());
+        }
         *self.kept.lock().unwrap() = Some(identity.clone());
         Ok(())
     }
@@ -232,6 +236,10 @@ impl<H: Hooks> Shelf<H> {
 }
 
 async fn shelf_with<H: Hooks>(name: &str, titles: &[&str], hooks: H) -> Shelf<H> {
+    shelf_of(name, titles, hooks, registry()).await
+}
+
+async fn shelf_of<H: Hooks>(name: &str, titles: &[&str], hooks: H, registry: Registry) -> Shelf<H> {
     let dir = scratch(name);
     let database = dir.join("library.db");
     let mut conn = options(&database).connect().await.unwrap();
@@ -246,7 +254,7 @@ async fn shelf_with<H: Hooks>(name: &str, titles: &[&str], hooks: H) -> Shelf<H>
             .unwrap();
     }
     conn.close().await.unwrap();
-    let mut config = Config::new(options(&database), registry());
+    let mut config = Config::new(options(&database), registry);
     config.state_dir = Some(dir.clone());
     let library = Library::open(config, hooks, &()).await.unwrap().library;
     Shelf {
@@ -1617,7 +1625,11 @@ async fn a_device_removes_itself_and_then_leaves() {
     let (a, b) = two_devices(&server, "remove-itself").await;
     let gone = b.device();
     for _ in 0..2 {
-        let removed = b.remove(&server, gone).await;
+        let clock = || server.time();
+        let removed = b
+            .library
+            .remove_this_device(&server, &b.store, &(), clock)
+            .await;
         assert!(matches!(removed, Ok(Removal::ThisDevice)), "{removed:?}");
     }
     assert_eq!(b.device(), gone, "the identity stays until the leave");
@@ -1627,7 +1639,7 @@ async fn a_device_removes_itself_and_then_leaves() {
             if e.standing() == Some(Standing::DeviceRemoved)),
         "{refused:?}"
     );
-    b.library.leave(&b.store).await.unwrap();
+    b.library.leave_and_discard(&b.store).await.unwrap();
     assert_eq!(b.titles().await, ["Middlemarch"]);
     let off = b.remove(&server, gone).await;
     assert!(matches!(off, Err(MembershipError::Off)), "{off:?}");
@@ -1720,7 +1732,7 @@ async fn a_removed_device_that_leaves_and_joins_again_duplicates_its_rows() {
     let server = TestServer::new();
     let (a, b) = removed_with_edits(&server, "leave-join").await;
     let code = b.store.kept().unwrap().credentials.recovery_code();
-    b.library.leave(&b.store).await.unwrap();
+    b.library.leave_and_discard(&b.store).await.unwrap();
     b.join(&server, &code).await.unwrap();
     for shelf in [&b, &a, &b] {
         shelf.sync(&server).await.unwrap();
@@ -2074,7 +2086,7 @@ async fn leaving_removes_the_identity_then_the_kernel_and_keeps_every_row() {
     shelf.create(&server).await.unwrap();
     shelf.sync(&server).await.unwrap();
     let credentials = shelf.store.kept().unwrap().credentials;
-    shelf.library.leave(&shelf.store).await.unwrap();
+    shelf.library.leave_and_discard(&shelf.store).await.unwrap();
     assert!(shelf.store.kept().is_none());
     assert_eq!(shelf.installed().await, Installed::Absent);
     assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
@@ -2086,7 +2098,7 @@ async fn leaving_removes_the_identity_then_the_kernel_and_keeps_every_row() {
 
     let left = Identity::new(credentials, SERVER, Purpose::Join);
     shelf.store.store(&left).await.unwrap();
-    shelf.library.leave(&shelf.store).await.unwrap();
+    shelf.library.leave_and_discard(&shelf.store).await.unwrap();
     assert!(shelf.store.kept().is_none());
 }
 
@@ -2108,12 +2120,12 @@ async fn a_create_or_leave_while_another_program_syncs_is_busy() {
 
     let lock = SyncLock::take(&shelf.dir).unwrap();
     assert!(matches!(
-        shelf.library.leave(&shelf.store).await,
+        shelf.library.leave_and_discard(&shelf.store).await,
         Err(MembershipError::Busy)
     ));
     assert!(shelf.store.kept().is_some());
     drop(lock);
-    shelf.library.leave(&shelf.store).await.unwrap();
+    shelf.library.leave_and_discard(&shelf.store).await.unwrap();
 }
 
 /// Leave must exclude app transfers before it reads the identity, including
@@ -2137,7 +2149,7 @@ async fn cancelling_leave_allows_transfers_to_start_again() {
     let requests = server.requests();
     let clock = || server.time();
     shelf.store.pause_load.store(true, Ordering::SeqCst);
-    let mut leave = Box::pin(shelf.library.leave(&shelf.store));
+    let mut leave = Box::pin(shelf.library.leave_and_discard(&shelf.store));
     tokio::select! {
         result = &mut leave => panic!("leave ended before reading the identity: {result:?}"),
         () = shelf.store.loading.notified() => {}
@@ -2198,7 +2210,7 @@ async fn a_stored_sync_holds_the_sync_lock_while_reading_the_identity() {
     assert!(matches!(SyncLock::take(&shelf.dir), Err(SyncError::Busy)));
     drop(syncing);
     assert_eq!(server.requests(), requests);
-    shelf.library.leave(&shelf.store).await.unwrap();
+    shelf.library.leave_and_discard(&shelf.store).await.unwrap();
 }
 
 enum Lookup {
@@ -2497,7 +2509,7 @@ async fn a_leave_refuses_tables_of_a_newer_layout_changing_nothing() {
         .execute(&mut conn)
         .await
         .unwrap();
-    let refused = shelf.library.leave(&shelf.store).await;
+    let refused = shelf.library.leave_and_discard(&shelf.store).await;
     assert!(
         matches!(refused, Err(MembershipError::NewerKernel { found: 1000 })),
         "{refused:?}"
@@ -2529,7 +2541,7 @@ async fn leave_with_newer_client(during_removal: bool) {
         );
     }
 
-    let refused = shelf.library.leave(&shelf.store).await;
+    let refused = shelf.library.leave_and_discard(&shelf.store).await;
     assert!(
         matches!(
             refused,
@@ -2719,7 +2731,7 @@ async fn leaving_lets_a_writer_on_the_same_thread_finish() {
         .execute(&mut *writer)
         .await
         .unwrap();
-    let (left, ()) = tokio::join!(shelf.library.leave(&shelf.store), async {
+    let (left, ()) = tokio::join!(shelf.library.leave_and_discard(&shelf.store), async {
         tokio::time::timeout(Duration::from_secs(5), shelf.store.removed.notified())
             .await
             .unwrap();
@@ -2744,7 +2756,7 @@ async fn leaving_restores_the_identity_when_the_write_lock_is_busy() {
     let library = Library::open(config, (), &()).await.unwrap().library;
     let mut conn = shelf.conn().await;
     let writer = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let refused = library.leave(&shelf.store).await;
+    let refused = library.leave_and_discard(&shelf.store).await;
     assert!(
         matches!(refused, Err(MembershipError::Kernel(_))),
         "{refused:?}"
@@ -2770,7 +2782,7 @@ async fn a_removal_error_restores_only_a_missing_device() {
             .keeps_on_remove
             .store(retained, Ordering::SeqCst);
         shelf.store.fail_remove.store(true, Ordering::SeqCst);
-        let refused = shelf.library.leave(&shelf.store).await;
+        let refused = shelf.library.leave_and_discard(&shelf.store).await;
         assert!(
             matches!(refused, Err(MembershipError::Store(ref e)) if e.to_string() == "removal failed"),
             "{refused:?}"
@@ -2790,7 +2802,7 @@ async fn a_removal_error_restores_only_a_missing_device() {
         );
         shelf.sync(&server).await.unwrap();
     }
-    shelf.library.leave(&shelf.store).await.unwrap();
+    shelf.library.leave_and_discard(&shelf.store).await.unwrap();
     assert_eq!(shelf.installed().await, Installed::Absent);
     assert!(shelf.store.kept().is_none());
 }
@@ -2801,7 +2813,7 @@ async fn a_failed_removal_check_restores_the_device_before_returning() {
     let shelf = shelf("failed-removal-check", &["Middlemarch"]).await;
     let created = shelf.create(&server).await.unwrap();
     shelf.store.fail_empty_load.store(true, Ordering::SeqCst);
-    let refused = shelf.library.leave(&shelf.store).await;
+    let refused = shelf.library.leave_and_discard(&shelf.store).await;
     assert!(
         matches!(refused, Err(MembershipError::Store(ref e)) if e.to_string() == "could not confirm removal"),
         "{refused:?}"
@@ -2813,9 +2825,515 @@ async fn a_failed_removal_check_restores_the_device_before_returning() {
         created.credentials.device_id()
     );
     shelf.sync(&server).await.unwrap();
-    shelf.library.leave(&shelf.store).await.unwrap();
+    shelf.library.leave_and_discard(&shelf.store).await.unwrap();
     assert_eq!(shelf.installed().await, Installed::Absent);
     assert!(shelf.store.kept().is_none());
+}
+
+/// A leave refused for a row written while it asked the server never let go of the credentials, so
+/// the device syncs on even where the store would not have taken them back.
+#[tokio::test]
+async fn a_leave_refused_for_a_row_written_meanwhile_keeps_the_credentials_throughout() {
+    let server = TestServer::new();
+    let shelf = shelf("raced-leave", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    shelf.store.fail_store.store(true, Ordering::SeqCst);
+    let leave = || {
+        let clock = || server.time();
+        shelf.library.leave(&server, &shelf.store, &(), clock)
+    };
+    server.hold_on(Endpoint::Read);
+    let write = async {
+        server.held().await;
+        sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+            .execute(&mut shelf.conn().await)
+            .await
+            .unwrap();
+        server.release();
+    };
+    let (left, ()) = tokio::join!(leave(), write);
+    assert!(
+        matches!(left, Err(MembershipError::WouldLose { changes: 1, .. })),
+        "{left:?}"
+    );
+    let kept = shelf.store.kept().expect("the credentials went");
+    assert_eq!(library_of(&kept), library_of(&created));
+    shelf.sync(&server).await.unwrap();
+
+    // Once sync is off, a store that keeps the identity is asked again by the next leave.
+    shelf.store.keeps_on_remove.store(true, Ordering::SeqCst);
+    let left = leave().await;
+    assert!(matches!(left, Err(MembershipError::NotRemoved)), "{left:?}");
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    let made = shelf.create(&server).await;
+    assert!(matches!(made, Err(MembershipError::LeftOver)), "{made:?}");
+    shelf.store.keeps_on_remove.store(false, Ordering::SeqCst);
+    leave().await.unwrap();
+    assert!(shelf.store.kept().is_none());
+    assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
+}
+
+/// Where the credentials are gone though sync is installed, as when a leave that gives up what it
+/// loses stopped between the two, a leave still finds the edits not sent, for which it needs no
+/// server, and refuses; with none it finishes.
+#[tokio::test]
+async fn a_leave_without_credentials_finishes_only_where_no_edit_waits() {
+    let server = TestServer::new();
+    let shelf = shelf("credentials-gone", &["Middlemarch"]).await;
+    let created = shelf.create(&server).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    let leave = || {
+        let clock = || server.time();
+        shelf.library.leave(&server, &shelf.store, &(), clock)
+    };
+    sqlx::query("INSERT INTO books (title) VALUES ('Romola')")
+        .execute(&mut shelf.conn().await)
+        .await
+        .unwrap();
+    shelf.store.remove().await.unwrap();
+    let requests = server.requests();
+    let left = leave().await;
+    assert!(
+        matches!(
+            left,
+            Err(MembershipError::WouldLose {
+                changes: 1,
+                files: 0,
+                unread: None,
+                notices: 0
+            })
+        ),
+        "{left:?}"
+    );
+    assert_ne!(shelf.installed().await, Installed::Absent);
+
+    shelf.store.store(&created).await.unwrap();
+    shelf.sync(&server).await.unwrap();
+    shelf.store.remove().await.unwrap();
+    let asked = server.requests() - requests;
+    leave().await.unwrap();
+    assert_eq!(server.requests() - requests, asked);
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    assert_eq!(shelf.titles().await, ["Middlemarch", "Romola"]);
+}
+
+/// A device whose app syncs with `registry`, older than the other's, holding all the other sent.
+async fn beside_a_newer_app(server: &TestServer, name: &str, registry: Registry) -> Shelf {
+    let newer = shelf(name, &["Middlemarch"]).await;
+    let made = newer.create(server).await.unwrap();
+    sqlx::query("INSERT INTO notes (book_id, body) SELECT id, 'slow' FROM books")
+        .execute(&mut newer.conn().await)
+        .await
+        .unwrap();
+    newer.sync(server).await.unwrap();
+    let older = shelf_of(name, &[], (), registry).await;
+    let code = made.credentials.recovery_code();
+    older.join(server, &code).await.unwrap();
+    older.sync(server).await.unwrap();
+    older.sync(server).await.unwrap();
+    assert_eq!(older.titles().await, ["Middlemarch"]);
+    older
+}
+
+fn without_notes() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field_reporting_conflicts("title"),
+    ])
+    .unwrap()
+}
+
+fn without_bodies() -> Registry {
+    Registry::new(vec![
+        Collection::minted("books", "books", "id").field_reporting_conflicts("title"),
+        Collection::minted("notes", "notes", "id").owner("book_id", "books"),
+    ])
+    .unwrap()
+}
+
+/// What an older app received and cannot write is no loss while the server says that it holds the
+/// library and that it is paid for: a synced device leaves without giving anything up.
+#[tokio::test]
+async fn an_older_app_that_is_synced_leaves_a_library_its_server_still_holds() {
+    for (name, registry) in [
+        ("older-collection", without_notes()),
+        ("older-field", without_bodies()),
+    ] {
+        let server = TestServer::new();
+        server.offer_files(true);
+        let older = beside_a_newer_app(&server, name, registry).await;
+        let clock = || server.time();
+        (older.library.leave(&server, &older.store, &(), clock).await)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(older.installed().await, Installed::Absent);
+    }
+}
+
+/// A server may delete a library it is no longer paid for, though it still answers reads: what an
+/// older app received and cannot write counts there, and a renewal makes it no loss again.
+#[tokio::test]
+async fn an_older_app_does_not_leave_a_lapsed_library_with_rows_it_cannot_write() {
+    for (name, registry) in [
+        ("lapsed-collection", without_notes()),
+        ("lapsed-field", without_bodies()),
+    ] {
+        let server = TestServer::new();
+        server.offer_files(true);
+        let older = beside_a_newer_app(&server, name, registry).await;
+        let clock = || server.time();
+        let leave = || older.library.leave(&server, &older.store, &(), clock);
+        server.require_entitlement("renewal");
+        server.lapse();
+        for lost_answer in [false, true] {
+            // Where the server does not say whether the library lapsed, it may have.
+            if lost_answer {
+                server.drop_at(Endpoint::Status, 1);
+            }
+            let left = leave().await;
+            let Err(MembershipError::WouldLose {
+                changes: 1,
+                files: 0,
+                unread,
+                notices: 0,
+            }) = left
+            else {
+                panic!("{name}, {lost_answer}: {left:?}");
+            };
+            assert_eq!(unread, (!lost_answer).then_some(0), "{name}");
+            assert_ne!(older.installed().await, Installed::Absent, "{name}");
+        }
+        if name == "lapsed-collection" {
+            let credentials = older.store.kept().unwrap().credentials;
+            fongo_sync_client::present_entitlement(&server, &credentials, "renewal", clock)
+                .await
+                .unwrap();
+            leave().await.unwrap();
+        } else {
+            older.library.leave_and_discard(&older.store).await.unwrap();
+        }
+        assert_eq!(older.installed().await, Installed::Absent, "{name}");
+    }
+}
+
+/// A server without files has no way to say that a library lapsed, so it may have: what an older app
+/// received and cannot write counts there whether it did or not, and the user may give it up.
+#[tokio::test]
+async fn an_older_app_does_not_leave_a_server_without_files_with_rows_it_cannot_write() {
+    for (name, registry, lapsed) in [
+        ("no-files-collection", without_notes(), true),
+        ("no-files-field", without_bodies(), true),
+        ("no-files-entitled", without_notes(), false),
+    ] {
+        let server = TestServer::new();
+        server.offer_removal(true);
+        let older = beside_a_newer_app(&server, name, registry).await;
+        if lapsed {
+            server.require_entitlement("renewal");
+            server.lapse();
+        }
+        let clock = || server.time();
+        let left = older.library.leave(&server, &older.store, &(), clock).await;
+        let removed = (older.library)
+            .remove_this_device(&server, &older.store, &(), clock)
+            .await
+            .map(drop);
+        for refused in [left, removed] {
+            assert!(
+                matches!(
+                    refused,
+                    Err(MembershipError::WouldLose {
+                        changes: 1,
+                        files: 0,
+                        unread: Some(0),
+                        notices: 0
+                    })
+                ),
+                "{name}: {refused:?}"
+            );
+        }
+        assert_ne!(older.installed().await, Installed::Absent, "{name}");
+        assert!(older.store.kept().is_some(), "{name}");
+        older.library.leave_and_discard(&older.store).await.unwrap();
+        assert_eq!(older.installed().await, Installed::Absent, "{name}");
+    }
+}
+
+/// Leaves with nothing known to be on a server: once it deleted the library, while it cannot be
+/// reached, and without credentials to ask with. Each is refused for one row, changing nothing.
+async fn refused_for_the_last_copy(name: &str, registry: Registry) {
+    let server = TestServer::new();
+    let older = beside_a_newer_app(&server, name, registry).await;
+    let identity = older.store.kept().unwrap();
+    let refused = async |unread: Option<u64>, why: &str| {
+        let clock = || server.time();
+        let left = older.library.leave(&server, &older.store, &(), clock).await;
+        let Err(MembershipError::WouldLose {
+            changes: 1,
+            files: 0,
+            unread: found,
+            notices: 0,
+        }) = left
+        else {
+            panic!("{why}: {left:?}");
+        };
+        assert_eq!(found, unread, "{why}");
+        assert_ne!(older.installed().await, Installed::Absent, "{why}");
+    };
+    older.store.remove().await.unwrap();
+    refused(None, "no credentials").await;
+    older.store.store(&identity).await.unwrap();
+    server.drop_at(Endpoint::Read, 1);
+    refused(None, "no answer").await;
+    server.delete_library(library_of(&identity));
+    refused(Some(0), "a deleted library").await;
+    older.library.leave_and_discard(&older.store).await.unwrap();
+}
+
+/// Rows of a collection an older app lacks, kept for its update, may be the last copy.
+#[tokio::test]
+async fn an_older_app_does_not_leave_with_the_last_copy_of_rows_it_cannot_write() {
+    refused_for_the_last_copy("last-rows", without_notes()).await;
+}
+
+/// So may the values of a field it does not declare.
+#[tokio::test]
+async fn an_older_app_does_not_leave_with_the_last_copy_of_values_it_cannot_write() {
+    refused_for_the_last_copy("last-values", without_bodies()).await;
+}
+
+/// A leave forgets the notices, so one that tells what is told nowhere else, a conflict or a notice
+/// of the application's own, holds it back until it is marked seen; one of how the device keeps its
+/// secrets does not.
+#[tokio::test]
+async fn a_leave_is_refused_while_a_conflict_was_not_shown() {
+    for what in ["seen", "discarded", "no-credentials", "the-applications"] {
+        let server = TestServer::new();
+        let first = shelf("unseen-first", &["Middlemarch"]).await;
+        let made = first.create(&server).await.unwrap();
+        first.sync(&server).await.unwrap();
+        let shelf = shelf("unseen", &[]).await;
+        let code = made.credentials.recovery_code();
+        shelf.join(&server, &code).await.unwrap();
+        shelf.sync(&server).await.unwrap();
+        if what == "the-applications" {
+            shelf.library.tell("import", "1", "half").await.unwrap();
+        } else {
+            for (device, title) in [(&first, "Romola"), (&shelf, "Felix Holt")] {
+                sqlx::query("UPDATE books SET title = ?")
+                    .bind(title)
+                    .execute(&mut device.conn().await)
+                    .await
+                    .unwrap();
+                device.sync(&server).await.unwrap();
+            }
+            shelf.sync(&server).await.unwrap();
+        }
+        let told = shelf.library.notices().await.unwrap();
+        assert_eq!(told.len(), 1, "{what}: {told:?}");
+        if what == "no-credentials" {
+            shelf.store.remove().await.unwrap();
+        }
+        let clock = || server.time();
+        let leave = || shelf.library.leave(&server, &shelf.store, &(), clock);
+        let left = leave().await;
+        assert!(
+            matches!(
+                left,
+                Err(MembershipError::WouldLose {
+                    changes: 0,
+                    files: 0,
+                    notices: 1,
+                    ..
+                })
+            ),
+            "{what}: {left:?}"
+        );
+        assert_ne!(shelf.installed().await, Installed::Absent, "{what}");
+        assert_eq!(shelf.library.notices().await.unwrap(), told, "{what}");
+        if what == "discarded" {
+            shelf.library.leave_and_discard(&shelf.store).await.unwrap();
+        } else {
+            shelf.library.mark_seen(&[told[0].shown()]).await.unwrap();
+            leave().await.unwrap();
+        }
+        assert_eq!(shelf.installed().await, Installed::Absent, "{what}");
+        assert!(shelf.library.notices().await.unwrap().is_empty(), "{what}");
+    }
+}
+
+/// One told while a leave asks the server is found in the transaction that uninstalls, and one
+/// waiting is counted where the server cannot be asked, where sync is off, and where only a newer
+/// build can read them. That the secrets are in a file holds nothing back.
+#[tokio::test]
+async fn a_notice_not_shown_holds_a_leave_back_wherever_it_is_found() {
+    let server = TestServer::new();
+    let shelf = shelf("told-meanwhile", &["Middlemarch"]).await;
+    let store = IdentityFile::new(&shelf.dir);
+    let clock = || server.time();
+    shelf
+        .library
+        .create(&server, SERVER, &store, None, clock)
+        .await
+        .unwrap();
+    let credentials = store.load().await.unwrap().unwrap().credentials;
+    shelf
+        .library
+        .sync(&server, &credentials, clock, &mut ())
+        .await
+        .unwrap();
+    let told = shelf.library.notices().await.unwrap();
+    assert!(matches!(told[..], [ref n] if n.told == Told::SecretsInFile && !n.seen));
+    let leave = || shelf.library.leave(&server, &store, &(), clock);
+    let refused = |left: Result<(), MembershipError>, asked: Option<u64>| {
+        let Err(MembershipError::WouldLose {
+            changes: 0,
+            files: 0,
+            unread,
+            notices: 1,
+        }) = left
+        else {
+            panic!("{left:?}");
+        };
+        assert_eq!(unread, asked);
+    };
+
+    server.hold_on(Endpoint::Read);
+    let tell = async {
+        server.held().await;
+        let shown = shelf.library.tell("import", "1", "half").await.unwrap();
+        server.release();
+        shown
+    };
+    let (left, shown) = tokio::join!(leave(), tell);
+    refused(left, Some(0));
+    assert!(store.load().await.unwrap().is_some());
+    server.drop_at(Endpoint::Read, 1);
+    refused(leave().await, None);
+
+    let layout = "UPDATE fongo_app_meta SET value = ? WHERE key = 'notices_layout'";
+    let mut conn = shelf.conn().await;
+    sqlx::query(layout)
+        .bind(2)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let left = leave().await;
+    assert!(
+        matches!(left, Err(MembershipError::NewerKernel { found: 2 })),
+        "{left:?}"
+    );
+    sqlx::query(layout)
+        .bind(1)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    shelf.library.mark_seen(&[shown]).await.unwrap();
+    leave().await.unwrap();
+    assert_eq!(shelf.installed().await, Installed::Absent);
+    let shown = shelf.library.tell("import", "1", "half").await.unwrap();
+    refused(leave().await, None);
+    shelf.library.mark_seen(&[shown]).await.unwrap();
+    leave().await.unwrap();
+    assert!(shelf.library.notices().await.unwrap().is_empty());
+}
+
+/// A store whose removals the application tells a notice in, as another task of it may while the
+/// store waits for a keychain.
+struct TellsOnRemove<'a> {
+    shelf: &'a Shelf,
+    /// In the removal of the identity saved for a move, the last thing before the notices go.
+    next: bool,
+}
+
+impl TellsOnRemove<'_> {
+    async fn tell(&self, next: bool) -> Result<(), BoxError> {
+        if next == self.next {
+            self.shelf.library.tell("import", "1", "half").await?;
+        }
+        Ok(())
+    }
+}
+
+impl CredentialStore for TellsOnRemove<'_> {
+    async fn load(&self) -> Result<Option<Identity>, BoxError> {
+        self.shelf.store.load().await
+    }
+
+    async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
+        self.shelf.store.store(identity).await
+    }
+
+    async fn remove(&self) -> Result<(), BoxError> {
+        self.tell(false).await?;
+        self.shelf.store.remove().await
+    }
+
+    async fn load_next(&self) -> Result<Option<Identity>, BoxError> {
+        self.shelf.store.load_next().await
+    }
+
+    async fn store_next(&self, identity: &Identity) -> Result<(), BoxError> {
+        self.shelf.store.store_next(identity).await
+    }
+
+    async fn remove_next(&self) -> Result<(), BoxError> {
+        self.tell(true).await?;
+        self.shelf.store.remove_next().await
+    }
+}
+
+/// Once a leave found every notice seen and uninstalled, one told while the store removes the
+/// identity is kept as the leave finishes, alone, and holds the next leave back until it is seen.
+/// So where the library did not sync. A leave that gives up what it loses forgets it.
+#[tokio::test]
+async fn a_notice_told_while_a_leave_removes_the_identity_is_kept() {
+    let server = TestServer::new();
+    let clock = || server.time();
+    for next in [false, true] {
+        let shelf = shelf("told-on-remove", &["Middlemarch"]).await;
+        shelf.create(&server).await.unwrap();
+        shelf.sync(&server).await.unwrap();
+        let store = TellsOnRemove {
+            shelf: &shelf,
+            next,
+        };
+        let badge = shelf.library.notices_changed();
+        for syncs in [true, false] {
+            let seen = shelf.library.tell("import", "0", "done").await.unwrap();
+            shelf.library.mark_seen(&[seen]).await.unwrap();
+            assert_eq!(shelf.installed().await == Installed::Absent, !syncs);
+            shelf
+                .library
+                .leave(&server, &store, &(), clock)
+                .await
+                .unwrap();
+            assert_eq!(shelf.installed().await, Installed::Absent);
+            assert!(shelf.store.kept().is_none());
+            let told = shelf.library.notices().await.unwrap();
+            let [notice] = &told[..] else {
+                panic!("{next}, {syncs}: {told:?}");
+            };
+            assert!(!notice.seen, "{next}, {syncs}");
+            assert!(
+                matches!(&notice.told, Told::Application { key, .. } if key == "1"),
+                "{next}, {syncs}: {told:?}"
+            );
+            assert_eq!(badge.borrow().count, 1, "{next}, {syncs}");
+            assert!(shelf.library.found().await.unwrap().is_none());
+
+            let left = shelf.library.leave(&server, &shelf.store, &(), clock).await;
+            assert!(
+                matches!(left, Err(MembershipError::WouldLose { notices: 1, .. })),
+                "{next}, {syncs}: {left:?}"
+            );
+            shelf.library.mark_seen(&[notice.shown()]).await.unwrap();
+            assert_eq!(badge.borrow().count, 0, "{next}, {syncs}");
+        }
+        shelf.library.leave_and_discard(&store).await.unwrap();
+        assert!(shelf.library.notices().await.unwrap().is_empty(), "{next}");
+        assert_eq!(badge.borrow().count, 0, "{next}");
+    }
 }
 
 /// A leave whose store keeps the identity it was told to remove stops before the kernel's
@@ -2826,7 +3344,7 @@ async fn a_leave_whose_store_keeps_the_identity_changes_nothing_more() {
     let shelf = shelf("keeps", &["Middlemarch"]).await;
     shelf.create(&server).await.unwrap();
     shelf.store.keeps_on_remove.store(true, Ordering::SeqCst);
-    let refused = shelf.library.leave(&shelf.store).await;
+    let refused = shelf.library.leave_and_discard(&shelf.store).await;
     assert!(
         matches!(refused, Err(MembershipError::NotRemoved)),
         "{refused:?}"
@@ -2844,7 +3362,7 @@ async fn a_registered_identity_left_while_sync_is_off_is_refused() {
     let first = shelf("left-over", &["Middlemarch"]).await;
     let created = first.create(&server).await.unwrap();
     let code = created.credentials.recovery_code();
-    first.library.leave(&first.store).await.unwrap();
+    first.library.leave_and_discard(&first.store).await.unwrap();
     first.store.store(&created).await.unwrap();
     let requests = server.requests();
     let refused = first.create(&server).await;
@@ -2860,7 +3378,7 @@ async fn a_registered_identity_left_while_sync_is_off_is_refused() {
     assert_eq!(server.requests(), requests);
     assert_eq!(first.installed().await, Installed::Absent);
 
-    first.library.leave(&first.store).await.unwrap();
+    first.library.leave_and_discard(&first.store).await.unwrap();
     let again = first.create(&server).await.unwrap();
     assert_ne!(library_of(&again), library_of(&created));
 }
@@ -2876,7 +3394,7 @@ async fn a_leave_that_finds_a_newer_layout_late_stores_the_identity_again() {
         shelf.dir.join("library.db"),
         "UPDATE fongo_meta SET value = 1000 WHERE key = 'layout'",
     ));
-    let refused = shelf.library.leave(&shelf.store).await;
+    let refused = shelf.library.leave_and_discard(&shelf.store).await;
     assert!(
         matches!(refused, Err(MembershipError::NewerKernel { found: 1000 })),
         "{refused:?}"
@@ -2954,7 +3472,7 @@ async fn an_identity_file_keeps_what_a_create_stores_and_a_leave_removes() {
             .tell("unwritten", "Middlemarch.md", "")
             .await
             .unwrap();
-        shelf.library.leave(&store).await.unwrap();
+        shelf.library.leave_and_discard(&store).await.unwrap();
         assert!(shelf.library.notices().await.unwrap().is_empty());
         assert_eq!(shelf.library.found().await.unwrap(), None);
         assert!(!store.path().exists());
@@ -2990,7 +3508,7 @@ async fn a_create_that_keeps_the_secrets_in_the_file_tells_it() {
         ),
         "{notices:?}"
     );
-    shelf.library.leave(&store).await.unwrap();
+    shelf.library.leave_and_discard(&store).await.unwrap();
     assert!(shelf.library.notices().await.unwrap().is_empty());
     assert_eq!(shelf.count_tables("fongo_app_notices").await, 0);
 }
@@ -3027,7 +3545,7 @@ async fn a_busy_leave_with_a_locked_keychain_preserves_the_device() {
             .await
             .unwrap();
         keychain.fail(Some(KeychainError::Unavailable));
-        let result = library.leave(&store).await;
+        let result = library.leave_and_discard(&store).await;
         blocker.rollback().await.unwrap();
         keychain.fail(None);
         assert!(
@@ -3050,7 +3568,7 @@ async fn a_busy_leave_with_a_locked_keychain_preserves_the_device() {
             .await
             .unwrap();
         keychain.fail(Some(KeychainError::Unavailable));
-        library.leave(&store).await.unwrap();
+        library.leave_and_discard(&store).await.unwrap();
         assert_eq!(shelf.installed().await, Installed::Absent);
         assert!(!store.path().exists());
         keychain.fail(None);
@@ -3096,7 +3614,7 @@ async fn a_stored_sync_queued_behind_leave_returns_off_without_a_retry() {
         writer.commit().await.unwrap();
         sync.await
     };
-    let (left, outcome) = tokio::join!(shelf.library.leave(&shelf.store), queued);
+    let (left, outcome) = tokio::join!(shelf.library.leave_and_discard(&shelf.store), queued);
     left.unwrap();
     assert!(matches!(outcome, Ok(IfDue::Off)), "{outcome:?}");
     assert_eq!(server.requests(), requests);
@@ -3126,7 +3644,7 @@ async fn scheduled_sync_rejects_a_rejoin_of_the_same_library() {
             if !swapped.swap(true, Ordering::SeqCst) {
                 tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
-                        a.library.leave(&a.store).await.unwrap();
+                        a.library.leave_and_discard(&a.store).await.unwrap();
                         let joined = a.join(&server, &code).await.unwrap();
                         assert_eq!(library_of(&joined), id);
                         requests.store(server.requests(), Ordering::SeqCst);

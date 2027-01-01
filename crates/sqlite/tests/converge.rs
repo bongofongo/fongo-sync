@@ -346,11 +346,11 @@ impl Peer {
         assert!(unwritten.is_empty(), "{}", unwritten.join("\n"));
         if !outbox.changes.is_empty() {
             self.taken.extend(outbox.changes.iter().cloned());
-            hub.extend(outbox.changes);
+            hub.extend(outbox.changes.iter().cloned());
             self.sent = Some((hub.len(), outbox.through));
         }
         self.replica
-            .acknowledge(&mut self.conn, outbox.through)
+            .acknowledge(&mut self.conn, outbox.through, &outbox.changes)
             .await
             .unwrap();
         self.midway().await;
@@ -2004,7 +2004,12 @@ async fn a_conflict_is_found_in_a_later_page_reported_once_and_not_after_release
             .is_empty()
     );
 
-    // Released, the edit no longer counts, however late another arrives.
+    // Sent and released, the edit no longer counts, however late another arrives.
+    let sent = replica.outbox(conn, u32::MAX).await.unwrap();
+    replica
+        .acknowledge(conn, sent.through, &sent.changes)
+        .await
+        .unwrap();
     replica.release_bases(conn, i64::MAX).await.unwrap();
     peers[0].run("UPDATE notes SET body = 'three'").await;
     let from = hub.len();

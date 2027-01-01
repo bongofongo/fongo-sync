@@ -77,7 +77,10 @@ async fn database(world: &World, n: u64, replica: &Replica) -> SqliteConnection 
 
 async fn sent(replica: &Replica, conn: &mut SqliteConnection) -> Vec<Change> {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     outbox.changes
 }
 
@@ -87,7 +90,10 @@ async fn sent_claiming(
     conn: &mut SqliteConnection,
 ) -> (Vec<Change>, Vec<FileRef>) {
     let outbox = replica.outbox(conn, u32::MAX).await.unwrap();
-    replica.acknowledge(conn, outbox.through).await.unwrap();
+    replica
+        .acknowledge(conn, outbox.through, &outbox.changes)
+        .await
+        .unwrap();
     (outbox.changes, outbox.files)
 }
 
@@ -423,6 +429,77 @@ async fn an_older_registry_counts_what_it_cannot_interpret() {
     }
 }
 
+/// What was received for a collection the registry lacks was never written here, but whoever sent it
+/// had a server take it: each row of one is kept, not pending, whatever it has changes of, but not
+/// once it is deleted, when it has nothing to write. Once resent it is pending until it is sent.
+#[tokio::test]
+async fn rows_received_for_a_collection_not_known_here_are_kept_until_deleted() {
+    let world = World::new(4);
+    let newer = Replica::new(registry(2));
+    let older = Replica::new(registry(0));
+    let mut a = database(&world, 0, &newer).await;
+    let mut b = database(&world, 1, &older).await;
+    run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+    newer.collect(&mut a).await.unwrap();
+    older
+        .apply(&mut b, &sent(&newer, &mut a).await)
+        .await
+        .unwrap();
+    assert_eq!(older.kept_rows(&mut b).await.unwrap(), 0);
+    for (sql, rows) in [
+        (
+            "INSERT INTO notes (book_id, body) VALUES (1, 'slow'), (1, 'long')",
+            2,
+        ),
+        ("UPDATE notes SET body = 'slower' WHERE id = 1", 2),
+        ("DELETE FROM notes WHERE id = 1", 1),
+    ] {
+        run(&mut a, sql).await;
+        newer.collect(&mut a).await.unwrap();
+        let changes = sent(&newer, &mut a).await;
+        older.apply(&mut b, &changes).await.unwrap();
+        assert_eq!(older.kept_rows(&mut b).await.unwrap(), rows, "{sql}");
+        assert_eq!(older.pending_rows(&mut b).await.unwrap(), 0, "{sql}");
+    }
+    // The book and both notes, the deleted one's deletion too.
+    older.resend(&mut b).await.unwrap();
+    assert_eq!(older.pending_rows(&mut b).await.unwrap(), 3);
+    assert_eq!(older.kept_rows(&mut b).await.unwrap(), 3);
+    sent(&older, &mut b).await;
+    assert_eq!(older.pending_rows(&mut b).await.unwrap(), 0);
+    newer.install(&mut b).await.unwrap();
+    assert_eq!(newer.kept_rows(&mut b).await.unwrap(), 0);
+}
+
+/// A value received for a field the registry does not declare is kept in the same way until its row
+/// is deleted. Cleared, it still counts: the registry that declares the field may show the greatest
+/// value, not the latest.
+#[tokio::test]
+async fn rows_with_a_value_of_a_field_not_declared_here_are_kept_until_deleted() {
+    let world = World::new(4);
+    let newer = Replica::new(registry(2));
+    let older = Replica::new(registry(1));
+    let mut a = database(&world, 0, &newer).await;
+    let mut b = database(&world, 1, &older).await;
+    run(&mut a, "INSERT INTO books (title) VALUES ('Middlemarch')").await;
+    for (sql, rows) in [
+        (
+            "INSERT INTO notes (book_id, body) VALUES (1, 'slow'), (1, 'long')",
+            0,
+        ),
+        ("UPDATE notes SET scan = x'01'", 2),
+        ("UPDATE notes SET scan = NULL WHERE id = 1", 2),
+        ("DELETE FROM notes WHERE id = 2", 1),
+    ] {
+        run(&mut a, sql).await;
+        newer.collect(&mut a).await.unwrap();
+        let changes = sent(&newer, &mut a).await;
+        older.apply(&mut b, &changes).await.unwrap();
+        assert_eq!(older.kept_rows(&mut b).await.unwrap(), rows, "{sql}");
+        assert_eq!(older.pending_rows(&mut b).await.unwrap(), 0, "{sql}");
+    }
+}
+
 /// Before the field is declared, either of its two winners could matter. Once declared
 /// as a file it merges by clock, and the older reference can be released.
 #[tokio::test]
@@ -491,6 +568,7 @@ async fn a_row_held_back_refers_to_the_file_it_shows() {
         .await
         .unwrap();
     assert_eq!(applied.held.len(), 1, "{applied:?}");
+    assert_eq!(replica.pending_rows(&mut b).await.unwrap(), 1);
     assert_eq!(applied.files, changes(&[file(2)], &[]));
     assert_eq!(replica.files_to_claim(&mut b).await.unwrap(), vec![file(1)]);
     assert_eq!(
@@ -505,6 +583,8 @@ async fn a_row_held_back_refers_to_the_file_it_shows() {
     run(&mut b, "UPDATE books SET slot = 4 WHERE title = 'Romola'").await;
     let applied = replica.apply(&mut b, &[]).await.unwrap();
     assert!(applied.held.is_empty(), "{applied:?}");
+    sent(&replica, &mut b).await;
+    assert_eq!(replica.pending_rows(&mut b).await.unwrap(), 0);
     assert_eq!(applied.files, changes(&[], &[file(1)]));
     assert!(replica.files_to_claim(&mut b).await.unwrap().is_empty());
     assert!(!refers(&replica, &mut b, file(1)).await);
@@ -1504,6 +1584,7 @@ async fn nothing_pending_holds_only_when_the_state_is_what_was_merged() {
     // A first install in steps that has not adopted every row it found.
     assert!(replica.install_step(&mut a, 1).await.unwrap().more);
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 2);
     support::collect_in_steps(&replica, &mut a, 1).await;
     // Changes waiting in the outbox.
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
@@ -1512,12 +1593,27 @@ async fn nothing_pending_holds_only_when_the_state_is_what_was_merged() {
     // A row written and not collected.
     run(&mut a, "UPDATE books SET title = 'Felix Holt' WHERE id = 1").await;
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 1);
     replica.collect(&mut a).await.unwrap();
+    // Its change waits, and it is written again: one row all the same. A new row, not collected,
+    // has no entity yet, and a deleted one still has.
+    for (sql, rows) in [
+        ("UPDATE books SET title = 'Silas Marner' WHERE id = 1", 1),
+        ("INSERT INTO books (title) VALUES ('Adam Bede')", 2),
+        ("DELETE FROM books WHERE id = 2", 3),
+    ] {
+        run(&mut a, sql).await;
+        assert_eq!(replica.pending_rows(&mut a).await.unwrap(), rows, "{sql}");
+    }
+    replica.collect(&mut a).await.unwrap();
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 3);
     sent(&replica, &mut a).await;
     assert!(replica.nothing_pending(&mut a).await.unwrap());
+    assert_eq!(replica.pending_rows(&mut a).await.unwrap(), 0);
     // Capture suspended: what is written meanwhile is not known.
     replica.suspend(&mut a).await.unwrap();
     assert!(!replica.nothing_pending(&mut a).await.unwrap());
+    assert!(replica.pending_rows(&mut a).await.is_err());
     replica
         .resume(&mut a, fongo_sync_sqlite::Resume::Send)
         .await

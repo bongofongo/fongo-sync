@@ -26,6 +26,9 @@ pub(crate) enum ApplicationWrite {
     Followed,
 }
 
+/// The longest text, blob or row SQLite stores unless it is compiled otherwise, in bytes.
+const LONGEST: c_int = 1_000_000_000;
+
 /// How an operation makes its writes to the application's tables.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Writes {
@@ -86,8 +89,16 @@ pub(crate) struct Db {
     /// written them since they were read whole; see [`Db::hold_settings`].
     settings: RefCell<Option<BTreeMap<String, Value>>>,
     capture: Cell<Capture>,
+    /// The collections, by index, of which a REPLACE may remove a row that no trigger tells of: with
+    /// `recursive_triggers` off it runs no delete trigger, and capture cannot look for the row in a
+    /// unique index on an expression it does not read. [`crate::tables::others_write`] finds them,
+    /// before any write is rehearsed.
+    pub(crate) untold: RefCell<Vec<usize>>,
     /// Whether the database was found to have a journal; see [`Db::journaled`].
     journaled: Cell<bool>,
+    /// Whether a connection that stores less than any value may write; see [`Db::stores_all`].
+    #[cfg(feature = "testing")]
+    pub(crate) lowered: Cell<bool>,
 }
 
 impl Db {
@@ -106,7 +117,10 @@ impl Db {
             spoiled: Cell::new(None),
             settings: RefCell::new(None),
             capture: Cell::new(Capture::On),
+            untold: RefCell::new(Vec::new()),
             journaled: Cell::new(false),
+            #[cfg(feature = "testing")]
+            lowered: Cell::new(false),
         }
     }
 
@@ -455,6 +469,36 @@ impl Db {
         usize::try_from(limit).unwrap_or(0)
     }
 
+    /// Refuses a connection that stores less than SQLite does by default, or, where the library
+    /// was compiled to store less, than it can: a value from another device, or a row and what the
+    /// kernel records of it, might not fit. No statement; asked at each operation, since the
+    /// application can lower the limit between two.
+    fn stores_all(&self) -> Result<()> {
+        #[cfg(feature = "testing")]
+        if self.lowered.get() {
+            return Ok(());
+        }
+        let limit = |to: c_int| {
+            // SAFETY: the handle is open and used by this thread only; a negative value reads the
+            // limit without changing it.
+            unsafe { ffi::sqlite3_limit(self.raw.as_ptr(), ffi::SQLITE_LIMIT_LENGTH, to) }
+        };
+        let allowed = limit(-1);
+        if allowed >= LONGEST {
+            return Ok(());
+        }
+        // The compiled limit is told only by a limit set past it, which SQLite brings down to it.
+        limit(c_int::MAX);
+        let needed = limit(allowed).min(LONGEST);
+        if allowed >= needed {
+            return Ok(());
+        }
+        Err(Error::LengthLimit {
+            needed: needed.into(),
+            allowed: allowed.into(),
+        })
+    }
+
     /// The most variables a statement on this connection binds.
     pub(crate) fn variable_limit(&self) -> usize {
         // SAFETY: the handle is open; a negative value reads the limit without changing it.
@@ -499,9 +543,10 @@ impl Db {
     /// [`Db::atomically`], taking the write lock first when no transaction is open, so that while
     /// another connection writes it waits in the busy handler rather than fail at its first write.
     /// `work` may run three times, each run but the last undone; see [`Db::write_application`] and
-    /// [`Db::watch`]. A database that undoes nothing is refused before `work` runs at all, leaving
-    /// the caller's transaction as it was.
+    /// [`Db::watch`]. A database that undoes nothing, or a connection that does not store every
+    /// value, is refused before `work` runs at all, leaving the caller's transaction as it was.
     pub(crate) fn atomically_writing<T>(&self, work: impl FnMut(&Db) -> Result<T>) -> Result<T> {
+        self.stores_all()?;
         if self.in_transaction() {
             self.journaled()?;
             return self.repeating(work);
@@ -605,6 +650,9 @@ impl Db {
     /// Makes a write to an application's table with the capture triggers marking, has `seen` read
     /// what it did, given the number of the last write counted before it, and undoes it, which
     /// [`Db::journaled`] has made sure the database can. `None` where it refuses the write.
+    ///
+    /// The savepoint `fongo_rehearsal` stays open, for the write itself to be undone to where it
+    /// turns out to do otherwise, and is the caller's to release.
     pub(crate) fn rehearse<T>(
         &self,
         sql: &str,
@@ -626,7 +674,6 @@ impl Db {
             Err(e) => return Err(e),
         };
         self.exec("ROLLBACK TO fongo_rehearsal", &[])?;
-        self.exec("RELEASE fongo_rehearsal", &[])?;
         Ok(out)
     }
 

@@ -65,6 +65,7 @@ use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 use crate::begin::{reading, writing};
 use crate::error::Error;
 use crate::fault::LogFault;
+use crate::losses::Read;
 
 /// The layout of the client's tables this build reads and writes.
 pub(crate) const LAYOUT: i64 = 9;
@@ -73,8 +74,9 @@ pub(crate) const META: &str =
     "CREATE TABLE IF NOT EXISTS main.fongo_client_meta (layout INTEGER NOT NULL)";
 
 /// One row per library. `resets` tells a sync that the record it loaded is still the one it writes
-/// to: it starts where [`first_resets`] says and counts up as a fault is resolved or the database
-/// moves into the library. In a row an earlier build made it started at 0.
+/// to: it starts where [`first_resets`] says and counts up as a fault is resolved, the database
+/// moves into the library or a sync gives up an envelope ([`give_up`]). In a row an earlier build
+/// made it started at 0.
 ///
 /// Its columns about whether the device reports where it settled:
 ///
@@ -635,12 +637,20 @@ pub(crate) async fn existing_queue(
     conn: &mut SqliteConnection,
     library: LibraryId,
 ) -> Result<bool, Error> {
+    if !queues(conn).await? {
+        return Ok(false);
+    }
+    check_moved(conn, library).await?;
+    Ok(true)
+}
+
+/// Upgrades the client's tables where there are any, and says whether there are.
+pub(crate) async fn queues(conn: &mut SqliteConnection) -> Result<bool, Error> {
     match layout(conn).await? {
         Layout::None => return Ok(false),
         Layout::Current => {}
         _ => prepare(conn).await?,
     }
-    check_moved(conn, library).await?;
     Ok(true)
 }
 
@@ -863,6 +873,23 @@ fn fault_columns(fault: LogFault) -> (i64, u64, Option<u64>) {
 
 pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Result<State, Error> {
     ensure(conn, library).await?;
+    // Only a move committed on another connection since `ensure` drops the row.
+    read(conn, library).await?.ok_or(Error::MovedMeanwhile)
+}
+
+/// [`load`], making no record of a library this database has none of: `None` there. Refuses a
+/// library the database moved from.
+pub(crate) async fn existing(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+) -> Result<Option<State>, Error> {
+    if !existing_queue(conn, library).await? {
+        return Ok(None);
+    }
+    read(conn, library).await
+}
+
+async fn read(conn: &mut SqliteConnection, library: LibraryId) -> Result<Option<State>, Error> {
     let row = sqlx::query(
         "SELECT cursor, sending_through, sending_envelope, sending_after, stopped_seq,
                 stopped_digest, passing_seq, passing_digest, anchor, chain_seq, chain,
@@ -873,9 +900,10 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
     )
     .bind(&library.0[..])
     .fetch_optional(&mut *conn)
-    .await?
-    // Only a move committed on another connection since `ensure` drops the row.
-    .ok_or(Error::MovedMeanwhile)?;
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
     let cursor: i64 = row.try_get(0)?;
     let through: Option<i64> = row.try_get(1)?;
     let envelope: Option<Vec<u8>> = row.try_get(2)?;
@@ -906,7 +934,7 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
             .bind(&library.0[..])
             .fetch_all(&mut *conn)
             .await?;
-    Ok(State {
+    Ok(Some(State {
         cursor,
         reach,
         anchor,
@@ -930,7 +958,7 @@ pub(crate) async fn load(conn: &mut SqliteConnection, library: LibraryId) -> Res
         passing,
         refused: row.try_get(17)?,
         unclaimed: row.try_get(18)?,
-    })
+    }))
 }
 
 /// Ids stored one after another, 32 bytes each.
@@ -1094,7 +1122,8 @@ pub(crate) async fn record_chain(
 }
 
 /// The stored cursor. Fails with the stored fault, with [`Error::ResolvedMeanwhile`] when a fault
-/// was resolved, the database moved into the library or was rebuilt since the sync loaded `resets`,
+/// was resolved, the database moved into the library or was rebuilt, or another sync gave up an
+/// envelope, since the sync loaded `resets`,
 /// or when the cursor is short of `least`, where the sync last knew it to be, or with
 /// [`Error::MovedMeanwhile`] when the database moved out of the library.
 ///
@@ -1123,6 +1152,28 @@ pub(crate) async fn check_turn(
         return Err(Error::ResolvedMeanwhile);
     }
     Ok(cursor)
+}
+
+/// Makes the record another, in the transaction that moves the cursor past the envelope at `seq`,
+/// which the sync gives up because no two of its reads agreed: the fingerprint has a marker in the
+/// place of its digest from there on, so a sync that began before and had its bytes would take the
+/// log this one read for another. Returns `false`, changing nothing, where the stored position is
+/// past the envelope already: another sync read it.
+pub(crate) async fn give_up(
+    conn: &mut SqliteConnection,
+    library: LibraryId,
+    seq: u64,
+) -> Result<bool, Error> {
+    let made = sqlx::query(
+        "UPDATE main.fongo_client_state SET resets = resets + 1
+          WHERE library = ? AND min(cursor, coalesce(anchor_seq, cursor)) < ?",
+    )
+    .bind(&library.0[..])
+    .bind(as_i64(seq)?)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(made == 1)
 }
 
 /// Stores `fault`, found by a sync that loaded `resets` and last knew the cursor at `least`, in a
@@ -1751,12 +1802,14 @@ pub(crate) async fn keep_listed(
 /// moved from `from`, and puts every change the replica keeps in its outbox again; see
 /// [`crate::move_to_library`]. Changes nothing where no record of `from` is kept, where it moved
 /// from `from` to `to` already, or where `from` is `to`; refuses a move from a library it left for
-/// another.
+/// another, and, with `read`, one of another record than that, or whose log was read to elsewhere
+/// than there.
 pub(crate) async fn move_library(
     conn: &mut SqliteConnection,
     replica: &fongo_sync_sqlite::Replica,
     from: LibraryId,
     to: LibraryId,
+    read: Option<Read>,
 ) -> Result<usize, Error> {
     match layout(conn).await? {
         _ if from == to => return Ok(0),
@@ -1765,6 +1818,7 @@ pub(crate) async fn move_library(
         _ => prepare(conn).await?,
     }
     let mut tx = writing(conn).await?;
+    let left = from;
     let (from, to) = (&from.0[..], &to.0[..]);
     let moved: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT moved_to FROM main.fongo_client_moved WHERE library = ?")
@@ -1778,14 +1832,29 @@ pub(crate) async fn move_library(
             refused => Err(refused),
         };
     }
-    let kept = sqlx::query("SELECT 1 FROM main.fongo_client_state WHERE library = ?")
-        .bind(from)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some();
-    if !kept {
+    let record: Option<i64> =
+        sqlx::query_scalar("SELECT resets FROM main.fongo_client_state WHERE library = ?")
+            .bind(from)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(record) = record else {
         tx.rollback().await?;
         return Ok(0);
+    };
+    // What was read since the check may name files it did not look for, and a check of another
+    // database looked for none of this one's.
+    if let Some(read) = read
+        && (Read {
+            cursor: cursor(&mut tx, left).await?,
+            record,
+        }) != read
+    {
+        tx.rollback().await?;
+        return Err(Error::WouldLose {
+            changes: 0,
+            files: 0,
+            unread: None,
+        });
     }
     // Reported by the next sync of `to`; the refusals with their places in `from`'s log.
     for sql in [
