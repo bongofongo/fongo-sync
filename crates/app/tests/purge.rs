@@ -4,6 +4,9 @@
 #[path = "../../client/tests/support/store.rs"]
 mod store;
 
+#[path = "support/meanwhile.rs"]
+mod meanwhile;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +22,7 @@ use fongo_sync_client::{
     Apply, Credentials, Error as ClientError, FileStatus, Removal, download, note_files, upload,
 };
 use fongo_sync_testkit::{Endpoint, TestServer, new_library};
+use meanwhile::Meanwhile;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use store::MemStore;
@@ -4413,5 +4417,134 @@ mod last_copy {
             .unwrap();
         b.sync(&server).await.unwrap();
         assert_eq!(b.titles().await, ["Felix Holt", "Middlemarch"]);
+    }
+
+    /// How a device gives up a library.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Gives {
+        Leave,
+        Remake,
+    }
+
+    impl Device {
+        /// Gives up the library it is on, over `transport`.
+        async fn give_up<T: fongo_sync_client::Transport>(
+            &self,
+            how: Gives,
+            transport: &T,
+            server: &TestServer,
+        ) -> Result<(), MembershipError> {
+            let clock = || server.time();
+            let (store, files) = (&self.identity, &self.files);
+            if how == Gives::Leave {
+                return self.library.leave(transport, store, files, clock).await;
+            }
+            let asked = Remake {
+                seen: self.credentials().await.unwrap().library_id(),
+                entitlement: None,
+                force: true,
+            };
+            let made = self
+                .library
+                .remake(transport, transport, SERVER, store, files, asked, clock);
+            made.await.map(drop)
+        }
+    }
+
+    /// Two devices of a library, all exchanged, one of whose books has a cover both the first device
+    /// and the server hold.
+    async fn with_a_cover(server: &TestServer, name: &str) -> ([Device; 2], FileRef) {
+        let [a, b] = devices(server, name).await;
+        let cover = a.files.put(b"a cover");
+        a.add("Romola", Some(cover)).await;
+        a.sync(server).await.unwrap();
+        assert_eq!(a.upload(server).await, 1);
+        a.sync(server).await.unwrap();
+        b.sync(server).await.unwrap();
+        ([a, b], cover)
+    }
+
+    /// An envelope another device appends at any step of a leave or a remake, until the database is
+    /// given up, holds it back as one appended before it does: the device would never read it.
+    async fn refused_for_an_envelope_appended_meanwhile(how: Gives) {
+        let mut missed = Vec::new();
+        for after in 1.. {
+            let server = serving_files();
+            let ([a, b], _) = with_a_cover(&server, &format!("late-{how:?}-{after}")).await;
+            let wire = Meanwhile::new(&server, after, async {
+                b.add("Silas Marner", None).await;
+                b.sync(&server).await.unwrap();
+            });
+            let gave_up = a.give_up(how, &wire, &server).await;
+            let Some(step) = wire.acted() else {
+                assert!(gave_up.is_ok(), "{gave_up:?}");
+                assert!(after > 3, "{after}");
+                break;
+            };
+            let _ = a.sync(&server).await;
+            if gave_up.is_err() {
+                assert_eq!(lost(gave_up), (0, 0, Some(1)), "{step:?}");
+                assert_eq!(a.titles().await.len(), 3, "{step:?}");
+            } else if a.titles().await.len() < 3 {
+                missed.push(step.name());
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "{how:?} went ahead past an envelope appended just after its: {missed:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "known loss: a leave goes ahead past an envelope another device appends after its look at the log; see production-readiness ledger"]
+    async fn a_leave_is_refused_for_an_envelope_appended_while_it_looks() {
+        refused_for_an_envelope_appended_meanwhile(Gives::Leave).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "known loss: a move goes ahead past an envelope another device appends after its look at the log; see production-readiness ledger"]
+    async fn a_remake_is_refused_for_an_envelope_appended_while_it_registers() {
+        refused_for_an_envelope_appended_meanwhile(Gives::Remake).await;
+    }
+
+    /// A file the application drops from its own store at any step of a leave or a remake, until the
+    /// database is given up, holds it back as one dropped before it does: only the server of the library
+    /// given up still has it.
+    async fn refused_for_a_file_dropped_meanwhile(how: Gives) {
+        let mut missed = Vec::new();
+        for after in 1.. {
+            let server = serving_files();
+            let ([a, _b], cover) = with_a_cover(&server, &format!("drop-{how:?}-{after}")).await;
+            let wire = Meanwhile::new(&server, after, async { a.files.evict(&cover) });
+            let gave_up = a.give_up(how, &wire, &server).await;
+            let Some(step) = wire.acted() else {
+                assert!(gave_up.is_ok(), "{gave_up:?}");
+                assert!(after > 3, "{after}");
+                break;
+            };
+            let read = a.read(&server, cover).await;
+            if gave_up.is_err() {
+                assert_eq!(lost(gave_up), (0, 1, Some(0)), "{step:?}");
+                assert!(read.is_some(), "{step:?}");
+            } else if read.is_none() {
+                missed.push(step.name());
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "{how:?} went ahead without a file dropped just after its: {missed:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "known loss: a leave goes ahead without a file the application drops after its look at the store; see production-readiness ledger"]
+    async fn a_leave_is_refused_for_a_file_dropped_while_it_looks() {
+        refused_for_a_file_dropped_meanwhile(Gives::Leave).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "known loss: a move goes ahead without a file the application drops after its look at the store; see production-readiness ledger"]
+    async fn a_remake_is_refused_for_a_file_dropped_while_it_registers() {
+        refused_for_a_file_dropped_meanwhile(Gives::Remake).await;
     }
 }
