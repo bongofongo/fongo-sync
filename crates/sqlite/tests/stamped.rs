@@ -2458,6 +2458,119 @@ async fn a_row_replaced_by_a_trigger_that_a_replace_fires_keeps_what_only_it_hol
     }
 }
 
+/// Collecting in steps, a write a step makes may have a trigger remove the row of an edit the step
+/// left for later, by an index capture cannot look in or by a column that is not synced. The edit is
+/// sent, and no deletion of its row, as where one collect takes both. So too where the edit came
+/// first and waits for its size, with others after it, where a value is kept in another row, and
+/// where a step is stopped at any statement and made again.
+#[tokio::test]
+async fn an_edit_left_to_a_later_step_stays_where_a_trigger_replaces_its_row_unseen() {
+    let registry = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("isbn")
+            .identity(&["isbn"]),
+        Collection::minted("scores", "scores", "id")
+            .field("code")
+            .field("kind")
+            .field("note"),
+    ])
+    .unwrap();
+    let merges = "UPDATE books SET isbn = 'a' WHERE isbn = 'b'";
+    let edits = "UPDATE scores SET note = printf('%.*c', 5000, 'n') WHERE code = 'z'";
+    let unseen = "CREATE UNIQUE INDEX sx ON scores (code || '/' || kind)";
+    for (index, takes) in [
+        (
+            unseen,
+            "INSERT OR REPLACE INTO scores (id, code, kind) VALUES (50, 'z', 'k')",
+        ),
+        (
+            unseen,
+            "UPDATE OR REPLACE scores SET code = 'z' WHERE code = 'y'",
+        ),
+        ("CREATE UNIQUE INDEX sx ON scores (slot)", SLOT_Z),
+    ] {
+        let schema = [
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, isbn TEXT)",
+            "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT, kind TEXT, note TEXT, slot TEXT)",
+            index,
+        ];
+        for (waits, pinned) in [(false, false), (true, false), (false, true)] {
+            let world = World::new(6);
+            let mut hub = Vec::new();
+            let mut one = Peer::in_world(&world, 1, &schema, registry.clone()).await;
+            let mut from = Peer::in_world(&world, 2, &schema, registry.clone()).await;
+            one.run(
+                "INSERT INTO books (isbn) VALUES ('a'), ('b');
+                 INSERT INTO scores (code, kind, note) VALUES ('y', 'k', 'b1'), ('z', 'k', 'b2')",
+            )
+            .await;
+            let found = one.push(&mut hub).await;
+            from.replica.apply(&mut from.conn, &found).await.unwrap();
+            from.run(&format!(
+                "CREATE TRIGGER takes AFTER DELETE ON books BEGIN {takes}; END"
+            ))
+            .await;
+            from.run("UPDATE scores SET slot = code").await;
+            let z = from.int("SELECT id FROM scores WHERE code = 'z'").await;
+            let z = from.gid("scores", z).await;
+            world.later(5_000);
+            if pinned {
+                from.replica.suspend(&mut from.conn).await.unwrap();
+                from.run("UPDATE scores SET note = 'own' WHERE code = 'y'")
+                    .await;
+                let resumed = from.replica.resume(&mut from.conn, Resume::Baseline);
+                resumed.await.unwrap();
+            }
+            if waits {
+                limit(&mut from, Some(2_000)).await;
+            }
+            let more = "INSERT INTO books (isbn) VALUES ('c'), ('d'), ('e'), ('f')";
+            for sql in match waits {
+                true => [edits, merges, more],
+                false => [merges, edits, more],
+            } {
+                from.run(sql).await;
+                world.later(5_000);
+            }
+            for n in 0.. {
+                let at = format!("{takes}, waits: {waits}, pinned: {pinned}, stopped at {n}");
+                let mut other = from.copy(&world, 3).await;
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let step = other.replica.collect_step(&mut other.conn, 1).await;
+                let stopped = step.is_err();
+                statements.stop_at(0);
+                while other
+                    .replica
+                    .collect_step(&mut other.conn, 1)
+                    .await
+                    .unwrap()
+                    .more
+                {}
+                if waits {
+                    let held = "SELECT length(note) FROM scores WHERE code = 'z'";
+                    assert_eq!(other.int(held).await, 5_000, "{at}");
+                    limit(&mut other, None).await;
+                }
+                let sent = sent_by(&mut other).await;
+                let of_z: Vec<_> = sent.iter().filter(|c| c.gid == z).collect();
+                let fields: Vec<_> = of_z.iter().map(|c| c.field.as_str()).collect();
+                assert_eq!(fields, ["note"], "{at}: {of_z:?}");
+                let mut last = one.copy(&world, 4).await;
+                last.apply(&sent).await;
+                let note = "SELECT length(note) FROM scores WHERE code = 'z'";
+                assert_eq!(last.int(note).await, 5_000, "{at}");
+                // Stopped at each for one trigger alone.
+                let whole = n > 0 && !stopped;
+                assert!(!whole || n > 20, "{at}");
+                if whole || pinned || !takes.starts_with("INSERT") {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Only a trigger that may replace a synced row has the writes of an apply tried first. One that sets
 /// a column that is not synced and replaces nothing costs no statement, and one that would replace
 /// costs one in the whole apply, where no unique index reads the column.

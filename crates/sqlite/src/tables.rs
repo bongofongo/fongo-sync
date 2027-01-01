@@ -877,9 +877,10 @@ pub(crate) fn unseen_index(sql: &str, table_sql: &str) -> bool {
     false
 }
 
-/// The rows of `c` with a value kept as this replica's own, or with a mark put aside under the
-/// collection's name after a `$`, that are not in its table, by key.
-pub(crate) fn absent(db: &Db, c: &Collection) -> Result<BTreeSet<String>> {
+/// The rows of `c` with a value kept as this replica's own, or with a mark, that are not in its
+/// table, by key. The marks are those put `aside` under the collection's name after a `$`, or those
+/// under its name. One statement.
+pub(crate) fn absent(db: &Db, c: &Collection, aside: bool) -> Result<BTreeSet<String>> {
     let at = |(i, column): (usize, &&str)| {
         let part = format!("json_extract(k.key, '$[{i}]')");
         format!(
@@ -893,13 +894,16 @@ pub(crate) fn absent(db: &Db, c: &Collection) -> Result<BTreeSet<String>> {
         &format!(
             "SELECT CAST(k.key AS BLOB)
                FROM (SELECT key FROM main.fongo_pins WHERE collection = ?1
-                     UNION SELECT key FROM main.fongo_dirty WHERE collection = '$' || ?1) AS k
+                     UNION SELECT key FROM main.fongo_dirty WHERE collection = ?2) AS k
               WHERE NOT EXISTS (SELECT 1 FROM {} AS t WHERE {} AND {} = k.key)",
             main_table(&c.table),
             at.join(" AND "),
             key_json(c, "t.")
         ),
-        &[Value::Text(c.name.clone())],
+        &[
+            Value::Text(c.name.clone()),
+            Value::Text(format!("{}{}", if aside { "$" } else { "" }, c.name)),
+        ],
     )? {
         // A key that is not one of `c` names no row, and SQLite may read a real in one otherwise
         // than it was written.
