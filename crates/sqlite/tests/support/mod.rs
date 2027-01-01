@@ -995,6 +995,73 @@ pub async fn settled(
     replica: &Replica,
     taken: &[Change],
 ) -> Result<(), String> {
+    settling(conn, replica, taken, false).await
+}
+
+/// [`settled`], but for each row that waits with what was kept in it, as [`waiting_with_kept`] finds
+/// it: it may be left over, and its entity waiting. The row that stays is still the model's.
+pub async fn settled_but_for_kept(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    taken: &[Change],
+) -> Result<(), String> {
+    settling(conn, replica, taken, true).await
+}
+
+/// The rows a merge gave up that wait, reported, as one of their fields was kept as this replica's
+/// own with a value the row that stays does not show: by collection and key, with the canonical gid.
+async fn waiting_with_kept(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    kernel: &Kernel,
+) -> BTreeMap<(String, String), Gid> {
+    let mut out = BTreeMap::new();
+    for (collection, key, field) in &kernel.pinned {
+        let at = (collection.clone(), key.clone());
+        let Some((_, _, gid)) = kernel
+            .ids
+            .iter()
+            .find(|(c, k, _)| c == collection && k == key)
+        else {
+            continue;
+        };
+        let entity = (collection.clone(), kernel.canonical(collection, *gid));
+        let Some(stays) = kernel.keys.get(&entity) else {
+            continue;
+        };
+        if !kernel.leftover.contains(&at) || !kernel.pending.contains(&entity) {
+            continue;
+        }
+        let c = replica
+            .registry()
+            .collections()
+            .iter()
+            .find(|c| c.name == *collection)
+            .expect("a registered collection");
+        let keys: Vec<String> = key_columns(c).iter().map(|k| quoted(k)).collect();
+        let sql = format!(
+            "SELECT {} FROM {} WHERE json_array({}) = ?1",
+            quoted(field),
+            quoted(&c.table),
+            keys.join(", ")
+        );
+        let kept = rows(conn, &sql, &[Value::Text(key.clone())]).await;
+        let shown = rows(conn, &sql, &[Value::Text(stays.clone())]).await;
+        if let ([kept], [shown]) = (&kept[..], &shown[..])
+            && kept[0].total_cmp(&shown[0]) != std::cmp::Ordering::Equal
+        {
+            out.insert(at, entity.1);
+        }
+    }
+    out
+}
+
+async fn settling(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    taken: &[Change],
+    but_for_kept: bool,
+) -> Result<(), String> {
     let seen = seen(conn, replica, taken).await;
     let registry = replica.registry();
     let schema = registry.model_schema();
@@ -1003,9 +1070,19 @@ pub async fn settled(
     let kernel = read(conn, replica).await;
     let mut wrong = bookkeeping(registry, &merge, &kernel, &seen);
     wrong.extend(tables(conn, replica, &kernel).await);
+    let kept = if but_for_kept {
+        waiting_with_kept(conn, replica, &kernel).await
+    } else {
+        BTreeMap::new()
+    };
+    let (mut waiting, mut leftover) = (kernel.pending.clone(), kernel.leftover.clone());
+    for (at, gid) in &kept {
+        waiting.remove(&(at.0.clone(), *gid));
+        leftover.remove(at);
+    }
     for (what, left) in [
-        ("waiting", format!("{:?}", kernel.pending)),
-        ("left over", format!("{:?}", kernel.leftover)),
+        ("waiting", format!("{waiting:?}")),
+        ("left over", format!("{leftover:?}")),
         ("not collected", format!("{:?}", kernel.dirty)),
     ] {
         if left != "{}" {
