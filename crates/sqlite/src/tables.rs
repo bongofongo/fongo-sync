@@ -1953,9 +1953,16 @@ fn sql_text(name: &str) -> String {
 /// besides: a trigger of the application's may, or a foreign key's action that the kernel does not
 /// see to itself. It may say so of a schema where none does, never the reverse. Triggers that write
 /// only other tables, as those that keep an FTS5 index do, or only columns that are not synced, do
-/// not count. It also has `db` know which collections may lose a row untold ([`Db::untold`]). Two
-/// statements, and a third where there is an index that [`unseen_index`] says it of.
-pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
+/// not count, but for an UPDATE of such columns that may replace a row: it removes the one in its
+/// way, synced columns and all. `replacing` are the tables whose own constraints replace, in lower
+/// case. It also has `db` know which collections may lose a row untold ([`Db::untold`]). Two
+/// statements, a third where there is an index that [`unseen_index`] says it of, and one for each
+/// UPDATE that only replacing would have count, up to the first that does.
+pub(crate) fn others_write(
+    db: &Db,
+    registry: &Registry,
+    replacing: &BTreeSet<String>,
+) -> Result<bool> {
     let synced = |table: &str| {
         let mut all = registry.collections().iter();
         all.find(|c| c.table.eq_ignore_ascii_case(table))
@@ -2056,12 +2063,70 @@ pub(crate) fn others_write(db: &Db, registry: &Registry) -> Result<bool> {
          UNION ALL SELECT sql FROM temp.sqlite_master WHERE type = 'trigger'",
         &[],
     )?;
+    let mut replaces = false;
     for r in &triggers {
-        if trigger_writes(as_text(&r[0])?, written) {
+        let sql = as_text(&r[0])?;
+        if trigger_writes(sql, written) {
+            return Ok(true);
+        }
+        replaces |= orders_replace(sql);
+    }
+    if !replaces && replacing.is_empty() {
+        return Ok(false);
+    }
+    // A statement that replaces has those of the triggers it fires replace too, whatever they say,
+    // so one in any trigger counts for all.
+    let mut unsynced = BTreeSet::new();
+    for r in &triggers {
+        trigger_writes(as_text(&r[0])?, |table, set| {
+            if let Some(set) = set
+                && synced(table).is_some()
+                && (replaces || replacing.contains(table))
+            {
+                unsynced.insert((table.to_string(), set.to_vec()));
+            }
+            false
+        });
+    }
+    for (table, set) in &unsynced {
+        if uniquely_read(db, table, set)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether setting the columns `set` of a table may bring a row in the way of another: whether a
+/// unique index reads one of them, each in lower case. What an index on an expression, one on a
+/// computed column or a partial one reads is not asked, so any such index counts. One statement.
+fn uniquely_read(db: &Db, table: &str, set: &[String]) -> Result<bool> {
+    let parts = db.query(
+        r#"SELECT CASE WHEN NOT l.partial AND x.hidden = 0 THEN lower(i.name) END
+             FROM main.pragma_index_list(?1, 'main') AS l
+             CROSS JOIN main.pragma_index_info(l.name, 'main') AS i
+             LEFT JOIN main.pragma_table_xinfo(?1, 'main') AS x ON x.name = i.name
+            WHERE l."unique""#,
+        &[Value::Text(table.to_string())],
+    )?;
+    Ok(parts.iter().any(|part| match &part[0] {
+        Value::Text(name) => set.contains(name),
+        _ => true,
+    }))
+}
+
+/// Whether a statement in the text of a trigger says that it replaces the rows in its way.
+fn orders_replace(mut sql: &str) -> bool {
+    let mut last = "";
+    while let Some(token) = sql_token(&mut sql) {
+        let is = |was: &str, now: &str| {
+            last.eq_ignore_ascii_case(was) && token.eq_ignore_ascii_case(now)
+        };
+        if is("OR", "REPLACE") || is("REPLACE", "INTO") {
+            return true;
+        }
+        last = token;
+    }
+    false
 }
 
 /// Whether a write to `column`, in lower case, may change what the kernel reads of a row.
@@ -2075,7 +2140,7 @@ fn is_synced(c: &Collection, column: &str) -> bool {
 
 /// Whether `written` holds for the target of any statement in the text of a trigger: a table's
 /// name in lower case and, for an update, the columns it sets.
-fn trigger_writes(mut sql: &str, written: impl Fn(&str, Option<&[String]>) -> bool) -> bool {
+fn trigger_writes(mut sql: &str, mut written: impl FnMut(&str, Option<&[String]>) -> bool) -> bool {
     let mut tokens = Vec::new();
     while let Some(token) = sql_token(&mut sql) {
         tokens.push(token);
@@ -2288,7 +2353,27 @@ fn a_trigger_is_known_by_the_tables_and_columns_it_writes() {
 
 #[cfg(test)]
 mod tests {
-    use super::unseen_index;
+    use super::{orders_replace, unseen_index};
+
+    #[test]
+    fn a_trigger_orders_a_replace_by_or_replace_or_replace_into() {
+        for body in [
+            "UPDATE OR REPLACE t SET a = 1",
+            "update or -- why\n replace t SET a = 1",
+            "INSERT OR/**/REPLACE INTO t VALUES (1)",
+            "SELECT 1; REPLACE INTO t VALUES (1)",
+        ] {
+            assert!(orders_replace(body), "{body}");
+        }
+        for body in [
+            "UPDATE t SET a = replace(a, 'x', 'y')",
+            "UPDATE OR IGNORE t SET a = 'OR REPLACE' -- OR REPLACE",
+            "INSERT INTO \"replace\" VALUES ('REPLACE INTO')",
+            "SELECT 1 WHERE a OR \"replace\"",
+        ] {
+            assert!(!orders_replace(body), "{body}");
+        }
+    }
 
     #[test]
     fn a_unique_index_is_unseen_where_a_term_is_neither_a_column_nor_a_call_capture_reads() {

@@ -1345,7 +1345,10 @@ impl Replica {
             if db.strayed() {
                 let others = match cx.others {
                     Some(others) => others,
-                    None => *cx.others.insert(tables::others_write(db, &self.registry)?),
+                    None => {
+                        *cx.others
+                            .insert(tables::others_write(db, &self.registry, cx.replacing)?)
+                    }
                 };
                 if others {
                     return Err(db.watch());

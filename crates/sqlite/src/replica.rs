@@ -1402,7 +1402,8 @@ type Untouch = Vec<(TouchedKey, Option<(usize, bool)>)>;
 
 pub(crate) struct Ctx<'d> {
     pub db: &'d Db,
-    replacing: &'d BTreeSet<String>,
+    /// The tables, in lower case, whose constraints say `ON CONFLICT REPLACE`.
+    pub replacing: &'d BTreeSet<String>,
     pub clock: Clock,
     pub node: Gid,
     pub wall: u64,

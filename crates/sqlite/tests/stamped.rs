@@ -2194,142 +2194,314 @@ async fn an_edit_that_waits_stays_where_a_trigger_replaces_its_row_only_the_seco
     assert!(turned > 1 && made > 1, "{turned} {made}");
 }
 
-/// SQLite tells no trigger of a row a REPLACE removes through a unique index on an expression, where
-/// `recursive_triggers` is off, and capture can look for none there. A trigger that removes so the
-/// row of a value the user kept, or of an edit that waits to be sent, takes neither: its write
-/// waits and is reported, also where it changes another row that capture does see, and whatever the
-/// key. So too where the apply is stopped at any statement and made again.
-#[tokio::test]
-async fn a_row_a_trigger_replaces_through_an_index_capture_cannot_see_keeps_what_only_it_holds() {
+/// A table of scores that the trigger `takes` answers a visit in, with the key column declared
+/// `key`, known by its code and kind where `known`, a column `slot` that is not synced declared
+/// `slot`, a constraint of the table's `also` and the objects `index` makes.
+struct Replaced<'a> {
+    key: &'a str,
+    known: bool,
+    slot: &'a str,
+    also: &'a str,
+    index: &'a [&'a str],
+    takes: &'a str,
+}
+
+/// With `recursive_triggers` off, a REPLACE removes a row and runs no delete trigger. A trigger that
+/// removes so the row z, of a value the user kept or of an edit that waits to be sent, takes
+/// neither: its write waits and is reported, also where it changes another row that capture does
+/// see. So too where the apply is stopped at any statement and made again. The same trigger with x
+/// for z removes no row, and its write is made.
+async fn takes_no_row_that_holds_what_nothing_else_does(case: Replaced<'_>) {
+    let Replaced {
+        key,
+        known,
+        slot,
+        also,
+        index,
+        takes,
+    } = case;
     let marks = "SELECT key || ' ' || at || ' ' || seq || ' ' || gone FROM fongo_dirty";
     let rows = "SELECT code || ' ' || best || ' ' || length(note) FROM scores ORDER BY code";
-    for (key, known, z) in [
-        ("INTEGER", false, "2"),
-        ("INTEGER", true, "2"),
-        ("REAL", false, "0.3"),
-    ] {
-        let scores = format!(
-            "CREATE TABLE scores (id {key} NOT NULL PRIMARY KEY, code TEXT, kind TEXT,
-             best INTEGER, note TEXT)"
-        );
-        let index = "CREATE UNIQUE INDEX sx ON scores (code || '/' || kind)";
-        let schema = [VISITS[0], &scores, index];
-        let of_scores = match key {
-            "INTEGER" => Collection::minted("scores", "scores", "id"),
-            _ => Collection::natural("scores", "scores", &["id"]).field("id"),
+    let z = if key == "REAL" { "0.3" } else { "2" };
+    let scores = format!(
+        "CREATE TABLE scores (id {key} NOT NULL PRIMARY KEY, code TEXT, kind TEXT,
+         best INTEGER, note TEXT, slot {slot}{also})"
+    );
+    let mut schema = vec![VISITS[0], scores.as_str()];
+    schema.extend(index);
+    let of_scores = match key {
+        "INTEGER" => Collection::minted("scores", "scores", "id"),
+        _ => Collection::natural("scores", "scores", &["id"]).field("id"),
+    };
+    let of_scores = of_scores
+        .field("code")
+        .field("kind")
+        .field_with("best", Merge::Lww)
+        .field("note");
+    let registry = Registry::new(vec![
+        Collection::natural("visits", "visits", &["n"]).field("n"),
+        match known {
+            true => of_scores.identity(&["code", "kind"]),
+            false => of_scores,
+        },
+    ])
+    .unwrap();
+    for pinned in [true, false] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &schema, registry.clone()).await;
+        let mut from = Peer::in_world(&world, 2, &schema, registry.clone()).await;
+        from.run(&format!(
+            "CREATE TRIGGER takes AFTER INSERT ON visits BEGIN {takes}; END"
+        ))
+        .await;
+        one.run(&format!(
+            "INSERT INTO scores (id, code, kind, best, note)
+             VALUES (1, 'y', 'k', 1, 'b1'), ({z}, 'z', 'k', 2, 'b2')"
+        ))
+        .await;
+        let found = one.push(&mut hub).await;
+        from.replica.apply(&mut from.conn, &found).await.unwrap();
+        // Written on one replica alone, as no other is told of it.
+        from.run("UPDATE scores SET slot = code").await;
+        world.later(5_000);
+        if pinned {
+            from.replica.suspend(&mut from.conn).await.unwrap();
+            from.run("UPDATE scores SET best = 9 WHERE code = 'z'")
+                .await;
+            let resumed = from.replica.resume(&mut from.conn, Resume::Baseline);
+            resumed.await.unwrap();
+        } else {
+            limit(&mut from, Some(2_000)).await;
+            from.run("UPDATE scores SET note = printf('%.*c', 5000, 'n') WHERE code = 'z'")
+                .await;
+        }
+        assert!(sent_by(&mut from).await.is_empty());
+        let shown = match pinned {
+            true => ["y 1 2", "z 9 2"],
+            false => ["y 1 2", "z 2 5000"],
         };
-        let of_scores = of_scores
-            .field("code")
-            .field("kind")
-            .field_with("best", Merge::Lww)
-            .field("note");
-        let registry = Registry::new(vec![
-            Collection::natural("visits", "visits", &["n"]).field("n"),
-            match known {
-                true => of_scores.identity(&["code", "kind"]),
-                false => of_scores,
-            },
-        ])
-        .unwrap();
+        let (kept, edits) = (from.lines(KEPT).await, from.lines(marks).await);
+        assert_eq!((kept.len(), edits.len()), (pinned.into(), (!pinned).into()));
+        one.run("INSERT INTO visits VALUES (12)").await;
+        let visit = one.push(&mut hub).await;
+        // Where SQLite does tell of the row, that is as it was.
+        let mut told = from.copy(&world, 5).await;
+        told.run("PRAGMA recursive_triggers = ON").await;
+        let applied = told.replica.apply(&mut told.conn, &visit).await.unwrap();
+        assert_eq!((applied.held.len(), told.lines(rows).await.len()), (1, 2));
+        assert_eq!(
+            told.lines(rows).await,
+            shown,
+            "{key}, {known}, {slot}{also}, {index:?}, {takes}"
+        );
+        // One that removes neither is made beside them.
+        let mut free = from.copy(&world, 6).await;
+        let elsewhere = takes.replace("'z'", "'x'");
+        free.run("DROP TRIGGER takes").await;
+        free.run(&format!(
+            "CREATE TRIGGER takes AFTER INSERT ON visits BEGIN {elsewhere}; END"
+        ))
+        .await;
+        let applied = free.replica.apply(&mut free.conn, &visit).await.unwrap();
+        assert!(applied.held.is_empty(), "{elsewhere}: {:?}", applied.held);
+        assert_eq!(free.int("SELECT count(*) FROM visits").await, 1);
+        assert!(free.lines(rows).await.contains(&shown[1].to_string()));
+        assert_eq!(free.lines(KEPT).await, kept, "{elsewhere}");
+        assert_eq!(free.lines(marks).await, edits, "{elsewhere}");
+        for n in 0.. {
+            let at = format!(
+                "{key}, {known}, {slot}{also}, {index:?}, {takes}, {pinned}, stopped at {n}"
+            );
+            let mut other = from.copy(&world, 3).await;
+            let statements = Statements::watch(&mut other.conn).await;
+            statements.stop_at(n);
+            let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
+            statements.stop_at(0);
+            for _ in 0..2 {
+                let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
+                assert_eq!(other.lines(rows).await, shown, "{at}");
+                assert_eq!(other.lines(KEPT).await, kept, "{at}");
+                assert_eq!(other.lines(marks).await, edits, "{at}");
+                assert_eq!(other.int("SELECT count(*) FROM visits").await, 0, "{at}");
+                let [held] = applied.held.as_slice() else {
+                    panic!("{at}: {:?}", applied.held);
+                };
+                let code = libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER;
+                assert_eq!(held.collection, "visits", "{at}");
+                assert_eq!(held.reason, Some(HeldReason::Sqlite { code }), "{at}");
+            }
+            if n == 0 || !stopped {
+                // Nothing says the row went: the edit alone is sent, once it can be.
+                limit(&mut other, None).await;
+                let own = sent_by(&mut other).await;
+                let mut last = one.copy(&world, 4).await;
+                last.apply(&own).await;
+                let has = match pinned {
+                    true => ["y 1 2", "z 2 2"],
+                    false => shown,
+                };
+                assert_eq!(last.lines(rows).await, has, "{at}");
+            }
+            if n > 0 && !stopped {
+                assert!(n > 20, "{at}");
+                break;
+            }
+        }
+    }
+}
+
+const SLOT_Z: &str = "UPDATE OR REPLACE scores SET slot = 'z' WHERE code = 'y'";
+
+/// SQLite tells no trigger of a row a REPLACE removes through a unique index on an expression, and
+/// capture can look for none there.
+#[tokio::test]
+async fn a_row_a_trigger_replaces_through_an_index_capture_cannot_see_keeps_what_only_it_holds() {
+    for (key, known) in [("INTEGER", false), ("INTEGER", true), ("REAL", false)] {
         for takes in [
             "INSERT OR REPLACE INTO scores (id, code, kind, best) VALUES (50, 'z', 'k', 3)",
             "UPDATE OR REPLACE scores SET code = 'z' WHERE code = 'y'",
         ] {
-            for pinned in [true, false] {
-                let world = World::new(6);
-                let mut hub = Vec::new();
-                let mut one = Peer::in_world(&world, 1, &schema, registry.clone()).await;
-                let mut from = Peer::in_world(&world, 2, &schema, registry.clone()).await;
-                from.run(&format!(
-                    "CREATE TRIGGER takes AFTER INSERT ON visits BEGIN {takes}; END"
-                ))
-                .await;
-                one.run(&format!(
-                    "INSERT INTO scores VALUES (1, 'y', 'k', 1, 'b1'), ({z}, 'z', 'k', 2, 'b2')"
-                ))
-                .await;
-                let found = one.push(&mut hub).await;
-                from.replica.apply(&mut from.conn, &found).await.unwrap();
-                world.later(5_000);
-                if pinned {
-                    from.replica.suspend(&mut from.conn).await.unwrap();
-                    from.run("UPDATE scores SET best = 9 WHERE code = 'z'")
-                        .await;
-                    let resumed = from.replica.resume(&mut from.conn, Resume::Baseline);
-                    resumed.await.unwrap();
-                } else {
-                    limit(&mut from, Some(2_000)).await;
-                    from.run("UPDATE scores SET note = printf('%.*c', 5000, 'n') WHERE code = 'z'")
-                        .await;
-                }
-                assert!(sent_by(&mut from).await.is_empty());
-                let shown = match pinned {
-                    true => ["y 1 2", "z 9 2"],
-                    false => ["y 1 2", "z 2 5000"],
-                };
-                let (kept, edits) = (from.lines(KEPT).await, from.lines(marks).await);
-                assert_eq!((kept.len(), edits.len()), (pinned.into(), (!pinned).into()));
-                one.run("INSERT INTO visits VALUES (12)").await;
-                let visit = one.push(&mut hub).await;
-                // Where SQLite does tell of the row, that is as it was.
-                let mut told = from.copy(&world, 5).await;
-                told.run("PRAGMA recursive_triggers = ON").await;
-                let applied = told.replica.apply(&mut told.conn, &visit).await.unwrap();
-                assert_eq!((applied.held.len(), told.lines(rows).await.len()), (1, 2));
-                assert_eq!(told.lines(rows).await, shown, "{key}, {known}, {takes}");
-                // One that removes neither is made beside them.
-                let mut free = from.copy(&world, 6).await;
-                let elsewhere = takes.replace("'z'", "'x'");
-                free.run("DROP TRIGGER takes").await;
-                free.run(&format!(
-                    "CREATE TRIGGER takes AFTER INSERT ON visits BEGIN {elsewhere}; END"
-                ))
-                .await;
-                let applied = free.replica.apply(&mut free.conn, &visit).await.unwrap();
-                assert!(applied.held.is_empty(), "{elsewhere}: {:?}", applied.held);
-                assert_eq!(free.int("SELECT count(*) FROM visits").await, 1);
-                assert!(free.lines(rows).await.contains(&shown[1].to_string()));
-                assert_eq!(free.lines(KEPT).await, kept, "{elsewhere}");
-                assert_eq!(free.lines(marks).await, edits, "{elsewhere}");
-                for n in 0.. {
-                    let at = format!("{key}, {known}, {takes}, {pinned}, stopped at {n}");
-                    let mut other = from.copy(&world, 3).await;
-                    let statements = Statements::watch(&mut other.conn).await;
-                    statements.stop_at(n);
-                    let stopped = other.replica.apply(&mut other.conn, &visit).await.is_err();
-                    statements.stop_at(0);
-                    for _ in 0..2 {
-                        let applied = other.replica.apply(&mut other.conn, &visit).await.unwrap();
-                        assert_eq!(other.lines(rows).await, shown, "{at}");
-                        assert_eq!(other.lines(KEPT).await, kept, "{at}");
-                        assert_eq!(other.lines(marks).await, edits, "{at}");
-                        assert_eq!(other.int("SELECT count(*) FROM visits").await, 0, "{at}");
-                        let [held] = applied.held.as_slice() else {
-                            panic!("{at}: {:?}", applied.held);
-                        };
-                        let code = libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER;
-                        assert_eq!(held.collection, "visits", "{at}");
-                        assert_eq!(held.reason, Some(HeldReason::Sqlite { code }), "{at}");
-                    }
-                    if n == 0 || !stopped {
-                        // Nothing says the row went: the edit alone is sent, once it can be.
-                        limit(&mut other, None).await;
-                        let own = sent_by(&mut other).await;
-                        let mut last = one.copy(&world, 4).await;
-                        last.apply(&own).await;
-                        let has = match pinned {
-                            true => ["y 1 2", "z 2 2"],
-                            false => shown,
-                        };
-                        assert_eq!(last.lines(rows).await, has, "{at}");
-                    }
-                    if n > 0 && !stopped {
-                        assert!(n > 20, "{at}");
-                        break;
-                    }
-                }
-            }
+            takes_no_row_that_holds_what_nothing_else_does(Replaced {
+                key,
+                known,
+                slot: "TEXT",
+                also: "",
+                index: &["CREATE UNIQUE INDEX sx ON scores (code || '/' || kind)"],
+                takes,
+            })
+            .await;
         }
+    }
+}
+
+/// An UPDATE of a column that is not synced removes a synced row all the same where a unique index
+/// reads the column: alone, beside a synced one, in an expression, in what a computed column holds,
+/// or to tell which rows the index has.
+#[tokio::test]
+async fn a_row_a_trigger_replaces_by_a_column_that_is_not_synced_keeps_what_only_it_holds() {
+    for (key, index) in [
+        ("INTEGER", "CREATE UNIQUE INDEX sx ON scores (slot)"),
+        ("REAL", "CREATE UNIQUE INDEX sx ON scores (slot)"),
+        ("INTEGER", "CREATE UNIQUE INDEX sx ON scores (kind, SLOT)"),
+        ("INTEGER", "CREATE UNIQUE INDEX sx ON scores (slot || kind)"),
+        ("INTEGER", "CREATE UNIQUE INDEX sx ON scores (made)"),
+        (
+            "INTEGER",
+            "CREATE UNIQUE INDEX sx ON scores (kind) WHERE slot = 'z'",
+        ),
+    ] {
+        takes_no_row_that_holds_what_nothing_else_does(Replaced {
+            key,
+            known: false,
+            slot: "TEXT",
+            also: ", made TEXT AS (slot || '!')",
+            index: &[index],
+            takes: SLOT_Z,
+        })
+        .await;
+    }
+}
+
+/// So too where the table itself says that the column is unique, of which SQLite has no text of an
+/// index, and where it says that a row in the way is replaced, whatever the trigger says.
+#[tokio::test]
+async fn a_row_a_trigger_replaces_by_a_unique_constraint_not_synced_keeps_what_only_it_holds() {
+    let plain = "UPDATE scores SET slot = 'z' WHERE code = 'y'";
+    for (slot, also, takes) in [
+        ("TEXT UNIQUE", "", SLOT_Z),
+        ("TEXT", ", UNIQUE (slot)", SLOT_Z),
+        ("TEXT", ", UNIQUE (kind, slot)", SLOT_Z),
+        ("TEXT UNIQUE ON CONFLICT REPLACE", "", plain),
+        ("TEXT", ", UNIQUE (kind, slot) ON CONFLICT REPLACE", plain),
+        (
+            "TEXT UNIQUE",
+            "",
+            "INSERT OR REPLACE INTO scores (id, code, kind, slot) VALUES (50, 'w', 'k', 'z')",
+        ),
+        (
+            "TEXT UNIQUE",
+            "",
+            "REPLACE INTO scores (id, code, kind, slot) VALUES (50, 'w', 'k', 'z')",
+        ),
+    ] {
+        takes_no_row_that_holds_what_nothing_else_does(Replaced {
+            key: "INTEGER",
+            known: false,
+            slot,
+            also,
+            index: &[],
+            takes,
+        })
+        .await;
+    }
+}
+
+/// A trigger's statement replaces as the one that fired the trigger does, whatever it says itself:
+/// here an UPDATE that says nothing, fired by a REPLACE in a table that is not synced.
+#[tokio::test]
+async fn a_row_replaced_by_a_trigger_that_a_replace_fires_keeps_what_only_it_holds() {
+    for log in ["INSERT OR REPLACE INTO", "REPLACE INTO"] {
+        takes_no_row_that_holds_what_nothing_else_does(Replaced {
+            key: "INTEGER",
+            known: false,
+            slot: "TEXT UNIQUE",
+            also: "",
+            index: &[
+                "CREATE TABLE log (slot TEXT PRIMARY KEY)",
+                "CREATE TRIGGER logged AFTER INSERT ON log BEGIN
+                 UPDATE scores SET slot = NEW.slot WHERE code = 'y'; END",
+            ],
+            takes: &format!("{log} log VALUES ('z')"),
+        })
+        .await;
+    }
+}
+
+/// Only a trigger that may replace a synced row has the writes of an apply tried first. One that sets
+/// a column that is not synced and replaces nothing costs no statement, and one that would replace
+/// costs one in the whole apply, where no unique index reads the column.
+#[tokio::test]
+async fn a_trigger_that_can_replace_no_synced_row_has_no_write_tried_first() {
+    let unique = "CREATE UNIQUE INDEX sx ON scores (slot)";
+    let plain = "CREATE INDEX sx ON scores (slot)";
+    let sets = "UPDATE scores SET slot = NEW.n WHERE code = 'y'";
+    let replaces = "UPDATE OR REPLACE scores SET slot = NEW.n WHERE code = 'y'";
+    for (kind, index, answers, asked, tried) in [
+        ("", unique, sets, 0, 0),
+        ("", plain, replaces, 1, 0),
+        ("", unique, replaces, 1, 3),
+        ("TEMP", unique, replaces, 1, 3),
+    ] {
+        let world = World::new(6);
+        let schema = [
+            VISITS[0],
+            "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT, best INTEGER, note TEXT,
+             slot TEXT)",
+            index,
+        ];
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &schema, visits()).await;
+        let mut from = Peer::in_world(&world, 2, &schema, visits()).await;
+        from.run(&format!(
+            "CREATE {kind} TRIGGER answers AFTER INSERT ON visits BEGIN {answers}; END"
+        ))
+        .await;
+        one.run("INSERT INTO scores (code, slot) VALUES ('y', 'y'), ('z', 'z')")
+            .await;
+        let found = one.push(&mut hub).await;
+        from.replica.apply(&mut from.conn, &found).await.unwrap();
+        one.run("INSERT INTO visits VALUES (1), (2), (3)").await;
+        let made = one.push(&mut hub).await;
+        let statements = Statements::watch(&mut from.conn).await;
+        let applied = from.replica.apply(&mut from.conn, &made).await.unwrap();
+        assert!(applied.held.is_empty(), "{:?}", applied.held);
+        let ran = (
+            statements.started("SELECT CASE WHEN NOT l.partial"),
+            statements.started("SAVEPOINT fongo_rehearsal"),
+        );
+        assert_eq!(ran, (asked, tried), "{kind}, {index}, {answers}");
+        assert_eq!(from.int("SELECT count(*) FROM visits").await, 3);
     }
 }
 

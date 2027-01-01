@@ -338,6 +338,17 @@ fn copy_files(from: &Path, to: &Path) {
 /// what the triggers wrote is not sent as the user's, and the replicas come to show the same.
 #[tokio::test]
 async fn an_apply_that_triggers_answer_killed_at_any_statement_is_made_whole_when_reopened() {
+    interrupted_trigger_apply(false).await;
+}
+
+/// A trigger that updates only a local unique column could delete another note.
+/// Keep its pinned body through a crash, then allow recovery once the slot is free.
+#[tokio::test]
+async fn a_local_unique_collision_keeps_the_other_note_across_a_kill_at_any_statement() {
+    interrupted_trigger_apply(true).await;
+}
+
+async fn interrupted_trigger_apply(replaces: bool) {
     let rows = "SELECT 'book ' || title FROM books
         UNION ALL SELECT 'note ' || n.body || ' on ' || b.title
           FROM notes AS n JOIN books AS b ON b.id = n.book_id
@@ -351,6 +362,10 @@ async fn an_apply_that_triggers_answer_killed_at_any_statement_is_made_whole_whe
     for conn in [&mut a, &mut b] {
         for sql in SCHEMA {
             run(conn, sql).await;
+        }
+        if replaces {
+            run(conn, "ALTER TABLE notes ADD COLUMN slot TEXT").await;
+            run(conn, "CREATE UNIQUE INDEX slots ON notes(slot)").await;
         }
         replica.install(conn).await.unwrap();
     }
@@ -366,17 +381,34 @@ async fn an_apply_that_triggers_answer_killed_at_any_statement_is_made_whole_whe
     run(&mut a, "UPDATE books SET title = 'Romola!' WHERE id = 2").await;
     replica.collect(&mut a).await.unwrap();
     let batch = replica.outbox(&mut a, u32::MAX).await.unwrap().changes[first.len()..].to_vec();
-    run(
-        &mut b,
-        "CREATE TRIGGER answers AFTER UPDATE OF title ON books BEGIN
+    if replaces {
+        run(&mut b, "UPDATE notes SET slot = body").await;
+        run(
+            &mut b,
+            "CREATE TRIGGER answers AFTER UPDATE OF title ON books BEGIN
+             UPDATE OR REPLACE notes SET slot = 'slow' WHERE book_id = NEW.id; END",
+        )
+        .await;
+        replica.suspend(&mut b).await.unwrap();
+        run(&mut b, "UPDATE notes SET body = 'kept' WHERE body = 'slow'").await;
+        replica
+            .resume(&mut b, fongo_sync_sqlite::Resume::Baseline)
+            .await
+            .unwrap();
+    } else {
+        run(
+            &mut b,
+            "CREATE TRIGGER answers AFTER UPDATE OF title ON books BEGIN
          UPDATE notes SET body = 'answered' WHERE book_id = NEW.id;
          INSERT OR IGNORE INTO tags (book_id, tag) VALUES (NEW.id, 'made'); END",
-    )
-    .await;
-    run(&mut b, "UPDATE notes SET body = 'mine' WHERE body = 'slow'").await;
+        )
+        .await;
+        run(&mut b, "UPDATE notes SET body = 'mine' WHERE body = 'slow'").await;
+    }
 
     let dir = Scratch(
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("crash-{}", std::process::id())),
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("crash-{replaces}-{}", std::process::id())),
     );
     let _ = std::fs::remove_dir_all(&dir.0);
     std::fs::create_dir_all(&dir.0).unwrap();
@@ -410,6 +442,46 @@ async fn an_apply_that_triggers_answer_killed_at_any_statement_is_made_whole_whe
                 .unwrap();
             assert_eq!(whole, "ok", "{journal}, killed at {n}");
             let applied = replica.apply(&mut conn, &batch).await.unwrap();
+            if replaces {
+                assert_eq!(applied.held.len(), 1, "{journal}, killed at {n}");
+                let shown: Vec<String> =
+                    sqlx::query_scalar(rows).fetch_all(&mut conn).await.unwrap();
+                assert_eq!(
+                    shown,
+                    [
+                        "book Middlemarch",
+                        "book Romola",
+                        "note kept on Middlemarch",
+                        "note quick on Romola"
+                    ],
+                    "{journal}, killed at {n}"
+                );
+                // Resolve the local collision and edit the protected row before retry.
+                run(
+                    &mut conn,
+                    "UPDATE notes SET slot = 'free', body = 'mine' WHERE body = 'kept'",
+                )
+                .await;
+                let retry = replica.apply(&mut conn, &batch).await.unwrap();
+                assert!(retry.held.is_empty(), "{journal}, killed at {n}");
+                let sent = replica.outbox(&mut conn, u32::MAX).await.unwrap().changes;
+                let mut other = world.copy(&mut a, 2).await;
+                replica.apply(&mut other, &sent).await.unwrap();
+                for db in [&mut conn, &mut other] {
+                    let shown: Vec<String> = sqlx::query_scalar(rows).fetch_all(db).await.unwrap();
+                    assert_eq!(
+                        shown,
+                        [
+                            "book Middlemarch",
+                            "book Romola!",
+                            "note mine on Middlemarch",
+                            "note quick on Romola!"
+                        ],
+                        "{journal}, killed at {n}"
+                    );
+                }
+                continue;
+            }
             assert!(applied.held.is_empty(), "{journal}, killed at {n}");
             let shown: Vec<String> = sqlx::query_scalar(rows).fetch_all(&mut conn).await.unwrap();
             assert_eq!(
