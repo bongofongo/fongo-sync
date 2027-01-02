@@ -530,6 +530,7 @@ impl Replica {
             index.insert((idx, item.key.clone()), items.len());
             items.push(item);
         }
+        self.follow_made(db, &mut items, &mut names)?;
         for f in records {
             if let Some(gid) = f.gid {
                 minted.insert((f.idx, f.key.clone()), gid);
@@ -2521,6 +2522,54 @@ impl Replica {
             }
         }
         item.was = Some(was);
+        Ok(())
+    }
+
+    /// Has what is kept of each row a trigger made follow the row to another id, where the user's
+    /// last write of it took it there, so that what the user left alone is still no one's. The
+    /// write numbers the id left just before the one reached ([`tables::triggers`]); one written
+    /// since, or left in turn, no longer tells where its row came from, and is the user's whole.
+    /// Nothing is asked where no such row moved, and two statements are made for each that did, or
+    /// one where a step does not reach it.
+    fn follow_made(&self, db: &Db, items: &mut [Item], names: &mut Names) -> Result<()> {
+        let left = |item: &Item| {
+            let minted = matches!(self.collection(item.idx).key, Key::Minted { .. });
+            minted && item.was.is_some() && item.gone && !item.removed && item.row.is_none()
+        };
+        if !items.iter().any(left) {
+            return Ok(());
+        }
+        let places = items.iter().enumerate();
+        let places: BTreeMap<(usize, i64), usize> =
+            places.map(|(i, item)| ((item.idx, item.seq), i)).collect();
+        for from in 0..items.len() {
+            if !left(&items[from]) {
+                continue;
+            }
+            let (idx, reached) = (items[from].idx, items[from].seq.saturating_add(1));
+            let name = &self.collection(idx).name;
+            let Some(&to) = places.get(&(idx, reached)) else {
+                if names.bounded {
+                    for r in db.query(
+                        "SELECT key FROM main.fongo_dirty WHERE seq = ?1 AND collection = ?2",
+                        &[Value::Int(reached), Value::Text(name.clone())],
+                    )? {
+                        names.past((reached, name.clone(), as_text(&r[0])?.to_string()));
+                    }
+                }
+                continue;
+            };
+            let item = &items[to];
+            if item.gone || item.row.is_none() || item.mapped.is_some() || item.was.is_some() {
+                continue;
+            }
+            let Some(was) = items[from].was.take() else {
+                continue;
+            };
+            forget_made(db, name, &items[from].key)?;
+            keep_made(db, name, &items[to].key, &was)?;
+            self.chosen_of(db, &mut items[to], was)?;
+        }
         Ok(())
     }
 

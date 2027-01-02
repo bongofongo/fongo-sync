@@ -1282,6 +1282,85 @@ async fn a_greatest_value_a_trigger_made_is_sent_only_where_it_can_win_over_no_o
     }
 }
 
+/// What a trigger put in a row without an identity is no one's also where the user's write takes the
+/// row to another id: of a record another replica has, it replaces nothing the user left alone. So
+/// too where the row waits for its size first, where the edits are collected in steps, and where a
+/// collect is stopped at any statement and made again.
+#[tokio::test]
+async fn what_a_trigger_put_in_a_row_is_no_ones_where_the_user_gives_the_row_another_id() {
+    let rows =
+        "SELECT code || ' ' || value || ' ' || best || ' ' || COALESCE(substr(note, 1, 2), '-')
+                  FROM scores WHERE code IS NOT NULL";
+    for (edit, settled) in [
+        ("id = 50, code = 'z'", "z red 3 -"),
+        ("id = 50, code = 'z', best = 10", "z red 10 -"),
+        ("id = 50, code = 'z', value = 'blue'", "z blue 3 -"),
+        (
+            "id = 50, code = 'z', note = printf('%.*c', 5000, 'n')",
+            "z red 3 nn",
+        ),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &SCORES, scores()).await;
+        let mut from = Peer::in_world(&world, 2, &SCORES, scores()).await;
+        one.run("INSERT INTO items VALUES ('a')").await;
+        let item = one.push(&mut hub).await;
+        one.run(&format!(
+            "INSERT INTO scores VALUES (1, 'z', 'red', {NOW}, 3, NULL)"
+        ))
+        .await;
+        let red = one.push(&mut hub).await;
+        world.later(5_000);
+        from.run(&format!(
+            "CREATE TRIGGER makes AFTER INSERT ON items BEGIN
+             INSERT INTO scores (value, updated_at, best) VALUES ('grey', {NOW}, 9); END"
+        ))
+        .await;
+        from.replica.apply(&mut from.conn, &item).await.unwrap();
+        limit(&mut from, Some(2_000)).await;
+        world.later(5_000);
+        from.run(&format!("UPDATE scores SET {edit}")).await;
+        from.run("INSERT INTO items VALUES ('b')").await;
+        for n in 0.. {
+            let at = format!("{edit}, stopped at {n}");
+            let mut other = from.copy(&world, 3).await;
+            let statements = Statements::watch(&mut other.conn).await;
+            statements.stop_at(n);
+            let mut stopped = false;
+            loop {
+                match other.replica.collect_step(&mut other.conn, 1).await {
+                    Ok(step) if !step.more => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        assert!(!stopped, "{at}: {e}");
+                        stopped = true;
+                        statements.stop_at(0);
+                    }
+                }
+            }
+            statements.stop_at(0);
+            limit(&mut other, None).await;
+            let sent = sent_by(&mut other).await;
+            let mut last = one.copy(&world, 4).await;
+            last.apply(&sent).await;
+            other.replica.apply(&mut other.conn, &red).await.unwrap();
+            for peer in [&mut last, &mut other] {
+                assert_eq!(peer.lines(rows).await, [settled], "{at}: {sent:?}");
+            }
+            assert_eq!(
+                other.int("SELECT count(*) FROM fongo_found").await,
+                0,
+                "{at}"
+            );
+            if n > 0 && !stopped {
+                assert!(n > 20, "{at}");
+                break;
+            }
+        }
+    }
+}
+
 /// Where the user's edit gives the row an identity no other replica is known to have, the greatest
 /// value the trigger put there is not sent, as it would win over that of a record yet to come, but
 /// it is not taken from the row either: it stays as this replica's own, and is said to be, until
