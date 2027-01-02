@@ -1471,6 +1471,9 @@ pub(crate) struct Ctx<'d> {
     /// Rows a trigger of the application's made in answer to a write, by collection and key, to be
     /// recorded once the rows are at their targets.
     pub made: BTreeSet<(usize, String)>,
+    /// The rows [`tables::vanished`] finds of each collection that may lose one untold, read before
+    /// the operation's first write that is rehearsed, and again once anything done since is undone.
+    pub vanished: Option<BTreeSet<(usize, String)>>,
     /// The rows that follow values the operation writes.
     pub followers: Followers,
     /// What an apply brings that may cost this replica or another its work.
@@ -1573,6 +1576,7 @@ impl<'d> Ctx<'d> {
             follows_on: false,
             others: None,
             made: BTreeSet::new(),
+            vanished: None,
             followers: Followers::default(),
             met: Met::default(),
             long,
@@ -1672,6 +1676,7 @@ impl<'d> Ctx<'d> {
         self.recorded = saved.recorded;
         // What was forgotten of a row since is kept again.
         self.kept = None;
+        self.vanished = None;
         self.watch = None;
     }
 

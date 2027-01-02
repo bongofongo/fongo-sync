@@ -211,6 +211,7 @@ impl Around {
 fn undone_beside(cx: &mut Ctx, rows: &mut Rows, standing: Standing, lost: usize) {
     // What was forgotten of a row since is kept again.
     cx.kept = None;
+    cx.vanished = None;
     cx.followers.put_back(standing);
     for (row, was) in cx.untouch.take().unwrap_or_default().into_iter().rev() {
         match was {
@@ -1574,6 +1575,9 @@ impl Replica {
                 return Ok(None);
             }
         }
+        if cx.vanished.is_none() {
+            cx.vanished = Some(self.vanished(db)?);
+        }
         // The write runs the triggers again, and one that goes by chance, by the time or by the
         // connection's count of changes may do otherwise than it did: to a row it changed then, or
         // to one it did not reach. Where it did nothing then, and does nothing now, which costs
@@ -1624,6 +1628,9 @@ impl Replica {
         if !matches!(written, ApplicationWrite::Refused(_)) {
             for stray in &strays {
                 self.take_stray(cx, rows, stray)?;
+            }
+            if db.strayed() {
+                self.take_untold(cx, rows, &meant, &strays)?;
             }
             cx.made.extend(made);
             self.note_carried(cx, by, own, takes)?;
@@ -1753,6 +1760,75 @@ impl Replica {
             }
         }
         Ok(went)
+    }
+
+    /// What [`tables::vanished`] finds of each collection that may lose a row untold.
+    fn vanished(&self, db: &Db) -> Result<BTreeSet<(usize, String)>> {
+        let mut vanished = BTreeSet::new();
+        for idx in db.untold.borrow().iter().copied() {
+            let keys = tables::vanished(db, self.collection(idx))?;
+            vanished.extend(keys.into_iter().map(|key| (idx, key)));
+        }
+        Ok(vanished)
+    }
+
+    /// Lets go of the rows that a write, `meant` to change others, has just removed untold
+    /// ([`Db::untold`]), as [`Replica::take_stray`] does of the `strays` it was seen to. Each holds
+    /// nothing of its own, or the write would have been undone. Known still, the row would be taken
+    /// for one the user deleted once it is looked for, and a row made later at the key for its
+    /// record. One that was not there before this operation is left: the user may have deleted it
+    /// so, and a resume then finds that. A statement for each collection that may lose one.
+    fn take_untold(
+        &self,
+        cx: &mut Ctx,
+        rows: &mut Rows,
+        meant: &Meant,
+        strays: &[Stray],
+    ) -> Result<()> {
+        let db = cx.db;
+        let now = self.vanished(db)?;
+        let before = cx.vanished.take().unwrap_or_default();
+        for (idx, key) in now.difference(&before) {
+            let itself = match meant {
+                Meant::Row { idx: i, key: k, .. } => i == idx && k == key,
+                Meant::Fields { idx: i, from, .. } => i == idx && from == key,
+                Meant::Unmapped { .. } => false,
+            };
+            if itself || strays.iter().any(|s| s.idx == *idx && s.key == *key) {
+                continue;
+            }
+            let c = self.collection(*idx);
+            cx.looked_at(&c.name, key);
+            match mapping(db, &c.name, key)? {
+                Some(m) => self.let_go_of(cx, rows, (*idx, key), m.gid)?,
+                None => {
+                    forget_made(db, &c.name, key)?;
+                }
+            }
+        }
+        cx.vanished = Some(before.intersection(&now).cloned().collect());
+        Ok(())
+    }
+
+    /// Has a row that a trigger of the application's removed stand for entity `gid` no more.
+    fn let_go_of(
+        &self,
+        cx: &mut Ctx,
+        rows: &mut Rows,
+        (idx, key): (usize, &str),
+        gid: Gid,
+    ) -> Result<()> {
+        let c = self.collection(idx);
+        cx.db.exec(
+            "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
+            &[Value::Text(c.name.clone()), Value::Text(key.into())],
+        )?;
+        // An earlier build may have left it, and it would be taken for that of the next row made at
+        // the key.
+        forget_made(cx.db, &c.name, key)?;
+        cx.touch(idx, key, gid, true);
+        rows.lose(idx, key);
+        Ok(())
     }
 
     /// Whether a delete of a row of collection `idx`, found to change `strays` as `rehearsed` has
@@ -1973,15 +2049,7 @@ impl Replica {
         let Some(now) = tables::read_row(db, c, &stray.to)? else {
             // The collect of its mark deals with a marked one.
             if marked.is_none() {
-                db.exec(
-                    "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
-                    &[Value::Text(c.name.clone()), Value::Text(stray.key.clone())],
-                )?;
-                // An earlier build may have left it, and it would be taken for that of the next row
-                // made at the key.
-                forget_made(db, &c.name, &stray.key)?;
-                cx.touch(stray.idx, &stray.key, m.gid, true);
-                rows.lose(stray.idx, &stray.key);
+                self.let_go_of(cx, rows, (stray.idx, &stray.key), m.gid)?;
             }
             return Ok(());
         };

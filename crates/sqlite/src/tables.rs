@@ -881,6 +881,27 @@ pub(crate) fn unseen_index(sql: &str, table_sql: &str) -> bool {
 /// table, by key. The marks are those put `aside` under the collection's name after a `$`, or those
 /// under its name. One statement.
 pub(crate) fn absent(db: &Db, c: &Collection, aside: bool) -> Result<BTreeSet<String>> {
+    let of = "SELECT key FROM main.fongo_pins WHERE collection = ?1
+              UNION SELECT key FROM main.fongo_dirty WHERE collection = ?2";
+    let marks = format!("{}{}", if aside { "$" } else { "" }, c.name);
+    not_there(db, c, of, &marks)
+}
+
+/// The rows of `c` that the kernel knows, as standing for an entity or as made by a trigger, and
+/// that are neither in its table nor marked, by key. One statement, which looks for each row.
+pub(crate) fn vanished(db: &Db, c: &Collection) -> Result<BTreeSet<String>> {
+    let of = "SELECT key FROM (SELECT key FROM main.fongo_ids WHERE collection = ?1
+                               UNION ALL
+                               SELECT key FROM main.fongo_found
+                                WHERE collection = ?1 AND batch = -2) AS known
+               WHERE NOT EXISTS (SELECT 1 FROM main.fongo_dirty AS d
+                                  WHERE d.collection = ?2 AND d.key = known.key)";
+    not_there(db, c, of, &c.name)
+}
+
+/// The keys that the query `of` gives, of `c` and the marks named `marks`, whose rows are not in
+/// the table of `c`.
+fn not_there(db: &Db, c: &Collection, of: &str, marks: &str) -> Result<BTreeSet<String>> {
     let at = |(i, column): (usize, &&str)| {
         let part = format!("json_extract(k.key, '$[{i}]')");
         format!(
@@ -892,18 +913,13 @@ pub(crate) fn absent(db: &Db, c: &Collection, aside: bool) -> Result<BTreeSet<St
     let mut absent = BTreeSet::new();
     for r in db.query(
         &format!(
-            "SELECT CAST(k.key AS BLOB)
-               FROM (SELECT key FROM main.fongo_pins WHERE collection = ?1
-                     UNION SELECT key FROM main.fongo_dirty WHERE collection = ?2) AS k
+            "SELECT CAST(k.key AS BLOB) FROM ({of}) AS k
               WHERE NOT EXISTS (SELECT 1 FROM {} AS t WHERE {} AND {} = k.key)",
             main_table(&c.table),
             at.join(" AND "),
             key_json(c, "t.")
         ),
-        &[
-            Value::Text(c.name.clone()),
-            Value::Text(format!("{}{}", if aside { "$" } else { "" }, c.name)),
-        ],
+        &[Value::Text(c.name.clone()), Value::Text(marks.into())],
     )? {
         // A key that is not one of `c` names no row, and SQLite may read a real in one otherwise
         // than it was written.
@@ -2069,11 +2085,16 @@ pub(crate) fn others_write(
     )?;
     let mut replaces = false;
     for r in &triggers {
-        let sql = as_text(&r[0])?;
-        if trigger_writes(sql, written) {
+        replaces |= orders_replace(as_text(&r[0])?);
+    }
+    if !replaces && replacing.is_empty() {
+        // Nothing takes a row's place, so none goes untold.
+        db.untold.take();
+    }
+    for r in &triggers {
+        if trigger_writes(as_text(&r[0])?, written) {
             return Ok(true);
         }
-        replaces |= orders_replace(sql);
     }
     if !replaces && replacing.is_empty() {
         return Ok(false);
