@@ -1955,6 +1955,51 @@ async fn a_greatest_value_stays_in_a_row_a_trigger_made_whose_identity_is_kept_o
     }
 }
 
+/// So too where the row waits for its size as it is resumed, and the user then shortens it: only
+/// that edit is the user's, and the value stays. A collect is stopped at any statement and made again.
+#[tokio::test]
+async fn a_greatest_value_stays_where_its_row_waits_as_its_identity_is_kept_on_resuming() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut one = Peer::in_world(&world, 1, &VISITS, visits()).await;
+    let mut from = Peer::in_world(&world, 2, &VISITS, visits()).await;
+    from.run(
+        "CREATE TRIGGER makes AFTER INSERT ON visits BEGIN
+         INSERT INTO scores (best) VALUES (NEW.n); END",
+    )
+    .await;
+    one.run("INSERT INTO visits VALUES (9)").await;
+    let visit = one.push(&mut hub).await;
+    from.replica.apply(&mut from.conn, &visit).await.unwrap();
+    world.later(5_000);
+    limit(&mut from, Some(2_000)).await;
+    from.replica.suspend(&mut from.conn).await.unwrap();
+    from.run("UPDATE scores SET code = 'z', note = printf('%.*c', 5000, 'n')")
+        .await;
+    let kept = Resume::Baseline;
+    from.replica.resume(&mut from.conn, kept).await.unwrap();
+    world.later(5_000);
+    from.run("UPDATE scores SET note = 'n'").await;
+    for n in 0.. {
+        let mut other = from.copy(&world, 3).await;
+        let statements = Statements::watch(&mut other.conn).await;
+        statements.stop_at(n);
+        let stopped = other.replica.collect(&mut other.conn).await.is_err();
+        statements.stop_at(0);
+        let sent = sent_by(&mut other).await;
+        assert!(sent.iter().all(|c| c.field != "best"), "{n}: {sent:?}");
+        let mut last = one.copy(&world, 4).await;
+        last.apply(&sent).await;
+        assert_eq!(last.lines(BESTS).await, ["z - n"], "{n}");
+        assert_eq!(other.lines(BESTS).await, ["z 9 n"], "{n}");
+        assert_eq!(other.lines(KEPT).await, ["[1] best 9"], "{n}");
+        if n > 0 && !stopped {
+            assert!(n > 10, "{n}");
+            break;
+        }
+    }
+}
+
 /// Once the user keeps another value there on resuming, it is the user's, and a write whose
 /// trigger would overwrite it waits.
 #[tokio::test]
