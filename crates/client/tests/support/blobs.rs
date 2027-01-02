@@ -52,6 +52,9 @@ pub struct Files {
     pub complete: BTreeSet<BlobId>,
     /// Uploads begun, complete or not; a blob completed directly has none.
     pub uploads: BTreeMap<BlobId, Blob>,
+    /// Chunks whose bytes the server lost though it still lists them, as
+    /// [`super::Server::lose_chunk`] has it.
+    pub unreadable: BTreeSet<(BlobId, u64)>,
     /// The greatest position each id was claimed at, and the server time of that claim.
     pub claims: BTreeMap<BlobId, (u64, u64)>,
     /// Retirements that were not void when they arrived, at most four per id, earliest first.
@@ -176,6 +179,7 @@ impl Files {
             if let Some(retirement) = due {
                 self.complete.remove(&id);
                 self.uploads.remove(&id);
+                self.unreadable.retain(|(of, _)| *of != id);
                 self.retirements.remove(&id);
                 let deletion = Deletion {
                     id,
