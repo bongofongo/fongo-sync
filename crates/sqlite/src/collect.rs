@@ -1171,18 +1171,8 @@ impl Replica {
                     let mut rest = plan::record(&self.schema, &name, &rest, None, Some(new), least);
                     let held = rest.clone();
                     unclaimed(db, c, (new.known, shared), &mut rest)?;
-                    // Whether another replica has a record of the identity the user gave the row is
-                    // not known here. If one has, a greatest value sent could win over its own; if
-                    // none has, only the row holds it.
-                    let given = |was: &Row| !self.shared_record(item.idx, was);
-                    if shared && !new.known && item.was.as_ref().is_some_and(given) {
-                        let left = |ch: &Change| rest.iter().all(|r| r.field != ch.field);
-                        let left = held
-                            .into_iter()
-                            .filter(|ch| ch.value != Value::Null && left(ch))
-                            .map(|ch| (ch.field, ch.value))
-                            .collect();
-                        own.insert(i, left);
+                    if shared && !new.known {
+                        own.insert(i, self.only_here(item, held, &rest));
                     }
                     let whole = shown.is_none();
                     let mut edits: Vec<_> =
@@ -1213,7 +1203,11 @@ impl Replica {
                     // Dated above, each part as it is.
                 } else if item.made {
                     let known = new.is_some_and(|n| n.known);
+                    let held = recorded.clone();
                     unclaimed(db, c, (known, shared), &mut recorded)?;
+                    if shared && !known {
+                        own.insert(i, self.only_here(item, held, &recorded));
+                    }
                 } else if let Some(row) = &after {
                     let written = u64::try_from(item.at).unwrap_or(0);
                     self.date_by_stamps(cx, c, row, written, &mut recorded)?;
@@ -1489,6 +1483,25 @@ impl Replica {
         set.extend(touched);
         self.remember_bases(cx)?;
         Ok(Edits::Recorded(set, collected))
+    }
+
+    /// What the row of `item`, which a trigger made, is left the only one to hold: what [`unclaimed`]
+    /// took of `held` to leave `sent`, where the user gave the row the identity it has. Whether
+    /// another replica has a record of that identity is not known here. If one has, a greatest value
+    /// sent could win over its own; if none has, nothing else holds it. So too of any such row what
+    /// the user wrote and kept on resuming, which goes as no one's, as the identity may.
+    fn only_here(&self, item: &Item, held: Vec<Change>, sent: &[Change]) -> Vec<(String, Value)> {
+        let Some(was) = &item.was else {
+            return Vec::new();
+        };
+        let mut found = was.clone();
+        found.retain(|f, _| !image::kept(was, f));
+        let given = !self.shared_record(item.idx, &found);
+        held.into_iter()
+            .filter(|ch| ch.value != Value::Null && sent.iter().all(|s| s.field != ch.field))
+            .filter(|ch| given || image::kept(was, &ch.field))
+            .map(|ch| (ch.field, ch.value))
+            .collect()
     }
 
     /// [`Replica::remember_found`] of each change an install recorded.

@@ -1690,6 +1690,78 @@ async fn a_value_the_user_kept_before_a_row_had_an_identity_is_not_the_triggers_
     }
 }
 
+/// Nor does the value go from the row where it is on resuming that the user gives the row an identity
+/// and keeps it so: it is not sent, and stays as this replica's own, the trigger's to raise, or the
+/// user's where the user wrote it too. So too where the resume is stopped at any statement and made
+/// again.
+#[tokio::test]
+async fn a_greatest_value_stays_in_a_row_a_trigger_made_whose_identity_is_kept_on_resuming() {
+    let schema = [
+        VISITS[0],
+        VISITS[1],
+        "CREATE TRIGGER makes AFTER INSERT ON visits WHEN NEW.n = 9 BEGIN
+         INSERT INTO scores (best) VALUES (NEW.n); END",
+        "CREATE TRIGGER raises AFTER INSERT ON visits WHEN NEW.n = 12 BEGIN
+         UPDATE scores SET best = NEW.n WHERE NEW.n > COALESCE(best, 0); END",
+    ];
+    for (seen, edit, best, users) in [
+        (Seen::Suspended, "code = 'z'", 9, false),
+        (Seen::Lost, "code = 'z'", 9, false),
+        (Seen::Suspended, "code = 'z', best = 10", 10, true),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &VISITS, visits()).await;
+        let mut from = Peer::in_world(&world, 2, &schema, visits()).await;
+        one.run("INSERT INTO visits VALUES (9)").await;
+        let visit = one.push(&mut hub).await;
+        from.replica.apply(&mut from.conn, &visit).await.unwrap();
+        world.later(5_000);
+        match seen {
+            Seen::Lost => from.run("DROP TRIGGER fongo_scores_au").await,
+            _ => from.replica.suspend(&mut from.conn).await.unwrap(),
+        }
+        from.run(&format!("UPDATE scores SET {edit}")).await;
+        for n in 1.. {
+            let at = format!("{seen:?}, {edit}, stopped at {n}");
+            let mut other = from.copy(&world, 2 + n).await;
+            let stopped = resumes_stopped_at(&mut other, Resume::Baseline, n).await;
+            let sent = sent_by(&mut other).await;
+            assert!(sent.iter().all(|c| c.field != "best"), "{at}: {sent:?}");
+            let row = format!("z {best} -");
+            assert_eq!(other.lines(BESTS).await, [row.as_str()], "{at}");
+            assert_eq!(
+                other.lines(KEPT).await,
+                [format!("[1] best {best}")],
+                "{at}"
+            );
+            let mut last = one.copy(&world, 1_000).await;
+            last.replica.apply(&mut last.conn, &sent).await.unwrap();
+            assert_eq!(last.lines(BESTS).await, ["z - -"], "{at}");
+            // The trigger may raise what it put there, and not what the user wrote.
+            world.later(5_000);
+            last.run("INSERT INTO visits VALUES (12)").await;
+            let raising = sent_by(&mut last).await;
+            let applied = other.replica.apply(&mut other.conn, &raising).await;
+            assert_eq!(applied.unwrap().held.is_empty(), !users, "{at}");
+            let best = if users { best } else { 12 };
+            assert_eq!(other.lines(BESTS).await, [format!("z {best} -")], "{at}");
+            // What is next written takes its place.
+            world.later(5_000);
+            last.run("UPDATE scores SET best = 3").await;
+            let theirs = sent_by(&mut last).await;
+            other.replica.apply(&mut other.conn, &theirs).await.unwrap();
+            let best = if users { 12 } else { 3 };
+            assert_eq!(other.lines(BESTS).await, [format!("z {best} -")], "{at}");
+            assert!(other.lines(KEPT).await.is_empty(), "{at}");
+            if !stopped {
+                assert!(n > 20, "{at}");
+                break;
+            }
+        }
+    }
+}
+
 /// Once the user keeps another value there on resuming, it is the user's, and a write whose
 /// trigger would overwrite it waits.
 #[tokio::test]
