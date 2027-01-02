@@ -5357,3 +5357,54 @@ fn a_book_given_up_waits_with_the_title_the_user_kept_at_seed_392223669260502791
     ];
     run_back(SCHEMA, true, 3922236692605027918, 1, 1, &script, None).unwrap();
 }
+
+/// Found by the main property (seed 5446315053590604668). Two books of one replica are one record,
+/// and the one given up waits, holding a title the user kept on resuming. An upgrade then declares
+/// the ratings, in the set of the status: the rating the user gave the book that waits is sent,
+/// where the book that stays has none.
+#[test]
+fn a_rating_of_a_book_that_waits_to_go_is_sent_by_the_upgrade_at_seed_5446315053590604668() {
+    use Op::*;
+    let script = vec![
+        (3, AddBook(2, 2, 3)),
+        (3, Push),
+        (3, Pinned(1, 2)),
+        (3, Declare(2, 0, 1)),
+        (3, SetRating(1, 2)),
+    ];
+    for step in [None, Some(None), Some(Some(1))] {
+        run_back(SCHEMA, true, 5446315053590604668, 3, 40, &script, step).unwrap();
+    }
+}
+
+/// The same where the book given up has the smaller id: the rating of the book that stays is sent.
+#[test]
+fn a_rating_of_a_book_that_stays_beside_one_that_waits_to_go_is_sent_by_the_upgrade() {
+    use Op::*;
+    let script = vec![
+        (3, AddBook(2, 2, 3)),
+        (3, Pinned(0, 2)),
+        (3, Declare(2, 1, 0)),
+        (3, SetRating(1, 2)),
+    ];
+    for step in [None, Some(None), Some(Some(1))] {
+        run_back(SCHEMA, true, 5446315053590604668, 3, 40, &script, step).unwrap();
+    }
+}
+
+/// Both of two such books hold a rating of the user's. The upgrade sends the one of the book that
+/// stays, and nothing says that the other goes with the book that waits.
+#[test]
+#[ignore = "known: of the ratings of two books found to be one, an upgrade sends only the one of the book that stays, and does not report the other"]
+fn of_the_ratings_of_two_books_found_to_be_one_an_upgrade_sends_each() {
+    use Op::*;
+    let script = vec![
+        (3, AddBook(2, 2, 3)),
+        (3, Push),
+        (3, Pinned(1, 2)),
+        (3, Declare(2, 0, 1)),
+        (3, SetRating(1, 2)),
+        (3, SetRating(0, 1)),
+    ];
+    run_back(SCHEMA, true, 5446315053590604668, 3, 40, &script, None).unwrap();
+}

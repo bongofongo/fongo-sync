@@ -3335,8 +3335,9 @@ impl Replica {
         let ev = self.evaluator();
         let facts = Facts { db };
         let mut done = BTreeSet::new();
+        // A row given up that waits to be removed comes after the row that stays.
         let mapped = db.query(
-            "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1 ORDER BY key",
+            "SELECT key, gid FROM main.fongo_ids WHERE collection = ?1 ORDER BY doomed, key",
             &[Value::Text(c.name.clone())],
         )?;
         for r in mapped {
@@ -3376,9 +3377,36 @@ impl Replica {
             } else {
                 target.live.clone()
             };
+            let others = match added.is_empty() || target.members.len() < 2 {
+                true => Vec::new(),
+                false => self.other_rows(db, c, &key, &target.members)?,
+            };
             let mut gave = Vec::new();
             for &s in drawn {
                 let fields = &c.together[s];
+                // What only the row that waits to go holds of fields nothing received holds would
+                // go with it. One row gives them all, so the set mixes no two rows.
+                let mut giver = &row;
+                if !others.is_empty() {
+                    let mut unheld = Vec::new();
+                    for f in fields.iter().filter(|f| added.contains(f)) {
+                        if facts
+                            .register(&self.schema, &c.name, &members, f)?
+                            .is_none()
+                        {
+                            unheld.push(f);
+                        }
+                    }
+                    let gives = |r: &&Row| {
+                        let holds = |f: &&String| r.get(*f).is_some_and(|v| *v != Value::Null);
+                        unheld.iter().any(holds)
+                    };
+                    giver = [&row]
+                        .into_iter()
+                        .chain(&others)
+                        .find(gives)
+                        .unwrap_or(&row);
+                }
                 let mut found = Vec::new();
                 let mut latest: Option<Hlc> = None;
                 let mut whole = true;
@@ -3434,7 +3462,7 @@ impl Replica {
                             value
                         }
                         None if added.contains(f) => {
-                            let value = row.get(f).cloned().unwrap_or(Value::Null);
+                            let value = giver.get(f).cloned().unwrap_or(Value::Null);
                             self.shared(db, c, f, &value)?
                         }
                         None => Value::Null,
@@ -3471,6 +3499,37 @@ impl Replica {
             }
         }
         db.check()
+    }
+
+    /// The rows but the one at `key` that stand for `members`, as the application's table has them,
+    /// those given up that wait to be removed last.
+    fn other_rows(&self, db: &Db, c: &Collection, key: &str, members: &[Gid]) -> Result<Vec<Row>> {
+        let mut found = Vec::new();
+        for m in members {
+            for r in db.query(
+                "SELECT doomed, key FROM main.fongo_ids INDEXED BY fongo_ids_gid
+                  WHERE collection = ?1 AND gid = ?2 AND key <> ?3",
+                &[
+                    Value::Text(c.name.clone()),
+                    Value::Ref(*m),
+                    Value::Text(key.into()),
+                ],
+            )? {
+                found.push((as_int(&r[0])?, as_text(&r[1])?.to_string()));
+            }
+        }
+        found.sort();
+        let mut rows = Vec::new();
+        for (_, key) in found {
+            let altered = db.altered();
+            // One with text read altered holds nothing a change may carry.
+            if let Some(row) = read_row(db, c, &key)?
+                && db.altered() == altered
+            {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
     }
 
     /// Defer every field and set of a row if even one would put an unsendable
