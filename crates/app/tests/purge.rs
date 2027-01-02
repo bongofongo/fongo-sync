@@ -4701,4 +4701,251 @@ mod last_copy {
             assert_eq!(a.titles().await, ["Middlemarch", "Romola", "Romola"]);
         }
     }
+
+    #[cfg(unix)]
+    mod stopped {
+        use super::*;
+        use fongo_sync_app::{BoxError, DirectoryPartial, DirectoryReader, DirectoryStore};
+        use fongo_sync_client::{PartialToken, Request, Response, StoreError, TransportError};
+        use fongo_sync_http::{HttpTransport, Origin};
+        use std::process::{Command, Stdio, exit};
+
+        const DIR: &str = "FONGO_GIVING_UP_DIR";
+        const DONE: i32 = 70;
+        const ENDED: i32 = 71;
+        const LOOKING: i32 = 72;
+
+        /// The server, the files and the identity of a process that ends at the step which takes
+        /// `left` to 0: once the server has handled a request and before its answer is here, or as
+        /// the files or the identity are asked.
+        struct Ends {
+            http: HttpTransport,
+            files: DirectoryStore,
+            identity: IdentityFile,
+            left: AtomicUsize,
+        }
+
+        impl Ends {
+            fn step(&self, ended: i32) {
+                if self.left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    exit(ended);
+                }
+            }
+        }
+
+        impl Transport for Ends {
+            async fn send(&self, request: Request) -> Result<Response, TransportError> {
+                let answer = self.http.send(request).await;
+                self.step(ENDED);
+                answer
+            }
+        }
+
+        impl FileStore for Ends {
+            type Reader = DirectoryReader;
+            type Partial = DirectoryPartial;
+
+            async fn open(&self, file: &FileRef) -> Result<Option<DirectoryReader>, StoreError> {
+                self.step(LOOKING);
+                self.files.open(file).await
+            }
+            async fn partial(
+                &self,
+                _: &FileRef,
+                _: &PartialToken,
+            ) -> Result<DirectoryPartial, StoreError> {
+                unreachable!("giving a library up downloads nothing")
+            }
+            async fn accept(&self, _: &FileRef, _: &PartialToken) -> Result<(), StoreError> {
+                unreachable!("giving a library up downloads nothing")
+            }
+            async fn discard(&self, _: &FileRef, _: &PartialToken) -> Result<(), StoreError> {
+                unreachable!("giving a library up downloads nothing")
+            }
+        }
+
+        impl CredentialStore for Ends {
+            async fn load(&self) -> Result<Option<Identity>, BoxError> {
+                self.step(ENDED);
+                self.identity.load().await
+            }
+            async fn store(&self, identity: &Identity) -> Result<(), BoxError> {
+                self.step(ENDED);
+                self.identity.store(identity).await
+            }
+            async fn remove(&self) -> Result<(), BoxError> {
+                self.step(ENDED);
+                self.identity.remove().await
+            }
+            async fn load_next(&self) -> Result<Option<Identity>, BoxError> {
+                self.step(ENDED);
+                self.identity.load_next().await
+            }
+            async fn store_next(&self, identity: &Identity) -> Result<(), BoxError> {
+                self.step(ENDED);
+                self.identity.store_next(identity).await
+            }
+            async fn remove_next(&self) -> Result<(), BoxError> {
+                self.step(ENDED);
+                self.identity.remove_next().await
+            }
+            async fn switch_to_next(&self) -> Result<(), BoxError> {
+                self.step(ENDED);
+                self.identity.switch_to_next().await
+            }
+        }
+
+        async fn end_part_way(dir: &Path) -> ! {
+            let set = |name| std::env::var(name).unwrap();
+            let how = match set("FONGO_GIVING_UP").as_str() {
+                "Leave" => Gives::Leave,
+                "Remake" => Gives::Remake,
+                how => panic!("unknown way to give up a library: {how}"),
+            };
+            let ends = Ends {
+                http: HttpTransport::new(Origin::parse(&set("FONGO_GIVING_UP_URL")).unwrap())
+                    .unwrap(),
+                files: DirectoryStore::new(dir.join("files")).await.unwrap(),
+                identity: IdentityFile::new(dir),
+                left: AtomicUsize::new(set("FONGO_GIVING_UP_STEP").parse().unwrap()),
+            };
+            let time = set("FONGO_GIVING_UP_TIME").parse().unwrap();
+            let library = on_demand_reader(dir).await;
+            give_up(how, &library, &ends, &ends, &ends, "", time)
+                .await
+                .unwrap();
+            exit(DONE)
+        }
+
+        /// A process that ends at any step of a leave or a remake, at each request, at each look at
+        /// the store, the one under the write lock among them, and at each use of the identity. The
+        /// application, started again, drops the file where the library was not given up yet: the
+        /// same call is then refused until the file is fetched. Once it went ahead, a device that
+        /// joins with the recovery code gets the file.
+        #[tokio::test]
+        async fn a_process_that_ends_at_any_step_of_giving_up_a_library_loses_no_file() {
+            if let Some(dir) = std::env::var_os(DIR) {
+                end_part_way(Path::new(&dir)).await;
+            }
+            for how in [Gives::Leave, Gives::Remake] {
+                // Steps at which the process ended before and after the library was given up.
+                let mut ended = (0, 0);
+                let mut looking = 0;
+                for step in 1.. {
+                    let server = serving_files();
+                    let listener = server.serve().unwrap();
+                    let url = listener.url();
+                    let http = HttpTransport::new(Origin::parse(&url).unwrap()).unwrap();
+                    let clock = || server.time();
+                    let dir = scratch(&format!("ends-{how:?}-{step}"));
+                    let mut conn = options(&dir.join("library.db")).connect().await.unwrap();
+                    sqlx::query(
+                        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, cover BLOB)",
+                    )
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                    std::fs::create_dir(dir.join("files")).unwrap();
+                    let files = DirectoryStore::new(dir.join("files")).await.unwrap();
+                    files.ensure_id().await.unwrap();
+                    let cover = files.import(&b"a cover"[..]).await.unwrap();
+                    let identity = IdentityFile::new(&dir);
+                    let library = on_demand_reader(&dir).await;
+                    let made = library.create(&http, SERVER, &identity, None, clock).await;
+                    let credentials = made.unwrap().credentials;
+                    sqlx::query("INSERT INTO books (title, cover) VALUES ('Romola', ?)")
+                        .bind(cover.encode())
+                        .execute(&mut conn)
+                        .await
+                        .unwrap();
+                    conn.close().await.unwrap();
+                    let sync = async |library: &Library, credentials: &Credentials| {
+                        let synced = library.sync(&http, credentials, clock, &mut ()).await;
+                        synced.unwrap();
+                    };
+                    let upload = async |library: &Library, credentials: &Credentials| {
+                        sync(library, credentials).await;
+                        let sent = library.upload(&http, credentials, &files, clock, 9).await;
+                        assert_eq!(sent.unwrap().done, 1);
+                        sync(library, credentials).await;
+                    };
+                    upload(&library, &credentials).await;
+                    drop(library);
+
+                    let status = Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "last_copy::stopped::a_process_that_ends_at_any_step_of_giving_up_a_library_loses_no_file",
+                            "--nocapture",
+                        ])
+                        .env(DIR, &dir)
+                        .env("FONGO_GIVING_UP", format!("{how:?}"))
+                        .env("FONGO_GIVING_UP_STEP", step.to_string())
+                        .env("FONGO_GIVING_UP_TIME", clock().to_string())
+                        .env("FONGO_GIVING_UP_URL", &url)
+                        .stdout(Stdio::null())
+                        .status()
+                        .unwrap();
+                    if status.code() == Some(DONE) {
+                        break;
+                    }
+                    match status.code() {
+                        Some(ENDED) => {}
+                        Some(LOOKING) => looking += 1,
+                        other => panic!("{how:?} {step}: {other:?}"),
+                    }
+
+                    let library = on_demand_reader(&dir).await;
+                    let again = || give_up(how, &library, &http, &identity, &files, "", clock());
+                    match library
+                        .evict(&http, &credentials, &files, clock, cover)
+                        .await
+                    {
+                        Ok(dropped) => {
+                            assert!(dropped, "{how:?} {step}");
+                            assert_eq!(lost(again().await), (0, 1, Some(0)), "{how:?} {step}");
+                            let fetched = library
+                                .fetch(&http, &credentials, &files, clock, cover)
+                                .await;
+                            assert_eq!(fetched.unwrap(), FileStatus::Idle);
+                            ended.0 += 1;
+                        }
+                        Err(SyncError::Off | SyncError::Client(ClientError::MovedAway { .. })) => {
+                            ended.1 += 1;
+                        }
+                        other => panic!("{how:?} {step}: {other:?}"),
+                    }
+                    let on = identity.load().await.unwrap();
+                    let on = on.map(|on| on.credentials.library_id());
+                    if how == Gives::Leave || on == Some(credentials.library_id()) {
+                        again().await.unwrap();
+                    }
+                    assert!(
+                        files.open(&cover).await.unwrap().is_some(),
+                        "{how:?} {step}"
+                    );
+                    let left = match identity.load().await.unwrap() {
+                        None => credentials,
+                        Some(moved) => {
+                            assert_ne!(moved.credentials.library_id(), credentials.library_id());
+                            upload(&library, &moved.credentials).await;
+                            moved.credentials
+                        }
+                    };
+
+                    let reader = device(&format!("ends-reader-{how:?}-{step}")).await;
+                    let code = left.recovery_code();
+                    let joined = reader
+                        .library
+                        .join(&server, SERVER, &reader.identity, &code, clock)
+                        .await;
+                    joined.unwrap();
+                    assert_eq!(reader.read(&server, cover).await.unwrap(), b"a cover");
+                    assert_eq!(reader.titles().await, ["Romola"], "{how:?} {step}");
+                }
+                assert!(ended.0 > 5 && ended.1 > 0, "{how:?}: {ended:?}");
+                assert_eq!(looking, 2, "{how:?} looks before its requests and after");
+            }
+        }
+    }
 }
