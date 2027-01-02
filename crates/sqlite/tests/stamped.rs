@@ -1361,6 +1361,120 @@ async fn what_a_trigger_put_in_a_row_is_no_ones_where_the_user_gives_the_row_ano
     }
 }
 
+/// The marks say that a row came from the id it was made at only until it is written again.
+#[tokio::test]
+#[ignore = "known loss: a row a trigger made, taken to another id and then edited, is sent whole as the user's"]
+async fn what_a_trigger_put_in_a_row_is_no_ones_where_the_row_is_edited_after_its_id_is() {
+    edited_after_all_is_said(
+        "UPDATE scores SET id = 50; UPDATE scores SET code = 'z'",
+        "",
+    )
+    .await;
+}
+
+/// A build before what a trigger put in a row was kept left nothing that tells it from the user's.
+#[tokio::test]
+#[ignore = "known loss: a row a trigger made under a build that kept nothing of it is sent whole as the user's"]
+async fn what_a_trigger_put_in_a_row_under_an_earlier_build_is_no_ones() {
+    edited_after_all_is_said(
+        "UPDATE scores SET code = 'z'",
+        "DELETE FROM fongo_found WHERE batch = -2",
+    )
+    .await;
+}
+
+/// A record `z` of one replica outlasts the value a trigger of another put in a row that the user
+/// then makes that record by `edits`, where the database first had `before` done to it.
+async fn edited_after_all_is_said(edits: &str, before: &str) {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut one = Peer::in_world(&world, 1, &VISITS, visits()).await;
+    let mut other = Peer::in_world(&world, 2, &VISITS, visits()).await;
+    other
+        .run(
+            "CREATE TRIGGER makes AFTER INSERT ON visits BEGIN
+             INSERT INTO scores (note) VALUES ('made'); END",
+        )
+        .await;
+    one.run("INSERT INTO visits VALUES (9)").await;
+    let visit = one.push(&mut hub).await;
+    one.run("INSERT INTO scores (code, note) VALUES ('z', 'written')")
+        .await;
+    one.push(&mut hub).await;
+    other.replica.apply(&mut other.conn, &visit).await.unwrap();
+    other.run(before).await;
+    world.later(5_000);
+    other.run(edits).await;
+    let sent = sent_by(&mut other).await;
+    one.apply(&sent).await;
+    assert_eq!(one.lines(BESTS).await, ["z - written"], "{sent:?}");
+}
+
+/// A write of what the row holds already changes nothing that could be seen in it.
+#[tokio::test]
+#[ignore = "known loss: a value the user writes over the same one of a trigger's is sent as no one's"]
+async fn a_value_the_user_writes_over_the_same_one_of_a_triggers_is_the_users() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut one = Peer::in_world(&world, 1, &VISITS, visits()).await;
+    let mut other = Peer::in_world(&world, 2, &VISITS, visits()).await;
+    other
+        .run(
+            "CREATE TRIGGER makes AFTER INSERT ON visits BEGIN
+             INSERT INTO scores (note) VALUES ('same'); END",
+        )
+        .await;
+    one.run("INSERT INTO visits VALUES (9)").await;
+    let visit = one.push(&mut hub).await;
+    one.run("INSERT INTO scores (code, note) VALUES ('z', 'older')")
+        .await;
+    one.push(&mut hub).await;
+    other.replica.apply(&mut other.conn, &visit).await.unwrap();
+    world.later(5_000);
+    other
+        .run("UPDATE scores SET code = 'z', note = 'same'")
+        .await;
+    let sent = sent_by(&mut other).await;
+    one.apply(&sent).await;
+    assert_eq!(one.lines(BESTS).await, ["z - same"], "{sent:?}");
+}
+
+/// Nor does it win where the row was sent before the user gave it the identity: what someone wrote
+/// in the record it then joins is not replaced by what no one did.
+#[tokio::test]
+#[ignore = "known loss: a trigger's greatest value sent before its row had an identity wins over one written"]
+async fn a_greatest_value_a_trigger_made_wins_over_no_ones_when_its_row_is_named_later() {
+    let world = World::new(6);
+    let mut hub = Vec::new();
+    let mut one = Peer::in_world(&world, 1, &VISITS, visits()).await;
+    let mut other = Peer::in_world(&world, 2, &VISITS, visits()).await;
+    other
+        .run(
+            "CREATE TRIGGER makes AFTER INSERT ON visits BEGIN
+             INSERT INTO scores (best) VALUES (NEW.n); END",
+        )
+        .await;
+    one.run("INSERT INTO visits VALUES (9)").await;
+    let visit = one.push(&mut hub).await;
+    one.run("INSERT INTO scores (code, best) VALUES ('z', 3)")
+        .await;
+    let written = one.push(&mut hub).await;
+    other.replica.apply(&mut other.conn, &visit).await.unwrap();
+    world.later(5_000);
+    let mut sent = Vec::new();
+    for edit in ["note = 'n'", "code = 'z'"] {
+        other.run(&format!("UPDATE scores SET {edit}")).await;
+        sent.extend(sent_by(&mut other).await);
+        world.later(5_000);
+    }
+    one.apply(&sent).await;
+    let applied = other.replica.apply(&mut other.conn, &written).await;
+    applied.unwrap();
+    for peer in [&mut one, &mut other] {
+        assert_eq!(peer.lines(BESTS).await, ["z 3 n"], "{sent:?}");
+    }
+}
+
 /// Where the user's edit gives the row an identity no other replica is known to have, the greatest
 /// value the trigger put there is not sent, as it would win over that of a record yet to come, but
 /// it is not taken from the row either: it stays as this replica's own, and is said to be, until
