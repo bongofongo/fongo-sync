@@ -2753,6 +2753,130 @@ async fn an_edit_left_to_a_later_step_stays_where_a_trigger_replaces_its_row_uns
     }
 }
 
+/// So does an edit a step left for later where a trigger reaches its row only in the write a step
+/// makes, and did not as the write was tried: one that changes, clears, deletes or replaces the row,
+/// whether or not it reached another both times, among many edits that wait their turn. Each is sent
+/// as the user made it, and no deletion, also where a step is stopped at any statement and made
+/// again. So is one that waits for its size in the row the trigger writes, and until then the marks
+/// of those left, and the count of writes, are as they were.
+#[tokio::test]
+async fn an_edit_left_to_a_later_step_stays_where_a_trigger_reaches_its_row_only_the_second_time() {
+    let registry = Registry::new(vec![
+        Collection::minted("books", "books", "id")
+            .field("isbn")
+            .identity(&["isbn"]),
+        Collection::minted("scores", "scores", "id")
+            .field("code")
+            .field("note"),
+    ])
+    .unwrap();
+    let schema = [
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, isbn TEXT)",
+        "CREATE TABLE scores (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT)",
+        "CREATE TABLE bound (n INTEGER)",
+    ];
+    let marks = "SELECT collection || key || ' ' || at || ' ' || gone || ' ' || seq || ' ' ||
+                        COALESCE(cleared, '-') FROM fongo_dirty";
+    let turned = "total_changes() >= (SELECT n FROM bound)";
+    for takes in [
+        format!("UPDATE scores SET note = 'taken' WHERE code = 'z' AND {turned}"),
+        format!(
+            "UPDATE scores SET note = 'x' WHERE code <> 'z';
+             UPDATE scores SET note = NULL WHERE code = 'z' AND {turned}"
+        ),
+        format!("UPDATE scores SET note = iif({turned}, 'taken', note) WHERE code = 'z'"),
+        format!("DELETE FROM scores WHERE code = 'z' AND {turned}"),
+        format!("INSERT OR REPLACE INTO scores SELECT 50, 'z', 'taken' WHERE {turned}"),
+    ] {
+        let world = World::new(6);
+        let mut hub = Vec::new();
+        let mut one = Peer::in_world(&world, 1, &schema, registry.clone()).await;
+        let mut from = Peer::in_world(&world, 2, &schema, registry.clone()).await;
+        one.run(
+            "INSERT INTO books (isbn) VALUES ('a'), ('b');
+             INSERT INTO scores (code, note) VALUES ('y', 'b1'), ('z', 'b2')",
+        )
+        .await;
+        let found = one.push(&mut hub).await;
+        from.replica.apply(&mut from.conn, &found).await.unwrap();
+        from.run(&format!(
+            "CREATE TRIGGER takes AFTER DELETE ON books BEGIN {takes}; END"
+        ))
+        .await;
+        let z = from.int("SELECT id FROM scores WHERE code = 'z'").await;
+        let z = from.gid("scores", z).await;
+        world.later(5_000);
+        let y = from.int("SELECT id FROM scores WHERE code = 'y'").await;
+        let y = from.gid("scores", y).await;
+        limit(&mut from, Some(2_000)).await;
+        for sql in [
+            "UPDATE scores SET code = printf('%.*c', 5000, 'y') WHERE code = 'y'",
+            "UPDATE books SET isbn = 'a' WHERE isbn = 'b'",
+            "UPDATE scores SET note = 'mine' WHERE code = 'z'",
+            "INSERT INTO books (isbn) VALUES ('c'), ('d'), ('e'), ('f')",
+        ] {
+            from.run(sql).await;
+            world.later(5_000);
+        }
+        let (mut turned, mut beside) = (0, 0);
+        for more in 0..200 {
+            if turned > 3 {
+                break;
+            }
+            for n in 0.. {
+                let at = format!("{takes}, {more} more, stopped at {n}");
+                let mut other = from.copy(&world, 3).await;
+                other
+                    .run(&format!(
+                        "INSERT INTO bound SELECT total_changes() + {more}"
+                    ))
+                    .await;
+                let edits = other.lines(marks).await;
+                let mark = other.replica.mark(&mut other.conn).await.unwrap();
+                let statements = Statements::watch(&mut other.conn).await;
+                statements.stop_at(n);
+                let step = other.replica.collect_step(&mut other.conn, 1).await;
+                let stopped = step.is_err();
+                let turns = statements.started("ROLLBACK TO fongo_again") > 0;
+                statements.stop_at(0);
+                let left = other.lines(marks).await;
+                beside = beside.max(left.len());
+                assert!(left.iter().all(|e| edits.contains(e)), "{at}: {left:?}");
+                let now = other.replica.mark(&mut other.conn).await.unwrap();
+                assert_eq!(now, mark, "{at}");
+                while other
+                    .replica
+                    .collect_step(&mut other.conn, 1)
+                    .await
+                    .unwrap()
+                    .more
+                {}
+                limit(&mut other, None).await;
+                let sent = sent_by(&mut other).await;
+                let of_y: Vec<_> = sent.iter().filter(|c| c.gid == y).collect();
+                let fields: Vec<_> = of_y.iter().map(|c| c.field.as_str()).collect();
+                assert_eq!(fields, ["code"], "{at}");
+                let of_z: Vec<_> = sent.iter().filter(|c| c.gid == z).collect();
+                let fields: Vec<_> = of_z.iter().map(|c| (c.field.as_str(), &c.value)).collect();
+                let mine = Value::Text("mine".into());
+                assert_eq!(fields, [("note", &mine)], "{at}");
+                let mut last = one.copy(&world, 4).await;
+                last.apply(&sent).await;
+                let note = "SELECT note FROM scores WHERE code = 'z'";
+                assert_eq!(last.lines(note).await, ["mine"], "{at}");
+                // Stopped at each only where the two do differ, and once for each trigger.
+                if n == 0 {
+                    turned += u32::from(turns);
+                }
+                if n == 0 && (!turns || turned > 1) || n > 0 && !stopped {
+                    break;
+                }
+            }
+        }
+        assert!(turned > 0 && beside > 2, "{takes}: {turned}, {beside}");
+    }
+}
+
 /// Only a trigger that may replace a synced row has the writes of an apply tried first. One that sets
 /// a column that is not synced and replaces nothing costs no statement, and one that would replace
 /// costs one in the whole apply, where no unique index reads the column.

@@ -1975,9 +1975,10 @@ fn sql_text(name: &str) -> String {
 /// only other tables, as those that keep an FTS5 index do, or only columns that are not synced, do
 /// not count, but for an UPDATE of such columns that may replace a row: it removes the one in its
 /// way, synced columns and all. `replacing` are the tables whose own constraints replace, in lower
-/// case. It also has `db` know which collections may lose a row untold ([`Db::untold`]). Two
-/// statements, a third where there is an index that [`unseen_index`] says it of, and one for each
-/// UPDATE that only replacing would have count, up to the first that does.
+/// case. It also has `db` know which collections may lose a row untold ([`Db::untold`]), and
+/// whether anything may be replaced. Two statements, a third where there is an index that
+/// [`unseen_index`] says it of, and one for each UPDATE that only replacing would have count, up to
+/// the first that does.
 pub(crate) fn others_write(
     db: &Db,
     registry: &Registry,
@@ -2032,6 +2033,7 @@ pub(crate) fn others_write(
         }
     }
     db.untold.replace(untold.into_iter().collect());
+    db.replaces.set(true);
     // The synced tables, and those a write to which may reach one through foreign keys.
     let mut reach: BTreeSet<String> = registry
         .collections()
@@ -2087,7 +2089,8 @@ pub(crate) fn others_write(
     for r in &triggers {
         replaces |= orders_replace(as_text(&r[0])?);
     }
-    if !replaces && replacing.is_empty() {
+    db.replaces.set(replaces || !replacing.is_empty());
+    if !db.replaces.get() {
         // Nothing takes a row's place, so none goes untold.
         db.untold.take();
     }
@@ -2096,7 +2099,7 @@ pub(crate) fn others_write(
             return Ok(true);
         }
     }
-    if !replaces && replacing.is_empty() {
+    if !db.replaces.get() {
         return Ok(false);
     }
     // A statement that replaces has those of the triggers it fires replace too, whatever they say,
