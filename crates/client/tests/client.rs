@@ -1489,6 +1489,115 @@ async fn pages_read_before_a_failure_stay_applied() {
     assert_converged(&mut [a, b]).await;
 }
 
+/// The pages a server sends of a log, each as the lengths of its envelopes, from `tamper`.
+type Pages = std::sync::Arc<Mutex<Vec<(Vec<u64>, bool)>>>;
+
+/// A server may end a page by its bytes, anywhere in the log: before an envelope that does not fit in
+/// what is left, after one that fits to the byte, and around one longer than a page may be, which
+/// comes alone, also where it is the one at the cursor. A device that starts from any position, with
+/// an edit of its own, reads all of it in order and sends its edit once, though any request fails or
+/// loses its answer.
+#[tokio::test]
+async fn a_log_in_pages_cut_by_bytes_is_read_whole_though_any_request_fails() {
+    let (mut cuts, mut alone, mut exact) = (0, 0, 0);
+    for read_have in [false, true] {
+        let server = Server::new();
+        server.with(|s| {
+            s.caps.max_page_batches = None;
+            s.caps.read_have = read_have;
+        });
+        let [mut b, a] = pair(&server).await;
+        let id = b.credentials.library_id();
+        let lens = [10, 4_000, 10, 600, 9_000, 10, 10];
+        for (n, len) in lens.into_iter().enumerate() {
+            let value = "x".repeat(len);
+            b.run(&format!("INSERT INTO settings VALUES ('k{n}', '{value}')"))
+                .await;
+            b.sync(&server).await.unwrap();
+        }
+        let sizes: Vec<u64> = server.log(id).iter().map(|e| e.len() as u64).collect();
+        assert_eq!(sizes.len(), lens.len());
+        let whole = server.snapshot();
+        let mut all = b.settings().await;
+        all.push("mine=x".into());
+
+        let two = sizes[0] + sizes[1];
+        for most in [1, two - 1, two, sizes[4]] {
+            server.with(|s| s.caps.max_page_bytes = Some(most));
+            // At the start, before the longest envelope and with that one at the cursor.
+            for from in [0, 4, 5] {
+                for lose in [false, true] {
+                    // Every cut once two envelopes fit to the byte, and once the longest does.
+                    let cuts_at = if most == two || most == sizes[4] {
+                        usize::MAX
+                    } else {
+                        1
+                    };
+                    for cut in 0..cuts_at {
+                        let case = format!("{most} from {from}, {cut}, {lose}, {read_have}");
+                        let mut a = Peer::new(a.credentials.clone()).await;
+                        server.roll_back(id, from);
+                        while a.cursor().await < from as u64 {
+                            a.sync(&server).await.unwrap();
+                        }
+                        server.restore(&whole);
+                        a.run("INSERT INTO settings VALUES ('mine', 'x')").await;
+
+                        let pages = Pages::default();
+                        let sent = pages.clone();
+                        server.tamper(move |page| {
+                            let sizes = page.batches.iter().map(|b| b.envelope.len() as u64);
+                            sent.lock().unwrap().push((sizes.collect(), page.more));
+                            page.encode()
+                        });
+                        // The run numbered 0 is not cut.
+                        let at = if cut == 0 { usize::MAX } else { cut };
+                        if lose {
+                            server.lose_at(at);
+                        } else {
+                            server.fail_at(at);
+                        }
+                        let first = a.sync(&server).await;
+                        let asked = server.with(|s| s.counted);
+                        server.behave();
+                        if cut > asked {
+                            break;
+                        }
+                        cuts += usize::from(cut > 0);
+                        assert_eq!(first.is_ok(), cut == 0, "{case}: {first:?}");
+                        // What was read is the start of the log, with no gap.
+                        let read = a.cursor().await as usize;
+                        assert!(read >= from, "{case}");
+                        let held = a.settings().await;
+                        assert_eq!(held[..read], all[..read], "{case}");
+
+                        for _ in 0..3 {
+                            let report = a.sync(&server).await.unwrap();
+                            assert!(report.refused.is_empty(), "{case}: {report:?}");
+                        }
+                        assert_eq!(a.settings().await, all, "{case}");
+                        assert_eq!(a.cursor().await, lens.len() as u64 + 1, "{case}");
+                        assert_eq!(server.log(id).len(), lens.len() + 1, "{case}");
+                        assert_no_change_sent_twice(&server, b.credentials.library());
+
+                        for (sizes, more) in pages.lock().unwrap().iter() {
+                            let bytes: u64 = sizes.iter().sum();
+                            assert!(sizes.len() <= 1 || bytes <= most, "{case}: {sizes:?}");
+                            assert!(!more || !sizes.is_empty(), "{case}");
+                            alone += usize::from(sizes.len() == 1 && bytes > most);
+                            exact += usize::from(sizes.len() == 2 && bytes == most);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        cuts > 100 && alone > 0 && exact > 0,
+        "{cuts}, {alone}, {exact}"
+    );
+}
+
 type Respond = fn(&fongo_sync_client::Request) -> Option<Response>;
 
 fn answer_if(when: bool, status: u16, body: &[u8]) -> Option<Response> {
