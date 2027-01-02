@@ -5,7 +5,7 @@
 mod support;
 
 use fongo_sync_client::protocol::api::{
-    BlobDigest, BlobIds, BlobInfo, BlobState, CompleteBlob, ErrorBody, ErrorCode, HaveChunk,
+    BlobDigest, BlobIds, BlobInfo, BlobState, CompleteBlob, ErrorBody, ErrorCode, HaveChunk, Route,
 };
 use fongo_sync_client::protocol::{
     BlobId, ContentHash, DeviceId, FILE_CHUNK_LEN, FileRef, SEALED_CHUNK_LEN, random_request_nonce,
@@ -5188,6 +5188,165 @@ async fn a_reported_file_that_comes_into_the_store_goes_up() {
     assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
     assert!(complete(&server, &a, &file));
     assert_eq!(a.status(&[file]).await, [FileStatus::Idle]);
+}
+
+/// The files of the tests of a chunk the server lost: how long each is, which chunk went, and whether
+/// that was between two runs of its upload, or else once the server held it complete.
+const UNREADABLE: [(usize, u64, bool); 5] = [
+    (700, 0, false),
+    (2 * FILE_CHUNK_LEN + 10, 0, false),
+    (2 * FILE_CHUNK_LEN + 10, 1, false),
+    (2 * FILE_CHUNK_LEN + 10, 2, false),
+    (2 * FILE_CHUNK_LEN + 10, 0, true),
+];
+
+/// A file `a` uploaded and holds and `b` was told of in `field`, which the server holds complete and
+/// of which it cannot read one chunk, as `case` says.
+async fn an_unreadable_file(field: &str, case: (usize, u64, bool)) -> (Server, [Dev; 2], FileRef) {
+    let (len, n, between) = case;
+    let (server, [mut a, mut b]) = blob_server().await;
+    let library = a.credentials.library_id();
+    let file = a.write("Middlemarch", field, &bytes(85, len)).await;
+    let id = id_of(&a, &file);
+    a.sync(&server).await.unwrap();
+    if between {
+        // The capabilities, the look's question, the begin and the first chunk.
+        server.fail_at(5);
+        assert!(matches!(a.upload(&server).await, Err(Error::Transport(_))));
+        server.behave();
+        server.lose_chunk(library, id, n);
+    }
+    assert_eq!(uploaded(&a.upload(&server).await.unwrap()), (1, 0, None));
+    if !between {
+        server.lose_chunk(library, id, n);
+    }
+    b.sync(&server).await.unwrap();
+    assert!(complete(&server, &a, &file));
+    (server, [a, b], file)
+}
+
+/// A file the server calls complete and cannot read is not let go of by the one device that holds it:
+/// the file could not be had again.
+#[tokio::test]
+#[ignore = "known loss: may_drop takes the server's word that a file is complete, so the last copy of one it cannot read goes"]
+async fn may_drop_keeps_the_last_copy_of_a_file_the_server_cannot_read() {
+    let mut lost = Vec::new();
+    for case in UNREADABLE {
+        let (server, mut devs, file) = an_unreadable_file("text", case).await;
+        let advice = devs[0].may_drop(&server, &[file]).await;
+        if advice == [true] {
+            devs[0].store.evict(&file);
+        }
+        let mut told = 0;
+        for _ in 0..5 {
+            server.advance(DAY);
+            for dev in &mut devs {
+                dev.sync(&server).await.unwrap();
+                told += dev.upload(&server).await.unwrap().parked;
+                let _ = dev.fetch(&server, file).await;
+            }
+        }
+        if !devs.iter().any(|dev| dev.store.holds(&file)) {
+            lost.push((case, advice, told));
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "no device holds the file nor can fetch it; each case, the advice and the reports of the \
+         uploads since: {lost:#?}"
+    );
+}
+
+/// A file the server calls complete and cannot read reaches the device that lacks it once the one
+/// that holds it has looked again, or else the holder is told that the others cannot have it.
+#[tokio::test]
+#[ignore = "known loss: a device that holds a file the server cannot read never learns of it nor sends it again"]
+async fn a_file_the_server_cannot_read_goes_up_again_or_its_holder_is_told() {
+    let mut silent = Vec::new();
+    for case in UNREADABLE {
+        let (server, [mut a, mut b], file) = an_unreadable_file("cover", case).await;
+        let mut reports = Vec::new();
+        for _ in 0..5 {
+            server.advance(DAY);
+            a.sync(&server).await.unwrap();
+            reports.push(uploaded(&a.upload(&server).await.unwrap()));
+            // Its own copy, which its sync read of in the log, is no download.
+            a.download(&server).await.unwrap();
+            for _ in 0..3 {
+                let _ = b.download(&server).await;
+            }
+        }
+        let status = a.status(&[file]).await;
+        let told = reports.iter().any(|r| r.1 > 0) || status != [FileStatus::Idle];
+        if !b.store.holds(&file) && !told {
+            silent.push((case, reports));
+        }
+    }
+    assert!(
+        silent.is_empty(),
+        "the file is on one device alone, which was told nothing; each case and the daily uploads: \
+         {silent:#?}"
+    );
+}
+
+/// A device that needs a file the server cannot read is told at each try: two runs fail with the
+/// server's error, and the third counts the file as set aside and takes those behind it. The tries
+/// grow apart to one a day, no chunk it has is fetched again, and the file comes once the server
+/// reads it.
+#[tokio::test]
+async fn a_file_the_server_cannot_read_is_reported_and_tried_less_and_less_often() {
+    for case in [UNREADABLE[0], UNREADABLE[2]] {
+        let (server, [mut a, mut b], file) = an_unreadable_file("cover", case).await;
+        let library = a.credentials.library_id();
+        let larger = bytes(86, 3 * FILE_CHUNK_LEN);
+        let behind = a.write("Romola", "cover", &larger).await;
+        a.sync(&server).await.unwrap();
+        a.upload(&server).await.unwrap();
+        b.sync(&server).await.unwrap();
+        let id = id_of(&b, &file);
+        let asked = |n| server.count(Method::Get, &Route::BlobChunk(library, id, n).path());
+
+        let (mut failed, mut parked, mut last) = (0, 0, 0);
+        for hour in 0..30 * 24 {
+            match b.download(&server).await {
+                Err(Error::Server {
+                    code: ErrorCode::Internal,
+                    ..
+                }) => failed += 1,
+                Ok(report) => {
+                    parked += report.parked;
+                    if report.parked > 0 {
+                        last = hour;
+                    }
+                }
+                other => panic!("{case:?}: {other:?}"),
+            }
+            assert_eq!(b.store.holds(&behind), hour >= 2, "{case:?} {hour}");
+            assert_eq!(b.status(&[file]).await.len(), 1);
+            server.advance(3_600);
+        }
+        assert!(!b.store.holds(&file));
+        assert_eq!(asked(case.1), failed + parked, "{case:?}");
+        assert_eq!(failed, 2 * parked, "{case:?}");
+        // Waits of 1, 2, 4, 8 and 16 hours, then of a day, and two runs more each time.
+        assert!((25..=35).contains(&parked), "{case:?}: {parked}");
+        assert!(last > 28 * 24, "{case:?}: given up after {last} hours");
+        for n in 0..case.1 {
+            assert_eq!(asked(n), 1, "{case:?}: chunk {n}");
+        }
+        assert!(matches!(
+            b.status(&[file]).await[..],
+            [FileStatus::ToDownload { refused: None, .. }]
+        ));
+
+        server.with(|s| {
+            let files = &mut s.libraries.get_mut(&library).unwrap().files;
+            files.unreadable.clear();
+        });
+        server.advance(DAY);
+        b.download(&server).await.unwrap();
+        assert!(b.store.holds(&file), "{case:?}");
+    }
 }
 
 /// A device whose copy of a file is not what its reference names holds it as little as one with

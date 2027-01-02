@@ -4100,6 +4100,84 @@ mod last_copy {
         );
     }
 
+    /// Adds a book with a cover `a` alone holds, which the server holds complete and can no longer
+    /// read.
+    async fn add_unreadable(a: &Device, server: &TestServer) -> FileRef {
+        let file = a.files.put(b"the only copy");
+        a.add("Romola", Some(file)).await;
+        a.sync(server).await.unwrap();
+        assert_eq!(a.upload(server).await, 1);
+        let keys = a.credentials().await.unwrap();
+        let id = keys.library().file_name_key().blob_id(&file.hash);
+        server.lose_chunk(id, 0);
+        file
+    }
+
+    /// The one device that holds a file leaves: the server calls the file complete and cannot read
+    /// it, so nobody who stays or joins later could have it.
+    #[tokio::test]
+    #[ignore = "known loss: a leave takes the server's word that a file is complete, though it cannot read it"]
+    async fn the_only_holder_of_a_file_the_server_cannot_read_does_not_leave_untold() {
+        let server = serving_files();
+        let [a, b] = devices(&server, "leave-unreadable").await;
+        let file = add_unreadable(&a, &server).await;
+        let code = a.credentials().await.unwrap().recovery_code();
+        let left = a.leave(&server).await;
+        let joiner = device("leave-unreadable-joiner").await;
+        joiner
+            .library
+            .join(&server, SERVER, &joiner.identity, &code, || server.time())
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            for d in [&b, &joiner] {
+                if d.read(&server, file).await.is_some() {
+                    return;
+                }
+            }
+            server.advance(86_400);
+        }
+        assert!(
+            left.is_err(),
+            "no device of the library can read the file, and leaving did not tell: {left:?}"
+        );
+    }
+
+    /// As [`Library::may_drop`] is asked, the copy removed is the last there is.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "known loss: evict takes the server's word that a file is complete, so it deletes the last copy of one it cannot read"]
+    async fn evict_keeps_the_last_copy_of_a_file_the_server_cannot_read() {
+        let server = serving_files();
+        let clock = || server.time();
+        let [a, b] = devices(&server, "evict-unreadable").await;
+        let file = add_unreadable(&a, &server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = fongo_sync_app::DirectoryStore::new(dir.path())
+            .await
+            .unwrap();
+        let held = store.import(&b"the only copy"[..]).await.unwrap();
+        assert_eq!(held, file);
+        // The store in memory stood in for this one until here.
+        a.files.evict(&file);
+        let credentials = a.credentials().await.unwrap();
+        let evicted = a
+            .library
+            .evict(&server, &credentials, &store, clock, file)
+            .await
+            .unwrap();
+        let mut fetched = Vec::new();
+        for _ in 0..3 {
+            let again = a.library.fetch(&server, &credentials, &store, clock, file);
+            fetched.push(again.await);
+        }
+        assert!(
+            store.open(&file).await.unwrap().is_some() || b.read(&server, file).await.is_some(),
+            "evict answered {evicted}, and then no device holds the file nor can fetch it: \
+             {fetched:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_device_that_leaves_does_not_drop_what_it_has_not_sent() {
         let server = serving_files();
