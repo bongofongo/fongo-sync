@@ -67,7 +67,9 @@ use crate::sync::in_transaction;
 /// was of another database, this fails with [`Error::WouldLose`], whose `unread` is `None`, and
 /// changes nothing; check again. What it does not see: an envelope
 /// another device appended to `from` after the check, which stays there, and a file the
-/// application dropped from its store after it.
+/// application dropped from its store after it. For the files, run it in a transaction, and before
+/// the commit open each that a row names again ([`Replica::files`]), rolling back where one is
+/// gone: `fongo-sync-app` does.
 ///
 /// Files: `to`'s server holds none of them at first. The next upload or download of `to` walks the
 /// state's references into the queues and the contents it refers to, as after an upgrade of the

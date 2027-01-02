@@ -3894,6 +3894,7 @@ mod directory_store {
 mod last_copy {
     use super::*;
     use fongo_sync_app::{MembershipError, Remake};
+    use fongo_sync_client::{FileStore, Transport};
 
     const SERVER: &str = "https://sync.example.org";
 
@@ -4424,30 +4425,71 @@ mod last_copy {
     enum Gives {
         Leave,
         Remake,
+        Follow,
+    }
+
+    /// Gives up the library `library` is on, over `transport`, to follow it to the one `code` names.
+    async fn give_up<T: Transport, S: CredentialStore, F: FileStore>(
+        how: Gives,
+        library: &Library,
+        transport: &T,
+        store: &S,
+        files: &F,
+        code: &str,
+        time: u64,
+    ) -> Result<(), MembershipError> {
+        let clock = || time;
+        if how == Gives::Leave {
+            return library.leave(transport, store, files, clock).await;
+        }
+        let seen = store.load().await.unwrap().unwrap();
+        let seen = seen.credentials.library_id();
+        if how == Gives::Follow {
+            let followed = library.follow(
+                transport, transport, SERVER, store, files, seen, code, clock,
+            );
+            return followed.await.map(drop);
+        }
+        let asked = Remake {
+            seen,
+            entitlement: None,
+            force: true,
+        };
+        let made = library.remake(transport, transport, SERVER, store, files, asked, clock);
+        made.await.map(drop)
     }
 
     impl Device {
         /// Gives up the library it is on, over `transport`.
-        async fn give_up<T: fongo_sync_client::Transport>(
+        async fn give_up<T: Transport>(
             &self,
             how: Gives,
             transport: &T,
             server: &TestServer,
+            code: &str,
         ) -> Result<(), MembershipError> {
-            let clock = || server.time();
             let (store, files) = (&self.identity, &self.files);
-            if how == Gives::Leave {
-                return self.library.leave(transport, store, files, clock).await;
+            let time = server.time();
+            give_up(how, &self.library, transport, store, files, code, time).await
+        }
+
+        /// Makes the library anew without the files only the old one has, where another is to
+        /// follow it there; the code it does so with.
+        async fn to_follow(&self, how: Gives, server: &TestServer) -> String {
+            if how != Gives::Follow {
+                return String::new();
             }
             let asked = Remake {
                 seen: self.credentials().await.unwrap().library_id(),
                 entitlement: None,
                 force: true,
             };
+            let clock = || server.time();
             let made = self
                 .library
-                .remake(transport, transport, SERVER, store, files, asked, clock);
-            made.await.map(drop)
+                .remake_and_discard(server, server, SERVER, &self.identity, asked, clock)
+                .await;
+            made.unwrap().credentials.recovery_code()
         }
     }
 
@@ -4475,7 +4517,7 @@ mod last_copy {
                 b.add("Silas Marner", None).await;
                 b.sync(&server).await.unwrap();
             });
-            let gave_up = a.give_up(how, &wire, &server).await;
+            let gave_up = a.give_up(how, &wire, &server, "").await;
             let Some(step) = wire.acted() else {
                 assert!(gave_up.is_ok(), "{gave_up:?}");
                 assert!(after > 3, "{after}");
@@ -4507,28 +4549,72 @@ mod last_copy {
         refused_for_an_envelope_appended_meanwhile(Gives::Remake).await;
     }
 
-    /// A file the application drops from its own store at any step of a leave or a remake, until the
-    /// database is given up, holds it back as one dropped before it does: only the server of the library
-    /// given up still has it.
-    async fn refused_for_a_file_dropped_meanwhile(how: Gives) {
+    /// A file the application drops from its own store at any step of a leave or a move, until the
+    /// database is given up, holds it back as one dropped before it does: only the server of the
+    /// library given up still has it. So does one dropped as a row is written. The device syncs as
+    /// before, and is held back until the file is here again; then the same call goes ahead, to the
+    /// library it registered where it had, and the other device gets the file and the row.
+    async fn refused_for_a_file_dropped_meanwhile(how: Gives, edits: bool) {
         let mut missed = Vec::new();
         for after in 1.. {
             let server = serving_files();
-            let ([a, _b], cover) = with_a_cover(&server, &format!("drop-{how:?}-{after}")).await;
-            let wire = Meanwhile::new(&server, after, async { a.files.evict(&cover) });
-            let gave_up = a.give_up(how, &wire, &server).await;
+            let name = format!("drop-{how:?}-{edits}-{after}");
+            let ([a, b], cover) = with_a_cover(&server, &name).await;
+            let code = b.to_follow(how, &server).await;
+            let (on, _) = a.stored().await;
+            let wire = Meanwhile::new(&server, after, async {
+                a.files.evict(&cover);
+                if edits {
+                    a.add("Silas Marner", None).await;
+                }
+            });
+            let gave_up = a.give_up(how, &wire, &server, &code).await;
             let Some(step) = wire.acted() else {
                 assert!(gave_up.is_ok(), "{gave_up:?}");
                 assert!(after > 3, "{after}");
                 break;
             };
-            let read = a.read(&server, cover).await;
-            if gave_up.is_err() {
-                assert_eq!(lost(gave_up), (0, 1, Some(0)), "{step:?}");
-                assert!(read.is_some(), "{step:?}");
-            } else if read.is_none() {
-                missed.push(step.name());
+            if gave_up.is_ok() {
+                if a.read(&server, cover).await.is_none() {
+                    missed.push(step.name());
+                }
+                continue;
             }
+            let (changes, files, unread) = lost(gave_up);
+            assert_eq!((files, unread), (1, Some(0)), "{step:?}");
+            assert!(
+                changes <= u64::from(edits && how == Gives::Leave),
+                "{step:?}"
+            );
+            assert_eq!(a.stored().await.0, on, "{step:?}");
+            let registered = a.identity.load_next().await.unwrap();
+            let again = a.give_up(how, &server, &server, &code).await;
+            assert_eq!(lost(again).1, 1, "{step:?}");
+
+            assert!(a.read(&server, cover).await.is_some(), "{step:?}");
+            let again = a.give_up(how, &server, &server, &code).await;
+            again.unwrap_or_else(|e| panic!("{step:?}: {e:?}"));
+            assert!(a.files.holds(&cover), "{step:?}");
+            if let Some(registered) = registered {
+                let to = registered.credentials.library_id();
+                assert_eq!(a.stored().await, (Some(to), false), "{step:?}");
+            }
+            if how != Gives::Leave {
+                a.sync(&server).await.unwrap();
+                assert_eq!(a.upload(&server).await, 1, "{step:?}");
+                a.sync(&server).await.unwrap();
+            }
+            if how == Gives::Remake {
+                assert!(b.read(&server, cover).await.is_some(), "{step:?}");
+                let made = a.identity.load().await.unwrap().unwrap();
+                b.follow(&server, &made).await.unwrap();
+                b.files.evict(&cover);
+            }
+            assert_eq!(b.read(&server, cover).await.unwrap(), b"a cover");
+            let all = ["Middlemarch", "Romola", "Silas Marner"];
+            let all = &all[..2 + usize::from(edits)];
+            assert_eq!(a.titles().await, all, "{step:?}");
+            assert_eq!(b.titles().await, all, "{step:?}");
         }
         assert!(
             missed.is_empty(),
@@ -4537,14 +4623,82 @@ mod last_copy {
     }
 
     #[tokio::test]
-    #[ignore = "known loss: a leave goes ahead without a file the application drops after its look at the store; see production-readiness ledger"]
     async fn a_leave_is_refused_for_a_file_dropped_while_it_looks() {
-        refused_for_a_file_dropped_meanwhile(Gives::Leave).await;
+        for edits in [false, true] {
+            refused_for_a_file_dropped_meanwhile(Gives::Leave, edits).await;
+        }
     }
 
     #[tokio::test]
-    #[ignore = "known loss: a move goes ahead without a file the application drops after its look at the store; see production-readiness ledger"]
     async fn a_remake_is_refused_for_a_file_dropped_while_it_registers() {
-        refused_for_a_file_dropped_meanwhile(Gives::Remake).await;
+        for edits in [false, true] {
+            refused_for_a_file_dropped_meanwhile(Gives::Remake, edits).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_is_refused_for_a_file_dropped_while_it_registers() {
+        for edits in [false, true] {
+            refused_for_a_file_dropped_meanwhile(Gives::Follow, edits).await;
+        }
+    }
+
+    /// The store is asked again in the transaction that gives the library up. Where it cannot
+    /// answer then, or the call is dropped as it asks, nothing of the library is given up.
+    #[tokio::test]
+    async fn a_store_that_does_not_answer_as_a_library_is_given_up_holds_it_back() {
+        for how in [Gives::Leave, Gives::Remake, Gives::Follow] {
+            for dropped in [false, true] {
+                let server = serving_files();
+                let name = format!("unanswered-{how:?}-{dropped}");
+                let ([a, b], cover) = with_a_cover(&server, &name).await;
+                let code = b.to_follow(how, &server).await;
+                let (on, _) = a.stored().await;
+                let asked = a.give_up(how, &server, &server, &code);
+                if dropped {
+                    a.files.with(|s| s.stop_at_open = Some(s.opened.len() + 2));
+                    let gate = a.files.gate(store::Step::Open);
+                    tokio::select! {
+                        gave_up = asked => panic!("{how:?} did not ask again: {gave_up:?}"),
+                        () = gate.reached() => {}
+                    }
+                } else {
+                    a.files.away_at(Some(2));
+                    let gave_up = asked.await;
+                    assert!(
+                        matches!(
+                            gave_up,
+                            Err(MembershipError::NotChecked(ClientError::Store(_)))
+                        ),
+                        "{how:?}: {gave_up:?}"
+                    );
+                }
+                assert_eq!(a.stored().await.0, on, "{how:?}");
+                a.files.evict(&cover);
+                let gave_up = a.give_up(how, &server, &server, &code).await;
+                assert_eq!(lost(gave_up), (0, 1, Some(0)), "{how:?}");
+                assert!(a.read(&server, cover).await.is_some(), "{how:?}");
+                a.give_up(how, &server, &server, &code).await.unwrap();
+                assert!(a.files.holds(&cover));
+            }
+        }
+    }
+
+    /// A library the server deleted has no file to give up, so one this device lacks, or drops as it
+    /// gives the library up, holds it back at no step.
+    #[tokio::test]
+    async fn a_deleted_library_is_given_up_without_the_files_it_had() {
+        for how in [Gives::Leave, Gives::Remake] {
+            let server = serving_files();
+            let ([a, _b], cover) = with_a_cover(&server, &format!("deleted-{how:?}")).await;
+            a.add_evicted(&server).await;
+            let (on, _) = a.stored().await;
+            server.delete_library(on.unwrap());
+            let wire = Meanwhile::new(&server, 1, async { a.files.evict(&cover) });
+            a.give_up(how, &wire, &server, "").await.unwrap();
+            assert_ne!(a.stored().await.0, on);
+            assert!(!a.files.holds(&cover));
+            assert_eq!(a.titles().await, ["Middlemarch", "Romola", "Romola"]);
+        }
     }
 }

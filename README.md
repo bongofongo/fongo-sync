@@ -1688,8 +1688,11 @@ Files count whatever the other devices hold, since nothing says that those are s
 upload and fetch, then call again. For a user who was told what would be lost and chose it, each has
 a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the
 call, a row written here is still found, and a notice told once a leave has uninstalled is kept past
-it; an envelope another device appends to the old library, or a file the application drops from its
-store by itself, is not found. The client crate has the look alone as
+it. So is a file the application drops from its store by itself, until the store is asked once more
+in the transaction that leaves or moves, while `remove_this_device` looks only once; a move refused
+there has registered the new library, and called again goes to it. An envelope another device appends
+to the old library is not found, nor a file dropped after the last look, so drop none until the call
+returns. The client crate has the look alone as
 `check_leave`, and as `check_leave_offline` for a device whose credentials are gone, which counts
 the changes and what can be told of the files without the server.
 

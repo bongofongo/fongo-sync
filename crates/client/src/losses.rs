@@ -81,7 +81,9 @@ pub(crate) struct Read {
 ///
 /// It holds for the moment it looks. A row written after it is found in the transaction that
 /// uninstalls by [`Replica::pending_rows`], or, where this gave `false`, by
-/// [`Replica::kept_rows`]: ask again there. An envelope another device appends after
+/// [`Replica::kept_rows`]: ask again there. So is a file the application dropped from `store`
+/// after it, by opening each that a row names again ([`Replica::files`]), unless this gave `false`,
+/// as the server of a deleted library has none to fetch. An envelope another device appends after
 /// it stays on the server, for the devices that remain and the recovery code.
 ///
 /// Asks for the capabilities, the envelope at the cursor and a page of the log, and which files the

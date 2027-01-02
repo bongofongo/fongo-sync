@@ -15,8 +15,8 @@ use sqlx::sqlite::SqliteConnection;
 use crate::hosted::Link;
 use crate::library::{Hooks, Library};
 use crate::membership::{
-    Ask, CredentialStore, Identity, Losses, MembershipError, Purpose, Registration, ask_server,
-    drop_next, keep_next, losing, refused_for_good, registration_of,
+    Ask, CredentialStore, Identity, Looked, Losses, MembershipError, Purpose, Registration,
+    ask_server, drop_next, keep_next, losing, refused_for_good, registration_of,
 };
 use crate::notices::Told;
 use crate::round::{SyncError, Synced};
@@ -54,9 +54,9 @@ pub(crate) enum Going<'a> {
 }
 
 /// Why a move may commit.
-enum Grounds {
-    /// Nothing would be given up.
-    Checked(Checked),
+enum Grounds<'a, F> {
+    /// Nothing would be given up, with the store asked, which is asked again as the move commits.
+    Checked(Checked, Looked<'a, F>),
     /// It committed already, in an earlier call that stopped before its switch.
     Committed,
     /// What would be given up is not looked for.
@@ -100,9 +100,20 @@ impl<H: Hooks> Library<H> {
     ///
     /// The look is of the moment before the new library is registered. What is written here after
     /// it moves with the rest, and other processes' transfers and syncs are kept out by their locks.
+    /// `files` is asked once more for each file a row names as the last step before the move commits,
+    /// after the last request and under SQLite's write lock, so that [`FileStore::open`] must not wait
+    /// there for this database, as to write to it. Where a file was dropped since the look the move is
+    /// refused with [`MembershipError::WouldLose`], and where the store cannot answer with
+    /// [`MembershipError::NotChecked`]. The device syncs the old library as before, but the new one
+    /// is registered by then, which cannot be taken back: it holds nothing, and its credentials stay
+    /// stored, so that this called again, once the file is fetched, moves there.
+    ///
     /// What can still be missed is an envelope another device appends to the old library until the
     /// move commits, and after, which that device takes with it when it follows, and a file the
-    /// application drops from its store in that time other than by [`Library::evict`]. While the
+    /// application drops from its store, other than by [`Library::evict`], once that last step has
+    /// found it there: drop none until this returns, and after it only as [`Library::may_drop`]
+    /// allows in the new library. Nor is a file found that only a row written since the look names,
+    /// where no row named any before. While the
     /// old server keeps the library, its recovery code, or a device still on it, can still reach
     /// what was left there. The code goes with the credentials, so have the user save the old one
     /// before the move ([`Credentials::recovery_code`]).
@@ -232,8 +243,10 @@ impl<H: Hooks> Library<H> {
     /// [`Library::remake`]. What only the old library's server holds is looked for first as there,
     /// through `from`, which reaches that server, and in `files`: where there is any, or it cannot
     /// be told, nothing is changed, and this returns [`MembershipError::WouldLose`] or
-    /// [`MembershipError::NotChecked`]. Sync the old library and fetch the files, then call again,
-    /// or give them up with [`follow_and_discard`](Library::follow_and_discard).
+    /// [`MembershipError::NotChecked`]. So too, as there, where the application dropped a file before
+    /// the move commits, but that this device is registered in the new library by then. Sync the old
+    /// library and fetch the files, then call again, or give them up with
+    /// [`follow_and_discard`](Library::follow_and_discard).
     /// The old library's recovery code, or a device still on it,
     /// can still reach what was left there while the server keeps it, so have the user save the old
     /// code before this ([`Credentials::recovery_code`]): `recovery_code` is the new library's.
@@ -361,7 +374,14 @@ impl<H: Hooks> Library<H> {
             return Err(MembershipError::MoveUnfinished);
         }
         if self
-            .move_once(&mut conn, self.replica(), checked, from, to)
+            .move_once(
+                &mut conn,
+                self.replica(),
+                // Looked for with no store, so nothing of it is to be asked again.
+                checked.map(|checked| (checked, Looked::new(&()))),
+                from,
+                to,
+            )
             .await?
             .is_some()
         {
@@ -770,7 +790,7 @@ impl<H: Hooks> Library<H> {
         keep_next(store, &identity).await?;
         let replica = Replica::clone(self.replica()).with_max_envelope(max);
         let (checked, discard) = match grounds {
-            Grounds::Checked(checked) => (Some(checked), false),
+            Grounds::Checked(checked, files) => (Some((checked, files)), false),
             Grounds::Committed => (None, false),
             Grounds::Discard => (None, true),
         };
@@ -779,7 +799,7 @@ impl<H: Hooks> Library<H> {
         if let Some(left_for) = self.move_once(conn, &replica, checked, from, to).await?
             && (!discard
                 || self
-                    .move_once(conn, &replica, None, left_for, to)
+                    .move_once(conn, &replica, None::<(_, Looked<'_, ()>)>, left_for, to)
                     .await?
                     .is_some())
         {
@@ -790,20 +810,21 @@ impl<H: Hooks> Library<H> {
 
     /// Why a move from `current`'s library, to `to` where that is known, may go ahead, or the
     /// refusal. Changes nothing.
-    async fn grounds<U: Transport, F: FileStore>(
+    async fn grounds<'a, U: Transport, F: FileStore>(
         &self,
         conn: &mut SqliteConnection,
-        losses: Losses<'_, U, F>,
+        losses: Losses<'a, U, F>,
         current: &Identity,
         to: Option<LibraryId>,
         now: &(impl Fn() -> u64 + Sync),
-    ) -> Result<Grounds, MembershipError> {
+    ) -> Result<Grounds<'a, F>, MembershipError> {
         let Losses::Refuse { from, files } = losses else {
             return Ok(Grounds::Discard);
         };
         let (replica, credentials) = (self.replica(), &current.credentials);
-        match fongo_sync_client::check_move(conn, replica, from, credentials, files, now).await {
-            Ok(checked) => Ok(Grounds::Checked(checked)),
+        let files = Looked::new(files);
+        match fongo_sync_client::check_move(conn, replica, from, credentials, &files, now).await {
+            Ok(checked) => Ok(Grounds::Checked(checked, files)),
             Err(ClientError::MovedAway { to: there }) if Some(there) == to => {
                 Ok(Grounds::Committed)
             }
@@ -825,12 +846,13 @@ impl<H: Hooks> Library<H> {
 
     /// The kernel's move of the database from `from` to `to`, in a transaction of its own, on what
     /// was `checked` of `from`, or whatever it gives up; the library the database left `from` for,
-    /// with nothing changed, where that is another.
-    async fn move_once(
+    /// with nothing changed, where that is another. Refused where the store checked no longer holds
+    /// a file a row names.
+    async fn move_once<F: FileStore>(
         &self,
         conn: &mut SqliteConnection,
         replica: &Replica,
-        checked: Option<Checked>,
+        checked: Option<(Checked, Looked<'_, F>)>,
         from: LibraryId,
         to: LibraryId,
     ) -> Result<Option<LibraryId>, MembershipError> {
@@ -842,8 +864,21 @@ impl<H: Hooks> Library<H> {
         let hold = self.pacer().begin();
         self.check_move_in(&mut tx).await?;
         let moved = match checked {
-            Some(checked) => {
-                fongo_sync_client::move_to_library(&mut tx, replica, checked, to).await
+            Some((checked, files)) => {
+                match fongo_sync_client::move_to_library(&mut tx, replica, checked, to).await {
+                    // Last before the commit, as the application may drop one at any time and the
+                    // move writes every change out first.
+                    Ok(sent) => match files.gone(&mut tx, replica).await {
+                        Ok(0) => Ok(sent),
+                        Ok(files) => Err(ClientError::WouldLose {
+                            changes: 0,
+                            files,
+                            unread: Some(0),
+                        }),
+                        Err(error) => return Err(MembershipError::NotChecked(error)),
+                    },
+                    refused => refused,
+                }
             }
             None => {
                 fongo_sync_client::move_to_library_and_discard(&mut tx, replica, from, to).await
