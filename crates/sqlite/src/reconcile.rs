@@ -211,6 +211,7 @@ impl Around {
 fn undone_beside(cx: &mut Ctx, rows: &mut Rows, standing: Standing, lost: usize) {
     // What was forgotten of a row since is kept again.
     cx.kept = None;
+    cx.vanished = None;
     cx.followers.put_back(standing);
     for (row, was) in cx.untouch.take().unwrap_or_default().into_iter().rev() {
         match was {
@@ -1345,7 +1346,10 @@ impl Replica {
             if db.strayed() {
                 let others = match cx.others {
                     Some(others) => others,
-                    None => *cx.others.insert(tables::others_write(db, &self.registry)?),
+                    None => {
+                        *cx.others
+                            .insert(tables::others_write(db, &self.registry, cx.replacing)?)
+                    }
                 };
                 if others {
                     return Err(db.watch());
@@ -1571,6 +1575,9 @@ impl Replica {
                 return Ok(None);
             }
         }
+        if cx.vanished.is_none() {
+            cx.vanished = Some(self.vanished(db)?);
+        }
         // The write runs the triggers again, and one that goes by chance, by the time or by the
         // connection's count of changes may do otherwise than it did: to a row it changed then, or
         // to one it did not reach. Where it did nothing then, and does nothing now, which costs
@@ -1596,7 +1603,13 @@ impl Replica {
                 };
                 let goes = |at: &(usize, String)| matches!(rehearsed.get(at), Some(None));
                 db.exec("SAVEPOINT fongo_again", &[])?;
-                let written = self.write_marking(db, (sql, params), reached, goes)?;
+                let written = if rows.pinning || cx.watch.is_none() {
+                    self.write_marking(cx, (sql, params), reached, goes)?
+                } else {
+                    let to = strays.iter().map(|s| (s.idx, s.to.clone()));
+                    let seen = rehearsed.keys().cloned().chain(to).collect();
+                    self.write_counting(cx, (sql, params), &seen)?
+                };
                 let mut taken = written.is_none();
                 if matches!(written, Some(ApplicationWrite::Changed(_))) {
                     for stray in &strays {
@@ -1618,6 +1631,9 @@ impl Replica {
             for stray in &strays {
                 self.take_stray(cx, rows, stray)?;
             }
+            if db.strayed() {
+                self.take_untold(cx, rows, &meant, &strays)?;
+            }
             cx.made.extend(made);
             self.note_carried(cx, by, own, takes)?;
         }
@@ -1626,16 +1642,15 @@ impl Replica {
 
     /// Whether any row holds what nothing else does: a value kept as this replica's own, where any
     /// row is `pinning` one, or a local edit not collected yet. An apply collects first, so few
-    /// edits are left then: those held back. A bounded step leaves any number, and is told only of
-    /// kept values, not to put every edit aside around each write ([`Replica::write_marking`]).
-    /// Where there is a kept value, each such write does so all the same.
+    /// edits are left then: those held back. A bounded step leaves any number, and where there is a
+    /// kept value puts them all aside around each write ([`Replica::write_marking`]), and else only
+    /// reads them ([`Replica::write_counting`]).
     fn holds_own(&self, cx: &Ctx, pinning: bool) -> Result<bool> {
         Ok(pinning
-            || cx.watch.is_none()
-                && !cx
-                    .db
-                    .query("SELECT 1 FROM main.fongo_dirty LIMIT 1", &[])?
-                    .is_empty())
+            || !cx
+                .db
+                .query("SELECT 1 FROM main.fongo_dirty LIMIT 1", &[])?
+                .is_empty())
     }
 
     /// Makes a write to an application's table with the capture triggers marking, so that the
@@ -1653,31 +1668,31 @@ impl Replica {
     /// no delete trigger, and tells of no row it removes that has a mark ([`Db::rehearse`]).
     fn write_marking(
         &self,
-        db: &Db,
+        cx: &mut Ctx,
         (sql, params): (&str, &[Value]),
         reached: impl Fn(&(usize, String)) -> bool,
         goes: impl Fn(&(usize, String)) -> bool,
     ) -> Result<Option<ApplicationWrite>> {
+        let db = cx.db;
         let count = meta_get(db, WRITTEN)?;
         db.exec(
             "UPDATE main.fongo_dirty SET collection = '$' || collection",
             &[],
         )?;
-        let mut absent = Vec::new();
-        for idx in db.untold.borrow().iter().copied() {
-            absent.push((idx, tables::absent(db, self.collection(idx))?));
-        }
+        let untold = db.untold.borrow().clone();
+        let absent = self.absent(db, untold.iter().copied(), true)?;
         meta_set(db, APPLYING, Value::Int(0))?;
         let written = db.write_application(sql, params)?;
         meta_set(db, APPLYING, Value::Int(1))?;
-        for (idx, before) in absent {
-            let now = tables::absent(db, self.collection(idx))?;
-            if now
-                .into_iter()
-                .any(|key| !before.contains(&key) && !goes(&(idx, key)))
-            {
-                return Ok(None);
+        // A bounded step has looked at each such row: where its edit was left to a later step, this
+        // one is made again with it, and its edit is sent before it goes.
+        let mut went = self.absent(db, untold, true)?;
+        went.retain(|at| !absent.contains(at) && !goes(at));
+        if !went.is_empty() {
+            for (idx, key) in went {
+                cx.looked_at(&self.collection(idx).name, &key);
             }
+            return Ok(None);
         }
         for r in db.query(
             "SELECT d.collection, CAST(d.key AS BLOB) FROM main.fongo_dirty AS d
@@ -1708,6 +1723,172 @@ impl Replica {
             meta_set(db, WRITTEN, count)?;
         }
         Ok(Some(written))
+    }
+
+    /// [`Replica::write_marking`] in a bounded step where no value is kept: the edits left to later
+    /// steps, however many, stay where they are, but for the marks of the rows `seen` as the write
+    /// was tried. A write the capture triggers mark takes a later number, so the sums of the marks
+    /// numbered before are others once it reached a row with one. Only of a row a REPLACE removes is
+    /// that not so, and where one may be made the marks are read for rows that went, twice. `None`
+    /// has the step made again with the edits of the rows reached, where later steps were to take
+    /// them: they are sent before the write is made.
+    fn write_counting(
+        &self,
+        cx: &mut Ctx,
+        (sql, params): (&str, &[Value]),
+        seen: &BTreeSet<(usize, String)>,
+    ) -> Result<Option<ApplicationWrite>> {
+        let db = cx.db;
+        let count = meta_get(db, WRITTEN)?;
+        // Past every mark there is, also where the count was lost.
+        let before = Value::Int(tables::next_write(db)?);
+        let mut aside = Vec::new();
+        for (idx, key) in seen {
+            let at = [
+                Value::Text(self.collection(*idx).name.clone()),
+                Value::Text(key.clone()),
+            ];
+            for mark in db.query(
+                "SELECT collection, key, at, gone, seq, cleared FROM main.fongo_dirty
+                  WHERE collection = ?1 AND key = ?2",
+                &at,
+            )? {
+                db.exec(
+                    "DELETE FROM main.fongo_dirty WHERE collection = ?1 AND key = ?2",
+                    &at,
+                )?;
+                aside.push(mark);
+            }
+        }
+        let sums = || {
+            db.query(
+                "SELECT count(*), sum(gone), sum(cleared) FROM main.fongo_dirty WHERE seq <= ?1",
+                std::slice::from_ref(&before),
+            )
+        };
+        let replaced = || match db.replaces.get() {
+            true => self.absent(db, 0..self.registry.collections().len(), false),
+            false => Ok(BTreeSet::new()),
+        };
+        let (stood, absent) = (sums()?, replaced()?);
+        meta_set(db, APPLYING, Value::Int(0))?;
+        let written = db.write_application(sql, params)?;
+        meta_set(db, APPLYING, Value::Int(1))?;
+        let mut went = replaced()?;
+        went.retain(|at| !absent.contains(at));
+        if !went.is_empty() || sums()? != stood {
+            for (idx, key) in went {
+                cx.looked_at(&self.collection(idx).name, &key);
+            }
+            for r in db.query(
+                "SELECT collection, CAST(key AS BLOB) FROM main.fongo_dirty WHERE seq > ?1",
+                std::slice::from_ref(&before),
+            )? {
+                if let Ok(key) = std::str::from_utf8(as_blob(&r[1])?) {
+                    cx.looked_at(as_text(&r[0])?, key);
+                }
+            }
+            return Ok(None);
+        }
+        db.exec(
+            "DELETE FROM main.fongo_dirty WHERE seq > ?1",
+            std::slice::from_ref(&before),
+        )?;
+        for mark in aside {
+            db.exec(
+                "INSERT INTO main.fongo_dirty (collection, key, at, gone, seq, cleared)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                &mark,
+            )?;
+        }
+        if let Some(count @ Value::Int(_)) = count {
+            meta_set(db, WRITTEN, count)?;
+        }
+        Ok(Some(written))
+    }
+
+    /// What [`tables::absent`] finds of each of `collections`.
+    fn absent(
+        &self,
+        db: &Db,
+        collections: impl IntoIterator<Item = usize>,
+        aside: bool,
+    ) -> Result<BTreeSet<(usize, String)>> {
+        let mut absent = BTreeSet::new();
+        for idx in collections {
+            let keys = tables::absent(db, self.collection(idx), aside)?;
+            absent.extend(keys.into_iter().map(|key| (idx, key)));
+        }
+        Ok(absent)
+    }
+
+    /// What [`tables::vanished`] finds of each collection that may lose a row untold.
+    fn vanished(&self, db: &Db) -> Result<BTreeSet<(usize, String)>> {
+        let mut vanished = BTreeSet::new();
+        for idx in db.untold.borrow().iter().copied() {
+            let keys = tables::vanished(db, self.collection(idx))?;
+            vanished.extend(keys.into_iter().map(|key| (idx, key)));
+        }
+        Ok(vanished)
+    }
+
+    /// Lets go of the rows that a write, `meant` to change others, has just removed untold
+    /// ([`Db::untold`]), as [`Replica::take_stray`] does of the `strays` it was seen to. Each holds
+    /// nothing of its own, or the write would have been undone. Known still, the row would be taken
+    /// for one the user deleted once it is looked for, and a row made later at the key for its
+    /// record. One that was not there before this operation is left: the user may have deleted it
+    /// so, and a resume then finds that. A statement for each collection that may lose one.
+    fn take_untold(
+        &self,
+        cx: &mut Ctx,
+        rows: &mut Rows,
+        meant: &Meant,
+        strays: &[Stray],
+    ) -> Result<()> {
+        let db = cx.db;
+        let now = self.vanished(db)?;
+        let before = cx.vanished.take().unwrap_or_default();
+        for (idx, key) in now.difference(&before) {
+            let itself = match meant {
+                Meant::Row { idx: i, key: k, .. } => i == idx && k == key,
+                Meant::Fields { idx: i, from, .. } => i == idx && from == key,
+                Meant::Unmapped { .. } => false,
+            };
+            if itself || strays.iter().any(|s| s.idx == *idx && s.key == *key) {
+                continue;
+            }
+            let c = self.collection(*idx);
+            cx.looked_at(&c.name, key);
+            match mapping(db, &c.name, key)? {
+                Some(m) => self.let_go_of(cx, rows, (*idx, key), m.gid)?,
+                None => {
+                    forget_made(db, &c.name, key)?;
+                }
+            }
+        }
+        cx.vanished = Some(before.intersection(&now).cloned().collect());
+        Ok(())
+    }
+
+    /// Has a row that a trigger of the application's removed stand for entity `gid` no more.
+    fn let_go_of(
+        &self,
+        cx: &mut Ctx,
+        rows: &mut Rows,
+        (idx, key): (usize, &str),
+        gid: Gid,
+    ) -> Result<()> {
+        let c = self.collection(idx);
+        cx.db.exec(
+            "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
+            &[Value::Text(c.name.clone()), Value::Text(key.into())],
+        )?;
+        // An earlier build may have left it, and it would be taken for that of the next row made at
+        // the key.
+        forget_made(cx.db, &c.name, key)?;
+        cx.touch(idx, key, gid, true);
+        rows.lose(idx, key);
+        Ok(())
     }
 
     /// Whether a delete of a row of collection `idx`, found to change `strays` as `rehearsed` has
@@ -1928,15 +2109,7 @@ impl Replica {
         let Some(now) = tables::read_row(db, c, &stray.to)? else {
             // The collect of its mark deals with a marked one.
             if marked.is_none() {
-                db.exec(
-                    "DELETE FROM main.fongo_ids WHERE collection = ?1 AND key = ?2",
-                    &[Value::Text(c.name.clone()), Value::Text(stray.key.clone())],
-                )?;
-                // An earlier build may have left it, and it would be taken for that of the next row
-                // made at the key.
-                forget_made(db, &c.name, &stray.key)?;
-                cx.touch(stray.idx, &stray.key, m.gid, true);
-                rows.lose(stray.idx, &stray.key);
+                self.let_go_of(cx, rows, (stray.idx, &stray.key), m.gid)?;
             }
             return Ok(());
         };

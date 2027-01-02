@@ -137,7 +137,7 @@ const MAX_QUERY_IDS: u32 = 64;
 const MAX_IDS_BODY: usize = 1024 + 67 * MAX_QUERY_IDS as usize;
 
 /// What the server keeps of one library.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Library {
     devices: Vec<DeviceRecord>,
     log: Vec<Vec<u8>>,
@@ -148,7 +148,7 @@ struct Library {
 }
 
 /// A library's files, and the rule by which the server may delete one.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Files {
     blobs: HashMap<BlobId, Blob>,
     /// The greatest position each id was claimed at.
@@ -163,9 +163,12 @@ struct Files {
 }
 
 /// A file's stored chunks, complete or still being uploaded.
+#[derive(Clone)]
 struct Blob {
     info: BlobInfo,
     chunks: BTreeMap<u64, Vec<u8>>,
+    /// Chunks listed whose bytes are lost ([`TestServer::lose_chunk`]).
+    unreadable: BTreeSet<u64>,
     complete: bool,
 }
 
@@ -245,6 +248,7 @@ struct State {
     max_batch_bytes: u64,
     max_devices: u32,
     page_batches: u32,
+    page_bytes: Option<u64>,
     store_duplicates: bool,
     allowance: Option<u64>,
     requires_entitlement: bool,
@@ -285,6 +289,7 @@ impl Default for State {
             max_batch_bytes: 1 << 20,
             max_devices: 8,
             page_batches: 2,
+            page_bytes: None,
             store_duplicates: false,
             allowance: None,
             requires_entitlement: false,
@@ -308,6 +313,20 @@ impl Default for State {
             tamper_chunks: false,
             loses_removals: false,
         }
+    }
+}
+
+/// All a [`TestServer`] stored at one moment, from [`TestServer::snapshot`].
+#[derive(Clone)]
+pub struct Snapshot {
+    libraries: HashMap<LibraryId, Library>,
+    deleted: HashSet<LibraryId>,
+    seen: HashSet<(DeviceId, [u8; 16])>,
+}
+
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Snapshot").finish_non_exhaustive()
     }
 }
 
@@ -453,6 +472,12 @@ impl TestServer {
     /// Serves pages of at most `n` envelopes from now on.
     pub fn page_batches(&self, n: u32) {
         self.with(|s| s.page_batches = n.max(1));
+    }
+
+    /// Serves pages of at most `bytes` of envelopes from now on, or of any size, within
+    /// [`TestServer::page_batches`]. One envelope longer than that still comes, alone.
+    pub fn page_bytes(&self, bytes: Option<u64>) {
+        self.with(|s| s.page_bytes = bytes);
     }
 
     pub(crate) fn pages(&self) -> u32 {
@@ -623,8 +648,54 @@ impl TestServer {
 
     // Changing the log behind the devices' backs.
 
-    /// Keeps only the first `n` envelopes of every library's log, as a server restored from an
-    /// older backup would.
+    /// All the server stores now: every library's log, devices and files, with what was claimed,
+    /// retired and settled, the libraries deleted and the nonces used. What it offers, its clock,
+    /// its limits and the failures set are no part of it.
+    pub fn snapshot(&self) -> Snapshot {
+        self.with(|s| Snapshot {
+            libraries: s.libraries.clone(),
+            deleted: s.deleted.clone(),
+            seen: s.seen.clone(),
+        })
+    }
+
+    /// Puts everything stored back to what it was at `snapshot`, as a server restored from a backup
+    /// does.
+    pub fn restore(&self, snapshot: &Snapshot) {
+        let Snapshot {
+            libraries,
+            deleted,
+            seen,
+        } = snapshot.clone();
+        self.with(|s| {
+            s.libraries = libraries;
+            s.deleted = deleted;
+            s.seen = seen;
+        });
+    }
+
+    /// Loses the bytes of chunk `n` of the file `blob`, though the server still lists the chunk and
+    /// calls the file complete, as one does whose record of a chunk outlives the object it names: a
+    /// read of the chunk fails with [`ErrorCode::Internal`], every other answer is as it was, and
+    /// sending the chunk again to a complete file changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// When no library holds that chunk.
+    pub fn lose_chunk(&self, blob: BlobId, n: u64) {
+        let lost = self.with(|s| {
+            s.libraries
+                .values_mut()
+                .filter_map(|library| library.files.blobs.get_mut(&blob))
+                .filter(|b| b.chunks.contains_key(&n))
+                .map(|b| b.unreadable.insert(n))
+                .count()
+        });
+        assert!(lost > 0, "no library holds chunk {n} of that file");
+    }
+
+    /// Keeps only the first `n` envelopes of every library's log, and the devices and files as they
+    /// are. [`TestServer::restore`] puts back everything, as a restored backup would.
     pub fn roll_back_to(&self, n: usize) {
         self.with(|s| {
             for library in s.libraries.values_mut() {
@@ -1079,7 +1150,7 @@ impl State {
             max_library_bytes: None,
             max_devices: Some(self.max_devices),
             max_page_batches: Some(self.page_batches),
-            max_page_bytes: None,
+            max_page_bytes: self.page_bytes,
             max_blob_bytes: None,
             max_query_ids: Some(MAX_QUERY_IDS),
             blob_wait_days: None,
@@ -1405,9 +1476,16 @@ impl State {
         // Without the envelope the reader holds, the page it would get without naming it.
         let back = u64::from(read.have.is_some() && !matched);
         let after = usize::try_from(read.after - back).map_or(log.len(), |a| a.min(log.len()));
+        let most = self.page_bytes.unwrap_or(u64::MAX);
+        let mut bytes = 0;
         let batches: Vec<StoredBatch> = log[after..]
             .iter()
             .take(limit)
+            .take_while(|envelope| {
+                let first = bytes == 0;
+                bytes += envelope.len() as u64;
+                first || bytes <= most
+            })
             .enumerate()
             .map(|(i, envelope)| StoredBatch {
                 seq: (after + i + 1) as u64,
@@ -1566,6 +1644,7 @@ impl State {
         let b = self.library(id).files.blobs.entry(blob).or_insert(Blob {
             info,
             chunks: BTreeMap::new(),
+            unreadable: BTreeSet::new(),
             complete: false,
         });
         Ok(json(
@@ -1611,6 +1690,7 @@ impl State {
             .get_mut(&blob)
             .expect("the blob was found above");
         b.chunks.insert(n, body.to_vec());
+        b.unreadable.remove(&n);
         Ok(no_content())
     }
 
@@ -1678,6 +1758,7 @@ impl State {
             Blob {
                 info,
                 chunks: [(0, body.to_vec())].into(),
+                unreadable: BTreeSet::new(),
                 complete: true,
             },
         );
@@ -1695,6 +1776,9 @@ impl State {
         }
         if !b.complete {
             return Err(ErrorCode::BlobIncomplete);
+        }
+        if b.unreadable.contains(&n) {
+            return Err(ErrorCode::Internal);
         }
         let mut body = b.chunks.get(&n).cloned().ok_or(ErrorCode::Internal)?;
         if self.tamper_chunks

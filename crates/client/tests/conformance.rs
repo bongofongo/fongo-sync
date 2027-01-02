@@ -94,6 +94,7 @@ async fn the_clients_own_test_server_passes_every_check() {
         s.caps.device_removal = true;
         s.caps.read_have = true;
         s.caps.max_query_ids = Some(64);
+        s.caps.max_page_bytes = Some(2_000);
         s.caps.max_blob_bytes = Some(8 << 20);
         s.store_again = true;
     });

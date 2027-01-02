@@ -4973,6 +4973,227 @@ async fn many_files_still_uploading_are_claimed_by_themselves_a_part_at_a_time()
     assert_eq!(alone(), 1);
 }
 
+/// Another device still uploads 150 files it named once and gave up, and its sync, which has read the
+/// log, asks whether the server holds them, to retire them, but waits for the answer. The first device
+/// then names them all, in a library with no room to record one more file, syncs `syncs` times, and is
+/// away from then on. The uploads end, the answer comes and the retirements arrive. Gives how many
+/// files the log names the server then deletes.
+async fn deleted_while_their_claims_wait(syncs: usize) -> usize {
+    const MANY: u64 = 150;
+    let mut w = library(None, 1110).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let files: BTreeSet<BlobId> = (100..100 + MANY)
+        .map(|k| server.complete_with(id, &w.keys, &content_bytes(k)))
+        .collect();
+    let uploads = |ended: bool| {
+        server.with(|s| {
+            let complete = &mut s.libraries.get_mut(&id).unwrap().files.complete;
+            *complete = if ended {
+                files.clone()
+            } else {
+                BTreeSet::new()
+            };
+        });
+    };
+    uploads(false);
+    let emma = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+    let z = &mut w.devices[1];
+    for k in 100..100 + MANY {
+        z.run(emma, Some(content(k))).await;
+    }
+    z.sync(&server).await.unwrap();
+    z.run("UPDATE books SET cover = NULL", None).await;
+    for _ in 0..2 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+    }
+    let through = server.log(id).len() as u64;
+    let settled = server.files(id).settled;
+    assert!(settled.len() == 3 && settled.values().all(|at| *at == through));
+
+    server.advance(DAY);
+    server.with(|s| s.max_records = Some(s.libraries[&id].files.records()));
+    let (first, others) = w.devices.split_at_mut(1);
+    let (a, z) = (&mut first[0], &mut others[0]);
+    let hold = server.hold_if(|r| r.target.ends_with("/blobs/query"), false);
+    let mut retiring = Box::pin(z.sync(&server));
+    until_reached(&mut retiring, &hold).await;
+    for k in std::iter::once(20).chain(100..100 + MANY) {
+        a.run(emma, Some(content(k))).await;
+    }
+    for n in 0..syncs {
+        let report = a.sync(&server).await.unwrap();
+        assert_eq!(report.files.plain > 0, n == 0, "{:?}", report.files);
+        assert_eq!(report.files.settled, None);
+    }
+    uploads(true);
+    hold.release();
+    let report = retiring.await.unwrap();
+    assert_eq!(report.files.retired, files.len());
+
+    server.advance(8 * DAY);
+    let deleted = server.sweep(id);
+    let named = referred_by_prefix(&envelopes(&server, &w.keys));
+    let key = w.keys.file_name_key();
+    let named: BTreeSet<BlobId> = (named.last().unwrap().iter())
+        .map(|hash| key.blob_id(hash))
+        .collect();
+    assert!(files.is_subset(&named));
+    deleted.iter().filter(|d| named.contains(&d.id)).count()
+}
+
+/// A device that syncs once more within the server's wait claims the rest of such files in time.
+#[tokio::test]
+async fn files_past_the_first_look_are_kept_where_the_device_syncs_again() {
+    assert_eq!(deleted_while_their_claims_wait(2).await, 0);
+}
+
+/// The log names every such file from the first sync on, so none may be deleted though the device is
+/// away after it: it claimed only 64 of them, and a retirement each
+/// device had settled past arrives for the rest.
+#[tokio::test]
+#[ignore = "known loss: of more than 64 files still uploading, those not claimed in one sync can be deleted though the log names them; see production-readiness ledger"]
+async fn files_past_the_first_look_are_kept_though_the_device_is_away_after_it() {
+    assert_eq!(
+        deleted_while_their_claims_wait(1).await,
+        0,
+        "files the log names were deleted"
+    );
+}
+
+/// What became of the envelope that names a file the server had no record of, and no room for, by the
+/// time the upload of the file begins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Since {
+    /// Its device still keeps the file to claim, and is away.
+    Kept,
+    /// A later change replaced the reference, so its device forgot the file; a third device had
+    /// copied the reference before, and has not sent the copy.
+    Forgotten,
+}
+
+/// A file named once and given up, whose record the server dropped, is named again in a library with
+/// no room to record it, while a sync of the device that holds it, which has read the log, asks
+/// whether the server holds the file, to retire it, and waits for the answer. Only then is there room,
+/// and the upload begins and ends, and its device, told that it may, lets go of its copy. The
+/// retirement, judged before the file was named again, arrives last. Every device settled past it
+/// before. Gives whether anyone holds the file once the devices are back.
+async fn held_after_a_late_upload(since: Since) -> bool {
+    let mut w = library(None, 1111).await;
+    let server = w.server.clone();
+    let id = w.keys.id;
+    let file = content(3);
+    let y = w.keys.file_name_key().blob_id(&file.hash);
+    let z = &mut w.devices[1];
+    z.store.put(&content_bytes(3));
+    let emma = "INSERT INTO books (title, cover) VALUES ('Emma', ?)";
+    z.run(emma, Some(file)).await;
+    z.sync(&server).await.unwrap();
+    z.run("UPDATE books SET cover = NULL", None).await;
+    for _ in 0..2 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+    }
+    server.with(|s| s.caps.blob_incomplete_days = Some(2));
+    server.advance(3 * DAY);
+    server.sweep(id);
+    assert_eq!(server.files(id).records(), 0);
+    let villette = "INSERT INTO books (title) VALUES ('Villette')";
+    w.devices[0].run(villette, None).await;
+    for _ in 0..2 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+    }
+    let through = server.log(id).len() as u64;
+    let files = server.files(id);
+    assert!(files.floor < through);
+    assert!(files.settled.len() == 3 && files.settled.values().all(|at| *at == through));
+
+    server.advance(DAY);
+    server.with(|s| s.max_records = Some(0));
+    let (first, others) = w.devices.split_at_mut(1);
+    let (z, b) = others.split_at_mut(1);
+    let (a, z, b) = (&mut first[0], &mut z[0], &mut b[0]);
+    let (path, credentials, store) = (z.path.clone(), z.credentials.clone(), z.store.clone());
+    let hold = server.hold_if(|r| r.target.ends_with("/blobs/query"), false);
+    let mut retiring = Box::pin(z.sync(&server));
+    until_reached(&mut retiring, &hold).await;
+
+    let named = "INSERT INTO books (title, cover) VALUES ('Persuasion', ?)";
+    a.run(named, Some(file)).await;
+    assert_eq!(a.sync(&server).await.unwrap().files.plain, 1);
+    assert_eq!(unclaimed(&mut a.conn).await, [y.0]);
+    if since == Since::Forgotten {
+        b.sync(&server).await.unwrap();
+        let copied = "UPDATE books SET cover = (SELECT cover FROM books WHERE title = 'Persuasion')
+                       WHERE title = 'Emma'";
+        b.run(copied, None).await;
+        let replaced = "UPDATE books SET cover = NULL WHERE title = 'Persuasion'";
+        a.run(replaced, None).await;
+        a.sync(&server).await.unwrap();
+        assert!(unclaimed(&mut a.conn).await.is_empty());
+    }
+
+    server.with(|s| s.max_records = None);
+    let mut beside = connect(&path).await;
+    let replica = Replica::new(registry(1));
+    let clock = || server.time();
+    let sent = upload(
+        &mut beside,
+        &replica,
+        &*server,
+        &credentials,
+        &store,
+        clock,
+        9,
+    );
+    assert_eq!(sent.await.unwrap().done, 1);
+    let asked = [file.hash];
+    let advice = may_drop(&mut beside, &replica, &*server, &credentials, clock, &asked);
+    assert_eq!(advice.await.unwrap(), [true]);
+    store.evict(&file);
+    hold.release();
+    assert_eq!(retiring.await.unwrap().files.retired, 1);
+    assert_eq!(server.files(id).retired.last().unwrap().1.through, through);
+
+    server.advance(8 * DAY);
+    server.sweep(id);
+    for _ in 0..2 {
+        for device in &mut w.devices {
+            device.sync(&server).await.unwrap();
+        }
+    }
+    for device in &mut w.devices {
+        assert!(device.shown().await.contains(&file), "{since:?}");
+    }
+    server.files(id).is_complete(&y) || w.devices.iter().any(|d| d.store.holds(&file))
+}
+
+/// A device that still keeps a file to claim when its upload begins and ends, and is away for the
+/// server's wait, finds the file there when it is back: the log names it all along.
+#[tokio::test]
+#[ignore = "known loss: a file uploaded while the claim of it still waits for room is deleted under an older retirement; see production-readiness ledger"]
+async fn a_file_uploaded_while_the_claim_of_it_waits_for_room_is_kept() {
+    assert!(
+        held_after_a_late_upload(Since::Kept).await,
+        "nobody holds a file every device shows"
+    );
+}
+
+/// So does one that had copied the reference from an envelope whose device has forgotten the file.
+#[tokio::test]
+#[ignore = "known loss: an upload that begins and ends after the id was forgotten is deleted under an older retirement while a copied reference is unsent; see production-readiness ledger"]
+async fn a_file_uploaded_after_the_claim_of_it_was_forgotten_is_kept() {
+    assert!(
+        held_after_a_late_upload(Since::Forgotten).await,
+        "nobody holds a file every device shows"
+    );
+}
+
 /// A temporary limit on claiming keeps no file from being retired, which is what makes the room the
 /// claims wait for, whether it is met claiming a list or a file by itself. It is still reported, and
 /// the files stay to be claimed.

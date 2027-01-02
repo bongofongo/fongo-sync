@@ -94,6 +94,8 @@ pub(crate) struct Db {
     /// unique index on an expression it does not read. [`crate::tables::others_write`] finds them,
     /// before any write is rehearsed.
     pub(crate) untold: RefCell<Vec<usize>>,
+    /// Whether anything a write sets off may replace a row, as far as is known.
+    pub(crate) replaces: Cell<bool>,
     /// Whether the database was found to have a journal; see [`Db::journaled`].
     journaled: Cell<bool>,
     /// Whether a connection that stores less than any value may write; see [`Db::stores_all`].
@@ -118,6 +120,7 @@ impl Db {
             settings: RefCell::new(None),
             capture: Cell::new(Capture::On),
             untold: RefCell::new(Vec::new()),
+            replaces: Cell::new(true),
             journaled: Cell::new(false),
             #[cfg(feature = "testing")]
             lowered: Cell::new(false),

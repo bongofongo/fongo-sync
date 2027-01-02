@@ -5170,6 +5170,71 @@ async fn a_setting_written_without_the_lock_outlives_a_write_that_never_saw_it()
     }
 }
 
+/// Automatic sync turned off in another process stays off, though it was turned on here before that
+/// and the write of it failed: the later choice is the user's.
+#[tokio::test]
+#[ignore = "known loss: an opt-out made elsewhere after a failed opt-in here is taken for the one that was there before; see production-readiness ledger"]
+async fn an_opt_out_made_elsewhere_after_an_unsaved_opt_in_stands() {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, "off-after-unsaved-on", base()).await;
+    d.scheduler.set_automatic(false).await.unwrap();
+    let mut other = Other::start(&d);
+    {
+        let _read_only = ReadOnly::new(&d.dir);
+        assert!(d.scheduler.set_automatic(true).await.is_err());
+    }
+    other.tell("on");
+    other.tell("off");
+    assert_eq!(kept(&d)["only_when_asked"], true);
+    d.scheduler.notified();
+    let ran = d.idle_sync().await;
+    assert_eq!(
+        (ran, &kept(&d)["only_when_asked"]),
+        (IfDue::Off, &true.into()),
+        "the device syncs on its own though the user turned that off last"
+    );
+}
+
+/// A process that wrote a setting without the lock, and was told that it is written, may end before
+/// it looks again. The one that held the lock meanwhile then writes what it had read before: the
+/// setting chosen holds after a restart all the same.
+async fn a_setting_written_without_the_lock_outlives_its_process(on: bool) {
+    let server = TestServer::new();
+    let mut d = opened_and_synced(&server, &format!("unlocked-exit-{on}"), base()).await;
+    d.scheduler.set_automatic(!on).await.unwrap();
+    d.scheduler = d.scheduler.with_lock_wait(Duration::from_millis(50));
+    let mut stale = kept(&d);
+    stale["generation"] = (stale["generation"].as_u64().unwrap() + 1).into();
+    let lock = std::fs::File::create(d.dir.join(SCHEDULE_LOCK_FILE)).unwrap();
+    lock.lock().unwrap();
+    d.scheduler.set_automatic(on).await.unwrap();
+    assert_eq!(d.scheduler.health().borrow().file, FileState::Unlocked);
+    assert_eq!(kept(&d)["only_when_asked"], !on);
+    // The scheduler ends without another look, and the next has only the file to go by.
+    std::fs::write(d.dir.join(SCHEDULE_FILE), stale.to_string()).unwrap();
+    lock.unlock().unwrap();
+    d.reopen("1.0");
+    let _ = d.idle_sync().await;
+    let health = d.scheduler.health().borrow().clone();
+    assert_eq!(
+        (health.automatic, health.file),
+        (on, FileState::Written),
+        "the setting chosen last is gone, and nothing says so"
+    );
+}
+
+#[tokio::test]
+#[ignore = "known loss: an opt-out written without the lock is overwritten once its process has ended; see production-readiness ledger"]
+async fn an_opt_out_written_without_the_lock_outlives_its_process() {
+    a_setting_written_without_the_lock_outlives_its_process(false).await;
+}
+
+#[tokio::test]
+#[ignore = "known loss: an opt-in written without the lock is overwritten once its process has ended; see production-readiness ledger"]
+async fn an_opt_in_written_without_the_lock_outlives_its_process() {
+    a_setting_written_without_the_lock_outlives_its_process(true).await;
+}
+
 /// A scheduler that found the file damaged, and waits for a repair, takes in the setting another
 /// process repaired it with, on or off, before it writes anything of its own.
 #[tokio::test]

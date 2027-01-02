@@ -1436,8 +1436,10 @@ write. Any other row a trigger makes, as one without its identity, stays unsent 
 edits it, a resume compares it, a row that is sent names it, which would otherwise wait for it, or
 the user replaces at its id a row it names.
 Then too only what the user changed is sent as an edit, and the rest as the oldest write: where the
-edit gives the row an identity another replica's record has, it replaces nothing else there. Until
-it has one, what it holds of a field merged by greatest value is sent as well. Given one, that is
+edit gives the row an identity another replica's record has, it replaces nothing else there. A row
+with an integer id that the user gives another, and writes again before a collect, is sent whole.
+Until a row has an identity, what it holds of a field merged by greatest value is sent as well, and
+where it was sent so before the row got one, it wins where it is the greatest. Given one first, it is
 not sent, as it would win over a record of that identity not received yet, and stays in the row
 as this replica's own, among the `pinned` of `Replica::inspect`, until the user writes another
 value or the record brings one. Unlike a value `Resume::Baseline` kept, it is the trigger's to
@@ -1688,8 +1690,11 @@ Files count whatever the other devices hold, since nothing says that those are s
 upload and fetch, then call again. For a user who was told what would be lost and chose it, each has
 a twin that does not look, its name ending in `_and_discard`. Between the look and the end of the
 call, a row written here is still found, and a notice told once a leave has uninstalled is kept past
-it; an envelope another device appends to the old library, or a file the application drops from its
-store by itself, is not found. The client crate has the look alone as
+it. So is a file the application drops from its store by itself, until the store is asked once more
+in the transaction that leaves or moves, while `remove_this_device` looks only once; a move refused
+there has registered the new library, and called again goes to it. An envelope another device appends
+to the old library is not found, nor a file dropped after the last look, so drop none until the call
+returns. The client crate has the look alone as
 `check_leave`, and as `check_leave_offline` for a device whose credentials are gone, which counts
 the changes and what can be told of the files without the server.
 

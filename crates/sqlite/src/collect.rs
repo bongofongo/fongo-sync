@@ -530,6 +530,7 @@ impl Replica {
             index.insert((idx, item.key.clone()), items.len());
             items.push(item);
         }
+        self.follow_made(db, &mut items, &mut names)?;
         for f in records {
             if let Some(gid) = f.gid {
                 minted.insert((f.idx, f.key.clone()), gid);
@@ -1171,18 +1172,8 @@ impl Replica {
                     let mut rest = plan::record(&self.schema, &name, &rest, None, Some(new), least);
                     let held = rest.clone();
                     unclaimed(db, c, (new.known, shared), &mut rest)?;
-                    // Whether another replica has a record of the identity the user gave the row is
-                    // not known here. If one has, a greatest value sent could win over its own; if
-                    // none has, only the row holds it.
-                    let given = |was: &Row| !self.shared_record(item.idx, was);
-                    if shared && !new.known && item.was.as_ref().is_some_and(given) {
-                        let left = |ch: &Change| rest.iter().all(|r| r.field != ch.field);
-                        let left = held
-                            .into_iter()
-                            .filter(|ch| ch.value != Value::Null && left(ch))
-                            .map(|ch| (ch.field, ch.value))
-                            .collect();
-                        own.insert(i, left);
+                    if shared && !new.known {
+                        own.insert(i, self.only_here(item, held, &rest));
                     }
                     let whole = shown.is_none();
                     let mut edits: Vec<_> =
@@ -1213,7 +1204,11 @@ impl Replica {
                     // Dated above, each part as it is.
                 } else if item.made {
                     let known = new.is_some_and(|n| n.known);
+                    let held = recorded.clone();
                     unclaimed(db, c, (known, shared), &mut recorded)?;
+                    if shared && !known {
+                        own.insert(i, self.only_here(item, held, &recorded));
+                    }
                 } else if let Some(row) = &after {
                     let written = u64::try_from(item.at).unwrap_or(0);
                     self.date_by_stamps(cx, c, row, written, &mut recorded)?;
@@ -1489,6 +1484,25 @@ impl Replica {
         set.extend(touched);
         self.remember_bases(cx)?;
         Ok(Edits::Recorded(set, collected))
+    }
+
+    /// What the row of `item`, which a trigger made, is left the only one to hold: what [`unclaimed`]
+    /// took of `held` to leave `sent`, where the user gave the row the identity it has. Whether
+    /// another replica has a record of that identity is not known here. If one has, a greatest value
+    /// sent could win over its own; if none has, nothing else holds it. So too of any such row what
+    /// the user wrote and kept on resuming, which goes as no one's, as the identity may.
+    fn only_here(&self, item: &Item, held: Vec<Change>, sent: &[Change]) -> Vec<(String, Value)> {
+        let Some(was) = &item.was else {
+            return Vec::new();
+        };
+        let mut found = was.clone();
+        found.retain(|f, _| !image::kept(was, f));
+        let given = !self.shared_record(item.idx, &found);
+        held.into_iter()
+            .filter(|ch| ch.value != Value::Null && sent.iter().all(|s| s.field != ch.field))
+            .filter(|ch| given || image::kept(was, &ch.field))
+            .map(|ch| (ch.field, ch.value))
+            .collect()
     }
 
     /// [`Replica::remember_found`] of each change an install recorded.
@@ -2508,6 +2522,54 @@ impl Replica {
             }
         }
         item.was = Some(was);
+        Ok(())
+    }
+
+    /// Has what is kept of each row a trigger made follow the row to another id, where the user's
+    /// last write of it took it there, so that what the user left alone is still no one's. The
+    /// write numbers the id left just before the one reached ([`tables::triggers`]); one written
+    /// since, or left in turn, no longer tells where its row came from, and is the user's whole.
+    /// Nothing is asked where no such row moved, and two statements are made for each that did, or
+    /// one where a step does not reach it.
+    fn follow_made(&self, db: &Db, items: &mut [Item], names: &mut Names) -> Result<()> {
+        let left = |item: &Item| {
+            let minted = matches!(self.collection(item.idx).key, Key::Minted { .. });
+            minted && item.was.is_some() && item.gone && !item.removed && item.row.is_none()
+        };
+        if !items.iter().any(left) {
+            return Ok(());
+        }
+        let places = items.iter().enumerate();
+        let places: BTreeMap<(usize, i64), usize> =
+            places.map(|(i, item)| ((item.idx, item.seq), i)).collect();
+        for from in 0..items.len() {
+            if !left(&items[from]) {
+                continue;
+            }
+            let (idx, reached) = (items[from].idx, items[from].seq.saturating_add(1));
+            let name = &self.collection(idx).name;
+            let Some(&to) = places.get(&(idx, reached)) else {
+                if names.bounded {
+                    for r in db.query(
+                        "SELECT key FROM main.fongo_dirty WHERE seq = ?1 AND collection = ?2",
+                        &[Value::Int(reached), Value::Text(name.clone())],
+                    )? {
+                        names.past((reached, name.clone(), as_text(&r[0])?.to_string()));
+                    }
+                }
+                continue;
+            };
+            let item = &items[to];
+            if item.gone || item.row.is_none() || item.mapped.is_some() || item.was.is_some() {
+                continue;
+            }
+            let Some(was) = items[from].was.take() else {
+                continue;
+            };
+            forget_made(db, name, &items[from].key)?;
+            keep_made(db, name, &items[to].key, &was)?;
+            self.chosen_of(db, &mut items[to], was)?;
+        }
         Ok(())
     }
 

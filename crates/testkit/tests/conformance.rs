@@ -47,11 +47,15 @@ async fn the_test_server_passes_every_check_however_it_is_set_up() {
     entitled.require_entitlement(TOKEN);
     let large = full();
     large.page_batches(100);
+    let bytes = full();
+    bytes.page_batches(100);
+    bytes.page_bytes(Some(2_000));
     for (server, wants_a_token) in [
         (TestServer::new(), false),
         (small, false),
         (entitled, true),
         (large, false),
+        (bytes, false),
     ] {
         let report = run(&server, &server, wants_a_token).await;
         assert!(report.passed(), "{report}");

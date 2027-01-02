@@ -6,7 +6,7 @@
 //!   application's own HTTP client. It checks requests as a real server does, and can be told to
 //!   fail in the ways a real one does: refusing, hanging, losing an answer, dropping a
 //!   connection, holding a request until the test releases it, lagging behind its own log,
-//!   rolling back to an older backup, tampering with files.
+//!   going back to an older backup, tampering with files or losing their bytes.
 //! - [`Device`], [`settle`] and [`assert_converged`] run several replicas of the application's
 //!   own schema and registry through one server, and check that they end up holding the same
 //!   rows and the same merged state.
@@ -69,4 +69,4 @@ mod server;
 
 pub use devices::{Device, assert_converged, join, new_library, settle};
 pub use http::HttpServer;
-pub use server::{Endpoint, TestServer};
+pub use server::{Endpoint, Snapshot, TestServer};

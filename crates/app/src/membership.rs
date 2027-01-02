@@ -2,13 +2,15 @@
 //! server is asked, so that a create or join whose answer was lost is repeated by calling again,
 //! registering nothing twice.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use fongo_sync_client::protocol::{DeviceId, LibraryId};
-use fongo_sync_client::sqlite::{Error as KernelError, Installed};
+use fongo_sync_client::protocol::{ContentHash, DeviceId, FileRef, LibraryId};
+use fongo_sync_client::sqlite::{Error as KernelError, Installed, Replica};
 use fongo_sync_client::{
-    Credentials, DeviceList, Error as ClientError, FileStore, Registered, Removal, Request,
-    Response, Standing, Transport, TransportError, WrapListing,
+    Credentials, DeviceList, Error as ClientError, FileStore, PartialToken, Registered, Removal,
+    Request, Response, Standing, StoreError, Transport, TransportError, WrapListing,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -269,9 +271,9 @@ pub enum MembershipError {
     /// A leave, a move or this device's own removal would lose something for good, or put it out of
     /// this device's reach. The device syncs as before, and nothing was changed, here or on the
     /// server, but where a move found it only as the database was to move, the old library's log
-    /// having been read on since the look: the new library is registered by then, and its
-    /// credentials stay stored beside the device's own, so that the move called again goes to it
-    /// rather than make another. [`Library::leave`] says what
+    /// having been read on since the look, or the application having dropped a file from its store:
+    /// the new library is registered by then, and its credentials stay stored beside the device's
+    /// own, so that the move called again goes to it rather than make another. [`Library::leave`] says what
     /// each count holds, and [`Library::remake`] how a move's differ: rows with `changes`,
     /// `files`, and at least `unread` envelopes, as one page of the log is looked at, or `None`
     /// where the server could not say. `notices` are those a leave would forget unseen; a move and a
@@ -290,7 +292,9 @@ pub enum MembershipError {
         notices: u64,
     },
     /// Whether a leave or a move would lose anything could not be told, as where the server could
-    /// not be reached. Nothing was changed, here or on the server. Call again, or, once the user
+    /// not be reached. Nothing was changed, here or on the server, but where the store could not
+    /// answer as a move was to commit, which leaves the new library registered as
+    /// [`MembershipError::WouldLose`] says. Call again, or, once the user
     /// was told and chose it, use the call whose name ends in `_and_discard`.
     #[error("what would be lost could not be checked")]
     NotChecked(#[source] ClientError),
@@ -390,12 +394,100 @@ pub(crate) enum Losses<'a, T, F> {
     Discard,
 }
 
-/// What a leave's look for losses, which found none, learnt of the server.
-struct Look {
+/// What a leave's look for losses, which found none, learnt of the server and the store.
+struct Look<'a, F> {
     /// The envelopes not read, or `None` where no server could be asked.
     unread: Option<u64>,
     /// Whether the server holds what this device received, so that dropping it here is no loss.
     holds: bool,
+    files: Looked<'a, F>,
+}
+
+/// The application's store as a look for losses opens it, to be asked again where the database is
+/// given up ([`Looked::gone`]): requests are made between the two, and take any time.
+pub(crate) struct Looked<'a, F> {
+    files: &'a F,
+    found: AtomicBool,
+}
+
+impl<'a, F: FileStore> Looked<'a, F> {
+    pub(crate) fn new(files: &'a F) -> Looked<'a, F> {
+        Looked {
+            files,
+            found: AtomicBool::new(false),
+        }
+    }
+
+    /// How many files a row names that the store does not hold, asked in the transaction that
+    /// gives the database up, after a look that found nothing to lose.
+    ///
+    /// Such a look found each file a row named, or opened none of them, as of a library the
+    /// server says it deleted, which has no file to give up. So where it found none, none is
+    /// looked for.
+    pub(crate) async fn gone(
+        &self,
+        conn: &mut SqliteConnection,
+        replica: &Replica,
+    ) -> Result<u64, ClientError> {
+        if !self.found.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        // One content may be named at two sizes, and held at one.
+        let mut held: HashMap<ContentHash, bool> = HashMap::new();
+        let mut from = None;
+        loop {
+            let page = replica.files(conn, from.as_ref(), FILES_PAGE).await?;
+            for named in &page.files {
+                let here = self.files.open(&named.file).await;
+                *held.entry(named.file.hash).or_default() |=
+                    here.map_err(ClientError::Store)?.is_some();
+            }
+            from = page.next;
+            if from.is_none() {
+                return Ok(held.values().filter(|here| !**here).count() as u64);
+            }
+        }
+    }
+}
+
+/// References [`Looked::gone`] reads at a time.
+const FILES_PAGE: usize = 1_000;
+
+impl<F: FileStore> FileStore for Looked<'_, F> {
+    type Reader = F::Reader;
+    type Partial = F::Partial;
+
+    async fn open(&self, file: &FileRef) -> Result<Option<F::Reader>, StoreError> {
+        let opened = self.files.open(file).await?;
+        if opened.is_some() {
+            self.found.store(true, Ordering::Relaxed);
+        }
+        Ok(opened)
+    }
+
+    async fn partial(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> Result<F::Partial, StoreError> {
+        self.files.partial(file, token).await
+    }
+
+    async fn reopen_partial(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> Result<Option<F::Partial>, StoreError> {
+        self.files.reopen_partial(file, token).await
+    }
+
+    async fn accept(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
+        self.files.accept(file, token).await
+    }
+
+    async fn discard(&self, file: &FileRef, token: &PartialToken) -> Result<(), StoreError> {
+        self.files.discard(file, token).await
+    }
 }
 
 /// The transport of a call that asks no server, of which there is none.
@@ -631,10 +723,17 @@ impl<H: Hooks> Library<H> {
     ///
     /// The look is of that moment. What is written here after it is found in the transaction that
     /// uninstalls, which holds SQLite's write lock, and the leave refused with those rows in
-    /// `changes`, or with what was told since in `notices`. Another process's transfers and syncs are
-    /// kept out by their locks. What can still be missed is an envelope another device appends after the
-    /// look, which stays on the server for the devices that remain and the recovery code, and a file
-    /// the application drops from its store in that time other than by [`Library::evict`].
+    /// `changes`, or with what was told since in `notices`. There `files` is asked once more for each
+    /// file a row names, after the last request, and the leave refused with those dropped since in
+    /// `files`, or with [`MembershipError::NotChecked`] where the store cannot answer. Another
+    /// process's transfers and syncs are kept out by their locks. What can still be missed is an
+    /// envelope another device appends after the look, which stays on the server for the devices that
+    /// remain and the recovery code, and a file the application drops from its store, other than by
+    /// [`Library::evict`], once that transaction has found it there: drop none until this returns,
+    /// and after it only one of which there is another copy.
+    ///
+    /// As that transaction holds the write lock, [`FileStore::open`] of `files` must not wait there
+    /// for this database, as to write to it, nor for this library, as to tell a notice.
     ///
     /// Then removes change capture and the kernel and client tables, and only then the identity from
     /// `store`, checking that it is gone. If interrupted between the two, or where the store fails or
@@ -744,6 +843,7 @@ impl<H: Hooks> Library<H> {
             && !absent
         {
             let replica = self.replica();
+            let files = Looked::new(files);
             let look = match loaded.map_err(MembershipError::Store)? {
                 Some(Identity { credentials, .. }) => {
                     let holds = fongo_sync_client::check_leave(
@@ -751,7 +851,7 @@ impl<H: Hooks> Library<H> {
                         replica,
                         from,
                         &credentials,
-                        files,
+                        &files,
                         now,
                     )
                     .await
@@ -759,23 +859,26 @@ impl<H: Hooks> Library<H> {
                     Look {
                         unread: Some(0),
                         holds,
+                        files,
                     }
                 }
                 // Nothing of the library can be asked for, now or later, so what is here is all
                 // there is to give up.
                 None => {
-                    fongo_sync_client::check_leave_offline(&mut conn, replica, files)
+                    fongo_sync_client::check_leave_offline(&mut conn, replica, &files)
                         .await
                         .map_err(|error| leaving(error, unseen))?;
                     Look {
                         unread: None,
                         holds: false,
+                        files,
                     }
                 }
             };
             // The credentials go only once this found, in the transaction that uninstalls, that
-            // nothing was written since: a refusal then never depends on putting them back. Where
-            // this stops between the two, they are left over, which the next leave removes.
+            // nothing was written since and no file dropped: a refusal then never depends on putting
+            // them back. Where this stops between the two, they are left over, which the next leave
+            // removes.
             self.uninstall_for_leave(&mut conn, Some(look)).await?;
             self.forget_synced_as();
             store.remove().await.map_err(MembershipError::Store)?;
@@ -825,7 +928,10 @@ impl<H: Hooks> Library<H> {
             Err(e) => Err(MembershipError::Store(e)),
             Ok(None) if absent => Ok(()),
             // Include both transaction boundaries in the restoration path.
-            Ok(None) => self.uninstall_for_leave(&mut conn, None).await,
+            Ok(None) => {
+                self.uninstall_for_leave(&mut conn, None::<Look<'_, ()>>)
+                    .await
+            }
         };
         if !absent && result.is_err() {
             if let Some(restore) = restore {
@@ -1029,11 +1135,12 @@ impl<H: Hooks> Library<H> {
     }
 
     /// Uninstalls; after `look`, only where the rows it counted, such as those written since and
-    /// before this took the write lock, are none still, and every notice was seen.
-    async fn uninstall_for_leave(
+    /// before this took the write lock, are none still, every notice was seen, and the store holds
+    /// every file it held then.
+    async fn uninstall_for_leave<F: FileStore>(
         &self,
         conn: &mut SqliteConnection,
-        look: Option<Look>,
+        look: Option<Look<'_, F>>,
     ) -> Result<(), MembershipError> {
         let _notices = self.notice_turn.lock().await;
         // Wait for writers and readers on SQLx's worker. Taking the lock
@@ -1046,17 +1153,27 @@ impl<H: Hooks> Library<H> {
         // The store ran outside the database lock. Recheck both layouts
         // before uninstall drops all fongo_client_ tables.
         if self.check_leave_layouts(&mut tx).await? != Installed::Absent {
-            if let Some(Look { unread, holds }) = look {
+            if let Some(Look {
+                unread,
+                holds,
+                files,
+            }) = look
+            {
                 let changes = match holds {
                     true => self.replica().pending_rows(&mut tx).await,
                     false => self.replica().kept_rows(&mut tx).await,
                 }
                 .map_err(|error| MembershipError::NotChecked(error.into()))?;
                 let notices = unseen_notices(&mut tx).await?;
-                if changes > 0 || notices > 0 {
+                // Last, as the application may drop one at any time.
+                let files = files
+                    .gone(&mut tx, self.replica())
+                    .await
+                    .map_err(|error| leaving(error, notices))?;
+                if changes > 0 || files > 0 || notices > 0 {
                     return Err(MembershipError::WouldLose {
                         changes,
-                        files: 0,
+                        files,
                         unread,
                         notices,
                     });

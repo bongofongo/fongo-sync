@@ -1001,3 +1001,44 @@ async fn endpoint_counts_follow_the_log_through_cancellation_and_failures() {
     expected[1] = Endpoint::Other;
     assert_eq!(server.endpoints(), expected);
 }
+
+/// A chunk whose bytes are lost is refused to a reader alone: the file stays complete, and a holder
+/// that sends it again is answered as though it were there. A snapshot taken before brings the bytes
+/// back, with the devices, the log and the nonces of that time.
+#[tokio::test]
+async fn a_lost_chunk_leaves_its_file_complete_and_a_snapshot_brings_everything_back() {
+    let server = TestServer::new();
+    server.offer_files(true);
+    let credentials = new_library(&server).await.unwrap();
+    let blob = BlobId([7; 32]);
+    let request = |method, path: &str, body: Vec<u8>, nonce| {
+        let path = path.replace("{id}", &blob.to_hex()).replace("{n}", "0");
+        server.send(signed_to(&server, &credentials, method, &path, body, nonce))
+    };
+    let body = vec![1; 100];
+    let whole = request(Method::Post, BLOB_WHOLE_PATH, body.clone(), 1);
+    assert_eq!(whole.await.unwrap().status, 200);
+    let before = server.snapshot();
+    join(&server, &credentials).await.unwrap();
+    server.append_raw(b"an envelope");
+    server.lose_chunk(blob, 0);
+
+    let read = request(Method::Get, BLOB_CHUNK_PATH, Vec::new(), 2).await;
+    assert_eq!(code(&read.unwrap()), ErrorCode::Internal);
+    for nonce in [3, 4] {
+        let asked = serde_json::to_vec(&BlobIds { ids: vec![blob] }).unwrap();
+        let query = request(Method::Post, BLOBS_QUERY_PATH, asked, nonce).await;
+        let complete: serde_json::Value = serde_json::from_slice(&query.unwrap().body).unwrap();
+        assert_eq!(complete["complete"][0], blob.to_hex());
+        let again = request(Method::Post, BLOB_WHOLE_PATH, body.clone(), nonce + 10);
+        assert_eq!(again.await.unwrap().status, 200);
+    }
+    let read = request(Method::Get, BLOB_CHUNK_PATH, Vec::new(), 5).await;
+    assert_eq!(code(&read.unwrap()), ErrorCode::Internal);
+
+    server.restore(&before);
+    assert_eq!((server.devices(), server.log_len()), (1, 0));
+    // The nonce was used after the snapshot, so it is not known as used any more.
+    let read = request(Method::Get, BLOB_CHUNK_PATH, Vec::new(), 5).await;
+    assert_eq!(read.unwrap().body, body);
+}

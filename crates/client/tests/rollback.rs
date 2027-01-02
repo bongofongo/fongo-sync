@@ -10,12 +10,14 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::sqlite::{Applied, Replica};
 use fongo_sync_client::{
-    Apply, Error, LogFault, Method, Pace, Response, create_library, fingerprint, join_library,
-    log_fault, resend_all, sync, sync_with,
+    Apply, Error, LogFault, Method, Pace, Request, Response, Transport, TransportError,
+    create_library, fingerprint, join_library, log_fault, resend_all, sync, sync_with,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
@@ -233,6 +235,111 @@ async fn an_acknowledged_append_replaced_in_the_log_is_found() {
     assert_eq!(a.cursor().await, 2);
     assert_eq!(a.settings().await, ["a=x", "b1=x", "b2=x"]);
     stays_stopped(&mut a, &server, replaced).await;
+}
+
+/// The server, whose log is cut to its first `len` envelopes just before the request numbered `at`,
+/// from 0, and where `refill` is a device that never synced and then sends an edit of its own.
+struct CutBefore<'a> {
+    server: &'a Server,
+    library: LibraryId,
+    at: usize,
+    len: usize,
+    refill: tokio::sync::Mutex<Option<Peer>>,
+    asked: AtomicUsize,
+}
+
+impl CutBefore<'_> {
+    async fn cut(&self) {
+        self.server.roll_back(self.library, self.len);
+        if let Some(peer) = self.refill.lock().await.as_mut() {
+            send(peer, self.server, "c").await;
+        }
+    }
+}
+
+impl Transport for CutBefore<'_> {
+    async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == self.at {
+            self.cut().await;
+        }
+        self.server.send(request).await
+    }
+}
+
+/// An edit the server acknowledged and then lost, as it was reset to an earlier copy of its log or to
+/// an empty one, is gone from the device's outbox. Whichever request of a later sync the reset comes
+/// before, or after the last, whatever is left of the log, and whether another device then fills it,
+/// each device that read or sent an envelope the log lost is told of it by a later sync, and the log
+/// holds every edit again once they resolved it.
+#[tokio::test]
+async fn an_edit_acknowledged_by_a_server_that_lost_its_log_is_reported_and_sent_again() {
+    let (mut told, mut steps) = (0, 0);
+    for refilled in [false, true] {
+        for len in 0..=3 {
+            for at in 0.. {
+                let case = format!("cut to {len} before {at}, refilled: {refilled}");
+                let server = new_server();
+                let [mut a, mut b] = pair(&server).await;
+                let library = a.credentials.library_id();
+                let c = another(&server, &a).await;
+                send(&mut b, &server, "b1").await;
+                send(&mut a, &server, "a1").await;
+                b.sync(&server).await.unwrap();
+                send(&mut b, &server, "b2").await;
+                assert_eq!(outbox_len(&mut a).await, 0);
+                a.run("INSERT INTO settings VALUES ('a2', 'x')").await;
+
+                let wire = CutBefore {
+                    server: &server,
+                    library,
+                    at,
+                    len,
+                    refill: tokio::sync::Mutex::new(refilled.then_some(c)),
+                    asked: AtomicUsize::new(0),
+                };
+                let first = sync(&mut a.conn, &a.replica, &wire, &a.credentials, now).await;
+                let ended = wire.asked.load(Ordering::SeqCst) <= at;
+                if ended {
+                    wire.cut().await;
+                }
+                let mut faults = [usize::from(matches!(first, Err(Error::LogFault(_)))), 0];
+                let mut peers = vec![a, b];
+                peers.extend(wire.refill.into_inner());
+                for _ in 0..4 {
+                    for (n, peer) in peers.iter_mut().enumerate() {
+                        match peer.sync(&server).await {
+                            Ok(_) => {}
+                            Err(Error::LogFault(_)) => {
+                                assert!(n < 2, "{case}: the log lost nothing it read");
+                                faults[n] += 1;
+                                let (conn, replica) = (&mut peer.conn, &peer.replica);
+                                resend_all(conn, replica, library).await.unwrap();
+                            }
+                            Err(error) => panic!("{case}: {error:?}"),
+                        }
+                    }
+                }
+                // What `a` had read or sent before the cut, and `b`, which had sent the last.
+                let expected = [len < 2 || ended, len < 3];
+                for n in 0..2 {
+                    assert!(!expected[n] || faults[n] > 0, "{case}: {n} was not told");
+                }
+                told += faults[0];
+                let mut fresh = another(&server, &peers[0]).await;
+                while fresh.sync(&server).await.unwrap().received > 0 {}
+                let mut all = vec!["a1=x", "a2=x", "b1=x", "b2=x"];
+                if refilled {
+                    all.push("c=x");
+                }
+                assert_eq!(fresh.settings().await, all, "{case}");
+                steps = steps.max(at);
+                if ended {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(told > 10 && steps > 2, "{told}, {steps}");
 }
 
 /// Rolled back after a pull and before the append, which lands at a position the device read

@@ -48,6 +48,7 @@ type LieHave = Box<dyn FnMut(BlobId, &mut BlobState) + Send>;
 type LieInfo = Box<dyn FnMut(BlobId) -> Option<BlobInfo> + Send>;
 type StoreWrong = Box<dyn FnMut(BlobId, u64, &mut Vec<u8>) + Send>;
 
+#[derive(Clone)]
 pub struct Library {
     pub devices: Vec<DeviceRecord>,
     pub log: Vec<Vec<u8>>,
@@ -153,6 +154,23 @@ pub struct State {
     /// Each device a removal took out, with its library: the server closes its notification
     /// channels then.
     pub closed: Vec<(LibraryId, DeviceId)>,
+}
+
+/// All the server stored at one moment, as a backup of its database and bodies keeps it: each
+/// library's log, devices and files, with what was claimed, retired and settled, and the nonces
+/// used. What the server offers, its clock and how it was told to misbehave are no part of it.
+#[derive(Clone)]
+pub struct Snapshot {
+    libraries: HashMap<LibraryId, Library>,
+    seen: HashSet<(DeviceId, [u8; 16])>,
+    lost: HashSet<(LibraryId, u64)>,
+}
+
+impl Snapshot {
+    /// Envelopes in a library's log then.
+    pub fn log_len(&self, library: LibraryId) -> usize {
+        self.libraries[&library].log.len()
+    }
 }
 
 /// A request held in the transport: [`Hold::reached`] returns once it is, and [`Hold::release`]
@@ -455,8 +473,43 @@ impl Server {
         self.with(|s| s.lost.insert((library, seq)));
     }
 
-    /// Keeps the first `len` envelopes of a library's log and drops the rest, as a server restored
-    /// from a backup would.
+    /// Loses the bytes of chunk `n` of `id`, though the server still lists the chunk and holds the
+    /// file as complete as before, as one does whose record of a chunk outlives the object it names:
+    /// a read of the chunk fails, every other answer is as it was, and sending the chunk again to a
+    /// complete file changes nothing. Only an upload not complete yet stores it anew.
+    pub fn lose_chunk(&self, library: LibraryId, id: BlobId, n: u64) {
+        self.with(|s| {
+            let files = &mut s.libraries.get_mut(&library).unwrap().files;
+            assert!(files.uploads[&id].chunks.contains_key(&n));
+            files.unreadable.insert((id, n));
+        });
+    }
+
+    /// All the server stores now.
+    pub fn snapshot(&self) -> Snapshot {
+        self.with(|s| Snapshot {
+            libraries: s.libraries.clone(),
+            seen: s.seen.clone(),
+            lost: s.lost.clone(),
+        })
+    }
+
+    /// Puts everything stored back to what it was at `snapshot`.
+    pub fn restore(&self, snapshot: &Snapshot) {
+        let Snapshot {
+            libraries,
+            seen,
+            lost,
+        } = snapshot.clone();
+        self.with(|s| {
+            s.libraries = libraries;
+            s.seen = seen;
+            s.lost = lost;
+        });
+    }
+
+    /// Keeps the first `len` envelopes of a library's log and drops the rest, and keeps its devices
+    /// and files as they are: a log cut short alone. [`Server::restore`] puts back all of it.
     pub fn roll_back(&self, library: LibraryId, len: usize) {
         self.with(|s| {
             let log = &mut s.libraries.get_mut(&library).unwrap().log;
@@ -583,6 +636,7 @@ impl Server {
             let files = &mut s.libraries.get_mut(&library).unwrap().files;
             files.complete.insert(id);
             files.uploads.insert(id, blob);
+            files.unreadable.retain(|(of, _)| *of != id);
         });
         id
     }
@@ -927,14 +981,9 @@ impl State {
             f(blob, n, &mut body);
         }
         let now = self.now;
-        let b = self
-            .libraries
-            .get_mut(&id)
-            .unwrap()
-            .files
-            .uploads
-            .get_mut(&blob)
-            .unwrap();
+        let files = &mut self.libraries.get_mut(&id).unwrap().files;
+        files.unreadable.remove(&(blob, n));
+        let b = files.uploads.get_mut(&blob).unwrap();
         b.chunks.insert(n, body);
         b.touched = now;
         Ok(no_content())
@@ -1033,6 +1082,7 @@ impl State {
             },
         );
         files.complete.insert(blob);
+        files.unreadable.remove(&(blob, 0));
         let info = self.info_of(blob, info);
         Ok(json(200, &info))
     }
@@ -1062,6 +1112,9 @@ impl State {
         }
         if !files.is_complete(&blob) {
             return Err(ErrorCode::BlobIncomplete);
+        }
+        if files.unreadable.contains(&(blob, n)) {
+            return Err(ErrorCode::Internal);
         }
         let mut body = b.chunks.get(&n).cloned().ok_or(ErrorCode::Internal)?;
         if let Some(f) = self.tamper_chunk.as_mut() {
@@ -1546,9 +1599,17 @@ impl State {
                         after = (read.after as usize - 1).min(log.len());
                     }
                 }
+                let most = self.caps.max_page_bytes.unwrap_or(u64::MAX);
+                let mut bytes = 0;
                 let batches: Vec<StoredBatch> = log[after..]
                     .iter()
                     .take(limit)
+                    // One envelope longer than a page may be still comes alone.
+                    .take_while(|envelope| {
+                        let first = bytes == 0;
+                        bytes += envelope.len() as u64;
+                        first || bytes <= most
+                    })
                     .enumerate()
                     .take_while(|(i, _)| !self.lost.contains(&(id, (after + i + 1) as u64)))
                     .map(|(i, envelope)| StoredBatch {

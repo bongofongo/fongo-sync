@@ -1,5 +1,8 @@
 //! Creating, joining and leaving a library, on testkit's server.
 
+#[path = "support/meanwhile.rs"]
+mod meanwhile;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +23,7 @@ use fongo_sync_client::{
 };
 use fongo_sync_http::{HttpTransport, Origin};
 use fongo_sync_testkit::{Endpoint, TestServer};
+use meanwhile::Meanwhile;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
@@ -3013,6 +3017,39 @@ async fn an_older_app_does_not_leave_a_lapsed_library_with_rows_it_cannot_write(
         }
         assert_eq!(older.installed().await, Installed::Absent, "{name}");
     }
+}
+
+/// So where the library lapses at any step of the leave, until the database is given up: this may be
+/// the last copy as much as where it had lapsed before.
+#[tokio::test]
+#[ignore = "known loss: a leave goes ahead with rows it cannot write where the library lapses after it asked for its status; see production-readiness ledger"]
+async fn an_older_app_does_not_leave_a_library_that_lapses_meanwhile_with_rows_it_cannot_write() {
+    let mut missed = Vec::new();
+    for after in 1.. {
+        let server = TestServer::new();
+        server.offer_files(true);
+        let older = beside_a_newer_app(&server, "lapses", without_notes()).await;
+        server.require_entitlement("renewal");
+        let wire = Meanwhile::new(&server, after, async { server.lapse() });
+        let clock = || server.time();
+        let left = older.library.leave(&wire, &older.store, &(), clock).await;
+        let Some(step) = wire.acted() else {
+            assert!(left.is_ok(), "{left:?}");
+            assert!(after > 3, "{after}");
+            break;
+        };
+        match left {
+            Ok(()) => missed.push(step.name()),
+            Err(MembershipError::WouldLose { changes: 1, .. }) => {
+                assert_ne!(older.installed().await, Installed::Absent, "{step:?}");
+            }
+            Err(error) => panic!("{step:?}: {error:?}"),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "the leave went ahead though the library lapsed just after its: {missed:?}"
+    );
 }
 
 /// A server without files has no way to say that a library lapsed, so it may have: what an older app
